@@ -14,6 +14,11 @@ pub const window_chrome_refresh = "metawork.host.windowChrome.refresh";
 pub const window_chrome_control = "metawork.host.windowChrome.control";
 pub const window_chrome_disconnect = "metawork.host.windowChrome.disconnect";
 pub const open_external_link = "metawork.host.links.openExternal";
+pub const web_page_open = "metawork.host.webPages.open";
+pub const web_page_open_file = "metawork.host.webPages.openFile";
+pub const web_page_place = "metawork.host.webPages.place";
+pub const web_page_act = "metawork.host.webPages.act";
+pub const web_page_close = "metawork.host.webPages.close";
 pub const register_notification_text = "metawork.host.notifications.registerText";
 pub const inbox_retry = "metawork.inbox.retry";
 pub const inbox_load_earlier = "metawork.inbox.loadEarlier";
@@ -88,18 +93,17 @@ pub const snapshot_chunk = "metawork.app.snapshot.chunk";
 pub const file_action = "metawork.files.action";
 pub const cancel_file_action = "metawork.files.cancelAction";
 pub const register_output = "metawork.outputs.register";
-pub const output_versions = "metawork.outputs.versions";
 pub const read_run_process = "metawork.tasks.process";
+/// What others wrote into the conversation a Task shares, page by page.
+pub const read_shared_messages = "metawork.tasks.sharedMessages";
 pub const preview_file = "metawork.files.preview";
 pub const describe_file = "metawork.files.describe";
 pub const list_directory = "metawork.files.listDirectory";
-pub const read_preview_image = "metawork.files.preview.readImageChunk";
-pub const read_preview_video = "metawork.files.preview.readVideoChunk";
-pub const read_preview_audio = "metawork.files.preview.readAudioChunk";
 pub const release_preview = "metawork.files.preview.release";
 pub const media_thumbnail = "metawork.media.thumbnail";
 pub const media_preview = "metawork.media.preview";
 pub const diff_file = "metawork.files.diff";
+pub const file_changes = "metawork.files.changes";
 pub const begin_attachment_add = "metawork.attachments.beginAdd";
 pub const append_attachment_add = "metawork.attachments.appendAdd";
 pub const finish_attachment_add = "metawork.attachments.finishAdd";
@@ -141,6 +145,7 @@ pub const retry_input = "metawork.tasks.retryInput";
 pub const edit_input = "metawork.tasks.editInput";
 pub const discard_input_retry = "metawork.tasks.discardInputRetry";
 pub const insert_input = "metawork.tasks.insertInput";
+pub const interrupt_with_input = "metawork.tasks.interruptWithInput";
 pub const withdraw_input = "metawork.tasks.withdrawInput";
 pub const stop_input = "metawork.tasks.stopInput";
 pub const delete_input = "metawork.tasks.deleteInput";
@@ -149,6 +154,7 @@ pub const restart_execution = "metawork.execution.restart";
 pub const stop = "metawork.tasks.stop";
 pub const set_approval_mode = "metawork.tasks.setApprovalMode";
 pub const select_task_model = "metawork.tasks.selectModel";
+pub const set_task_reasoning_effort = "metawork.tasks.setReasoningEffort";
 pub const restore_task = "metawork.tasks.restore";
 pub const retry_session_close = "metawork.tasks.retrySessionClose";
 pub const compact = "metawork.tasks.compact";
@@ -161,7 +167,13 @@ pub const set_task_pinned = "metawork.tasks.setPinned";
 pub const rename_task = "metawork.tasks.rename";
 pub const archive_task = "metawork.tasks.archive";
 pub const mark_task_completion_seen = "metawork.tasks.markCompletionSeen";
+/// Which shared conversations are in sight, so that those are watched.
+pub const watch_shared_tasks = "metawork.tasks.watchShared";
+/// What the user does about one another application has.
+pub const act_on_shared_task = "metawork.tasks.actOnShared";
 pub const delete_task = "metawork.tasks.delete";
+pub const retry_shared_deletion = "metawork.tasks.retrySharedDeletion";
+pub const keep_task_unshared = "metawork.tasks.keepUnshared";
 pub const recover_task_history = "metawork.tasks.recoverHistory";
 pub const create_scheduled_task = "metawork.scheduledTasks.create";
 pub const update_scheduled_task = "metawork.scheduledTasks.update";
@@ -180,6 +192,11 @@ pub const product = [_][]const u8{
     window_chrome_control,
     window_chrome_disconnect,
     open_external_link,
+    web_page_open,
+    web_page_open_file,
+    web_page_place,
+    web_page_act,
+    web_page_close,
     register_notification_text,
     inbox_retry,
     inbox_load_earlier,
@@ -253,18 +270,16 @@ pub const product = [_][]const u8{
     file_action,
     cancel_file_action,
     register_output,
-    output_versions,
     read_run_process,
+    read_shared_messages,
     preview_file,
     describe_file,
     list_directory,
-    read_preview_image,
-    read_preview_video,
-    read_preview_audio,
     release_preview,
     media_thumbnail,
     media_preview,
     diff_file,
+    file_changes,
     begin_attachment_add,
     append_attachment_add,
     finish_attachment_add,
@@ -306,6 +321,7 @@ pub const product = [_][]const u8{
     edit_input,
     discard_input_retry,
     insert_input,
+    interrupt_with_input,
     withdraw_input,
     stop_input,
     delete_input,
@@ -314,6 +330,7 @@ pub const product = [_][]const u8{
     stop,
     set_approval_mode,
     select_task_model,
+    set_task_reasoning_effort,
     restore_task,
     retry_session_close,
     compact,
@@ -326,7 +343,11 @@ pub const product = [_][]const u8{
     set_task_pinned,
     archive_task,
     mark_task_completion_seen,
+    watch_shared_tasks,
+    act_on_shared_task,
     delete_task,
+    retry_shared_deletion,
+    keep_task_unshared,
     recover_task_history,
     create_scheduled_task,
     update_scheduled_task,

@@ -187,7 +187,12 @@ pub const Writer = struct {
         return switch (kind) {
             .projection => if (self.ordinaryPending())
                 .outcome_unknown
-            else if (c.task_runtime.approvalChangePending() or self.blocked())
+            else if (self.blocked())
+                .busy
+            else if (c.task_runtime.approvalChangePending() and !c.executor_shutdown)
+                // The lane has it. Once that is joined there is no later write
+                // to leave it to: the last one goes ahead, with the mode that
+                // was committed.
                 .busy
             else
                 .open,
@@ -243,6 +248,13 @@ pub const Writer = struct {
     /// An ordinary write, or a handoff that waits on it, has no known outcome.
     fn ordinaryPending(self: *const Writer) bool {
         return self.ordinary_unknown != null or self.pending_handoff != null;
+    }
+
+    /// Whether what a command leaves to be written gets there by itself: now, or
+    /// once the write or the readback under way is over, however many that
+    /// takes. Not while the store takes no write.
+    pub fn willWrite(self: *const Writer) bool {
+        return self.controlConst().task_persistence.enabled and self.health.allowsWrite(.after_readback);
     }
 
     /// Whether a required commit must wait. Required commits get every wake
@@ -718,6 +730,13 @@ pub const Writer = struct {
                 }
             },
         };
+    }
+
+    /// Makes a write that failed again, for a command that may need a Session:
+    /// none is restored while the last write failed, and the lane does not write
+    /// again on its own. The command's own write comes only after that.
+    pub fn retryFailedWrite(self: *Writer) void {
+        if (self.health == .write_failed) self.commitProjection();
     }
 
     pub fn setHealth(self: *Writer, health: TaskPersistenceHealth, origin: product_log.Origin) void {

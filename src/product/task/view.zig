@@ -216,9 +216,19 @@ pub const ActionBlocker = enum {
 /// Where opening a Workspace file by its name hands it. One rule decides it
 /// for the projection and for the action the projection offers.
 pub const FileOpenKind = enum { browser, default_app };
+/// What a Workspace's root is. An HTML file directly in it opens by this.
+pub const RootKind = enum {
+    /// A directory the user chose: the file is all its page may read.
+    chosen,
+    /// A directory MetaWork made for one Task: its page may read all of it,
+    /// as it may of any folder.
+    own,
+};
 pub const FileOpen = struct {
     context: *anyopaque,
-    kind_fn: *const fn (*anyopaque, []const u8) ?FileOpenKind,
+    kind_fn: *const fn (*anyopaque, RootKind, []const u8) ?FileOpenKind,
+    /// Of the Workspace of the Task projected.
+    root: RootKind = .chosen,
 };
 
 pub const Input = struct {
@@ -227,6 +237,7 @@ pub const Input = struct {
     task: *const task_state.Task,
     recovery: task_recovery.Projection,
     model_selection_availability: ModelSelectionAvailability,
+    reasoning_effort: ?task_state.ReasoningEffort = null,
     available_approval_modes: []const task_state.ApprovalMode = &.{},
     shutting_down: bool,
     input_acceptance_reason: ?task_state.SendInputReason = null,
@@ -291,11 +302,136 @@ pub fn writeSummary(writer: *std.Io.Writer, task: *const task_state.Task, text: 
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"unreadCompletionRunId\":") catch return error.SnapshotTooLarge;
     if (task_policy.unreadCompletionRunId(task)) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    try writeSharingRow(writer, task);
     if (task.durable.archived) {
         if (lastReplyTime(task)) |timestamp|
             writer.print(",\"lastReplyAtUnixMs\":\"{d}\"", .{timestamp}) catch return error.SnapshotTooLarge;
     }
+    try writeSharedCopy(writer, task);
     writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
+/// Only a Task that shares a conversation has this field: the list is as it
+/// was for every other one. Fixed in size, for the list holds every Task.
+fn writeSharingRow(writer: *std.Io.Writer, task: *const task_state.Task) Error!void {
+    if (task.durable.shared.bindingConst() == null) return;
+    const shown = task.shared_shown;
+    std.json.Stringify.value(.{
+        // Not looked at yet is no trouble with the folder.
+        .state = if (shown) |value| (if (value.state == .unavailable and value.root == null) null else value.state) else null,
+        .product = if (shown) |value| value.product else .other,
+    }, .{}, prefixed(writer, ",\"sharing\":") catch return error.SnapshotTooLarge) catch return error.SnapshotTooLarge;
+}
+
+fn prefixed(writer: *std.Io.Writer, prefix: []const u8) std.Io.Writer.Error!*std.Io.Writer {
+    try writer.writeAll(prefix);
+    return writer;
+}
+
+/// The longest path of a shared folder a view tells, as JSON.
+pub const max_shared_path_bytes: usize = 1024;
+
+/// What the open Task tells of the conversation it shares. What was written
+/// there is not in it: `content` names what can be read, page by page.
+fn writeSharing(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task) Error!void {
+    const binding = task.durable.shared.bindingConst() orelse return;
+    const shown = task.shared_shown orelse task_state.sharing.shown.Shown{ .state = .unavailable, .checking = true };
+    std.json.Stringify.value(.{
+        .state = shown.state,
+        .product = shown.product,
+        .pid = shown.pid,
+        .reason = shown.reason,
+        .sinceMs = shown.since_ms,
+        .wakeups = shown.wakeups,
+        .previousExecution = shown.previous_execution,
+        .checking = shown.checking,
+        .loading = shown.loading,
+        .loadFailed = shown.load_failed,
+        .newerFormat = shown.newer_format,
+        .root = shown.root,
+        .takeover = shown.takeover,
+        .refusal = shown.refusal,
+        .notice = shown.notice,
+        .fromCopy = task.sharing_from_copy,
+        .wakeupsEnded = task.shared_wakeups_ended,
+        .messageReturned = task.shared_message_returned,
+        .editReturned = task.shared_edit_returned,
+        .loaded = shown.loaded,
+        .controls = .{
+            .send = shown.controls.send,
+            .takeOver = shown.controls.take_over,
+            .rename = shown.controls.rename,
+            .archive = shown.controls.archive,
+            .delete = shown.controls.delete,
+            .change = shown.controls.change,
+            .copy = shown.controls.copy,
+        },
+        .content = if (shown.content) |content| .{
+            .version = content.version,
+            .total = content.total,
+            .begins = content.begins,
+            .rewritten = content.rewritten,
+            .compactBoundary = content.compact_boundary,
+            .writer = content.writer,
+            .afterRunId = content.after_run,
+        } else null,
+    }, .{}, prefixed(writer, ",\"sharing\":") catch return error.SnapshotTooLarge) catch return error.SnapshotTooLarge;
+    // Inside the object just written.
+    writer.undo(1);
+    writer.writeAll(",\"folder\":") catch return error.SnapshotTooLarge;
+    if (shown.root != null and jsonTextBytes(binding.root) <= max_shared_path_bytes)
+        try text.writeJson(writer, binding.root)
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
+/// At most what `text` takes inside a JSON string.
+fn jsonTextBytes(text: []const u8) usize {
+    var bytes: usize = 0;
+    for (text) |byte| bytes += switch (byte) {
+        0...0x1f => 6,
+        '"', '\\' => 2,
+        else => 1,
+    };
+    return bytes;
+}
+
+/// Where in the Task's history others wrote. The text is in the shared copy:
+/// `version` names what of it can be read, page by page. A Task that shares
+/// nothing any more still has the places, and nothing to read there.
+fn writeSharedSegments(writer: *std.Io.Writer, task: *const task_state.Task) Error!void {
+    const all = task.durable.foreign_segments.items;
+    if (all.len == 0) return;
+    const shared = task.durable.shared.bindingConst() != null;
+    const adopted: task_state.sharing.shown.Adopted = if (task.shared_shown) |shown| shown.adopted else .{};
+    const omitted = all.len -| task_state.sharing.shown.max_segments;
+    writer.print(",\"sharedSegments\":{{\"state\":\"{s}\",\"version\":", .{if (shared) @tagName(adopted.state) else "gone"}) catch return error.SnapshotTooLarge;
+    if (shared and adopted.version != null)
+        writer.print("{d}", .{adopted.version.?}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.print(",\"omitted\":{d},\"items\":[", .{omitted}) catch return error.SnapshotTooLarge;
+    for (all[omitted..], 0..) |segment, index| {
+        if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        writer.print("{{\"first\":{d},\"last\":{d},\"kind\":\"{s}\",\"afterRunId\":", .{ segment.first_message, segment.last_message, @tagName(segment.kind) }) catch return error.SnapshotTooLarge;
+        try writeInputId(writer, segment.after_run_id);
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+    }
+    writer.writeAll("]}") catch return error.SnapshotTooLarge;
+}
+
+/// What the user can do about, and is told of, the copy a Task shares: left
+/// out of a Task that shares nothing.
+fn writeSharedCopy(writer: *std.Io.Writer, task: *const task_state.Task) Error!void {
+    const binding = task.durable.shared.bindingConst() orelse return;
+    const progress = &task.shared_progress;
+    writer.print(",\"sharedCopy\":{{\"published\":{},\"archiving\":{},\"deletionHeld\":{},\"refused\":", .{
+        binding.published, progress.archive != null, progress.deletion == .held,
+    }) catch return error.SnapshotTooLarge;
+    if (progress.refused) |refused| {
+        writer.print("{{\"change\":\"{s}\",\"why\":\"{s}\"}}}}", .{ @tagName(refused.change), @tagName(refused.why) }) catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null}") catch return error.SnapshotTooLarge;
 }
 
 fn lastReplyTime(task: *const task_state.Task) ?u64 {
@@ -721,6 +857,11 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         try input.text.writeJson(writer, intent.model_id);
         writer.print("}},\"selectionRevision\":\"{d}\",\"state\":\"{s}\"}}", .{ intent.revision, if (task.model_intent_prepared) "outcome_unknown" else "committed" }) catch return error.SnapshotTooLarge;
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"reasoningEffort\":") catch return error.SnapshotTooLarge;
+    if (input.reasoning_effort) |effort|
+        writer.print("\"{s}\"", .{@tagName(effort)}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.print(",\"modelSelectionAvailability\":\"{s}\"", .{
         @tagName(input.model_selection_availability),
     }) catch return error.SnapshotTooLarge;
@@ -779,6 +920,9 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
             .{attempt.id},
         ) catch return error.SnapshotTooLarge,
     }
+    try writeSharing(writer, input.text, task);
+    if (task.sharing_ended) writer.writeAll(",\"sharingEnded\":true") catch return error.SnapshotTooLarge;
+    try writeSharedSegments(writer, task);
     writer.print(",\"currentRunId\":\"{d}\",\"currentRunPhase\":", .{
         if (current_run_phase == null) 0 else task.runtime.active_run_id,
     }) catch return error.SnapshotTooLarge;
@@ -824,6 +968,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
     var compact_count: usize = 0;
     for (task.durable.compacts) |*entry| {
         const compact = &(entry.* orelse continue);
+        if (!task_policy.compactProjected(task, compact)) continue;
         if (compact_count != 0) writer.writeByte(',') catch
             return error.SnapshotTooLarge;
         compact_count += 1;
@@ -857,35 +1002,48 @@ fn writeFileChanges(
         const change = &(entry.* orelse continue);
         if (count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
         count += 1;
-        writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
-        try text.writeJson(writer, change.id);
-        writer.print(",\"order\":\"{d}\",\"kind\":\"{s}\",\"status\":\"{s}\",\"displayPath\":", .{
-            change.order,
-            @tagName(change.kind),
-            @tagName(change.status),
-        }) catch return error.SnapshotTooLarge;
-        try text.writeJson(writer, change.display_path);
-        writer.writeAll(",\"fromDisplayPath\":") catch return error.SnapshotTooLarge;
-        if (change.from_display_path) |path|
-            try text.writeJson(writer, path)
-        else
-            writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.print(",\"beforeBytes\":\"{d}\",\"afterBytes\":\"{d}\",\"diffAvailable\":{},\"diffComplete\":{},\"redacted\":{}", .{
-            change.before_bytes,
-            change.after_bytes,
-            change.artifact != null,
-            change.diff_complete,
-            change.redacted,
-        }) catch return error.SnapshotTooLarge;
-        if (output_path_validator) |validate| eligibility: {
-            if (!task_policy.outputRegistrationCandidate(task, run, change) or
-                text.containsSensitive(change.display_path)) break :eligibility;
-            validate(change.display_path) catch break :eligibility;
-            writer.writeAll(",\"outputRegistrationAdmitted\":true") catch return error.SnapshotTooLarge;
-        }
-        writer.writeByte('}') catch return error.SnapshotTooLarge;
+        try writeFileChange(writer, text, task, run, change, output_path_validator);
     }
     writer.writeAll("]}") catch return error.SnapshotTooLarge;
+}
+
+/// One recorded change of a file: which file, how it changed and how large it
+/// was before and after. What changed inside it is read on its own.
+pub fn writeFileChange(
+    writer: *std.Io.Writer,
+    text: TextProjection,
+    task: *const task_state.Task,
+    run: *const task_state.RunRecord,
+    change: *const task_state.FileChangeView,
+    output_path_validator: ?*const fn ([]const u8) error{InvalidOutputPath}!void,
+) Error!void {
+    writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
+    try text.writeJson(writer, change.id);
+    writer.print(",\"order\":\"{d}\",\"kind\":\"{s}\",\"status\":\"{s}\",\"displayPath\":", .{
+        change.order,
+        @tagName(change.kind),
+        @tagName(change.status),
+    }) catch return error.SnapshotTooLarge;
+    try text.writeJson(writer, change.display_path);
+    writer.writeAll(",\"fromDisplayPath\":") catch return error.SnapshotTooLarge;
+    if (change.from_display_path) |path|
+        try text.writeJson(writer, path)
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.print(",\"beforeBytes\":\"{d}\",\"afterBytes\":\"{d}\",\"diffAvailable\":{},\"diffComplete\":{},\"redacted\":{}", .{
+        change.before_bytes,
+        change.after_bytes,
+        change.artifact != null,
+        change.diff_complete,
+        change.redacted,
+    }) catch return error.SnapshotTooLarge;
+    if (output_path_validator) |validate| eligibility: {
+        if (!task_policy.outputRegistrationCandidate(task, run, change) or
+            text.containsSensitive(change.display_path)) break :eligibility;
+        validate(change.display_path) catch break :eligibility;
+        writer.writeAll(",\"outputRegistrationAdmitted\":true") catch return error.SnapshotTooLarge;
+    }
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
 /// Whether a card may offer to remember an allow (the Task runtime's
@@ -1307,6 +1465,23 @@ fn writeMemoryUse(writer: *std.Io.Writer, used: ?task_state.MemoryUse) std.Io.Wr
     }
 }
 
+/// A message AgentCore did not take in: `returned` while its text is still to
+/// go back into the input, and `goBackTo` the message to edit when an earlier
+/// one is in the way. The turn an edit was to replace comes back with the
+/// checkpoint made before it (`task_state.excludeRunFromConversation`), except
+/// in a shared conversation, where taking it back is what others see too:
+/// `replacedTurnGone`.
+fn writeRefusedInput(writer: *std.Io.Writer, task: *const task_state.Task, run: *const task_state.RunRecord, kind: task_state.RefusedInput) Error!void {
+    const gone = task.durable.shared.bindingConst() != null and for (task.durable.runs) |*entry| {
+        if (entry.*) |*other| if (other.superseded_by_run_id == run.id) break true;
+    } else false;
+    writer.print(",\"refusedInput\":{{\"kind\":\"{t}\",\"returned\":{},\"replacedTurnGone\":{},\"goBackTo\":", .{ kind, run.unsent_input != null and run.submission != null, gone }) catch return error.SnapshotTooLarge;
+    if (task_policy.unansweredMessage(task, run)) |id|
+        writer.print("\"{d}\"}}", .{id}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null}") catch return error.SnapshotTooLarge;
+}
+
 pub fn writeRun(
     writer: *std.Io.Writer,
     text_projection: TextProjection,
@@ -1339,7 +1514,10 @@ pub fn writeRun(
     try text_projection.writeJson(writer, run.execution_model);
     writer.writeByte('}') catch return error.SnapshotTooLarge;
     try writeRecovery(writer, task, run, recovery_facts);
-    writer.print(",\"forgotten\":{}", .{task_policy.turnForgotten(task, run)}) catch return error.SnapshotTooLarge;
+    writer.print(",\"forgotten\":{},\"contextCompacted\":{}", .{ task_policy.turnForgotten(task, run), run.context_compacted }) catch return error.SnapshotTooLarge;
+    if (task_policy.turnOutsideShared(task, run)) |why|
+        writer.print(",\"leftConversation\":\"{t}\"", .{why}) catch return error.SnapshotTooLarge;
+    if (task_policy.returnedInput(task, run)) |kind| try writeRefusedInput(writer, task, run, kind);
     writer.writeAll(",\"elapsedMs\":") catch return error.SnapshotTooLarge;
     if (task_state.runElapsedMs(run, now_ms)) |elapsed|
         writer.print("\"{d}\"", .{elapsed}) catch return error.SnapshotTooLarge
@@ -1463,23 +1641,20 @@ fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const ta
 
 /// Every visible Run's outputs, loaded page or not, once per path: under the
 /// first visible showing of the path, in Run order, with the kind of its latest
-/// showing and the content the last Run to touch it left. A Run whose own
-/// content differs from that one holds an earlier version of the file. Of the
-/// versions only their number is here; Control lists them when asked.
+/// showing and the content the last Run to touch it left. A reply whose Run
+/// left other content reads its file again by this one.
 fn writeConversationOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, file_open: ?FileOpen) Error!void {
     var started = false;
-    for (task.durable.runs, 0..) |*entry, index| if (entry.*) |*run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (!task_policy.runProjected(task, run)) continue;
         for (run.outputs.items) |*output| {
             if (task_policy.conversationOutput(task, output) != output) continue;
-            // No Run before the first showing left anything there.
-            var versions: task_policy.OutputVersions = .{ .task = task, .output = output, .index = index };
             writer.writeAll(if (started) "," else ",\"conversationOutputs\":[") catch return error.SnapshotTooLarge;
             started = true;
             try writeOutputRecord(writer, text, output.id, output, .{
                 .kind = task_policy.latestOutput(task, output).kind,
                 .digest = task_policy.latestOutputContent(task, output, null),
-            }, .{ .run_id = run.id, .versions = versions.count() }, file_open);
+            }, .{ .run_id = run.id }, file_open);
         }
     };
     if (started) writer.writeByte(']') catch return error.SnapshotTooLarge;
@@ -1490,7 +1665,6 @@ const OutputContent = struct { kind: ?task_state.OutputKind, digest: ?task_state
 const OutputPlacement = struct {
     /// Present in the conversation's list, where outputs of every Run meet.
     run_id: ?u64 = null,
-    versions: u32 = 1,
     updated: bool = false,
     /// An earlier Run's output listed with this Run: it has no place here.
     elsewhere: bool = false,
@@ -1498,15 +1672,15 @@ const OutputPlacement = struct {
 
 /// One output, whatever made it: its kind and place say how it shows. The
 /// Renderer never learns how a file became an output. `output` gives the path
-/// and the place in its Run's reply; `content` what the file held then. `contentVersion` is the first 8 bytes of that content's
-/// SHA-256: it tells one content from another, and proves nothing about a file.
+/// and the place in its Run's reply; `content` what the file held then.
+/// `contentVersion` is the first 8 bytes of that content's SHA-256: it tells
+/// one content from another, and proves nothing about a file.
 fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, output: *const task_state.OutputRecord, content: OutputContent, placement: OutputPlacement, file_open: ?FileOpen) Error!void {
     const hidden = output.redacted or output.locator.len == 0 or text.containsSensitive(output.locator);
     writer.print("{{\"id\":\"{s}\"", .{std.fmt.bytesToHex(id, .lower)}) catch return error.SnapshotTooLarge;
     if (placement.run_id) |run_id| writer.print(",\"runId\":\"{d}\"", .{run_id}) catch return error.SnapshotTooLarge;
-    if (placement.versions > 1 and !hidden) writer.print(",\"versionCount\":{d}", .{placement.versions}) catch return error.SnapshotTooLarge;
     if (placement.updated) writer.writeAll(",\"updated\":true") catch return error.SnapshotTooLarge;
-    if (file_open) |open| if (!hidden) if (open.kind_fn(open.context, output.locator)) |kind|
+    if (file_open) |open| if (!hidden) if (open.kind_fn(open.context, open.root, output.locator)) |kind|
         writer.print(",\"open\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, if (hidden) "" else output.locator);
@@ -1534,7 +1708,7 @@ fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, o
 pub const ToolProjection = task_state.ToolView;
 
 pub const ToolStage = enum { identity, bash_input, bash_result, presentation_input, presentation_result, error_detail, details, done };
-pub const ToolWritingState = struct { stage: ToolStage = .identity, redacted: bool = false, presentation_open: bool = false, transport_truncated: bool = false };
+pub const ToolWritingState = struct { stage: ToolStage = .identity, approval_request_id: ?u64 = null, redacted: bool = false, presentation_open: bool = false, transport_truncated: bool = false };
 
 pub fn writeToolProjection(writer: *std.Io.Writer, text_projection: TextProjection, tool: *const ToolProjection) Error!void {
     var state: ToolWritingState = .{};
@@ -1576,12 +1750,10 @@ pub const ProcessEntry = union(enum) {
     pub fn collect(scratch: std.mem.Allocator, run: *const task_state.RunRecord, task: ?*const task_state.Task) !std.ArrayList(ProcessEntry) {
         var items: std.ArrayList(ProcessEntry) = .empty;
         errdefer items.deinit(scratch);
+        // Outputs divide nothing: every one reads at the end of the reply.
         for (run.tools) |*slot| if (slot.*) |*tool| {
             try items.append(scratch, .{ .tool = tool });
         };
-        // An output shown in the reply divides the process around it.
-        if (task != null) for (run.outputs.items) |output| if (output.anchor) |anchor|
-            try items.append(scratch, .{ .boundary = anchor.presentation_order });
         for (run.thinking.items) |*block| try items.append(scratch, .{ .thinking = block });
         if (task) |owner| {
             // A queued message is not in the Conversation yet: it divides
@@ -1604,6 +1776,36 @@ pub const ProcessEntry = union(enum) {
 
     fn addSubmissionBoundary(items: *std.ArrayList(ProcessEntry), scratch: std.mem.Allocator, run_id: u64, sub: task_state.Submission) !void {
         if (sub.anchor_run_id == run_id) if (sub.presentation_order) |n| try items.append(scratch, .{ .boundary = n });
+    }
+};
+
+/// The answered request a call was asked with: AgentCore names the call in the
+/// request, and the request's record keeps which it was. Null for a call
+/// nobody was asked about, and for a request recorded before that was kept.
+pub fn stepRequest(task: *const task_state.Task, run: *const task_state.RunRecord, tool: *const ToolProjection) ?*const task_state.UiRecord {
+    var asked: ?*const task_state.UiRecord = null;
+    for (task.durable.ui_history) |*slot| if (slot.*) |*record| {
+        // Asked again, the last answer is the one it went by.
+        if (record.run_id == run.id and record.tool_order == tool.order) asked = record;
+    };
+    return asked;
+}
+
+/// The calls of a Run that did not run, as the conversation says in a line of
+/// each one's own.
+const RefusedCalls = struct {
+    orders: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+    fn collect(scratch: std.mem.Allocator, task: *const task_state.Task, run: *const task_state.RunRecord) std.mem.Allocator.Error!RefusedCalls {
+        var self: RefusedCalls = .{};
+        errdefer self.orders.deinit(scratch);
+        for (task.durable.ui_history) |*slot| if (slot.*) |*record| {
+            if (record.run_id != run.id) continue;
+            const order = record.tool_order orelse continue;
+            // Asked again, the last answer is the one it went by.
+            if (record.splitsProcessGroup()) try self.orders.put(scratch, order, {}) else _ = self.orders.remove(order);
+        };
+        return self;
     }
 };
 
@@ -1698,6 +1900,102 @@ fn writeConnectorNamespace(w: *std.Io.Writer, text: TextProjection, tool: *const
     try writeOptionalProjectedValue(w, text, task_policy.mcpConnectorNamespace(tool.name));
 }
 
+/// Source bytes of the changed files one Run's groups name together. Groups
+/// spend it in order, so a line never loses a name it showed; those it does
+/// not reach tell their number alone.
+pub const run_changed_file_source_bytes: usize = 64 * 1024;
+/// Changed files a group names; past them only their number is told.
+const max_segment_changed_files = 2;
+/// A longer path is counted, not named.
+const max_segment_path_bytes = 1024;
+
+/// The one file a step's record names, as the reply names files; null when it
+/// names none or several, and when a credential was cleaned from the path:
+/// two files may read the same then.
+fn stepFile(tool: *const ToolProjection) ?[]const u8 {
+    var path: ?[]const u8 = null;
+    for (tool.file_refs orelse return null) |*entry| {
+        const reference = &(entry.* orelse continue);
+        if (reference.display_path.len == 0) continue;
+        if (path) |known| if (!std.mem.eql(u8, known, reference.display_path)) return null;
+        path = reference.display_path;
+    }
+    return if (path != null and std.mem.indexOf(u8, path.?, "***") == null) path else null;
+}
+
+/// What a group's successful calls did. A file counts once, under the first
+/// call that read it or the first that changed it: writing it and editing it
+/// twice is one written file. A call whose file is unknown counts by itself.
+const CompletedSteps = struct {
+    counts: std.EnumArray(ToolKind, u32) = .initFill(0),
+    kinds: [std.meta.fields(ToolKind).len]ToolKind = undefined,
+    kind_count: usize = 0,
+    changed: [max_segment_changed_files]ChangedFile = undefined,
+    changed_count: usize = 0,
+    /// Every changed file can be named.
+    named: bool = true,
+
+    const ChangedFile = struct { kind: ToolKind, path: []const u8 };
+    /// The files a group's calls read and changed so far, by their paths in
+    /// the calls' own records.
+    const Files = struct {
+        read: std.StringHashMapUnmanaged(void) = .empty,
+        changed: std.StringHashMapUnmanaged(void) = .empty,
+
+        fn deinit(self: *Files, scratch: std.mem.Allocator) void {
+            self.read.deinit(scratch);
+            self.changed.deinit(scratch);
+        }
+
+        fn clear(self: *Files) void {
+            self.read.clearRetainingCapacity();
+            self.changed.clearRetainingCapacity();
+        }
+    };
+
+    fn add(self: *CompletedSteps, text: TextProjection, tool: *const ToolProjection, kind: ToolKind, files: *Files, scratch: std.mem.Allocator) std.mem.Allocator.Error!void {
+        const changes = kind == .write or kind == .edit;
+        const file = if (kind == .read or changes) stepFile(tool) else null;
+        if (file) |path| {
+            const known = try (if (changes) &files.changed else &files.read).getOrPut(scratch, path);
+            if (known.found_existing) return;
+        }
+        if (self.counts.get(kind) == 0) {
+            self.kinds[self.kind_count] = kind;
+            self.kind_count += 1;
+        }
+        self.counts.getPtr(kind).* += 1;
+        if (!changes) return;
+        const path = file orelse "";
+        if (path.len != 0 and self.changed_count < self.changed.len and path.len <= max_segment_path_bytes and !text.containsSensitive(path))
+            self.changed[self.changed_count] = .{ .kind = kind, .path = path }
+        else
+            self.named = false;
+        self.changed_count += 1;
+    }
+
+    fn write(self: *const CompletedSteps, w: *std.Io.Writer, text: TextProjection, name_bytes: *usize) Error!void {
+        w.writeAll("\"completed\":{") catch return error.SnapshotTooLarge;
+        for (self.kinds[0..self.kind_count], 0..) |kind, i|
+            w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(kind), self.counts.get(kind) }) catch return error.SnapshotTooLarge;
+        w.writeAll("},\"changedFiles\":[") catch return error.SnapshotTooLarge;
+        if (self.named) {
+            const names = self.changed[0..self.changed_count];
+            var bytes: usize = 0;
+            for (names) |changed| bytes += changed.path.len;
+            if (bytes <= name_bytes.*) {
+                name_bytes.* -= bytes;
+                for (names, 0..) |changed, i| {
+                    w.print("{s}{{\"kind\":\"{s}\",\"path\":", .{ if (i == 0) "" else ",", @tagName(changed.kind) }) catch return error.SnapshotTooLarge;
+                    try text.writeJson(w, changed.path);
+                    w.writeByte('}') catch return error.SnapshotTooLarge;
+                }
+            }
+        }
+        w.writeByte(']') catch return error.SnapshotTooLarge;
+    }
+};
+
 const ProcessSegment = struct {
     anchor: u32 = 0,
     first: u64 = 0,
@@ -1705,35 +2003,33 @@ const ProcessSegment = struct {
     tools: std.EnumArray(ToolKind, u32) = .initFill(0),
     kinds: [std.meta.fields(ToolKind).len]ToolKind = undefined,
     kind_count: usize = 0,
+    completed: CompletedSteps = .{},
     failed: usize = 0,
     thinking: usize = 0,
     thinking_elapsed_ms: ?u64 = 0,
-    tool_count: usize = 0,
     unfinished: usize = 0,
-    first_tool: ?*const ToolProjection = null,
+    last_tool: ?*const ToolProjection = null,
     running: ?*const ToolProjection = null,
     running_count: usize = 0,
     running_index: usize = std.math.maxInt(usize),
 
-    fn write(self: *const ProcessSegment, w: *std.Io.Writer, text: TextProjection, scratch: *JsonScratch) Error!void {
+    fn write(self: *const ProcessSegment, w: *std.Io.Writer, text: TextProjection, scratch: *JsonScratch, name_bytes: *usize) Error!void {
         w.print("{{\"afterOutputCount\":{d},\"firstOrder\":\"{d}\",\"lastOrder\":\"{d}\",\"tools\":{{", .{ self.anchor, self.first, self.last }) catch return error.SnapshotTooLarge;
         for (self.kinds[0..self.kind_count], 0..) |kind, i| {
             w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(kind), self.tools.get(kind) }) catch return error.SnapshotTooLarge;
         }
-        w.writeAll("},\"firstTool\":") catch return error.SnapshotTooLarge;
-        if (self.first_tool) |tool| {
-            w.print("{{\"kind\":\"{s}\",\"target\":", .{@tagName(toolKind(tool.name))}) catch return error.SnapshotTooLarge;
-            try writeProcessTarget(w, text, tool, scratch);
-            try writeConnectorNamespace(w, text, tool);
-            w.writeByte('}') catch return error.SnapshotTooLarge;
+        w.writeAll("},") catch return error.SnapshotTooLarge;
+        try self.completed.write(w, text, name_bytes);
+        w.writeAll(",\"lastTool\":") catch return error.SnapshotTooLarge;
+        if (self.last_tool) |tool| {
+            try writeProcessTool(w, text, tool, scratch);
+            w.print(",\"state\":\"{s}\"}}", .{@tagName(tool.state)}) catch return error.SnapshotTooLarge;
         } else w.writeAll("null") catch return error.SnapshotTooLarge;
         w.writeAll(",\"thinkingElapsedMs\":") catch return error.SnapshotTooLarge;
         try writeInputId(w, self.thinking_elapsed_ms);
         w.print(",\"failed\":{d},\"unfinished\":{d},\"thinking\":{d},\"runningCount\":{d},\"running\":", .{ self.failed, self.unfinished, self.thinking, self.running_count }) catch return error.SnapshotTooLarge;
         if (self.running) |tool| {
-            w.print("{{\"order\":\"{d}\",\"kind\":\"{s}\",\"target\":", .{ tool.order, @tagName(toolKind(tool.name)) }) catch return error.SnapshotTooLarge;
-            try writeProcessTarget(w, text, tool, scratch);
-            try writeConnectorNamespace(w, text, tool);
+            try writeProcessTool(w, text, tool, scratch);
             w.writeAll(",\"startedAtMs\":") catch return error.SnapshotTooLarge;
             try writeInputId(w, tool.started_at_ms);
             w.writeByte('}') catch return error.SnapshotTooLarge;
@@ -1742,11 +2038,24 @@ const ProcessSegment = struct {
     }
 };
 
-fn writeProcessSegments(w: *std.Io.Writer, text: TextProjection, run: *const task_state.RunRecord, active: bool, entries: []const ProcessEntry) Error!usize {
+/// The step a process line names, left open for what follows it.
+fn writeProcessTool(w: *std.Io.Writer, text: TextProjection, tool: *const ToolProjection, scratch: *JsonScratch) Error!void {
+    w.print("{{\"order\":\"{d}\",\"kind\":\"{s}\",\"target\":", .{ tool.order, @tagName(toolKind(tool.name)) }) catch return error.SnapshotTooLarge;
+    try writeProcessTarget(w, text, tool, scratch);
+    try writeConnectorNamespace(w, text, tool);
+}
+
+/// One group for each stretch of work between two texts, however many calls
+/// it has: their records are read in pages. A call the conversation says did
+/// not run is no part of the work.
+fn writeProcessSegments(w: *std.Io.Writer, text: TextProjection, run: *const task_state.RunRecord, active: bool, entries: []const ProcessEntry, refused: *const RefusedCalls, scratch: std.mem.Allocator) Error!usize {
     var count: usize = 0;
     var target_buffer: [128 * 1024]u8 = undefined;
     var target_scratch = JsonScratch.init(&target_buffer);
     var segment: ProcessSegment = .{};
+    var files: CompletedSteps.Files = .{};
+    defer files.deinit(scratch);
+    var name_bytes = run_changed_file_source_bytes;
     var boundary = false;
     for (entries) |entry| {
         const anchor = switch (entry) {
@@ -1754,13 +2063,18 @@ fn writeProcessSegments(w: *std.Io.Writer, text: TextProjection, run: *const tas
                 boundary = true;
                 continue;
             },
-            .tool => |t| t.after_output_count orelse @as(u32, @intCast(run.commentary_count)),
+            .tool => |t| anchor: {
+                count += 1;
+                if (refused.orders.contains(t.order)) continue;
+                break :anchor t.after_output_count orelse @as(u32, @intCast(run.commentary_count));
+            },
             .thinking => |b| b.after_output_count,
         };
-        if (segment.first != 0 and (boundary or segment.anchor != anchor or segment.tool_count == 20)) {
-            try segment.write(w, text, &target_scratch);
+        if (segment.first != 0 and (boundary or segment.anchor != anchor)) {
+            try segment.write(w, text, &target_scratch, &name_bytes);
             w.writeByte(',') catch return error.SnapshotTooLarge;
             segment = .{};
+            files.clear();
         }
         boundary = false;
         segment.anchor = anchor;
@@ -1768,15 +2082,14 @@ fn writeProcessSegments(w: *std.Io.Writer, text: TextProjection, run: *const tas
         if (segment.first == 0) segment.first = entry.order();
         switch (entry) {
             .tool => |tool| {
-                count += 1;
-                segment.tool_count += 1;
-                if (segment.first_tool == null) segment.first_tool = tool;
                 const kind = toolKind(tool.name);
+                segment.last_tool = tool;
                 if (segment.tools.get(kind) == 0) {
                     segment.kinds[segment.kind_count] = kind;
                     segment.kind_count += 1;
                 }
                 segment.tools.getPtr(kind).* += 1;
+                if (tool.state == .completed) try segment.completed.add(text, tool, kind, &files, scratch);
                 if (tool.state == .failed) segment.failed += 1;
                 if (!active and tool.state == .running) segment.unfinished += 1;
                 if (active and tool.state == .running) for (run.in_flight.items, 0..) |digest, i| {
@@ -1799,15 +2112,17 @@ fn writeProcessSegments(w: *std.Io.Writer, text: TextProjection, run: *const tas
             .boundary => unreachable,
         }
     }
-    if (segment.first != 0) try segment.write(w, text, &target_scratch);
+    if (segment.first != 0) try segment.write(w, text, &target_scratch, &name_bytes);
     return count;
 }
 
 fn writeRunProcess(w: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, run: *const task_state.RunRecord, active: bool, scratch: std.mem.Allocator) Error!void {
     var entries = try ProcessEntry.collect(scratch, run, task);
     defer entries.deinit(scratch);
+    var refused = try RefusedCalls.collect(scratch, task, run);
+    defer refused.orders.deinit(scratch);
     w.print(",\"process\":{{\"revision\":\"{d}\",\"segments\":[", .{run.processRevision()}) catch return error.SnapshotTooLarge;
-    const count = if (entries.items.len != 0) try writeProcessSegments(w, text, run, active, entries.items) else 0;
+    const count = if (entries.items.len != 0) try writeProcessSegments(w, text, run, active, entries.items, &refused, scratch) else 0;
     w.writeByte(']') catch return error.SnapshotTooLarge;
     if (active and run.thinking_open) {
         const block = run.thinking.items[run.thinking.items.len - 1];
@@ -1884,9 +2199,10 @@ fn writeRunFileReferences(writer: *std.Io.Writer, text: TextProjection, run: *co
 }
 
 /// One entry of a paged Tool read: the same shape as a snapshot Tool, marked
-/// when its text fields were left out so the entry fits one response.
-pub fn writeToolPageEntry(writer: *std.Io.Writer, text_projection: TextProjection, tool: *const ToolProjection, transport_truncated: bool) Error!void {
-    var state: ToolWritingState = .{ .transport_truncated = transport_truncated };
+/// when its text fields were left out so the entry fits one response, with
+/// the answered request it was asked with.
+pub fn writeToolPageEntry(writer: *std.Io.Writer, text_projection: TextProjection, tool: *const ToolProjection, approval_request_id: ?u64, transport_truncated: bool) Error!void {
+    var state: ToolWritingState = .{ .approval_request_id = approval_request_id, .transport_truncated = transport_truncated };
     while (state.stage != .done) try writeToolStage(writer, text_projection, tool, &state);
 }
 
@@ -1904,6 +2220,8 @@ fn writeToolStage(writer: *std.Io.Writer, text_projection: TextProjection, tool:
             writer.writeAll(",\"mcpToolName\":") catch return error.SnapshotTooLarge;
             try writeOptionalProjectedValue(writer, text_projection, if (toolKind(tool.name) == .mcp) tool.mcp_tool_name else null);
             try writeConnectorNamespace(writer, text_projection, tool);
+            writer.writeAll(",\"approvalRequestId\":") catch return error.SnapshotTooLarge;
+            try writeInputId(writer, state.approval_request_id);
         },
         .bash_input => state.redacted = (try writeBashInput(writer, text_projection, tool)) or state.redacted,
         .bash_result => state.redacted = (try writeBashResult(writer, text_projection, tool)) or state.redacted,
@@ -2569,16 +2887,6 @@ fn writeConversationContext(
             @tagName(pressure.severity),
         }) catch return error.SnapshotTooLarge;
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-    writer.writeAll(",\"lastAutoCompact\":") catch return error.SnapshotTooLarge;
-    if (observation.last_auto_compact) |compact| {
-        writer.print("{{\"sourceRunId\":\"{d}\",\"dropped\":\"{d}\",\"kept\":\"{d}\",\"beforeTokens\":\"{d}\",\"afterTokens\":\"{d}\"}}", .{
-            compact.source_run_id,
-            compact.dropped,
-            compact.kept,
-            compact.before_tokens,
-            compact.after_tokens,
-        }) catch return error.SnapshotTooLarge;
-    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
@@ -2783,6 +3091,62 @@ test "interrupted Compact serializer matches the independent Renderer fixture" {
     try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").interrupted_compact, "\r\n"), writer.buffered());
     writer = std.Io.Writer.fixed(storage[0..8]);
     try std.testing.expectError(error.SnapshotTooLarge, writeCompact(&writer, &compact));
+}
+
+test "where others wrote matches the independent Renderer fixture, also when nothing is shared any more" {
+    const allocator = std.testing.allocator;
+    var task: task_state.Task = undefined;
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/shared") };
+    defer task.durable.shared.deinit(allocator);
+    task.durable.foreign_segments = .empty;
+    defer task.durable.foreign_segments.deinit(allocator);
+    task.shared_shown = null;
+    var storage: [16 * 1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try writeSharedSegments(&writer, &task);
+    try std.testing.expectEqualStrings("", writer.buffered());
+
+    try task.durable.foreign_segments.appendSlice(allocator, &.{
+        .{ .after_run_id = null, .first_message = 0, .last_message = 3, .kind = .metacodes },
+        .{ .after_run_id = 18446744073709551615, .first_message = 8, .last_message = 8, .kind = .interrupted_run },
+    });
+    task.shared_shown = .{ .state = .free, .adopted = .{ .state = .ready, .version = 5 } };
+    try writeSharedSegments(&writer, &task);
+    const prefix = ",\"sharedSegments\":";
+    try std.testing.expectEqualStrings(prefix, writer.buffered()[0..prefix.len]);
+    try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").shared_segments, "\r\n"), writer.buffered()[prefix.len..]);
+
+    task.shared_shown = null;
+    writer = std.Io.Writer.fixed(&storage);
+    try writeSharedSegments(&writer, &task);
+    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), prefix ++ "{\"state\":\"loading\",\"version\":null,"));
+    try std.testing.expect(task.durable.shared.detach(allocator, .absent, true));
+    writer = std.Io.Writer.fixed(&storage);
+    try writeSharedSegments(&writer, &task);
+    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), prefix ++ "{\"state\":\"gone\",\"version\":null,"));
+
+    // A row says nothing until its conversation was looked at: that is no
+    // trouble with the folder, which has a reason.
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    for ([_]struct { ?task_state.sharing.shown.Shown, []const u8 }{
+        .{ null, ",\"sharing\":{\"state\":null,\"product\":\"other\"}" },
+        .{ .{ .state = .unavailable }, ",\"sharing\":{\"state\":null,\"product\":\"other\"}" },
+        .{ .{ .state = .unavailable, .root = .unavailable }, ",\"sharing\":{\"state\":\"unavailable\",\"product\":\"other\"}" },
+        .{ .{ .state = .held_idle, .product = .metacodes }, ",\"sharing\":{\"state\":\"held_idle\",\"product\":\"metacodes\"}" },
+    }) |case| {
+        task.shared_shown = case[0];
+        writer = std.Io.Writer.fixed(&storage);
+        try writeSharingRow(&writer, &task);
+        try std.testing.expectEqualStrings(case[1], writer.buffered());
+    }
+
+    // Only the latest are listed, and how many are not is said.
+    task.durable.foreign_segments.clearRetainingCapacity();
+    for (0..task_state.sharing.shown.max_segments + 2) |index|
+        try task.durable.foreign_segments.append(allocator, .{ .after_run_id = null, .first_message = index, .last_message = index, .kind = .other });
+    writer = std.Io.Writer.fixed(&storage);
+    try writeSharedSegments(&writer, &task);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"omitted\":2,\"items\":[{\"first\":2,") != null);
 }
 
 test "a policy answer names its basis and no other answer does, as the Renderer fixture reads them" {
@@ -3138,7 +3502,7 @@ test "Product view process tool kinds and in-flight groups match the Renderer fi
     const text: ExcerptTestText = .{ .secret = "fixture-secret" };
     var storage: [1024]u8 = undefined;
     var writer = std.Io.Writer.fixed(&storage);
-    const count = try writeProcessSegments(&writer, text.projection(), &run, true, &.{ .{ .tool = &list }, .{ .tool = &add } });
+    const count = try writeProcessSegments(&writer, text.projection(), &run, true, &.{ .{ .tool = &list }, .{ .tool = &add } }, &.{}, std.testing.allocator);
     try std.testing.expectEqual(2, count);
     const expected = try std.json.Stringify.valueAlloc(allocator, fixture.value.segment, .{});
     defer allocator.free(expected);
@@ -3154,13 +3518,13 @@ test "Product view process tool kinds and in-flight groups match the Renderer fi
     named.input = @constCast("{}");
     named.input_truncated = true;
     writer = std.Io.Writer.fixed(&storage);
-    _ = try writeProcessSegments(&writer, text.projection(), &run, true, &.{ .{ .tool = &older }, .{ .tool = &named } });
+    _ = try writeProcessSegments(&writer, text.projection(), &run, true, &.{ .{ .tool = &older }, .{ .tool = &named } }, &.{}, std.testing.allocator);
     const connector_segment = try std.json.Stringify.valueAlloc(allocator, fixture.value.connectorSegment, .{});
     defer allocator.free(connector_segment);
     try std.testing.expectEqualStrings(connector_segment, writer.buffered());
     named.input_truncated = false;
     writer = std.Io.Writer.fixed(&storage);
-    try writeToolPageEntry(&writer, text.projection(), &named, false);
+    try writeToolPageEntry(&writer, text.projection(), &named, 3, false);
     const connector_tool = try std.json.Stringify.valueAlloc(allocator, fixture.value.connectorTool, .{});
     defer allocator.free(connector_tool);
     try std.testing.expectEqualStrings(connector_tool, writer.buffered());
@@ -3278,13 +3642,13 @@ test "the outputs list shows a path as its latest showing left it, in the place 
     var writer = std.Io.Writer.fixed(&storage);
     try writeConversationOutputs(&writer, text.projection(), &task, null);
     try std.testing.expectEqualStrings(",\"conversationOutputs\":[" ++
-        "{\"id\":\"" ++ "01" ** 16 ++ "\",\"runId\":\"1\",\"versionCount\":2,\"displayPath\":\"weekly.md\",\"kind\":\"file\",\"anchor\":{\"afterOutputCount\":1,\"presentationOrder\":\"7\"},\"sizeBytes\":\"34\",\"contentVersion\":\"0909090909090909\",\"redacted\":false}," ++
-        "{\"id\":\"" ++ "02" ** 16 ++ "\",\"runId\":\"1\",\"versionCount\":2,\"displayPath\":\"old.png\",\"kind\":\"image\",\"anchor\":null,\"sizeBytes\":\"20\",\"contentVersion\":\"0808080808080808\",\"redacted\":false}," ++
+        "{\"id\":\"" ++ "01" ** 16 ++ "\",\"runId\":\"1\",\"displayPath\":\"weekly.md\",\"kind\":\"file\",\"anchor\":{\"afterOutputCount\":1,\"presentationOrder\":\"7\"},\"sizeBytes\":\"34\",\"contentVersion\":\"0909090909090909\",\"redacted\":false}," ++
+        "{\"id\":\"" ++ "02" ** 16 ++ "\",\"runId\":\"1\",\"displayPath\":\"old.png\",\"kind\":\"image\",\"anchor\":null,\"sizeBytes\":\"20\",\"contentVersion\":\"0808080808080808\",\"redacted\":false}," ++
         "{\"id\":\"" ++ "03" ** 16 ++ "\",\"runId\":\"1\",\"displayPath\":\"undone.md\",\"kind\":\"file\",\"anchor\":null,\"sizeBytes\":\"3\",\"contentVersion\":\"0303030303030303\",\"redacted\":false}," ++
         // A record whose path is gone is its own showing.
         "{\"id\":\"" ++ "04" ** 16 ++ "\",\"runId\":\"1\",\"displayPath\":\"\",\"kind\":\"file\",\"anchor\":null,\"sizeBytes\":\"4\",\"contentVersion\":null,\"redacted\":true}," ++
         // Kind and content are of one record: only media may have none.
-        "{\"id\":\"" ++ "05" ** 16 ++ "\",\"runId\":\"1\",\"versionCount\":2,\"displayPath\":\"clip\",\"kind\":\"video\",\"anchor\":null,\"sizeBytes\":null,\"contentVersion\":null,\"redacted\":false}," ++
+        "{\"id\":\"" ++ "05" ** 16 ++ "\",\"runId\":\"1\",\"displayPath\":\"clip\",\"kind\":\"video\",\"anchor\":null,\"sizeBytes\":null,\"contentVersion\":null,\"redacted\":false}," ++
         "{\"id\":\"" ++ "0a" ** 16 ++ "\",\"runId\":\"3\",\"displayPath\":\"\",\"kind\":\"file\",\"anchor\":null,\"sizeBytes\":\"97\",\"contentVersion\":null,\"redacted\":true}]", writer.buffered());
 }
 
@@ -3302,7 +3666,7 @@ test "an output's content version follows its bytes, not their number" {
     task.durable.runs = &runs;
     task.deletion = .idle;
     var storage: [2048]u8 = undefined;
-    // Each Run keeps the version it delivered; the list has the latest one.
+    // Each Run says what it delivered; the list has the latest one.
     var writer = std.Io.Writer.fixed(&storage);
     try writeRunOutputs(&writer, text.projection(), &task, &runs[0].?, null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"sizeBytes\":\"42\",\"contentVersion\":\"0101010101010101\"") != null);
@@ -3313,14 +3677,14 @@ test "an output's content version follows its bytes, not their number" {
     try writeConversationOutputs(&writer, text.projection(), &task, null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"sizeBytes\":\"42\",\"contentVersion\":\"001fabcdef10203a\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "ffff") == null);
-    // Shown again as it was: a new place, the same version.
+    // Shown again as it was: a new place, the same content.
     second[0].digest = first[0].digest;
     writer = std.Io.Writer.fixed(&storage);
     try writeConversationOutputs(&writer, text.projection(), &task, null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"contentVersion\":\"0101010101010101\"") != null);
 }
 
-test "a reply gives each path what its Run left there, so the latest is never taken for an earlier version" {
+test "a reply gives each path the content its Run left there" {
     const text: ExcerptTestText = .{ .secret = "sk-known-secret" };
     // Up to 0.3.9 a Run kept a record for each time it showed a path.
     var first = [_]task_state.OutputRecord{
@@ -3341,7 +3705,7 @@ test "a reply gives each path what its Run left there, so the latest is never ta
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), shown_last) != null);
 
     // Before contents were recorded, a Run said only that it changed a file.
-    // Nothing later is known of it, so its card is of the latest too.
+    // Nothing later is known of it, so it is said to hold what is known.
     runs[1].?.updated_outputs = &.{.{ .id = std.fmt.bytesToHex(@as([16]u8, @splat(1)), .lower), .content = null }};
     writer = std.Io.Writer.fixed(&storage);
     try writeRunOutputs(&writer, text.projection(), &task, &runs[1].?, null);

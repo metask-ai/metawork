@@ -124,6 +124,31 @@ pub const SessionDisposition = enum {
     closing,
 };
 
+/// What became of the saved copy when a Run or a compaction ended. It never
+/// changes how the operation itself ended.
+pub const SavedCopy = union(enum) {
+    /// Nothing is saved for this Session, or Core was never asked.
+    none,
+    /// The Conversation is saved. The reason, when its title and the like are
+    /// not up to date yet: AgentCore's next save makes up for that.
+    written: ?SaveFailure,
+    /// The copy is behind the Conversation until AgentCore saves it again.
+    failed: SaveFailure,
+};
+
+pub const SaveFailure = enum {
+    permission_denied,
+    no_space,
+    path_not_found,
+    path_too_long,
+    lock_busy,
+    out_of_memory,
+    io,
+    unsupported_format,
+    /// One this build does not know.
+    other,
+};
+
 pub const DurableBudgetObservation = struct {
     durable_usage_bytes: u64,
     required_checkpoint_bytes: u64,
@@ -313,6 +338,7 @@ pub const TerminalResult = struct {
     /// never entered the Conversation, its id is still unused in Core, and
     /// the Session goes on. Such a Run has no checkpoint to export.
     refused_before_admission: bool = false,
+    saved_copy: SavedCopy = .none,
 
     pub fn coreWasInvoked(self: *const TerminalResult) bool {
         return self.raw_status_code != null;
@@ -367,6 +393,7 @@ pub const CompactTerminalResult = struct {
     interruption: ?ExternalInterruption,
     failure: ?TerminalFailure,
     session_disposition_at_completion: SessionDisposition,
+    saved_copy: SavedCopy = .none,
 
     pub fn coreWasInvoked(self: *const CompactTerminalResult) bool {
         return self.raw_status_code != null;

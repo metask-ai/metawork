@@ -13,7 +13,9 @@
 
 const std = @import("std");
 const session_control = @import("control.zig");
+const shared_access = @import("shared_access.zig");
 const surface = @import("surface.zig");
+const saved_change = @import("saved_change.zig");
 const multimodal = @import("multimodal.zig");
 const catalog = @import("agent_catalog");
 const mcp_catalog = @import("agent_mcp_catalog");
@@ -27,6 +29,7 @@ const media_job = @import("../media_job.zig");
 const mcp_manage = @import("../mcp_manage.zig");
 const scheduled_tasks = @import("../scheduled_tasks.zig");
 const manage_memory = @import("../manage_memory.zig");
+const handoff = @import("handoff.zig");
 
 const Error = surface.Error;
 const Allocating = Error || std.mem.Allocator.Error;
@@ -292,7 +295,9 @@ pub const SessionPort = struct {
         snapshot: *const fn (?*anyopaque) surface.SessionSnapshot,
         update_permission_mode: *const fn (?*anyopaque, session_control.PermissionMode, session_control.PermissionMode) Error!surface.PermissionModeUpdate,
         conversation_bounds: *const fn (?*anyopaque) Error!surface.ConversationBounds,
-        rewind_to_user_message: *const fn (?*anyopaque, u64) Error!surface.RewindOutcome,
+        confirm_synced: *const fn (?*anyopaque, []const u8) Allocating!surface.SyncConfirmation,
+        saved_turns: *const fn (?*anyopaque, std.mem.Allocator, []const u8, u64) Allocating!?surface.SavedTurns,
+        rewind_to_user_message: *const fn (?*anyopaque, u64, u64) Error!surface.RewindOutcome,
         set_instructions: *const fn (?*anyopaque, surface.Instructions) Error!surface.InstructionsApplied,
         update_credential: *const fn (?*anyopaque, []const u8) Error!void,
         request_termination: *const fn (?*anyopaque, u64, session_control.TerminationSignal) Error!void,
@@ -318,6 +323,7 @@ pub const SessionPort = struct {
         request_compact_cancellation: *const fn (?*anyopaque, u64, session_control.ExternalInterruption) CompactCancellation!void,
         respond_permission: *const fn (?*anyopaque, u64, u64, sdk.protocol.PermissionChoice) Allocating!void,
         release_ui_unanswered: *const fn (?*anyopaque, u64, u64) Error!void,
+        cancel_ui_request: *const fn (?*anyopaque, u64, u64) Error!void,
         /// The Host's result for a Run's ManageScheduledTasks call.
         answer_scheduled_tasks: *const fn (?*anyopaque, u64, u64, bool, []const u8) Allocating!void,
         /// The Host's result for a Run's ManageMemory call.
@@ -325,6 +331,9 @@ pub const SessionPort = struct {
         fail_ui_request_identity_contract: *const fn (?*anyopaque, u64) Error!void,
         pending_ui_observation: *const fn (?*anyopaque) ?PendingUiObservation,
         copy_pending_ui_request: *const fn (?*anyopaque, std.mem.Allocator) Allocating!surface.PendingUiRequest,
+        /// Declines a request for the Session, prepares to let go of it, or
+        /// takes that back.
+        answer_handoff: *const fn (?*anyopaque, handoff.Answer) Error!handoff.Result,
         export_checkpoint: *const fn (?*anyopaque, checkpoint.Limits, checkpoint.Sink, u64, u64, []const u8) Error!checkpoint.Outcome,
     };
 
@@ -411,6 +420,16 @@ pub const SessionPort = struct {
         return self.vtable.conversation_bounds(self.context);
     }
 
+    /// See `Session.confirmSynced`. Blocks: never on the main thread.
+    pub fn confirmSynced(self: SessionPort, content_id: []const u8) Allocating!surface.SyncConfirmation {
+        return self.vtable.confirm_synced(self.context, content_id);
+    }
+
+    /// See `Session.savedTurns`. Blocks: never on the main thread.
+    pub fn savedTurns(self: SessionPort, allocator: std.mem.Allocator, session_id: []const u8, from: u64) Allocating!?surface.SavedTurns {
+        return self.vtable.saved_turns(self.context, allocator, session_id, from);
+    }
+
     /// Drops the user message at `position` and everything after it. Only the
     /// Conversation changes: files and other effects of the dropped turns
     /// stay.
@@ -420,7 +439,13 @@ pub const SessionPort = struct {
     /// down. The refusals stay typed for the same reason: see
     /// `surface.RewindRefusal`.
     pub fn rewindToUserMessage(self: SessionPort, position: u64) Error!surface.RewindOutcome {
-        return self.vtable.rewind_to_user_message(self.context, position);
+        return self.vtable.rewind_to_user_message(self.context, position, 0);
+    }
+
+    /// As the last step before the Run `prepared` begins.
+    pub fn rewindForPreparedRun(self: SessionPort, prepared: u64, position: u64) Error!surface.RewindOutcome {
+        std.debug.assert(prepared != 0);
+        return self.vtable.rewind_to_user_message(self.context, position, prepared);
     }
 
     /// Replaces the user instruction sections while the Session is idle. The
@@ -530,6 +555,12 @@ pub const SessionPort = struct {
         return self.vtable.release_ui_unanswered(self.context, run_id, request_id);
     }
 
+    /// Ends the pending request's wait as cancelled; AgentCore then reports
+    /// the step as not run and not declined, and the Run goes on.
+    pub fn cancelUiRequest(self: SessionPort, run_id: u64, request_id: u64) Error!void {
+        return self.vtable.cancel_ui_request(self.context, run_id, request_id);
+    }
+
     pub fn failUiRequestIdentityContract(self: SessionPort, run_id: u64) Error!void {
         return self.vtable.fail_ui_request_identity_contract(self.context, run_id);
     }
@@ -540,6 +571,13 @@ pub const SessionPort = struct {
 
     pub fn copyPendingUiRequest(self: SessionPort, allocator: std.mem.Allocator) Allocating!surface.PendingUiRequest {
         return self.vtable.copy_pending_ui_request(self.context, allocator);
+    }
+
+    /// Blocks while AgentCore may write the shared copy: never on the main
+    /// thread. After `ready` the Session takes no work until it is closed or
+    /// `abort_yield` was answered.
+    pub fn answerHandoff(self: SessionPort, answer: handoff.Answer) Error!handoff.Result {
+        return self.vtable.answer_handoff(self.context, answer);
     }
 
     pub fn exportCheckpoint(
@@ -586,6 +624,8 @@ pub const RuntimePort = struct {
         notify_event_consumer: *const fn (?*anyopaque) session_control.EventReadyNotification,
         request_run_termination: *const fn (?*anyopaque, u64, u64, session_control.TerminationSignal) Error!void,
         restore_admission: *const fn (?*anyopaque, ?u64) RestoreAdmission,
+        /// Whether somebody waits for each of these Sessions, in their order.
+        poll_handoffs: *const fn (?*anyopaque, []const u64, std.mem.Allocator) Allocating![]handoff.Polled,
         activate_mcp: *const fn (?*anyopaque) Allocating!surface.McpActivationOutcome,
         create_mcp_admission_selection: *const fn (
             ?*anyopaque,
@@ -608,6 +648,11 @@ pub const RuntimePort = struct {
         /// then ends that Runtime: a connection test. The servers are taken
         /// once it starts; the caller still deinits the input.
         probe_mcp: *const fn (?*anyopaque, *mcp_runtime.Input) Allocating!surface.McpActivationOutcome,
+        /// Looks at saved Sessions this process does not hold. These three
+        /// block, and what they answer with is `arena`'s.
+        look_at_shared: *const fn (?*anyopaque, arena: std.mem.Allocator, shared_access.LookRequest) Allocating!shared_access.LookAnswer,
+        read_shared: *const fn (?*anyopaque, arena: std.mem.Allocator, shared_access.ReadRequest) Allocating!shared_access.ReadAnswer,
+        request_shared_handoff: *const fn (?*anyopaque, arena: std.mem.Allocator, shared_access.HandoffRequest) Allocating!shared_access.HandoffAnswer,
         query_skill_catalog: *const fn (?*anyopaque, catalog.Query) Allocating!catalog.Acquisition,
         release_skill_catalog: *const fn (?*anyopaque, *catalog.Lease) Error!void,
         /// Narrows a captured restore capability; the result is a new handle
@@ -619,6 +664,9 @@ pub const RuntimePort = struct {
         /// Releases what `SessionPort.captureRestoreInputs` handed out. The
         /// value is consumed; the caller must not release its parts itself.
         release_restore_inputs: *const fn (?*anyopaque, *SessionRestoreInputs) Error!void,
+        /// Renames, archives or deletes a saved Session. Blocks on the disk
+        /// and on AgentCore's locks: never on the window's main thread.
+        change_saved: *const fn (?*anyopaque, saved_change.Target, saved_change.Change) saved_change.Outcome,
     };
 
     /// A Runtime with nothing in it: no events, nothing pending. Every other
@@ -694,6 +742,11 @@ pub const RuntimePort = struct {
                 return .unavailable;
             }
         }.call,
+        .poll_handoffs = struct {
+            fn call(_: ?*anyopaque, _: []const u64, _: std.mem.Allocator) Allocating![]handoff.Polled {
+                @panic("Agent call on a Runtime port that has no Agent");
+            }
+        }.call,
         .activate_mcp = struct {
             fn call(_: ?*anyopaque) Allocating!surface.McpActivationOutcome {
                 // Nothing is configured, so nothing activates.
@@ -718,6 +771,21 @@ pub const RuntimePort = struct {
         .probe_mcp = struct {
             fn call(_: ?*anyopaque, _: *mcp_runtime.Input) Allocating!surface.McpActivationOutcome {
                 @panic("Agent call on a Runtime port that has no Agent");
+            }
+        }.call,
+        .look_at_shared = struct {
+            fn call(_: ?*anyopaque, _: std.mem.Allocator, _: shared_access.LookRequest) Allocating!shared_access.LookAnswer {
+                return error.DependencyUnreachable;
+            }
+        }.call,
+        .read_shared = struct {
+            fn call(_: ?*anyopaque, _: std.mem.Allocator, _: shared_access.ReadRequest) Allocating!shared_access.ReadAnswer {
+                return error.DependencyUnreachable;
+            }
+        }.call,
+        .request_shared_handoff = struct {
+            fn call(_: ?*anyopaque, _: std.mem.Allocator, _: shared_access.HandoffRequest) Allocating!shared_access.HandoffAnswer {
+                return error.DependencyUnreachable;
             }
         }.call,
         .query_skill_catalog = struct {
@@ -753,6 +821,12 @@ pub const RuntimePort = struct {
         .release_restore_inputs = struct {
             fn call(_: ?*anyopaque, _: *SessionRestoreInputs) Error!void {
                 @panic("Agent call on a Runtime port that has no Agent");
+            }
+        }.call,
+        .change_saved = struct {
+            fn call(_: ?*anyopaque, _: saved_change.Target, _: saved_change.Change) saved_change.Outcome {
+                // Nothing was asked, so nothing is known.
+                return .unknown;
             }
         }.call,
     };
@@ -802,6 +876,12 @@ pub const RuntimePort = struct {
         return self.vtable.restore_admission(self.context, releasing_route_id);
     }
 
+    /// One call for every idle shared Session. It blocks: never on the main
+    /// thread.
+    pub fn pollHandoffs(self: RuntimePort, route_ids: []const u64, allocator: std.mem.Allocator) Allocating![]handoff.Polled {
+        return self.vtable.poll_handoffs(self.context, route_ids, allocator);
+    }
+
     pub fn activateMcp(self: RuntimePort) Allocating!surface.McpActivationOutcome {
         return self.vtable.activate_mcp(self.context);
     }
@@ -829,6 +909,18 @@ pub const RuntimePort = struct {
 
     pub fn probeMcp(self: RuntimePort, input: *mcp_runtime.Input) Allocating!surface.McpActivationOutcome {
         return self.vtable.probe_mcp(self.context, input);
+    }
+
+    pub fn lookAtShared(self: RuntimePort, arena: std.mem.Allocator, request: shared_access.LookRequest) Allocating!shared_access.LookAnswer {
+        return self.vtable.look_at_shared(self.context, arena, request);
+    }
+
+    pub fn readShared(self: RuntimePort, arena: std.mem.Allocator, request: shared_access.ReadRequest) Allocating!shared_access.ReadAnswer {
+        return self.vtable.read_shared(self.context, arena, request);
+    }
+
+    pub fn requestSharedHandoff(self: RuntimePort, arena: std.mem.Allocator, request: shared_access.HandoffRequest) Allocating!shared_access.HandoffAnswer {
+        return self.vtable.request_shared_handoff(self.context, arena, request);
     }
 
     pub fn querySkillCatalog(self: RuntimePort, input: catalog.Query) Allocating!catalog.Acquisition {
@@ -869,5 +961,9 @@ pub const RuntimePort = struct {
 
     pub fn releaseRestoreInputs(self: RuntimePort, inputs: *SessionRestoreInputs) Error!void {
         return self.vtable.release_restore_inputs(self.context, inputs);
+    }
+
+    pub fn changeSaved(self: RuntimePort, target: saved_change.Target, change: saved_change.Change) saved_change.Outcome {
+        return self.vtable.change_saved(self.context, target, change);
     }
 };

@@ -31,6 +31,22 @@ pub const SessionBinding = struct {
     /// numbers are short of. Null for a checkpoint written before this was
     /// recorded.
     message_count: ?u64,
+    /// The last Run and compaction as AgentCore itself named them at the
+    /// export. It names none from before a Session was opened from the shared
+    /// copy, and the checkpoint says so for as long as it is kept, whether or
+    /// not the Task is still shared. Null when they are the two above.
+    told: ?Told = null,
+};
+
+pub const Told = struct {
+    last_run_id: u64,
+    last_compact_id: u64,
+
+    /// What is worth recording of what AgentCore named for `record`.
+    pub fn of(last_run_id: u64, last_compact_id: u64, record_run_id: u64, record_compact_id: u64) ?Told {
+        if (last_run_id == record_run_id and last_compact_id == record_compact_id) return null;
+        return .{ .last_run_id = last_run_id, .last_compact_id = last_compact_id };
+    }
 };
 
 /// How much of its model's window the Conversation took up, as Core last
@@ -87,6 +103,7 @@ pub const Record = struct {
                 .last_compact_id = self.session.last_compact_id,
                 .model = model,
                 .message_count = self.session.message_count,
+                .told = self.session.told,
             },
             .anchor = self.anchor,
             .context = context,

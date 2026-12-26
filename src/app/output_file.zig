@@ -43,6 +43,9 @@ pub const Inspection = struct {
     }
 };
 
+/// Entries of one folder that are looked through for a file.
+const max_folder_entries = 4096;
+
 pub const Request = struct {
     workspace_root: []const u8,
     relative_path: []const u8,
@@ -156,6 +159,47 @@ pub fn revalidateName(io: std.Io, request: Request, proof: Proof) !void {
     var file = try openScopedFile(io, root, request.relative_path);
     defer file.close(io);
     if (!stable(proof.file, try file.stat(io))) return error.OutputChanged;
+}
+
+/// Whether a file could not be opened because it is not there: the Workspace
+/// itself opens, so its disk is present, and the file or a folder on the way
+/// to it is not in it.
+pub fn isGone(io: std.Io, workspace_root: []const u8, err: anyerror) bool {
+    if (err != error.FileNotFound) return false;
+    var root = openRoot(io, workspace_root) catch return false;
+    root.close(io);
+    return true;
+}
+
+/// The regular files right in the folder a request names, empty for the root,
+/// that have one of these sizes. A folder that cannot be looked through to the
+/// end is an error. The names are the caller's arena's.
+pub fn filesOfSize(io: std.Io, arena: std.mem.Allocator, request: Request, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ![]const []const u8 {
+    if (std.Thread.getCurrentId() == request.main_thread_id) return error.MainThreadFileEffect;
+    if (request.relative_path.len != 0) try validateTargetPath(request.relative_path);
+    var root = try openRoot(io, request.workspace_root);
+    defer root.close(io);
+    const walk = if (request.relative_path.len != 0) try walkDirectories(io, root, request.relative_path) else Walk{ .dir = root, .owned = false };
+    defer walk.close(io);
+    // The handle that leads to a folder on macOS cannot list it.
+    var folder = try walk.dir.openDir(io, ".", .{ .iterate = true, .follow_symlinks = false });
+    defer folder.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var entries = folder.iterate();
+    var seen: usize = 0;
+    while (try entries.next(io)) |entry| {
+        if (cancelled.load(.acquire)) return error.Cancelled;
+        seen += 1;
+        if (seen > max_folder_entries) return error.OutputFolderTooLarge;
+        if (entry.kind != .file and entry.kind != .unknown) continue;
+        const stat = folder.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (stat.kind == .file and std.mem.indexOfScalar(u64, sizes, stat.size) != null)
+            try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+    return names.items;
 }
 
 fn inspectOfficeParts(io: std.Io, file: std.Io.File, kind: OfficeKind, size: u64, cancelled: *const std.atomic.Value(bool)) !void {
@@ -460,32 +504,16 @@ fn validateWindowsName(name: []const u8) error{InvalidOutputPath}!void {
 /// The admitting Product owner separately validates Task/Run/Workspace authority.
 pub fn inspect(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool)) !Inspection {
     try validatePath(request.relative_path);
-    return read(io, request, cancelled, .none);
+    return read(io, request, cancelled, null);
 }
 
-/// Copies the file as it is now, from one stable read, and says what it was.
-/// Destination is a caller-owned empty temporary file, never the published Save
-/// As name. The caller discards it on every failure and publishes it only after
-/// authority is revalidated. What was delivered earlier does not decide what is
-/// saved.
-pub fn copyCurrent(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), destination: std.Io.File) !Inspection {
-    return read(io, request, cancelled, .{ .checked = destination });
+/// Copies the file as it is now, from one stable read. Destination is a
+/// caller-owned empty temporary file, never the published Save As name. The
+/// caller discards it on every failure and publishes it only after authority is
+/// revalidated. What was delivered earlier does not decide what is saved.
+pub fn copyCurrent(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), destination: std.Io.File) !void {
+    _ = try read(io, request, cancelled, destination);
 }
-
-/// Writes what one stable read of the file holds into `destination`, a new
-/// empty file the caller makes durable, and says what it was. The handle needs
-/// no right but to write.
-pub fn copyInto(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), destination: std.Io.File) !Inspection {
-    try validatePath(request.relative_path);
-    return read(io, request, cancelled, .{ .write_only = destination });
-}
-
-const Destination = union(enum) {
-    none,
-    /// Proved to be an empty file apart from the source, and durable at the end.
-    checked: std.Io.File,
-    write_only: std.Io.File,
-};
 
 /// One selected Save As transaction. Construction and release only own bytes;
 /// stage/publish/discard perform all filesystem effects on a worker. The caller
@@ -498,9 +526,6 @@ pub const Save = struct {
     root: []const u8,
     relative: []const u8,
     destination: []const u8,
-    /// The only content to save, for a source that is a record of one: a kept
-    /// copy. Null saves the source as it is.
-    expected_sha256: ?[32]u8 = null,
     pending: ?Pending = null,
 
     const Pending = struct {
@@ -581,8 +606,7 @@ pub const Save = struct {
             self.pending.?.atomic_file.file.close(self.io);
             self.pending.?.atomic_file.file = readable;
         }
-        const copied = try copyCurrent(self.io, .{ .workspace_root = self.root, .relative_path = self.relative, .main_thread_id = self.main_thread_id }, cancelled, self.pending.?.atomic_file.file);
-        if (self.expected_sha256) |sha256| if (!std.mem.eql(u8, &copied.sha256, &sha256)) return error.KeptCopyDamaged;
+        try copyCurrent(self.io, .{ .workspace_root = self.root, .relative_path = self.relative, .main_thread_id = self.main_thread_id }, cancelled, self.pending.?.atomic_file.file);
         self.pending.?.copied_identity = try self.pending.?.atomic_file.file.stat(self.io);
     }
 
@@ -660,7 +684,7 @@ fn destinationStat(io: std.Io, parent: std.Io.Dir, basename: []const u8) !?std.I
     return stat;
 }
 
-fn read(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), copy: Destination) !Inspection {
+fn read(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), copy: ?std.Io.File) !Inspection {
     if (std.Thread.getCurrentId() == request.main_thread_id) return error.MainThreadFileEffect;
     try validateTargetPath(request.relative_path);
     if (request.workspace_root.len == 0 or request.workspace_root.len > std.Io.Dir.max_path_bytes or
@@ -676,8 +700,8 @@ fn read(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), 
     const before = try file.stat(io);
     if (before.kind != .file) return error.NotRegularOutput;
     if (before.size > max_file_bytes) return error.OutputTooLarge;
-    const destination_before: ?std.Io.File.Stat = if (copy == .checked) destination: {
-        const stat = try copy.checked.stat(io);
+    const destination_before: ?std.Io.File.Stat = if (copy) |destination| destination: {
+        const stat = try destination.stat(io);
         if (stat.kind != .file or stat.size != 0 or stat.inode == before.inode) return error.InvalidOutputDestination;
         break :destination stat;
     } else null;
@@ -696,10 +720,7 @@ fn read(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), 
             @memcpy(header[0..header_len], buffer[0..header_len]);
         }
         hash.update(buffer[0..count]);
-        switch (copy) {
-            .none => {},
-            .checked, .write_only => |destination| try destination.writePositionalAll(io, buffer[0..count], offset),
-        }
+        if (copy) |destination| try destination.writePositionalAll(io, buffer[0..count], offset);
         offset += count;
         if (builtin.is_test) if (request.test_after_chunk) |hook| try hook.call_fn(hook.context);
     }
@@ -716,9 +737,9 @@ fn read(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), 
     if (!stable(after, try named_file.stat(io))) return error.OutputChanged;
     if (cancelled.load(.acquire)) return error.Cancelled;
     const result: Inspection = .{ .size_bytes = offset, .sha256 = hash.finalResult(), .header = header, .header_len = header_len, .modified = before.mtime };
-    if (copy == .checked) {
-        try copy.checked.sync(io);
-        const actual = try copy.checked.stat(io);
+    if (copy) |destination| {
+        try destination.sync(io);
+        const actual = try destination.stat(io);
         if (actual.kind != .file or actual.inode != destination_before.?.inode or actual.size != result.size_bytes)
             return error.OutputCopyChanged;
         if (cancelled.load(.acquire)) return error.Cancelled;
@@ -944,7 +965,7 @@ const TestWork = struct {
     copy: ?std.Io.File = null,
 
     fn run(self: *TestWork) void {
-        self.result = read(std.testing.io, self.request, &self.cancelled, if (self.copy) |destination| .{ .checked = destination } else .none);
+        self.result = read(std.testing.io, self.request, &self.cancelled, self.copy);
     }
     fn execute(self: *TestWork) !Inspection {
         const thread = try std.Thread.spawn(.{}, run, .{self});
@@ -1194,30 +1215,6 @@ test "output copy takes the current bytes and preserves existing destination fil
     try std.testing.expectEqualStrings("abd", &bytes);
 }
 
-test "copying into a new file writes one stable read and says what it was" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = std.testing.io;
-    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(root);
-    try tmp.dir.writeFile(io, .{ .sub_path = "report.docx", .data = "delivered bytes" });
-    const request: Request = .{ .workspace_root = root, .relative_path = "report.docx", .main_thread_id = std.math.maxInt(std.Thread.Id) };
-    var cancelled: std.atomic.Value(bool) = .init(false);
-    // Write-only, as the store that keeps it stages it.
-    const destination = try tmp.dir.createFile(io, "copy", .{});
-    const written = written: {
-        defer destination.close(io);
-        break :written try copyInto(io, request, &cancelled, destination);
-    };
-    try std.testing.expectEqualDeep(try inspect(io, request, &cancelled), written);
-    var buffer: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("delivered bytes", try tmp.dir.readFile(io, "copy", &buffer));
-    cancelled.store(true, .release);
-    const stopped = try tmp.dir.createFile(io, "stopped", .{});
-    defer stopped.close(io);
-    try std.testing.expectError(error.Cancelled, copyInto(io, request, &cancelled, stopped));
-}
-
 test "output inspection rejects the main thread and computes complete worker-only file digests" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1432,32 +1429,6 @@ test "Save As cancellation, discard and a missing source preserve existing bytes
     try std.testing.expectError(error.FileNotFound, stage.execute());
     try expectSaveContents(tmp.dir, "target.txt", "original target");
     try expectSaveFiles(tmp.dir, 1);
-}
-
-test "Save As of a kept copy saves the content it was kept for, and nothing else" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "copy", .data = "damaged since" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "target.txt", .data = "original target" });
-    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(root);
-    const selected = try std.fs.path.join(std.testing.allocator, &.{ root, "target.txt" });
-    defer std.testing.allocator.free(selected);
-    var save = try Save.init(std.testing.allocator, std.testing.io, .{ .workspace_root = root, .relative_path = "copy", .main_thread_id = std.Thread.getCurrentId() }, selected);
-    defer save.deinit();
-    var sha256: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash("first version", &sha256, .{});
-    save.expected_sha256 = sha256;
-    var stage: TestSave = .{ .save = &save, .operation = .stage };
-    try std.testing.expectError(error.KeptCopyDamaged, stage.execute());
-    try expectSaveContents(tmp.dir, "target.txt", "original target");
-    try expectSaveFiles(tmp.dir, 2);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "copy", .data = "first version" });
-    try stage.execute();
-    var publish: TestSave = .{ .save = &save, .operation = .publish };
-    try publish.execute();
-    try expectSaveContents(tmp.dir, "target.txt", "first version");
-    try expectSaveFiles(tmp.dir, 2);
 }
 
 test "Save As refuses a target modified after selection or newly occupied before publication" {

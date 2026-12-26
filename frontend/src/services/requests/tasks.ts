@@ -7,8 +7,12 @@ import type {
   HandoffCreate,
   HandoffSource,
   InputDelivery,
+  ModelRef,
   NewTaskModelSelectionIntent,
+  ReasoningEffort,
   RunProcessPage,
+  SharedMessagesPage,
+  SharedTaskAction,
   TaskRunInput,
   TaskWorkspaceIntent,
   UiResponsePayload,
@@ -21,14 +25,18 @@ import {
   decodeHandoffReceipt,
   decodeHandoffSessions,
   decodeInsertInputResult,
+  decodeInterruptInputResult,
   decodePersistenceRecoveryResult,
   decodeTaskApprovalModeResult,
   decodeTaskCompletionSeenResult,
   decodeRunProcessPage,
+  decodeSharedMessagesPage,
+  decodeSharedTaskActionResult,
   decodeSendInputResult,
   decodeTaskCompactResult,
   decodeTaskCreateResult,
   decodeTaskModelSelectionResult,
+  decodeTaskReasoningEffortResult,
   decodeTaskPinnedResult,
   decodeTaskProjectResult,
   decodeWithdrawInputResult,
@@ -92,6 +100,17 @@ export class TaskRequests {
       runId,
     );
   }
+  /** Which shared conversations are in sight: the Host watches those. */
+  async watchShared(taskId: string | null, rows: string[]) {
+    await this.#invoke(commands.watchSharedTasks, { taskId, rows });
+  }
+  /** False when the Task shares no conversation any more. */
+  async actOnShared(taskId: string, action: SharedTaskAction) {
+    return decodeSharedTaskActionResult(
+      await this.#invoke(commands.actOnSharedTask, { taskId, action }),
+      taskId,
+    );
+  }
   async respondUi(
     taskId: string,
     runId: string,
@@ -131,6 +150,20 @@ export class TaskRequests {
       "deleting",
     );
   }
+  async retrySharedDeletion(taskId: string) {
+    assertTaskFlag(
+      await this.#invoke(commands.retrySharedDeletion, { taskId }),
+      taskId,
+      "retried",
+    );
+  }
+  async keepUnshared(taskId: string) {
+    assertTaskFlag(
+      await this.#invoke(commands.keepTaskUnshared, { taskId }),
+      taskId,
+      "kept",
+    );
+  }
   async setPinned(taskId: string, pinned: boolean) {
     return decodeTaskPinnedResult(
       await this.#invoke(commands.setTaskPinned, { taskId, pinned }),
@@ -153,6 +186,29 @@ export class TaskRequests {
    * `throughOrder` when given. The response must answer this connection and
    * request; the caller compares its security epoch.
    */
+  /** One page of what others wrote, of the version the view names. */
+  async sharedMessages(
+    taskId: string,
+    version: number,
+    from: number,
+  ): Promise<SharedMessagesPage> {
+    const key = this.#processIdentity();
+    const page = decodeSharedMessagesPage(
+      await this.#invoke(commands.readSharedMessages, {
+        ...key,
+        taskId,
+        version,
+        from,
+      }),
+      from,
+    );
+    if (page.generation !== key.generation || page.requestId !== key.requestId)
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Shared messages page identity mismatch",
+      );
+    return page;
+  }
   async process(
     taskId: string,
     runId: string,
@@ -276,6 +332,24 @@ export class TaskRequests {
     );
   }
   /**
+   * The effort of the shown Task's next Run, chosen for `modelRef`: Host
+   * refuses it once that Run uses another model.
+   */
+  async setReasoningEffort(
+    taskId: string,
+    modelRef: ModelRef,
+    reasoningEffort: ReasoningEffort,
+  ) {
+    return decodeTaskReasoningEffortResult(
+      await this.#invoke(commands.setTaskReasoningEffort, {
+        taskId,
+        modelRef,
+        reasoningEffort,
+      }),
+      taskId,
+    );
+  }
+  /**
    * Creates a Task for the new task's draft; an inbox handoff's creation
    * carries its source and the record it was kept under.
    */
@@ -325,6 +399,18 @@ export class TaskRequests {
   async insertInput(taskId: string, operationId: string) {
     return decodeInsertInputResult(
       await this.#invoke(commands.insertInput, { taskId, operationId }),
+      taskId,
+      operationId,
+    );
+  }
+  /** Asks for a queued message to go next, in place of `runId`. */
+  async interruptWithInput(taskId: string, runId: string, operationId: string) {
+    return decodeInterruptInputResult(
+      await this.#invoke(commands.interruptWithInput, {
+        taskId,
+        runId,
+        operationId,
+      }),
       taskId,
       operationId,
     );

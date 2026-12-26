@@ -24,6 +24,8 @@ pub fn syncLifecycle(self: *Runtime) void {
 // guard: reentry-root
 pub fn syncLifecycleWithScheduleTimer(self: *Runtime, timer_elapsed: bool) void {
     const mcp_refresh_needed = syncLifecycleFactsWithScheduleTimer(self, timer_elapsed);
+    // Before the queue: a conversation that opened lets its message go on.
+    @import("shared_tasks.zig").advance(self);
     advanceTaskInputs(self);
     self.history_writer.flushProjection();
     self.syncPermissionReviews();
@@ -50,6 +52,8 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     var changed = self.syncSkillCatalogsNoFail();
     changed = self.commitMcpRefreshJobNoFail() or changed;
     changed = self.syncMcpHealthNoFail() or changed;
+    // What the watching thread saw of shared conversations.
+    changed = @import("shared_watch.zig").serve(self) or changed;
     // Office requests Runs raised on their tool callbacks' threads.
     changed = @import("office_requests.zig").takeRaised(self) or changed;
     // A completed history writer can confirm a restore candidate. Consume
@@ -80,6 +84,12 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
             .notify_fn = self.change_notifier.wake,
         },
     });
+    // What became of the Sessions other products may continue, now that this
+    // pass settled their Runs and closes.
+    if (!self.shutting_down) {
+        self.shared_tails.sync(self);
+        self.shared_holder.sync(self);
+    }
     // A rebind's settled close lets its restore go on in this turn.
     if (task_sync.rebind_close_settled) recovery.include(task_driver.driveRecovery(self));
     changed = task_sync.changed or recovery.changed or changed;
@@ -115,7 +125,13 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
         changed = self.task_runtime.settleScheduledContinuation(task_id, scheduleContinuationConfirmation(&self.schedule, task_id)) or changed;
     }
     if (durable_changed) self.history_writer.noteDurableChange();
+    // An answer that a shared copy is gone lets its Task go in this wake, and a
+    // mark written now has the copy deleted.
+    if (self.syncSharedChanges()) changed = true;
     if (task_driver.driveDeletions(self).changed) changed = true;
+    if (self.syncSharedChanges()) changed = true;
+    // What waited for a title that is written by now.
+    if (!self.shutting_down) self.shared_tails.sync(self);
     const schedule_was_waiting = !self.shutting_down and self.schedule.hasTaskHistoryWaits() and
         !self.history_writer.requiredBlocked() and self.schedule.releaseTaskHistoryWaits();
     if (!self.shutting_down and !plans_wait and (timer_elapsed or schedule_was_waiting)) {

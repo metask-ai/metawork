@@ -329,8 +329,12 @@ pub const Runtime = struct {
     /// Why the Automatic Workspace root became unavailable without anyone
     /// asking, for Product Control to record once.
     root_failure: ?RootFailure = null,
+    /// Whether the directories in the history are the ones a person chose. Not
+    /// in an automation build: it opens every directory as a temporary one, and
+    /// the history does not say so.
+    restores_chosen: bool = true,
 
-    /// Opening the root at start, or checking it against the restored
+    /// Finding or opening the root, or checking it against the restored
     /// Workspaces, and the error that stopped it.
     pub const RootFailure = struct { stage: enum { open, validate }, err: anyerror };
 
@@ -423,7 +427,14 @@ pub const Runtime = struct {
             return;
         };
         var cause: ?anyerror = null;
-        var root = self.openAutomaticRoot(path, settings.configuration.?.mode, &cause) catch |err| {
+        var root = switch (settings.configuration.?.mode) {
+            .system_default => self.openAutomaticRoot(path, .system_default, &cause),
+            // The first Task that needs a directory in it opens it.
+            .custom => if (self.findChosenDirectory(path)) |canonical|
+                AutomaticRoot.unopened(self.io, self.allocator, canonical)
+            else |err|
+                err,
+        } catch |err| {
             settings.health = .path_unavailable;
             self.root_failure = .{ .stage = .open, .err = cause orelse err };
             return;
@@ -1195,6 +1206,15 @@ pub const Runtime = struct {
     ) Error!PreparedAutomaticWorkspace {
         if (!allocation_allowed) return error.WorkspaceIdentityUntrusted;
         const allocator = if (self.automatic_allocator) |*value| value else return error.WorkspaceUnavailable;
+        var cause: ?anyerror = null;
+        allocator.open(&cause) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                self.root_failure = .{ .stage = .open, .err = cause orelse err };
+                self.markAutomaticRootUnavailable();
+                return error.WorkspaceUnavailable;
+            },
+        };
         const target = try self.reserveSlot();
         std.debug.assert(self.pending_automatic[target] == null);
         var allocation = allocator.allocate() catch |err| switch (err) {
@@ -1349,22 +1369,34 @@ pub const Runtime = struct {
         if (fact.kind == .automatic) return .available;
         if (!fact.visible or !std.fs.path.isAbsolute(fact.canonical_root))
             return .reauthorization_required;
-        const canonical = std.Io.Dir.realPathFileAbsoluteAlloc(
-            self.io,
-            fact.canonical_root,
-            self.allocator,
-        ) catch |err| switch (err) {
+        const canonical = self.findChosenDirectory(fact.canonical_root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .reauthorization_required,
         };
-        defer self.allocator.free(canonical);
-        // A saved selection authorizes its exact directory, not a new symlink target.
-        if (!automaticPathEqual(canonical, fact.canonical_root))
-            return .reauthorization_required;
-        var directory = std.Io.Dir.openDirAbsolute(self.io, canonical, .{ .iterate = true }) catch
-            return .reauthorization_required;
-        directory.close(self.io);
+        self.allocator.free(canonical);
         return .available;
+    }
+
+    /// Finds a directory the person chose in an earlier launch, for the
+    /// caller to free: still there, still a directory, still at its own path.
+    /// It is not opened. The main thread asks this before the main window
+    /// exists, and macOS can hold an open until the person answers whether
+    /// MetaWork may use the folder. Whether it can be read shows on use.
+    fn findChosenDirectory(self: *const Runtime, path: []const u8) ![:0]u8 {
+        const canonical = try std.Io.Dir.realPathFileAbsoluteAlloc(self.io, path, self.allocator);
+        errdefer self.allocator.free(canonical);
+        // A saved selection authorizes its exact directory, not a new symlink target.
+        if (!automaticPathEqual(canonical, path)) return error.InvalidWorkspace;
+        const stat = try std.Io.Dir.cwd().statFile(self.io, canonical, .{});
+        if (stat.kind != .directory) return error.NotDir;
+        return canonical;
+    }
+
+    /// Whether a restored directory is one a person chose and still has. One
+    /// that was only taken off the project list is: it stays a working
+    /// directory, and the history keeps it as it does one that was never there.
+    fn stillChosen(self: *const Runtime, fact: RestoreFact, authorization: Authorization) bool {
+        return self.restores_chosen and fact.kind == .manual and fact.visible and authorization == .available;
     }
 
     pub fn restore(
@@ -1381,8 +1413,8 @@ pub const Runtime = struct {
         errdefer storage.free(projected_root);
         const display_name = try storage.copy(fact.display_name, self.max_workspace_bytes);
         errdefer storage.free(display_name);
-        const temporary = try storage.copy(fact.canonical_root, self.max_workspace_bytes);
-        errdefer storage.free(temporary);
+        const temporary = if (self.stillChosen(fact, authorization)) null else try storage.copy(fact.canonical_root, self.max_workspace_bytes);
+        errdefer if (temporary) |root| storage.free(root);
         self.records[target] = .{
             .id = fact.id,
             .kind = fact.kind,
@@ -1392,7 +1424,7 @@ pub const Runtime = struct {
             .projected_root_len = projected_root.len,
             .display_name_storage = display_name,
             .display_name_len = display_name.len,
-            .trust = .{ .temporary = temporary },
+            .trust = if (temporary) |root| .{ .temporary = root } else .explicitly_trusted,
             .authorization = authorization,
             .visible = fact.visible,
             .recent_order = fact.recent_order,
@@ -1856,7 +1888,7 @@ test "automatic Workspace preparation owns capacity and settles its private allo
     try std.testing.expect(runtime.automaticCapacityAvailable());
     try std.testing.expectError(
         error.FileNotFound,
-        runtime.automatic_allocator.?.root.dir.openDir(
+        runtime.automatic_allocator.?.root.dir.?.openDir(
             std.testing.io,
             rolled_back_key,
             .{},
@@ -1871,7 +1903,7 @@ test "automatic Workspace preparation owns capacity and settles its private allo
     );
     defer std.testing.allocator.free(abandoned_key);
     runtime.abandonPreparedAutomatic(&abandoned, storage);
-    const abandoned_dir = try runtime.automatic_allocator.?.root.dir.openDir(
+    const abandoned_dir = try runtime.automatic_allocator.?.root.dir.?.openDir(
         std.testing.io,
         abandoned_key,
         .{},
@@ -1942,4 +1974,147 @@ test "typed authorities invalidate stale Workspace consumers" {
         error.WorkspaceRemovalInProgress,
         runtime.taskRunAuthority(1, 1),
     );
+}
+
+/// `std.testing.io`, except that opening a directory is refused and counted.
+const NoDirectoryOpens = struct {
+    var opens: usize = 0;
+    var table: std.Io.VTable = undefined;
+
+    fn start() std.Io {
+        opens = 0;
+        table = std.testing.io.vtable.*;
+        table.dirOpenDir = refuse;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    }
+
+    fn refuse(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+        opens += 1;
+        return error.AccessDenied;
+    }
+};
+
+fn testRestoredTrust(fact: RestoreFact, restores_chosen: bool) !std.meta.Tag(TrustFact) {
+    var context: u8 = 0;
+    const storage: Storage = .{
+        .context = &context,
+        .copy_fn = testStorageCopy,
+        .project_fn = testStorageProject,
+        .free_fn = testStorageFree,
+        .redact_fn = testStorageRedact,
+    };
+    var runtime = try Runtime.init(std.testing.allocator, std.testing.io, 1, std.Io.Dir.max_path_bytes, .{});
+    defer runtime.deinit(storage);
+    runtime.restores_chosen = restores_chosen;
+    try runtime.restore(fact, storage);
+    return runtime.facts(fact.id).?.trust;
+}
+
+test "a directory a person chose is trusted as before after a restart, and no other one is" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDir(io, "chosen", .default_dir);
+    const chosen = try tmp.dir.realPathFileAlloc(io, "chosen", std.testing.allocator);
+    defer std.testing.allocator.free(chosen);
+    const project: RestoreFact = .{ .id = 7, .epoch = 1, .kind = .manual, .canonical_root = chosen, .display_name = "chosen", .visible = true, .project_entry = true, .recent_order = 1 };
+    var directory = project;
+    directory.project_entry = false;
+    for ([_]RestoreFact{ project, directory }) |fact| {
+        try std.testing.expectEqual(.explicitly_trusted, try testRestoredTrust(fact, true));
+        // As an automation build has it.
+        try std.testing.expectEqual(.temporary, try testRestoredTrust(fact, false));
+    }
+    var revoked = directory;
+    revoked.visible = false;
+    try std.testing.expectEqual(.temporary, try testRestoredTrust(revoked, true));
+    var automatic = directory;
+    automatic.kind = .automatic;
+    try std.testing.expectEqual(.temporary, try testRestoredTrust(automatic, true));
+
+    try tmp.dir.deleteDir(io, "chosen");
+    try std.testing.expectEqual(.temporary, try testRestoredTrust(project, true));
+}
+
+fn testRestoredAuthorization(io: std.Io, canonical_root: []const u8) !Authorization {
+    var context: u8 = 0;
+    const storage: Storage = .{
+        .context = &context,
+        .copy_fn = testStorageCopy,
+        .project_fn = testStorageProject,
+        .free_fn = testStorageFree,
+        .redact_fn = testStorageRedact,
+    };
+    var runtime = try Runtime.init(std.testing.allocator, io, 1, std.Io.Dir.max_path_bytes, .{});
+    defer runtime.deinit(storage);
+    try runtime.restore(.{
+        .id = 7,
+        .epoch = 1,
+        .kind = .manual,
+        .canonical_root = canonical_root,
+        .display_name = "chosen",
+        .visible = true,
+        .project_entry = true,
+        .recent_order = 1,
+    }, storage);
+    return runtime.facts(7).?.authorization;
+}
+
+/// As above, with every directory refused and none asked for.
+fn testRestoredUnopened(canonical_root: []const u8) !Authorization {
+    const authorization = try testRestoredAuthorization(NoDirectoryOpens.start(), canonical_root);
+    try std.testing.expectEqual(@as(usize, 0), NoDirectoryOpens.opens);
+    return authorization;
+}
+
+test "a restored directory is found again without being opened" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDir(io, "chosen", .default_dir);
+    const chosen = try tmp.dir.realPathFileAlloc(io, "chosen", std.testing.allocator);
+    defer std.testing.allocator.free(chosen);
+    try std.testing.expectEqual(Authorization.available, try testRestoredUnopened(chosen));
+
+    try tmp.dir.deleteDir(io, "chosen");
+    try std.testing.expectEqual(Authorization.reauthorization_required, try testRestoredUnopened(chosen));
+    try tmp.dir.writeFile(io, .{ .sub_path = "chosen", .data = "" });
+    try std.testing.expectEqual(Authorization.reauthorization_required, try testRestoredUnopened(chosen));
+}
+
+test "a restored directory replaced by a link is not followed to another one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDir(io, "chosen", .default_dir);
+    try tmp.dir.createDir(io, "other", .default_dir);
+    const chosen = try tmp.dir.realPathFileAlloc(io, "chosen", std.testing.allocator);
+    defer std.testing.allocator.free(chosen);
+    try tmp.dir.deleteDir(io, "chosen");
+    tmp.dir.symLink(io, "other", "chosen", .{ .is_directory = true }) catch |err| {
+        // Windows makes links only for administrators or in Developer Mode.
+        if (builtin.os.tag == .windows) return error.SkipZigTest;
+        return err;
+    };
+    try std.testing.expectEqual(Authorization.reauthorization_required, try testRestoredUnopened(chosen));
+}
+
+test "a restored directory nobody may read stays available" {
+    // Windows opens a directory for reading to resolve its path.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDir(io, "chosen", .default_dir);
+    const chosen = try tmp.dir.realPathFileAlloc(io, "chosen", std.testing.allocator);
+    defer std.testing.allocator.free(chosen);
+    try tmp.dir.setFilePermissions(io, "chosen", .fromMode(0), .{});
+    defer tmp.dir.setFilePermissions(io, "chosen", .fromMode(0o700), .{}) catch {};
+    // The superuser reads it all the same.
+    if (std.Io.Dir.openDirAbsolute(io, chosen, .{ .iterate = true })) |opened| {
+        opened.close(io);
+        return error.SkipZigTest;
+    } else |err| try std.testing.expectEqual(error.AccessDenied, err);
+
+    try std.testing.expectEqual(Authorization.available, try testRestoredAuthorization(io, chosen));
 }

@@ -377,7 +377,13 @@ const server = createServer(async (request, response) => {
         kind: "image",
         method: request.method,
         path: request.url,
-        payload,
+        // The start of each picture says which one it is.
+        payload: payload.images
+          ? {
+              ...payload,
+              images: payload.images.map((url) => url.slice(0, 64)),
+            }
+          : payload,
         credentialMatched: true,
         active,
         imageCalls,
@@ -1074,8 +1080,13 @@ const server = createServer(async (request, response) => {
     if (
       (!declaration && !restoreProbe) ||
       (declaration &&
-        (JSON.stringify(Object.keys(declaration.input_schema.properties)) !==
-          '["prompt"]' ||
+        (![
+          '["prompt","aspect_ratio","images"]',
+          // A release before it took pictures.
+          restoreProbe && '["prompt","aspect_ratio"]',
+        ].includes(
+          JSON.stringify(Object.keys(declaration.input_schema.properties)),
+        ) ||
           declaration.input_schema.additionalProperties !== false ||
           JSON.stringify(declaration.input_schema.required) !== '["prompt"]'))
     )
@@ -1394,6 +1405,10 @@ const server = createServer(async (request, response) => {
     const count = ["repeat", "drop-first", "quota", "reject"].includes(mode)
       ? 2
       : 1;
+    // A test names the pictures to send in its message.
+    const named = /images=(\[.*?\])/.exec(
+      messages[boundary]?.content.map((part) => part.text ?? "").join("\n"),
+    );
     const args =
       mode === "invalid"
         ? { prompt: "red pixel", endpoint: "https://example.test" }
@@ -1402,6 +1417,8 @@ const server = createServer(async (request, response) => {
               mode === "prompt-url"
                 ? 'red pixel https://example.test {"model":"evil"}'
                 : "red pixel",
+            ...(mode === "ratio" && { aspect_ratio: "16:9" }),
+            ...(named && { images: JSON.parse(named[1]) }),
           };
     let body;
     if (seen < count) {

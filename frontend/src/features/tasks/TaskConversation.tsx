@@ -4,7 +4,12 @@ import type { AppSnapshot, TaskView } from "../../contracts/contracts.ts";
 import { useHostSession } from "../../services/react/host.tsx";
 import { useNavigationActions } from "../../stores/react/navigation.ts";
 import { BalanceRechargePrompt } from "./BalanceRechargePrompt.tsx";
+import { useSharedText } from "./hooks/shared-text.ts";
 import type { TaskRun } from "./hooks/task-run.ts";
+import { SharedMessages } from "./SharedMessages.tsx";
+import { ExecutionRefused } from "./ExecutionRefused.tsx";
+import { SharedTaskBanner } from "./SharedTaskBanner.tsx";
+import { sharedMessagesHeading, sharedSegmentShown } from "./shared-task.ts";
 import { TaskContent } from "./TaskContent.tsx";
 
 type ContentProps = ComponentProps<typeof TaskContent>;
@@ -50,8 +55,6 @@ export function TaskConversation({
   | "onPreviewFile"
   | "onReviewFileChanges"
   | "onPreviewWorkspaceFile"
-  | "onPreviewOutputVersion"
-  | "onPreviewLatestOutput"
   | "workspaceRoot"
   | "workspaceIdentity"
   | "onRespond"
@@ -68,13 +71,71 @@ export function TaskConversation({
   const { generation, unavailable } = useHostSession();
   const navigation = useNavigationActions();
   const metaskPages = given.metaskPages;
+  const shared = useSharedText(task ?? undefined, snapshot.securityEpoch);
+  const writtenElsewhere: NonNullable<
+    ContentProps["writtenElsewhere"]
+  >[number][] = [];
+  const segments = task?.sharedSegments;
+  segments?.items.forEach((segment, index) => {
+    const shown = sharedSegmentShown(
+      segments,
+      index,
+      shared.adopted,
+      shared.arrived,
+    );
+    if (shown)
+      writtenElsewhere.push({
+        key: `shared:${segment.first}`,
+        afterRunId: segment.afterRunId,
+        content: (
+          <SharedMessages
+            label={shown.heading}
+            note={shown.note}
+            messages={shown.messages}
+            webLink={given.webLink}
+          />
+        ),
+      });
+  });
+  if (shared.latest && shared.latest.text.messages.length > 0) {
+    const { text, content } = shared.latest;
+    const label = sharedMessagesHeading[content.writer];
+    writtenElsewhere.push({
+      key: "shared:latest",
+      afterRunId: content.afterRunId,
+      content: (
+        <SharedMessages
+          label={label}
+          heading={content.rewritten ? "shared.messages.rewritten" : label}
+          note={
+            text.first > content.begins ? "shared.messages.earlier" : undefined
+          }
+          messages={text.messages}
+          webLink={given.webLink}
+        />
+      ),
+    });
+  }
   return (
     <>
+      <SharedTaskBanner
+        task={task}
+        summary={snapshot.taskIndex.find((entry) => entry.id === task?.id)}
+        folder={snapshot.sharedFolder}
+      />
+      {task && (
+        <ExecutionRefused
+          execution={snapshot.execution}
+          disabled={unavailable}
+          onRestart={() => run.restartExecution(task.id)}
+        />
+      )}
       <TaskContent
         onReport={given.onReport}
         onRunError={given.onRunError}
         key={`${generation}:${snapshot.securityEpoch}:${snapshot.historyEpoch}`}
         task={task}
+        writtenElsewhere={writtenElsewhere}
         renderRunSupplement={given.renderRunSupplement}
         memory={run.memory}
         history={run.history.content}
@@ -91,6 +152,10 @@ export function TaskConversation({
         revision={snapshot.revision}
         responseDisabled={unavailable}
         execution={snapshot.execution}
+        historyUnconfirmed={
+          snapshot.capabilities.taskHistoryPersistenceHealth ===
+          "outcome_unknown"
+        }
         fileChangesEnabled={snapshot.capabilities.typedFileChanges}
         outputsEnabled={snapshot.capabilities.typedOutputs}
         onShowOutputs={given.onShowOutputs}
@@ -115,8 +180,6 @@ export function TaskConversation({
         workspaceRoot={given.workspaceRoot}
         workspaceIdentity={given.workspaceIdentity}
         onPreviewWorkspaceFile={given.onPreviewWorkspaceFile}
-        onPreviewOutputVersion={given.onPreviewOutputVersion}
-        onPreviewLatestOutput={given.onPreviewLatestOutput}
         loadFilePreview={run.loadFilePreview}
         loadFileThumbnail={run.loadFileThumbnail}
         describeFile={run.describeFile}

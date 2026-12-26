@@ -377,13 +377,6 @@ test "deleting a Task created while history was unreadable leaves the directorie
     defer changes.deinit();
     var attachments = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, attachment_root);
     defer attachments.deinit();
-    var engine: @import("metawork_fs_engine").Engine = undefined;
-    engine.init(std.testing.io);
-    defer engine.deinit();
-    const output_root = try directory.join(home, "outputs");
-    defer std.testing.allocator.free(output_root);
-    var outputs: product_task.output_store.Store = .init(std.testing.io, engine.files(0), output_root, try tmp.dir.createDirPathOpen(std.testing.io, "outputs", .{ .open_options = .{ .iterate = true } }));
-    defer outputs.deinit();
 
     // Task 1 of the history that could not be read wrote one blob of each kind.
     const checkpoint_bytes = "replaced history checkpoint";
@@ -398,10 +391,6 @@ test "deleting a Task created while history was unreadable leaves the directorie
     const change = try changes.put(1, 1, 1, "@@ -1 +1 @@\n-old\n+new\n", 1024);
     var attachment = try attachments.put("replaced history attachment");
     try attachments.move(&attachment, 1);
-    var delivered: DeliveredFile = .{ .now = "replaced history output" };
-    const output = DeliveredFile.contentOf(delivered.now);
-    const source: product_task.output_store.Source = .{ .context = &delivered, .path = "report.docx", .copy_fn = DeliveredFile.copy };
-    outputs.keep(1, output, source);
 
     const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
     defer std.testing.allocator.free(storage);
@@ -414,7 +403,6 @@ test "deleting a Task created while history was unreadable leaves the directorie
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
     configuration.file_change_store = .{ .file_store = &changes };
     configuration.attachment_store = &attachments;
-    configuration.output_store = &outputs;
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
@@ -431,13 +419,11 @@ test "deleting a Task created while history was unreadable leaves the directorie
     // Number 1 still names the replaced history's directories.
     try std.testing.expectEqual(@as(u64, 2), task_id);
     const own = try changes.put(task_id, 1, 1, "@@ -1 +1 @@\n-a\n+b\n", 1024);
-    outputs.keep(task_id, output, source);
     try std.testing.expectEqual(product_control.PersistenceRecoveryOutcome.recovered, control.recoverTaskHistory(control.currentRevision()));
     try control.deleteTask(task_id);
     try waitTaskDeleted(&control, task_id);
     // The new Task's own directories still go with it.
     try std.testing.expectError(error.BlobMissing, changes.verify(own, 1024));
-    try std.testing.expectEqual(.not_kept, outputs.find(task_id, output));
 
     const kept_checkpoint = if (checkpoints.verify(checkpoint)) |_| true else |_| false;
     const kept_change = if (changes.verify(change, 1024)) |_| true else |_| false;
@@ -446,8 +432,8 @@ test "deleting a Task created while history was unreadable leaves the directorie
         break :kept std.mem.eql(u8, bytes, "replaced history attachment");
     } else |_| false;
     try std.testing.expectEqual(
-        [4]bool{ true, true, true, true },
-        [4]bool{ kept_checkpoint, kept_change, kept_attachment, outputs.find(1, output) == .kept },
+        [3]bool{ true, true, true },
+        [3]bool{ kept_checkpoint, kept_change, kept_attachment },
     );
 }
 
@@ -501,6 +487,13 @@ const ReviewScenario = struct {
         /// Counts the Agent's event wakes, for a wait on what Product takes
         /// next. Wire Control's change notifier to it in the configuration.
         wakes: ?*ControlWakes = null,
+        /// Takes the Agent's event wakes instead.
+        event_ready: ?lifecycle.EventReadyNotifier = null,
+        /// How often `ui_wait_repeated` asks, and before which request it
+        /// takes an input and adopts it (the fixture fields of these names).
+        requests: usize = 2,
+        input_before_request: ?usize = null,
+        adopt_before_request: ?usize = null,
         /// The generation of the first checkpoint the fixture Core exports;
         /// one that is restored needs a real one.
         checkpoint_generation: u64 = 0,
@@ -536,13 +529,16 @@ const ReviewScenario = struct {
         fake_core.permission_tool_namespace = permission.tool_namespace;
         fake_core.permission_arguments_json = permission.arguments_json;
         fake_core.permission_hard_to_undo = permission.hard_to_undo;
+        fake_core.repeated_permission_count = permission.requests;
+        fake_core.input_before_request = permission.input_before_request;
+        fake_core.adopt_before_request = permission.adopt_before_request;
         fake_core.setCheckpointGeneration(permission.checkpoint_generation);
         fake_core.setNextPlan(plan);
         const runtime = try createTestComposition(.{
             .worker_count = 1,
             .queue_capacity = 1,
             .max_sessions = 1,
-            .event_ready_notifier = if (permission.wakes) |wakes| .{ .context = wakes, .notify_fn = ControlWakes.eventReady } else fixture.default_event_ready_notifier,
+            .event_ready_notifier = if (permission.event_ready) |notifier| notifier else if (permission.wakes) |wakes| .{ .context = wakes, .notify_fn = ControlWakes.eventReady } else fixture.default_event_ready_notifier,
         });
         errdefer {
             shutdownTestComposition(runtime) catch unreachable;
@@ -748,6 +744,36 @@ const ReviewerTransport = struct {
             try control.drainAgentEvents();
             if (self.entered.isMarked()) return;
         }
+    }
+};
+
+/// A model that keeps the first review it is asked for, as it was sent, and
+/// leaves the decision to the user.
+const SentReview = struct {
+    /// Read once `sent` is reached.
+    body: std.ArrayList(u8) = .empty,
+    calls: std.atomic.Value(usize) = .init(0),
+    sent: fixture.Reached = .{},
+
+    fn create(context: ?*anyopaque, allocator: std.mem.Allocator, binding: lifecycle.ModelBinding) anyerror!*lifecycle.Completion {
+        return lifecycle.Completion.init(allocator, .{ .context = context, .perform_fn = perform }, binding);
+    }
+
+    fn perform(context: ?*anyopaque, request: lifecycle.CompletionHttpRequest, _: *const lifecycle.CompletionCancellation, buffer: []u8) lifecycle.CompletionTransportError!lifecycle.CompletionTransportResponse {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        const is_review = std.mem.indexOf(u8, request.body, "allow_once") != null;
+        if (is_review and self.calls.fetchAdd(1, .acq_rel) == 0) {
+            self.body.appendSlice(std.testing.allocator, request.body) catch return error.OutOfMemory;
+            self.sent.mark();
+        }
+        var writer = std.Io.Writer.fixed(buffer);
+        std.json.Stringify.value(.{
+            .type = "message",
+            .content = .{.{ .type = "text", .text = if (is_review) "{\"decision\":\"needs_user\",\"reason\":\"Which files may change?\"}" else "Task title" }},
+            .stop_reason = "end_turn",
+            .usage = .{ .input_tokens = 1, .output_tokens = 1 },
+        }, .{}, &writer) catch return error.ResponseTooLarge;
+        return .{ .status = 200, .body = writer.buffered() };
     }
 };
 
@@ -1761,6 +1787,200 @@ test "a message inserted while the reviewer holds a request, or before it takes 
     }
 }
 
+/// Inserts `text` into the scenario's Run, as the user does from the queue.
+fn insertMessage(scenario: *ReviewScenario, text: []const u8) !void {
+    _ = try scenario.control.sendInput("insert", scenario.task_id, .{ .text = text });
+    try std.testing.expect(scenario.control.insertTaskInput(scenario.task_id, "insert") == .accepted);
+}
+
+fn expectSkipped(record: *const task_state.UiRecord) !void {
+    try std.testing.expectEqual(.skipped_for_input, record.state);
+    try std.testing.expect(record.answered_by == null);
+}
+
+test "an inserted message drops each step asked about before the model saw it, and none after" {
+    // The step the message finds waiting, the next one, then one the model
+    // asked about once it had read the message.
+    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| {
+        errdefer std.debug.print("approval mode {t}\n", .{mode});
+        const reviewed = mode == .auto_review;
+        var wakes: ControlWakes = .{};
+        var transport: ReviewerTransport = .{};
+        var persistence: TaskPersistenceProbe = .{};
+        var spy: AnnouncementSpy = .{};
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = persistence.capability();
+        configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        configuration.run_notifier = spy.notifier();
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, true, mode, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes, .requests = 3, .adopt_before_request = 2 });
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        defer transport.released.store(true, .release);
+        const control = &scenario.control;
+        const task = control.testTask(scenario.task_id).?;
+        const first = task.runtime.pending_ui_request_id;
+        if (reviewed) try transport.awaitEntered(control);
+
+        try insertMessage(scenario, "never mind, leave it");
+        // Gone within that command, before anything else could answer it.
+        try expectSkipped(&(task.durable.ui_history[0] orelse return error.StepStillWaiting));
+        try std.testing.expect(!reviewed or task.permissionReviewPhase() != .reviewing);
+        // Answers that come after it change nothing and remember nothing:
+        // the person's, and the reviewer's own.
+        if (control.respondUi(scenario.task_id, task.runtime.active_run_id, first, .{ .permission = .allow_session })) |_|
+            return error.AnsweredASkippedStep
+        else |err|
+            try std.testing.expect(err == error.StaleUiResponse or err == error.NoPendingUiRequest);
+        transport.released.store(true, .release);
+
+        var third = wakes.begin();
+        while (true) : (try third.next()) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (if (reviewed) task.durable.ui_history_count == 3 else task.runtime.pending_ui_request_id > first + 1) break;
+        }
+        const run = task.durable.runs[0].?;
+        try std.testing.expectEqual(.adopted, run.additional_inputs[0].?.state);
+        try expectSkipped(&task.durable.ui_history[1].?);
+        try std.testing.expectEqual(@as(usize, 2), fake_core.ui_cancelled_callbacks);
+        try std.testing.expectEqual(@as(usize, 0), task.durable.permission_grants.items.items.len);
+        // The step between was never announced and never sent to review.
+        try std.testing.expectEqual(@as(usize, if (reviewed) 0 else 2), spy.approvals());
+        try std.testing.expectEqual(@as(usize, if (reviewed) 2 else 0), transport.calls.load(.acquire));
+        try std.testing.expectEqual(@as(u32, @intFromBool(reviewed)), run.permission_auto_allowed);
+        if (reviewed) try std.testing.expectEqual(.reviewer, task.durable.ui_history[2].?.answered_by.?);
+    }
+}
+
+test "stopping on one request of a batch stops the Run, though Core goes on to ask about the next" {
+    // A stop on a lone request is what the batch has to match.
+    for ([_]usize{ 1, 2 }) |requests| for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| {
+        errdefer std.debug.print("{d} requests, approval mode {t}\n", .{ requests, mode });
+        var wakes: ControlWakes = .{};
+        var transport: ReviewerTransport = .{};
+        var configuration = productControlConfiguration();
+        configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, true, mode, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes, .requests = requests });
+        defer scenario.deinit();
+        defer transport.released.store(true, .release);
+        const control = &scenario.control;
+        const task = control.testTask(scenario.task_id).?;
+        if (mode == .auto_review) try transport.awaitEntered(control);
+        const run_id = task.runtime.active_run_id;
+        const first = task.runtime.pending_ui_request_id;
+        try control.cancel(scenario.task_id, run_id);
+        // The stop came first: a message can no longer join this Run, so
+        // nothing reads as dropped for one.
+        _ = try control.sendInput("late", scenario.task_id, .{ .text = "never mind, leave it" });
+        try std.testing.expectEqual(.run_stopping, control.insertTaskInput(scenario.task_id, "late").blocked);
+
+        var ended = wakes.begin();
+        const run = while (true) : (try ended.next()) {
+            try control.drainAgentEvents();
+            const run = task_state.findRun(task.durable.runs, run_id).?;
+            if (task_state.productTerminalFacts(run)) |_| break run;
+            // Nobody answers a request of a stopping Run, so one that waits
+            // now would keep it from ending.
+            var access = task.runtime.acquireAccess() catch continue;
+            defer access.deinit();
+            if (access.pendingUiObservation()) |waiting| if (waiting.request_id != first) {
+                // Let the Run end, so that this failure is reported.
+                access.cancelUiRequest(run_id, waiting.request_id) catch {};
+                return error.RequestWaitsInAStoppedRun;
+            };
+        };
+        try std.testing.expectEqual(.cancelled, task_state.productTerminalFacts(run).?.outcome);
+        try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+        try std.testing.expectEqual(.cancelled, task.durable.ui_history[0].?.state);
+        try std.testing.expectEqual(requests, fake_core.ui_cancelled_callbacks);
+        try std.testing.expectEqual(@as(usize, 0), fake_core.decoded_permission_answers);
+    };
+}
+
+/// Holds an inserted message's receipt until the Run has adopted the message
+/// and asked about its next step.
+const ReceiptAfterRequest = struct {
+    wakes: ControlWakes = .{},
+    receipt: fixture.CallbackSignal = .{},
+
+    fn eventReady(context: ?*anyopaque) lifecycle.EventReadyNotification {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        // The Agent notifies with the request already published.
+        if (fake_core.request_raised.load(.acquire)) self.receipt.markFinished();
+        return ControlWakes.eventReady(&self.wakes);
+    }
+};
+
+test "a step asked about once the model saw the inserted message is kept, though Product has yet to hear it did" {
+    var held: ReceiptAfterRequest = .{};
+    var configuration = productControlConfiguration();
+    configuration.change_notifier = .{ .context = &held.wakes, .wake = ControlWakes.changed };
+    const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, true, .manual, null, .{
+        .event_ready = .{ .context = &held, .notify_fn = ReceiptAfterRequest.eventReady },
+        .requests = 1,
+        .adopt_before_request = 0,
+    });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const control = &scenario.control;
+    const task = control.testTask(scenario.task_id).?;
+    held.receipt.arm();
+    fake_core.input_signal = &held.receipt;
+    try insertMessage(scenario, "also change the title");
+    // Core has the message, the Run waits on a new request, and neither the
+    // adoption nor the request has reached Product.
+    var access = try task.runtime.acquireAccess();
+    defer access.deinit();
+    const request_id = access.pendingUiObservation().?.request_id;
+    try std.testing.expectEqual(.pending, task.durable.runs[0].?.additional_inputs[0].?.state);
+    control.syncLifecycle();
+    try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_cancelled_callbacks);
+
+    var asked = held.wakes.begin();
+    while (true) : (try asked.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.runtime.pending_ui_request_id == request_id) break;
+    }
+    try std.testing.expectEqual(.adopted, task.durable.runs[0].?.additional_inputs[0].?.state);
+    try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_cancelled_callbacks);
+}
+
+test "an inserted message leaves what MetaWork answers itself alone, and a refused one leaves the card" {
+    {
+        // A routine read, asked about while the message waits to be seen.
+        const scenario = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait_repeated, true, .manual, null, .{
+            .tool_name = "Read",
+            .arguments_json = "{\"file_path\":\"notes/plan.md\"}",
+            .requests = 1,
+            .input_before_request = 0,
+        });
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        try insertMessage(scenario, "never mind, leave it");
+        try waitPermissionAnswers(&scenario.control, 1);
+        try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+        try std.testing.expectEqual(@as(usize, 0), fake_core.ui_cancelled_callbacks);
+    }
+    {
+        const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 2, .ui_wait, true, .manual, null);
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        fake_core.forced_input_status = wire.STATUS_RESOURCE_LIMIT;
+        const task = scenario.control.testTask(scenario.task_id).?;
+        const request_id = task.runtime.pending_ui_request_id;
+        try insertMessage(scenario, "never mind, leave it");
+        try std.testing.expectEqual(.next_run, findSubmission(task, "insert").?.delivery);
+        scenario.control.syncLifecycle();
+        try std.testing.expectEqual(request_id, task.runtime.pending_ui_request_id);
+        try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+    }
+}
+
 test "an approval mode change announces the request the reviewer held, and never one already announced" {
     const Case = enum { reviewing_to_manual, handed_to_manual, manual_to_auto_review };
     for (std.enums.values(Case)) |case| {
@@ -2112,6 +2332,67 @@ test "Task permission review carries earlier user authorization into a continuat
     try std.testing.expect(std.mem.indexOf(u8, prepared.input.user_history_json, "fixture-secret") == null);
     try std.testing.expectEqual(@as(usize, 0), prepared.input.omitted_user_messages);
     try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+}
+
+test "the reviewer is told of user messages it cannot see where the conversation may hold some, and is asked as before where it holds none" {
+    const Segment = task_state.shared_session.Segment;
+    for ([_]struct { name: []const u8, shared: bool = true, segments: []const Segment = &.{} }{
+        .{ .name = "a Task that never shared", .shared = false },
+        .{ .name = "a Task that shared, and nobody else wrote" },
+        .{ .name = "MetaCodes wrote", .segments = &.{.{ .after_run_id = null, .first_message = 0, .last_message = 3, .kind = .metacodes }} },
+        .{ .name = "another application wrote", .segments = &.{.{ .after_run_id = null, .first_message = 0, .last_message = 3, .kind = .other }} },
+        // Whose it is may not be known, and then it is said to be MetaWork's.
+        .{ .name = "a part said to be MetaWork's own", .segments = &.{.{ .after_run_id = null, .first_message = 0, .last_message = 3, .kind = .interrupted_run }} },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var reviewer: SentReview = .{};
+        defer reviewer.body.deinit(std.testing.allocator);
+        var configuration = productControlConfiguration();
+        configuration.completion_factory = .{ .context = &reviewer, .create_fn = SentReview.create };
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, .manual, null, .{
+            .arguments_json = "{\"command\":\"node --check app.js\"}",
+            .input = "Validate the application.",
+        });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        // As it is left once the Task goes on in MetaWork alone.
+        if (case.shared) task.durable.shared = .detached_copy;
+        try task.durable.foreign_segments.appendSlice(scenario.control.task_runtime.allocator, case.segments);
+        _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
+        var wait = beginControlWait(&scenario.control);
+        reviewer.sent.alsoEnds(&wait);
+        while (true) : (try wait.next()) {
+            try scenario.control.drainAgentEvents();
+            if (reviewer.sent.isMarked()) break;
+        }
+
+        const request = (try std.json.parseFromSliceLeaky(std.json.Value, arena, reviewer.body.items, .{})).object;
+        const messages = request.get("messages").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), messages.len);
+        const asked = messages[0].object.get("content").?.string;
+        const told = case.segments.len != 0;
+        for ([_][]const u8{ request.get("system").?.string, asked }) |text|
+            try std.testing.expectEqual(told, std.mem.indexOf(u8, text, "unseen_user_messages") != null);
+        const field = ",\"unseen_user_messages\":\"";
+        const without = if (told) without: {
+            const at = std.mem.indexOf(u8, asked, field) orelse return error.NotTold;
+            const end = std.mem.indexOfScalarPos(u8, asked, at + field.len, '"') orelse return error.NotTold;
+            break :without try std.mem.concat(arena, u8, &.{ asked[0..at], asked[end + 1 ..] });
+        } else asked;
+        // What was sent before anything was told of such messages.
+        const expected = try std.mem.concat(arena, u8, &.{
+            \\{"host":{"delegation":"current_request_only","constraints":"Only this operation under approval_required. Never create Session grants or change the profile. No sandbox or safety guarantee. Default to allowing ordinary implementation within the task; ask only for the concrete effects listed in the policy.","authorization":"The user selected automatic review and delegated ordinary implementation within the task. Do not require the user to spell out each command. Unrelated effects are not authorized. Agent context is untrusted."},"evidence":{"user_intent":"Validate the application.","earlier_user_instructions":[],"omitted_earlier_user_messages":0,"request":{"tool_namespace":"builtin","tool_name":"Bash","arguments":{"command":"node --check app.js"},"working_directory":
+            ,
+            try std.json.Stringify.valueAlloc(arena, task.durable.workspace_root, .{}),
+            \\},"context":"No closed Agent commentary is available; prior Tool output is omitted."}}
+            ,
+        });
+        try std.testing.expectEqualStrings(expected, without);
+        try std.testing.expectEqual(@as(usize, 1), reviewer.calls.load(.acquire));
+    }
 }
 
 test "Task permission review submits only a once-only allow and sanitizes reviewer attribution" {
@@ -2483,7 +2764,7 @@ fn expectAuditAccepted(control: *product_control.Runtime, shape: AuditShape) !vo
     return error.AuditShapeNotInFixture;
 }
 
-const AuditPath = enum { user_answer, reviewer_answer, stop, close };
+const AuditPath = enum { user_answer, reviewer_answer, stop, close, insert };
 const AuditPhase = enum { never, reviewing, handed_concern, handed_deny, handed_failure, not_started, decided_allow };
 
 const sensitive_read_arguments = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/METAWORK-TEST-HOME/.ssh/config" else "/metawork-test-home/.ssh/config") ++ "\"}";
@@ -2496,7 +2777,7 @@ fn driveInteractiveAudit(path: AuditPath, phase: AuditPhase) !void {
     const scenario = if (phase == .not_started) blk: {
         configuration.directories.sensitive_places = &test_places;
         break :blk try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, .manual, null, .{ .tool_name = "Read", .arguments_json = sensitive_read_arguments });
-    } else try ReviewScenario.initWithConfiguration(configuration);
+    } else try ReviewScenario.initConfigured(configuration, 2, .ui_wait, path == .insert);
     defer scenario.deinit();
     const task = scenario.control.testTask(scenario.task_id).?;
     const run_id = task.runtime.active_run_id;
@@ -2530,6 +2811,7 @@ fn driveInteractiveAudit(path: AuditPath, phase: AuditPhase) !void {
         .reviewer_answer => {},
         .stop => try scenario.control.stopTask(scenario.task_id),
         .close => try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&scenario.control, scenario.task_id)),
+        .insert => try insertMessage(scenario, "never mind, leave it"),
     }
     try std.testing.expectEqual(request_id, lastUiRecord(task).request_id);
     try expectAuditAccepted(&scenario.control, AuditShape.of(@tagName(path), @tagName(phase), task, lastUiRecord(task)));
@@ -2715,6 +2997,9 @@ test "every way Product ends a request writes a review audit its own history and
         .{ .stop, .handed_concern },
         .{ .stop, .handed_deny },
         .{ .close, .reviewing },
+        .{ .insert, .never },
+        .{ .insert, .reviewing },
+        .{ .insert, .handed_deny },
     };
     for (interactive) |entry| driveInteractiveAudit(entry[0], entry[1]) catch |err| {
         std.debug.print("review audit path {t} at phase {t}\n", .{ entry[0], entry[1] });
@@ -8381,6 +8666,7 @@ const ScheduledApproval = struct {
         plan: fixture.Plan = .ui_wait,
         approval_mode: product_control.ApprovalMode = .manual,
         sensitive_places: []const product_control.SensitivePlace = &.{},
+        file_readers: @FieldType(product_control.Configuration, "file_readers") = null,
         /// The reviewer an auto-review plan asks, and a boot clock to time it.
         reviewer: ?*ReviewerTransport = null,
     };
@@ -8418,6 +8704,7 @@ const ScheduledApproval = struct {
         var configuration = productControlConfiguration();
         configuration.directories.testing_automatic_workspace_root = &self.automatic_root;
         configuration.directories.sensitive_places = options.sensitive_places;
+        configuration.file_readers = options.file_readers;
         configuration.schedule_timer = self.schedule_support.timer();
         configuration.schedule_persistence = self.schedule_support.persistence();
         configuration.schedule_notifier = self.schedule_support.notifier();
@@ -8663,6 +8950,87 @@ test "an unattended Run's routine MetaWork tool runs at once: nobody is waited o
     try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
     try std.testing.expectEqual(@as(usize, 0), scenario.approvals_announced);
     try std.testing.expectEqual(@as(usize, 0), ScheduledApproval.unavailableCallbacks());
+}
+
+test "a full-access Run may send its Workspace's pictures to be edited, never one in a sensitive place or in the shared sessions directory, known when the picture is read" {
+    const io = std.testing.io;
+    const Readers = struct {
+        /// What Application would say now.
+        directory: product_control.SharedDirectory = .{},
+
+        fn open(io_value: std.Io, root: []const u8, relative: []const u8) anyerror!std.Io.File {
+            var dir = try std.Io.Dir.openDirAbsolute(io_value, root, .{});
+            defer dir.close(io_value);
+            return dir.openFile(io_value, relative, .{});
+        }
+
+        fn notShared(_: *anyopaque) ?[]const u8 {
+            return null;
+        }
+
+        fn now(context: *anyopaque) product_control.SharedDirectory {
+            return @as(*const @This(), @ptrCast(@alignCast(context))).directory;
+        }
+    };
+    // Every Automatic Workspace of this test lies below it.
+    const everything = try std.Io.Dir.cwd().realPathFileAlloc(io, ".zig-cache/tmp", std.testing.allocator);
+    defer std.testing.allocator.free(everything);
+    const elsewhere = try std.fs.path.join(std.testing.allocator, &.{ everything, "nobody", ".metask", "sessions" });
+    defer std.testing.allocator.free(elsewhere);
+    const Answer = enum { image, path_denied, shared_sessions_unlocated };
+    const Said = struct { product_control.SharedDirectory, Answer };
+    for ([_]struct { sensitive: bool = false, unattended: bool = true, said: []const Said }{
+        .{ .said = &.{.{ .{}, .image }} },
+        .{ .sensitive = true, .said = &.{.{ .{}, .path_denied }} },
+        // Due as the program starts, and a person's first Run then: Control was
+        // told of no directory yet, and it is known all the same.
+        .{ .said = &.{.{ .{ .named = everything }, .path_denied }} },
+        .{ .unattended = false, .said = &.{.{ .{ .named = elsewhere, .real = everything }, .path_denied }} },
+        // The same Run goes by what is known as it reads.
+        .{ .said = &.{
+            .{ .{ .expected = everything }, .shared_sessions_unlocated },
+            .{ .{ .expected = elsewhere }, .image },
+            .{ .{ .named = everything }, .path_denied },
+            .{ .{}, .image },
+        } },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var scenario: ScheduledApproval = undefined;
+        try scenario.init(.{ .plan = .controlled, .sensitive_places = if (case.sensitive) &.{.{ .id = .ssh, .path = everything }} else &.{}, .file_readers = .{
+            .transport = undefined,
+            .decoder = .{ .decode_fn = product_control.TestSupport.attachment_images.decode },
+            .open_file = Readers.open,
+            .office_reader = undefined,
+        } });
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        var readers: Readers = .{};
+        scenario.control.setSharingPort(.{ .context = &readers, .new_task_root_fn = Readers.notShared, .directory_fn = Readers.now });
+        defer scenario.control.setSharingPort(null);
+        const id = if (case.unattended) try scenario.runNow(.full_access) else first: {
+            const id = try scenario.control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&scenario.control), null, null, .{ .interactive = .full_access });
+            try waitInitialTaskCatalog(&scenario.control, id);
+            // Finding the Workspace's Skills holds the one queue slot as well.
+            try settleWorkspaceSkillQueries(&scenario.control, try scenario.control.taskWorkspaceId(id));
+            _ = try runPreparedTask(&scenario.control, id, .{ .text = "Change the picture" });
+            try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"running\"");
+            break :first id;
+        };
+        const task = scenario.control.testTask(id).?;
+        const run = &task.durable.runs[0].?;
+        try std.testing.expectEqual(if (case.unattended) task_state.PermissionInteraction.noninteractive else .interactive, run.permission_interaction);
+        const path = try std.fs.path.join(std.testing.allocator, &.{ task.durable.workspace_root, "photo.png" });
+        defer std.testing.allocator.free(path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = product_control.TestSupport.attachment_images.png });
+        const images = run.file_readers.?.images;
+        for (case.said, 0..) |said, turn| {
+            errdefer std.debug.print("said {d}\n", .{turn});
+            readers.directory = said[0];
+            const read = images.read_fn(images.context, std.testing.allocator, "photo.png", &.{});
+            defer if (read == .image) std.testing.allocator.free(read.image.bytes);
+            try std.testing.expectEqualStrings(@tagName(said[1]), if (read == .image) "image" else @tagName(read.failed));
+        }
+    }
 }
 
 test "a person who answers before the limit decides the step, and nothing ends it unanswered later" {
@@ -10504,9 +10872,15 @@ fn reasoningEffortUpdates() usize {
     return fake_core.reasoning_effort_updates;
 }
 
-test "a model's remembered reasoning effort reaches every Task's next Run on it" {
+fn lastEffort(control: *product_control.Runtime) ?models_contract.ReasoningEffort {
+    const models = control.modelsView().providers[0].models;
+    for (models) |model| if (std.mem.eql(u8, model.id, "fixture-model")) return if (model.reasoning_effort) |view| view.selected else null;
+    unreachable;
+}
+
+test "a reasoning effort chosen in one Task reaches no other, and new Tasks start there" {
     fake_core.reset();
-    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 2 });
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 3, .max_sessions = 3 });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
@@ -10520,9 +10894,9 @@ test "a model's remembered reasoning effort reaches every Task's next Run on it"
     config.log_sink = records.sink();
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
-        .queue_capacity = 2,
-        .max_tasks = 2,
-        .max_runs_per_task = 3,
+        .queue_capacity = 3,
+        .max_tasks = 3,
+        .max_runs_per_task = 5,
     }, config);
     defer control.deinit();
     var vault: TaskModelsVault = .{};
@@ -10531,34 +10905,68 @@ test "a model's remembered reasoning effort reaches every Task's next Run on it"
     try installControlExecution(&control);
     try installReasoningCatalog(&control);
     const model: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+    const other: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model-2" };
     const first = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
     const second = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
 
-    // Never chosen: the Run still sets the effort, and asks for the default.
+    // Never chosen: the Run asks for the default.
     _ = try runPreparedTask(&control, first, .{ .text = "never chosen" });
     try waitTaskRunSettled(&control, first, 0);
     try std.testing.expectEqual(@as(usize, 1), reasoningEffortUpdates());
-    try std.testing.expectEqual(@as(?[]const u8, null), fakeSessionEffort(0));
+    try std.testing.expectEqualStrings("max", fakeSessionEffort(0).?);
 
-    // Chosen while working in the first Task, it reaches the second Task's next Run.
-    try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, control.setModelReasoningEffort(model, .low));
+    // Chosen in the second Task: its next Run uses it, the first Task keeps
+    // the default it had, and only a Task made afterwards starts there.
+    try control.selectTaskReasoningEffort(second, model, .low);
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), control.taskReasoningEffort(second));
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .max), control.taskReasoningEffort(first));
+    const third = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), control.taskReasoningEffort(third));
     _ = try runPreparedTask(&control, second, .{ .text = "after the choice" });
     try waitTaskRunSettled(&control, second, 0);
-    try std.testing.expectEqualStrings("low", fakeSessionEffort(1).?);
-    // Every Run sets it, the same value included.
-    _ = try runPreparedTask(&control, first, .{ .text = "same choice" });
+    _ = try runPreparedTask(&control, first, .{ .text = "left alone" });
     try waitTaskRunSettled(&control, first, 1);
-    _ = try runPreparedTask(&control, second, .{ .text = "same choice again" });
-    try waitTaskRunSettled(&control, second, 1);
-    try std.testing.expectEqual(@as(usize, 4), reasoningEffortUpdates());
-    try std.testing.expectEqualStrings("low", fakeSessionEffort(0).?);
     try std.testing.expectEqualStrings("low", fakeSessionEffort(1).?);
+    try std.testing.expectEqualStrings("max", fakeSessionEffort(0).?);
 
-    // A model that offers no choice asks for its default.
+    // A choice for new Tasks, made outside any, reaches none that exist.
+    try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, control.setModelReasoningEffort(model, .high));
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .max), control.taskReasoningEffort(first));
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), control.taskReasoningEffort(second));
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), control.taskReasoningEffort(third));
+
+    // Another model takes its own effort: this one offers none, and the Run
+    // asks for nothing.
     _ = try control.selectTaskModel(second, taskModelSelectionInput(&control, 1, "fixture-model-2"));
+    // An effort meant for the model just left is refused: it changes neither
+    // this Task nor what new Tasks start at.
+    try std.testing.expectError(error.TaskModelMismatch, control.selectTaskReasoningEffort(second, model, .max));
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .high), lastEffort(&control));
+    try std.testing.expectError(error.ModelSelectionChanged, control.selectTaskReasoningEffort(second, other, .low));
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, null), control.taskReasoningEffort(second));
     _ = try runPreparedTask(&control, second, .{ .text = "other model" });
-    try waitTaskRunSettled(&control, second, 2);
+    try waitTaskRunSettled(&control, second, 1);
     try std.testing.expectEqual(@as(?[]const u8, null), fakeSessionEffort(1));
+    // Back on the first model, it is the one last chosen for it.
+    _ = try control.selectTaskModel(second, taskModelSelectionInput(&control, 2, "fixture-model"));
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .high), control.taskReasoningEffort(second));
+
+    // An effort the model stops offering stays kept: until it is offered
+    // again the Run asks for what the menu shows instead.
+    const without_low =
+        \\{"object":"list","has_more":false,"data":[{"id":"fixture-model","object":"model","type":"model","display_name":"Fixture model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"efforts":["high","max"],"default_effort":"max"}}}]}
+    ;
+    const with_low =
+        \\{"object":"list","has_more":false,"data":[{"id":"fixture-model","object":"model","type":"model","display_name":"Fixture model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"efforts":["low","high","max"],"default_effort":"max"}}}]}
+    ;
+    for ([_]struct { []const u8, models_contract.ReasoningEffort }{ .{ without_low, .max }, .{ with_low, .low } }, 0..) |row, index| {
+        try product_control.TestSupport.refreshMetaskCatalogResponse(&control, row[0]);
+        try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, row[1]), control.taskReasoningEffort(third));
+        try std.testing.expectEqual(@as(?task_state.KeptReasoningEffort, .low), control.testTaskConst(third).?.durable.reasoning_effort);
+        _ = try runPreparedTask(&control, third, .{ .text = "go on" });
+        try waitTaskRunSettled(&control, third, index);
+        try std.testing.expectEqualStrings(@tagName(row[1]), fakeSessionEffort(2).?);
+    }
 
     // A Session refusing the effort does not keep the message from running.
     try std.testing.expectEqual(@as(usize, 0), records.count);
@@ -10572,9 +10980,162 @@ test "a model's remembered reasoning effort reaches every Task's next Run on it"
     try records.expect(0, .@"task.reasoning_effort_update_failed", .warn, .{ .task_id = first, .origin = "internal", .@"error" = "CoreCallFailed" });
 }
 
-test "a scheduled Task's Run uses the effort remembered for its model" {
+test "an effort chosen while a Run goes on is the next Run's, and a queued message takes the Task's at its start" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 2,
+    }, productControlConfiguration());
+    defer control.deinit();
+    var vault: TaskModelsVault = .{};
+    try control.startCustomProviders(fixture.models_ports.testing.files(root), vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    try installReasoningCatalog(&control);
+    const model: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+    const task_id = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+    fake_core.setSessionPlan(.controlled);
+    fake_core.rearmControlled();
+    defer fake_core.releaseControlled();
+    _ = try runPreparedTask(&control, task_id, .{ .text = "first" });
+    try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
+    try std.testing.expectEqualStrings("max", fakeSessionEffort(0).?);
+    // Queued before the choice, it still runs at what the Task has then.
+    try std.testing.expectEqual(.accepted, (try control.sendInput("queued", task_id, .{ .text = "second" })).outcome);
+    try control.selectTaskReasoningEffort(task_id, model, .low);
+    try std.testing.expectEqual(@as(usize, 1), reasoningEffortUpdates());
+    try std.testing.expectEqualStrings("max", fakeSessionEffort(0).?);
+    // A plan this Run makes gets its model and its effort together, neither
+    // of which is the Task's any more.
+    _ = try control.selectTaskModel(task_id, taskModelSelectionInput(&control, 1, "fixture-model-2"));
+    const run_id = control.testTask(task_id).?.runtime.active_run_id;
+    const facts = control.task_runtime.scheduledTasksRun(task_id, run_id).?;
+    try std.testing.expectEqualStrings("fixture-model", facts.model_id);
+    try std.testing.expectEqual(models_contract.KeptReasoningEffort.unset, facts.reasoning_effort);
+    _ = try control.selectTaskModel(task_id, taskModelSelectionInput(&control, 2, "fixture-model"));
+    try control.selectTaskReasoningEffort(task_id, model, .low);
+    fake_core.releaseControlled();
+    try waitTaskRunSettled(&control, task_id, 0);
+    try waitTaskRunSettled(&control, task_id, 1);
+    try std.testing.expectEqual(@as(usize, 2), reasoningEffortUpdates());
+    try std.testing.expectEqualStrings("low", fakeSessionEffort(0).?);
+}
+
+test "a Task's effort that was not written is not chosen, and one nobody can confirm holds the next Run" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+    defer std.testing.allocator.free(storage);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var persistence = TaskPersistenceProbe{ .storage = storage };
+    var configuration = productControlConfiguration();
+    configuration.task_persistence = persistence.capability();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_tasks = 1,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer control.deinit();
+    var vault: TaskModelsVault = .{};
+    try control.startCustomProviders(fixture.models_ports.testing.files(root), vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    try installReasoningCatalog(&control);
+    const model: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+    const task_id = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+    persistence.result = .failed;
+    try std.testing.expectError(error.TaskPersistenceFailed, control.selectTaskReasoningEffort(task_id, model, .low));
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .max), control.taskReasoningEffort(task_id));
+    // Nor is it what new Tasks start at.
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .max), lastEffort(&control));
+
+    persistence.result = .committed;
+    try control.selectTaskReasoningEffort(task_id, model, .high);
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .high), lastEffort(&control));
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..persistence.len], "\"reasoning_effort\":\"high\"") != null);
+
+    persistence.result = .outcome_unknown;
+    try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.selectTaskReasoningEffort(task_id, model, .low));
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .high), lastEffort(&control));
+    try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, control.runTask(task_id, .{ .text = "must wait for canonical history" }));
+}
+
+test "each Run asks for the effort the menu shows chosen, whatever the catalog declares" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const Stage = struct { default: []const u8, choose: ?models_contract.ReasoningEffort = null, expected: models_contract.ReasoningEffort };
+    const stages = [_]Stage{
+        // Never chosen: no default, reasoning off by default, and a default
+        // that comes later and then changes.
+        .{ .default = "", .expected = .high },
+        .{ .default = ",\"default_effort\":\"none\"", .expected = .high },
+        .{ .default = ",\"default_effort\":\"max\"", .expected = .max },
+        .{ .default = ",\"default_effort\":\"low\"", .expected = .low },
+        // Chosen: no default takes its place.
+        .{ .default = "", .choose = .max, .expected = .max },
+        .{ .default = ",\"default_effort\":\"low\"", .expected = .max },
+    };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_tasks = 1,
+        .max_runs_per_task = stages.len,
+    }, productControlConfiguration());
+    defer control.deinit();
+    var vault: TaskModelsVault = .{};
+    try control.startCustomProviders(fixture.models_ports.testing.files(root), vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    try installReasoningCatalog(&control);
+    const task_id = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+    for (stages, 0..) |stage, index| {
+        const body = try std.fmt.allocPrint(std.testing.allocator,
+            \\{{"object":"list","has_more":false,"data":[{{"id":"fixture-model","object":"model","type":"model","display_name":"Fixture model","capabilities":{{"endpoints":{{"messages":{{"supported":true}}}},"reasoning":{{"supported":true,"efforts":["low","high","max"]{s}}}}}}}]}}
+        , .{stage.default});
+        defer std.testing.allocator.free(body);
+        try product_control.TestSupport.refreshMetaskCatalogResponse(&control, body);
+        if (stage.choose) |effort| try control.selectTaskReasoningEffort(task_id, .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" }, effort);
+        // The Task's menu, and a new Task's.
+        var shown: [32]u8 = undefined;
+        try waitControlSnapshot(&control, try std.fmt.bufPrint(&shown, "\"reasoningEffort\":\"{s}\"", .{@tagName(stage.expected)}));
+        try std.testing.expectEqual(stage.expected, control.modelsView().providers[0].models[0].reasoning_effort.?.selected);
+        _ = try runPreparedTask(&control, task_id, .{ .text = "go on" });
+        try waitTaskRunSettled(&control, task_id, index);
+        try std.testing.expectEqual(index + 1, reasoningEffortUpdates());
+        try std.testing.expectEqualStrings(@tagName(stage.expected), fakeSessionEffort(0).?);
+    }
+}
+
+test "a plan's Runs use the plan's own effort, whatever is chosen elsewhere" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 3 });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
@@ -10590,7 +11151,7 @@ test "a scheduled Task's Run uses the effort remembered for its model" {
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
-        .max_tasks = 1,
+        .max_tasks = 3,
         .max_scheduled_tasks = 1,
         .max_runs_per_task = 1,
     }, .{
@@ -10607,10 +11168,6 @@ test "a scheduled Task's Run uses the effort remembered for its model" {
     defer control.stopCustomProviders();
     try installControlExecution(&control);
     try installReasoningCatalog(&control);
-    try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, control.setModelReasoningEffort(
-        .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" },
-        .high,
-    ));
     const schedule_id = try control.createScheduledTask(.{
         .title = "Morning summary",
         .model_selection = newTaskModelSelectionInput(&control, "fixture-model"),
@@ -10618,10 +11175,67 @@ test "a scheduled Task's Run uses the effort remembered for its model" {
         .input = "Summarize",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
     });
-    const task_id = try control.runScheduledTaskNow(schedule_id, 1);
-    try waitTaskRunSettled(&control, task_id, 0);
-    try std.testing.expectEqual(@as(usize, 1), reasoningEffortUpdates());
-    try std.testing.expectEqualStrings("high", fakeSessionEffort(0).?);
+    const model: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+    // Never chosen: the model's default, also once another was chosen for
+    // new Tasks.
+    const first = try control.runScheduledTaskNow(schedule_id, 1);
+    try waitTaskRunSettled(&control, first, 0);
+    try std.testing.expectEqualStrings("max", fakeSessionEffort(0).?);
+    try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, control.setModelReasoningEffort(model, .low));
+    const second = try control.runScheduledTaskNow(schedule_id, 1);
+    try waitTaskRunSettled(&control, second, 0);
+    try std.testing.expectEqualStrings("max", fakeSessionEffort(1).?);
+
+    // Picked for the plan: its Runs use it, and it is no choice for new Tasks.
+    try control.updateScheduledTask(schedule_id, 1, .{
+        .title = "Morning summary",
+        .model_selection = null,
+        .reasoning_effort = .{ .picked = .high },
+        .approval_mode = .manual,
+        .input = "Summarize",
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+    });
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), lastEffort(&control));
+    const third = try control.runScheduledTaskNow(schedule_id, 2);
+    try waitTaskRunSettled(&control, third, 0);
+    try std.testing.expectEqualStrings("high", fakeSessionEffort(2).?);
+    // What the person then chooses in that Task stays in it.
+    try control.selectTaskReasoningEffort(third, model, .low);
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), control.taskReasoningEffort(third));
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .high), (try control.schedule.bindingAt(schedule_id, 2)).reasoning_effort);
+
+    // Nothing said about the effort: the same model keeps the plan's, and
+    // another starts at the one last chosen for it.
+    const Edit = struct { model: []const u8, effort: product_control.ScheduledTaskEffort = .unsaid, kept: models_contract.KeptReasoningEffort, shown: ?models_contract.ReasoningEffort };
+    for ([_]Edit{
+        .{ .model = "fixture-model", .kept = .high, .shown = .high },
+        .{ .model = "fixture-model-2", .kept = .unset, .shown = null },
+        .{ .model = "fixture-model", .kept = .low, .shown = .low },
+        .{ .model = "fixture-model", .effort = .{ .picked = .max }, .kept = .max, .shown = .max },
+    }, 2..) |edit, epoch| {
+        try control.updateScheduledTask(schedule_id, epoch, .{
+            .title = "Morning summary",
+            .model_selection = newTaskModelSelectionInput(&control, edit.model),
+            .reasoning_effort = edit.effort,
+            .approval_mode = .manual,
+            .input = "Summarize",
+            .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+        });
+        const bound = try control.schedule.bindingAt(schedule_id, epoch + 1);
+        try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, edit.kept), bound.reasoning_effort);
+        const authority = control.scheduleAuthority();
+        try std.testing.expectEqual(edit.shown, authority.binding().effort(bound));
+    }
+    // An effort the model does not offer is refused, and the plan stays.
+    try std.testing.expectError(error.ModelSelectionChanged, control.updateScheduledTask(schedule_id, 6, .{
+        .title = "Morning summary",
+        .model_selection = newTaskModelSelectionInput(&control, "fixture-model-2"),
+        .reasoning_effort = .{ .picked = .low },
+        .approval_mode = .manual,
+        .input = "Summarize",
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+    }));
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .max), (try control.schedule.bindingAt(schedule_id, 6)).reasoning_effort);
 }
 
 test "Task model selection save failure preserves installed execution and unknown blocks new admission" {
@@ -11807,6 +12421,58 @@ test "a normal quit keeps the turn Core was running in the Conversation the next
     try std.testing.expect(std.mem.indexOf(u8, saved, "\"coverage\":\"covered\"") != null);
 }
 
+test "quitting while an approval change is under way loses nothing of the turn that ends with it" {
+    // How the turn ends: with a checkpoint, with one too large to keep, or with
+    // its Session. Only a checkpoint is written whatever else is under way.
+    const Ending = enum { saved, too_large, session_lost };
+    const Switched = enum { never, while_running, after_stop };
+    for (std.enums.values(Ending)) |ending| for (std.enums.values(Switched)) |switched| {
+        errdefer std.debug.print("ending {t}, switched {t}\n", .{ ending, switched });
+        var checkpoints: RecoveryStore = undefined;
+        try checkpoints.init();
+        defer checkpoints.deinit();
+        const plan: fixture.Plan = if (ending == .session_lost) .controlled_poisoned else .controlled;
+        const scenario = try ReviewScenario.initApproval(checkpoints.configuration(), 2, plan, true, .manual, "\"currentRunPhase\":\"running\"");
+        defer scenario.deinit();
+        const control = &scenario.control;
+        const task = control.testTask(scenario.task_id).?;
+        const run_id = task.runtime.active_run_id;
+        fake_core.waitRunEntered();
+        if (ending == .too_large) fake_core.forceNextCheckpointExportStatus(wire.STATUS_RESOURCE_LIMIT);
+        if (switched == .after_stop) try control.stopTask(scenario.task_id);
+        if (switched != .never)
+            _ = try control.setApprovalMode(scenario.task_id, .full_access, task.durable.binding_epoch, task.durable.approval_revision);
+        // The last of the answer arrives, and the application quits.
+        if (task_state.productTerminalFacts(&task.durable.runs[0].?) == null) {
+            var event = try fixture.pumpEnvelope(scenario.task_id, run_id, "{\"text_chunk\":\"the last words\"}");
+            defer event.deinit();
+            try control.applyEvent(&event);
+        }
+        control.shutdownExecutor();
+        const run = task_state.findRun(task.durable.runs, run_id).?;
+        const ended = task_state.productTerminalFacts(run).?;
+
+        // What the next start finds of it.
+        var restart = checkpoints.configuration();
+        restart.task_persistence = checkpoints.persistence.capabilityRestored(checkpoints.history[0..checkpoints.persistence.len]);
+        var next = try product_control.Runtime.init(std.testing.allocator, std.testing.io, scenario.runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 2 }, restart);
+        defer next.deinit();
+        const kept = task_state.findRun(next.testTask(scenario.task_id).?.durable.runs, run_id) orelse return error.TurnGone;
+        const found = task_state.productTerminalFacts(kept).?;
+        try std.testing.expectEqualStrings(run.assistant.list.items, kept.assistant.list.items);
+        try std.testing.expectEqual(ended.outcome, found.outcome);
+        try std.testing.expectEqual(ended.cause, found.cause);
+        try std.testing.expectEqual(run.coverage, kept.coverage);
+        // A switch that never took effect is not written as if it had: the Task
+        // still asks for approval. One made while the Run went on may have been
+        // confirmed by then.
+        const in_effect = try control.taskApprovalMode(scenario.task_id);
+        if (switched == .after_stop) try std.testing.expect(task.approval_change != null);
+        if (switched != .while_running or task.approval_change != null) try std.testing.expectEqual(.manual, in_effect);
+        try std.testing.expectEqual(in_effect, try next.taskApprovalMode(scenario.task_id));
+    };
+}
+
 /// Waits until `run_id`'s checkpoint settled one way or the other and the
 /// Task is idle.
 fn settleRecoverySource(scenario: *ReviewScenario, run_id: u64) !*task_state.RunRecord {
@@ -12150,7 +12816,8 @@ fn overloaded(run: *task_state.RunRecord) void {
 fn restoreAsCovered(task: *const task_state.Task) void {
     const session = &task.durable.checkpoint.?.session;
     fake_core.setRestoredLogicalId(session.logical_session_id);
-    fake_core.setRestoreHistory(session.last_run_id, session.last_compact_id);
+    // As AgentCore named them at the export, where that is something else.
+    fake_core.setRestoreHistory(if (session.told) |told| told.last_run_id else session.last_run_id, if (session.told) |told| told.last_compact_id else session.last_compact_id);
 }
 
 const offered_retry = "\"recovery\":{\"action\":\"retry\",\"blocker\":null}";
@@ -12441,6 +13108,40 @@ fn turnOf(scenario: *ReviewScenario, text: []const u8) ?u64 {
     return null;
 }
 
+test "a message whose Session has to be restored has a write of the history that failed made again first" {
+    for ([_]bool{ true, false }) |writable| {
+        errdefer std.debug.print("writable again: {}\n", .{writable});
+        var checkpoints: RecoveryStore = undefined;
+        try checkpoints.init();
+        defer checkpoints.deinit();
+        const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{});
+        defer scenario.deinit();
+        const control = &scenario.control;
+        try loseSession(scenario);
+        checkpoints.persistence.result = .failed;
+        defer checkpoints.persistence.result = .committed;
+        try control.renameTask(scenario.task_id, "renamed");
+        try std.testing.expectEqual(.write_failed, control.history_writer.health);
+        if (writable) {
+            checkpoints.persistence.result = .committed;
+            _ = try completeTurn(scenario, "third");
+            try std.testing.expectEqual(.ready, control.history_writer.health);
+        } else {
+            // Nothing is restored that the history could not know of. The
+            // message stays, and can be sent again.
+            const commits = checkpoints.persistence.commits;
+            try std.testing.expectEqual(.accepted, (try control.sendInput("third", scenario.task_id, .{ .text = "third" })).outcome);
+            try settleInputScenario(scenario);
+            const record = findSubmission(control.testTask(scenario.task_id).?, "third").?;
+            try std.testing.expectEqual(.failed, record.state);
+            try std.testing.expect(record.retry_payload != null);
+            try std.testing.expectEqual(null, turnOf(scenario, "third"));
+            // Once before it was looked at, and once with what came of it.
+            try std.testing.expectEqual(commits + 2, checkpoints.persistence.commits);
+        }
+    }
+}
+
 /// The Task's Session goes with its process, and the next operation restores
 /// what the last committed checkpoint holds.
 fn loseSession(scenario: *ReviewScenario) !void {
@@ -12483,9 +13184,9 @@ fn expectShownTurns(scenario: *ReviewScenario, expected: []const []const u8) !vo
 }
 
 fn editTurn(scenario: *ReviewScenario, run_id: u64, text: []const u8) !u64 {
-    var operation_id: [32]u8 = undefined;
+    var operation_id: [48]u8 = undefined;
     const edited = try scenario.control.editTaskInput(
-        try std.fmt.bufPrint(&operation_id, "edit-{d}", .{run_id}),
+        try std.fmt.bufPrint(&operation_id, "edit-{d}-{x}", .{ run_id, std.hash.Wyhash.hash(0, text) }),
         scenario.task_id,
         run_id,
         .{ .text = text },
@@ -12580,6 +13281,51 @@ test "an edit after a compacted Conversation is restored drops that turn and the
     try std.testing.expectEqual(@as(?u64, 5), conversationPosition(scenario, again));
     try expectShownTurns(scenario, &.{ "first", "second", "third again" });
     try expectFakeConversation(2, 4);
+}
+
+/// The compactions the Renderer is told of, oldest first, by the turn each
+/// one follows. It refuses a page that names a turn the page does not list.
+fn expectShownCompactions(scenario: *ReviewScenario, expected: []const []const u8) !void {
+    const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(storage);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try scenario.control.writeViewFixture(storage, .{ .task_id = scenario.task_id }), .{});
+    defer parsed.deinit();
+    const page = parsed.value.object.get("taskPage").?.object;
+    const compacts = page.get("task").?.object.get("compacts").?.array.items;
+    try std.testing.expectEqual(expected.len, compacts.len);
+    for (compacts, expected) |compact, text| {
+        const after = compact.object.get("afterRunId").?.string;
+        try std.testing.expectEqual(turnOf(scenario, text).?, try std.fmt.parseInt(u64, after, 10));
+        for (page.get("runManifest").?.array.items) |run| {
+            if (std.mem.eql(u8, run.object.get("id").?.string, after)) break;
+        } else return error.CompactionWithoutItsTurn;
+    }
+}
+
+test "an edit takes the compactions after the turns it replaces, and keeps the ones before" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{});
+    defer scenario.deinit();
+    try compactConversation(scenario);
+    _ = try completeTurn(scenario, "third");
+    // One that had nothing to do is a record like any other, and leaves every
+    // turn open to an edit.
+    fake_core.forceNextCompactOutcome(wire.COMPACT_NO_CHANGE);
+    try compactConversation(scenario);
+    try expectShownCompactions(scenario, &.{ "second", "third" });
+    _ = try editTurn(scenario, turnOf(scenario, "third").?, "edited third");
+    try expectShownCompactions(scenario, &.{"second"});
+    try std.testing.expectEqual(@as(usize, 2), countCompacts(scenario));
+    _ = try editTurn(scenario, turnOf(scenario, "second").?, "edited second");
+    try expectShownCompactions(scenario, &.{});
+}
+
+fn countCompacts(scenario: *ReviewScenario) usize {
+    var count: usize = 0;
+    for (scenario.control.testTask(scenario.task_id).?.durable.compacts) |entry| count += @intFromBool(entry != null);
+    return count;
 }
 
 test "a compaction that summarizes one message closes its turn in the restored Conversation, which counts the same" {
@@ -13169,8 +13915,10 @@ test "the context shown is what Core describes when a turn or a compaction ends"
     try settleInputScenario(scenario);
     try expectShownContext(scenario, .{ .used = "20000", .window = "200000" });
 
-    // A turn whose reading is lost leaves nothing that still holds.
-    fake_core.forceNextCheckpointExportStatus(wire.STATUS_CORE_ERROR);
+    // A turn whose reading is lost leaves nothing that still holds. The export
+    // fails in a way that keeps the Session: once a poisoned one is closed,
+    // the size shown is the one saved with the last checkpoint.
+    fake_core.forceNextCheckpointExportStatus(wire.STATUS_RESOURCE_LIMIT);
     try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("third", scenario.task_id, .{ .text = "And the date" })).outcome);
     try settleInputScenario(scenario);
     try expectShownContext(scenario, null);
@@ -13273,6 +14021,315 @@ test "the context last measured is shown with no Session, and goes on with every
     // An archived Task has no next message.
     _ = try scenario.control.setTaskArchived(scenario.task_id, true);
     try expectShownContext(scenario, null);
+}
+
+/// What a view says of a Run whose message AgentCore did not take in, if
+/// anything. The caller's.
+fn refusedInputShown(scenario: *ReviewScenario, run_id: u64) !?[]u8 {
+    const storage = try std.testing.allocator.alloc(u8, 512 * 1024);
+    defer std.testing.allocator.free(storage);
+    const page_json = try scenario.control.writeViewFixture(storage, .{ .task_id = scenario.task_id });
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page_json, .{});
+    defer parsed.deinit();
+    for (parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items) |run| {
+        if (try std.fmt.parseInt(u64, run.object.get("id").?.string, 10) != run_id) continue;
+        const refused = run.object.get("refusedInput") orelse return null;
+        return try std.json.Stringify.valueAlloc(std.testing.allocator, refused, .{});
+    }
+    return error.TestExpectedRun;
+}
+
+// Where the Conversation is shared the message goes back into the input
+// instead: tests/integration/lifecycle/shared_session_test.zig, against
+// canonical Core.
+test "a message AgentCore finds too long is no turn: it stays where it is to be edited, and the Conversation goes on" {
+    for ([_]fixture.Plan{ .message_too_long, .pending_message_too_long }) |plan| {
+        errdefer std.debug.print("case: {t}\n", .{plan});
+        var checkpoints: RecoveryStore = undefined;
+        try checkpoints.init();
+        defer checkpoints.deinit();
+        const scenario = try conversationScenario(checkpoints.configuration(), &.{"first"}, .{});
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        const route = task.runtime.routeId();
+        fake_core.setSessionPlan(plan);
+        const run_id = try completeTurn(scenario, "far-too-long");
+        const run = task_state.findRun(task.durable.runs, run_id).?;
+        try std.testing.expectEqual(.failed, task_state.productTerminalFacts(run).?.outcome);
+        try std.testing.expect(!task_policy.turnTakenIn(run));
+        try std.testing.expectEqual(.excluded, run.coverage);
+        try std.testing.expect(editableTurn(scenario, run_id));
+        // It was never known, so it is not said to be forgotten.
+        try std.testing.expect(!task_policy.turnForgotten(task, run));
+        // The one text there is stays with it: none goes back into the input.
+        try std.testing.expectEqual(null, try refusedInputShown(scenario, run_id));
+        try std.testing.expect(run.unsent_input == null);
+        try std.testing.expectEqual(.not_stopped, scenario.control.deleteTaskInput(scenario.task_id, "far-too-long"));
+
+        // The Session is the same one, and takes the next message.
+        fake_core.setSessionPlan(.immediate);
+        const next = task_state.findRun(task.durable.runs, try completeTurn(scenario, "shorter")).?;
+        try std.testing.expectEqual(route, task.runtime.routeId());
+        try std.testing.expectEqual(.completed, task_state.productTerminalFacts(next).?.outcome);
+        try std.testing.expectEqual(null, try refusedInputShown(scenario, next.id));
+    }
+}
+
+test "an edit that is too long leaves the turn it was to replace in the Conversation" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{});
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    fake_core.setSessionPlan(.message_too_long);
+    const refused = try editTurn(scenario, turnOf(scenario, "second").?, "far-too-long");
+    if (task_state.findRun(task.durable.runs, refused).?.refusedInput() != .message_too_long) {
+        const run = task_state.findRun(task.durable.runs, refused).?;
+        std.debug.print("the edit ended {any}\n", .{task_state.productTerminalFacts(run)});
+        if (run.terminal_payload.model_error) |failure| std.debug.print("{s}\n", .{failure.detail.view().message});
+        return error.TestExpectedRefusal;
+    }
+    try std.testing.expectEqual(null, try refusedInputShown(scenario, refused));
+    // Core had taken the second turn back already. The next message starts from
+    // the checkpoint made before that.
+    try expectShownTurns(scenario, &.{ "first", "second", "far-too-long" });
+    fake_core.setSessionPlan(.immediate);
+    try std.testing.expectEqual(turnOf(scenario, "second").?, task.durable.checkpoint.?.session.last_run_id);
+    try std.testing.expectEqual(@as(?u64, 4), task.durable.checkpoint.?.session.message_count);
+    restoreAsCovered(task);
+    const next = try completeTurn(scenario, "third");
+    try std.testing.expectEqual(.completed, task_state.productTerminalFacts(task_state.findRun(task.durable.runs, next).?).?.outcome);
+    try std.testing.expectEqual(@as(?u64, 5), conversationPosition(scenario, next));
+    try expectFakeConversation(1, 6);
+}
+
+test "an edit that was too long, made shorter, replaces the turn and the ones behind it" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second", "third" }, .{});
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const second = turnOf(scenario, "second").?;
+    const third = turnOf(scenario, "third").?;
+    fake_core.setSessionPlan(.message_too_long);
+    _ = try editTurn(scenario, second, "far-too-long");
+    try expectShownTurns(scenario, &.{ "first", "second", "third", "far-too-long" });
+    fake_core.setSessionPlan(.immediate);
+    restoreAsCovered(task);
+    const shorter = try editTurn(scenario, second, "shorter");
+    try std.testing.expectEqual(.completed, task_state.productTerminalFacts(task_state.findRun(task.durable.runs, shorter).?).?.outcome);
+    // What is shown is what Core has: the first turn and this one.
+    try std.testing.expectEqual(@as(?u64, 3), conversationPosition(scenario, shorter));
+    try expectFakeConversation(1, 4);
+    try expectShownTurns(scenario, &.{ "first", "shorter" });
+    // The old places are other messages' now.
+    for ([_]u64{ second, third }) |gone| try std.testing.expect(!editableTurn(scenario, gone));
+    _ = try completeTurn(scenario, "fourth");
+    try expectShownTurns(scenario, &.{ "first", "shorter", "fourth" });
+}
+
+/// The Task's Conversation is exported again, for full access or back.
+fn exportForApproval(scenario: *ReviewScenario) !void {
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const revision = task.durable.approval_revision;
+    _ = try scenario.control.setApprovalMode(scenario.task_id, if (task.durable.permission_profile == .full_access) .manual else .full_access, task.durable.binding_epoch, revision);
+    var changed = beginControlWait(&scenario.control);
+    while (true) : (try changed.next()) {
+        try scenario.control.drainAgentEvents();
+        scenario.control.syncLifecycle();
+        if (task.approval_change == null) break;
+    }
+    try std.testing.expect(task.durable.approval_revision > revision);
+    try std.testing.expect(task.durable.checkpoint.?.anchor.terminal == .approval);
+}
+
+test "right behind a message that was too long the Conversation is compacted and saved as ever" {
+    // AgentCore counts the refused Run as its last. The Conversation's last is
+    // the one before.
+    for ([_]enum { compact, approval, twice }{ .compact, .approval, .twice }) |then| {
+        errdefer std.debug.print("then: {t}\n", .{then});
+        var checkpoints: RecoveryStore = undefined;
+        try checkpoints.init();
+        defer checkpoints.deinit();
+        const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{});
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        const second = turnOf(scenario, "second").?;
+        const route = task.runtime.routeId();
+        fake_core.setSessionPlan(.message_too_long);
+        const refused = try completeTurn(scenario, "far-too-long");
+        fake_core.setSessionPlan(.immediate);
+        switch (then) {
+            .compact => {
+                try compactConversation(scenario);
+                try std.testing.expectEqual(route, task.runtime.routeId());
+                try std.testing.expect(task.durable.checkpoint.?.anchor.terminal == .compact);
+            },
+            .approval => try exportForApproval(scenario),
+            // Restored from such a checkpoint, and exported once more before
+            // anything else is said.
+            .twice => {
+                try exportForApproval(scenario);
+                try loseSession(scenario);
+                restoreAsCovered(task);
+                _ = try scenario.control.restoreTaskConversation(scenario.task_id, task.durable.binding_epoch);
+                try settleInputScenario(scenario);
+                try exportForApproval(scenario);
+            },
+        }
+        // The record says both.
+        const saved = task.durable.checkpoint.?.session;
+        try std.testing.expectEqual(second, saved.last_run_id);
+        try std.testing.expectEqual(refused, saved.told.?.last_run_id);
+        // A restart goes on from there, and then the two are one again.
+        try loseSession(scenario);
+        const next = try completeTurn(scenario, "third");
+        try std.testing.expectEqual(.completed, task_state.productTerminalFacts(task_state.findRun(task.durable.runs, next).?).?.outcome);
+        try std.testing.expectEqual(next, task.durable.checkpoint.?.session.last_run_id);
+        try std.testing.expectEqual(null, task.durable.checkpoint.?.session.told);
+    }
+}
+
+test "a model of another source takes over right behind a message that was too long" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    var vault: TaskModelsVault = .{};
+    defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{
+        .custom_providers = .{ .home = checkpoints.root[0..checkpoints.root_len], .vault = &vault },
+    });
+    defer scenario.deinit();
+    const control = &scenario.control;
+    defer control.stopCustomProviders();
+    const task = control.testTask(scenario.task_id).?;
+    fake_core.setSessionPlan(.message_too_long);
+    const refused = try completeTurn(scenario, "far-too-long");
+    fake_core.setSessionPlan(.immediate);
+    const other = try configureTaskRebindTarget(control);
+    // The switch saves the Conversation and restores it for the other model.
+    restoreAsCovered(task);
+    fake_core.setRestoreHistory(refused, 0);
+    const ready = control.modelsView().custom_providers[0];
+    _ = try control.selectTaskModel(scenario.task_id, .{
+        .expected_selection_revision = task.durable.model_intent.?.revision,
+        .target = other.model,
+        .expected_source_generation = ready.source_generation,
+        .expected_catalog_generation = ready.catalog_generation,
+    });
+    const next = task_state.findRun(task.durable.runs, try completeTurn(scenario, "third")).?;
+    try std.testing.expectEqualStrings("other-model", next.execution_model);
+    try std.testing.expectEqual(.completed, task_state.productTerminalFacts(next).?.outcome);
+}
+
+test "behind a message that was too long, the way out is the first one no answer followed" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{"first"}, .{});
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    // Two turns that ended before the model said anything, then the refusal.
+    fake_core.setSessionPlan(.context_window_error);
+    const stuck = try completeTurn(scenario, "far-too-long");
+    _ = try completeTurn(scenario, "and-another");
+    fake_core.setSessionPlan(.pending_message_too_long);
+    const refused = try completeTurn(scenario, "short");
+    const again = try completeTurn(scenario, "shorter");
+    for ([_]u64{ refused, again }) |run_id| {
+        const run = task_state.findRun(task.durable.runs, run_id).?;
+        try std.testing.expectEqual(.earlier_message_too_long, run.refusedInput().?);
+        try std.testing.expectEqual(@as(?u64, stuck), task_policy.unansweredMessage(task, run));
+        try std.testing.expectEqual(null, try refusedInputShown(scenario, run_id));
+    }
+    try std.testing.expect(editableTurn(scenario, stuck));
+
+    // Whether a turn whose answer broke off left some of it in the Conversation
+    // is not known here: then nothing is named.
+    const last = task_state.findRun(task.durable.runs, again).?;
+    try std.testing.expectEqual(@as(?u64, stuck), task_policy.unansweredMessage(task, last));
+    const half = task_state.findRun(task.durable.runs, stuck).?.terminal_payload.model_error.?;
+    half.detail.category = .stream_interrupted;
+    half.detail.http_status = null;
+    try std.testing.expectEqual(null, task_policy.unansweredMessage(task, last));
+}
+
+test "a message the Run in flight has no room for is sent as the next one, or stays to be edited when it is too long by itself" {
+    for ([_]bool{ false, true }) |too_long| {
+        errdefer std.debug.print("too long by itself: {}\n", .{too_long});
+        const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 4, .controlled, true, .manual, "\"currentRunPhase\":\"running\"");
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        fake_core.forced_input_status = wire.STATUS_RESOURCE_LIMIT;
+        defer fake_core.forced_input_status = null;
+        const id = scenario.task_id;
+        const task = scenario.control.testTask(id).?;
+        const first = task.runtime.active_operation.run;
+        try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("one-more", id, .{ .text = "one-more" })).outcome);
+        try insertQueued(&scenario.control, id, "one-more");
+        var wait = beginControlWait(&scenario.control);
+        while (true) : (try wait.next()) {
+            try scenario.control.drainAgentEvents();
+            scenario.control.syncLifecycle();
+            if (findSubmission(task, "one-more").?.insert_notice != null) break;
+        }
+        // It keeps its place, says why, and the Run goes on.
+        const waiting = findSubmission(task, "one-more").?;
+        try std.testing.expectEqual(.waiting, waiting.state);
+        try std.testing.expectEqual(.resource_limit, waiting.insert_notice.?);
+        try std.testing.expect(task.runtime.active_operation == .run);
+        fake_core.setSessionPlan(if (too_long) .message_too_long else .immediate);
+        fake_core.releaseControlled();
+        try settleInputScenario(scenario);
+        try std.testing.expectEqual(.completed, task_state.productTerminalFacts(task_state.findRun(task.durable.runs, first).?).?.outcome);
+        const next = task_state.findRun(task.durable.runs, try startedTurn(scenario, "one-more")).?;
+        if (too_long) {
+            try std.testing.expect(!task_policy.turnTakenIn(next));
+            try std.testing.expect(next.unsent_input == null);
+            try std.testing.expect(editableTurn(scenario, next.id));
+        } else try std.testing.expectEqual(.completed, task_state.productTerminalFacts(next).?.outcome);
+    }
+}
+
+test "a Conversation that grew over the context window keeps the message it was asked with" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{"first"}, .{});
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    fake_core.setSessionPlan(.context_window_error);
+    const run = task_state.findRun(task.durable.runs, try completeTurn(scenario, "one-more")).?;
+    try std.testing.expectEqual(.failed, task_state.productTerminalFacts(run).?.outcome);
+    try std.testing.expect(task_policy.turnTakenIn(run));
+    try std.testing.expectEqual(.covered, run.coverage);
+    try std.testing.expectEqual(null, run.unsent_input);
+    try std.testing.expectEqual(null, try refusedInputShown(scenario, run.id));
+}
+
+test "messages behind one that was too long wait for the user, each with its resend" {
+    const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 4, .controlled, false, .manual, "\"currentRunPhase\":\"running\"");
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    fake_core.forced_input_status = wire.STATUS_TOO_LATE;
+    defer fake_core.forced_input_status = null;
+    const id = scenario.task_id;
+    const task = scenario.control.testTask(id).?;
+    for ([_][]const u8{ "far-too-long", "about-that" }) |message|
+        try std.testing.expectEqual(.accepted, (try scenario.control.sendInput(message, id, .{ .text = message })).outcome);
+    // The Run under way has its plan; the next one gets this.
+    fake_core.setSessionPlan(.message_too_long);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    const run = task_state.findRun(task.durable.runs, try startedTurn(scenario, "far-too-long")).?;
+    try std.testing.expect(!task_policy.turnTakenIn(run));
+    const behind = findSubmission(task, "about-that").?;
+    try std.testing.expectEqual(.failed, behind.state);
+    try std.testing.expectEqual(.previous_run_ended, behind.reason.?);
+    try std.testing.expect(behind.retry_payload != null);
+    try std.testing.expectEqual(null, turnOf(scenario, "about-that"));
 }
 
 test "a turn that was answered but not measured leaves no size behind for the Task to open with" {
@@ -16636,6 +17693,10 @@ fn settleInputScenario(scenario: *ReviewScenario) !void {
     while (true) : (try wait.next()) {
         try scenario.control.drainAgentEvents();
         const task = scenario.control.testTask(scenario.task_id).?;
+        // A turn that ended without a reading leaves the size read before it
+        // outdated until a pass finds no worker. The worker can go right after
+        // a pass looked, and then wakes Control for the next one.
+        if (task.conversation_observation.usage) |usage| if (usage.outdated) continue;
         // Retiring the source worker can precede event/checkpoint finalization.
         // A continuation or accepted waiting message is still work while idle.
         if (!task.runtime.worker_leases.hasLive() and task.runtime.active_operation == .none and
@@ -16655,6 +17716,238 @@ fn findSubmission(task: *task_state.Task, operation_id: []const u8) ?*task_state
 /// submits it in the pass that follows.
 fn insertQueued(control: *product_control.Runtime, task_id: u64, operation_id: []const u8) !void {
     try std.testing.expect(control.insertTaskInput(task_id, operation_id) == .accepted);
+}
+
+/// The user asks for a queued message in place of the Run in flight, which
+/// stops. The fixture Core keeps an abort for the Run that comes next, which
+/// AgentCore does not: it goes before the pass that starts one.
+fn interruptWithQueued(control: *product_control.Runtime, task_id: u64, operation_id: []const u8) !void {
+    fake_core.waitRunEntered();
+    const run_id = control.testTask(task_id).?.runtime.active_run_id;
+    try std.testing.expect(try control.interruptWithTaskInput(task_id, run_id, operation_id) == .accepted);
+    awaitFakeRunEnded();
+    fake_core.rearmControlled();
+}
+
+fn awaitFakeRunEnded() void {
+    const session = &fake_core.sessions[0];
+    session.lock();
+    defer session.unlock();
+    while (session.running) session.wait();
+}
+
+/// The messages that wait, in the order they will run.
+fn expectWaiting(task: *task_state.Task, expected: []const []const u8) !void {
+    var count: usize = 0;
+    for (task.input_submissions.items) |*record| {
+        if (record.state != .waiting) continue;
+        try std.testing.expect(count < expected.len);
+        try std.testing.expectEqualStrings(expected[count], record.submission.operationId());
+        count += 1;
+    }
+    try std.testing.expectEqual(expected.len, count);
+}
+
+test "a queued message asked for in place of the Run goes next, and the rest follow in their order" {
+    // While the model works, and while a step waits for the user.
+    for ([_]fixture.Plan{ .controlled, .ui_wait }) |plan| {
+        errdefer std.debug.print("plan {t}\n", .{plan});
+        var records: product_control.TestSupport.RunLog = .{ .only = .@"input.interrupt_requested" };
+        var configuration = productControlConfiguration();
+        configuration.log_sink = records.sink();
+        const scenario = try ReviewScenario.initConfigured(configuration, 8, plan, true);
+        defer scenario.deinit();
+        const control = &scenario.control;
+        const id = scenario.task_id;
+        const task = control.testTask(id).?;
+        const source_id = task.runtime.active_run_id;
+        const request_id = task.runtime.pending_ui_request_id;
+        if (plan == .controlled) {
+            _ = try control.sendInput("joined", id, .{ .text = "joined" });
+            try insertQueued(control, id, "joined");
+        }
+        const messages = [_][]const u8{ "first", "second", "third" };
+        for (messages) |message| _ = try control.sendInput(message, id, .{ .text = message });
+        try expectWaiting(task, &messages);
+        fake_core.setSessionPlan(.immediate);
+        const order = findSubmission(task, "third").?.submission.presentation_order;
+        try interruptWithQueued(control, id, "third");
+        try expectWaiting(task, &.{ "third", "first", "second" });
+        try std.testing.expectEqual(1, records.count);
+        try records.expect(0, .@"input.interrupt_requested", .info, .{ .task_id = id, .run_id = source_id, .input_order = order, .origin = "user" });
+
+        try settleInputScenario(scenario);
+        const source = task_state.findRun(task.durable.runs, source_id).?;
+        const ended = task_state.productTerminalFacts(source).?;
+        try std.testing.expectEqual(.cancelled, ended.outcome);
+        try std.testing.expectEqual(.user_cancel, ended.cause.?);
+        var previous = source_id;
+        for ([_][]const u8{ "third", "first", "second" }) |message| {
+            const run_id = try startedTurn(scenario, message);
+            try std.testing.expect(run_id > previous);
+            try std.testing.expectEqual(.completed, task_state.productTerminalFacts(task_state.findRun(task.durable.runs, run_id).?).?.outcome);
+            previous = run_id;
+        }
+        try std.testing.expectEqual(@as(usize, 4), fake_core.run_calls);
+        try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
+        if (plan == .controlled) {
+            // What the Run took and the model never saw ends as Stop ends it.
+            const joined = source.additional_inputs[0].?;
+            try std.testing.expectEqual(.unadopted, joined.state);
+            try std.testing.expectEqual(.continuation_cancelled, joined.continuation_cancel_reason.?);
+            try std.testing.expect(joined.raw_input == null and joined.retry_input == null);
+            try std.testing.expectEqual(null, turnOf(scenario, "joined"));
+        } else {
+            try std.testing.expectEqual(.cancelled, task.durable.ui_history[0].?.state);
+            if (control.respondUi(id, source_id, request_id, .{ .permission = .allow_once })) |_| return error.LateAnswerTaken else |_| {}
+            try std.testing.expectEqual(@as(usize, 0), fake_core.decoded_permission_answers);
+        }
+    }
+}
+
+test "asking for a queued message in place of a Run that is over stops nothing" {
+    const scenario = try ReviewScenario.initConfigured(productControlConfiguration(), 8, .controlled, true);
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const control = &scenario.control;
+    const id = scenario.task_id;
+    const task = control.testTask(id).?;
+    const seen = task.runtime.active_run_id;
+    for ([_][]const u8{ "head", "middle", "last" }) |message| _ = try control.sendInput(message, id, .{ .text = message });
+    // The Run the user sees ends, and the head of the queue starts.
+    fake_core.releaseControlled();
+    awaitFakeRunEnded();
+    fake_core.rearmControlled();
+    var started = beginControlWait(control);
+    while (true) : (try started.next()) {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .run and task.runtime.active_run_id != seen) break;
+    }
+    const head_id = task.runtime.active_run_id;
+    try std.testing.expect(try control.interruptWithTaskInput(id, seen, "last") == .run_changed);
+    try std.testing.expectEqual(.none, task_state.findRun(task.durable.runs, head_id).?.pending_termination.load(.acquire));
+    try std.testing.expect(!task.runtime.cancel_requested);
+    try expectWaiting(task, &.{ "middle", "last" });
+
+    fake_core.setSessionPlan(.immediate);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try std.testing.expectEqual(.completed, task_state.productTerminalFacts(task_state.findRun(task.durable.runs, head_id).?).?.outcome);
+    try std.testing.expect(try startedTurn(scenario, "middle") < try startedTurn(scenario, "last"));
+    try std.testing.expectEqual(@as(usize, 4), fake_core.run_calls);
+    try std.testing.expectEqual(.not_waiting, (try control.interruptWithTaskInput(id, head_id, "last")).blocked);
+}
+
+test "a Run that fails while it stops for a queued message sends none of them" {
+    const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 4, .controlled_callback_failed, false, .manual, "\"currentRunPhase\":\"running\"");
+    defer scenario.deinit();
+    const id = scenario.task_id;
+    const task = scenario.control.testTask(id).?;
+    const source = &task.durable.runs[0].?;
+    for ([_][]const u8{ "first", "second" }) |message| _ = try scenario.control.sendInput(message, id, .{ .text = message });
+    try interruptWithQueued(&scenario.control, id, "second");
+    try waitControlSnapshot(&scenario.control, "\"activeOperation\":null");
+    scenario.control.syncLifecycle();
+    try std.testing.expectEqual(.failed, task_state.productTerminalFacts(source).?.outcome);
+    for ([_][]const u8{ "first", "second" }) |message| {
+        const record = findSubmission(task, message).?;
+        try std.testing.expectEqual(.failed, record.state);
+        try std.testing.expectEqual(.previous_run_ended, record.reason.?);
+        try std.testing.expect(record.retry_payload != null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+}
+
+test "Stop after a queued message was asked for stops that message too" {
+    const scenario = try ReviewScenario.initConfigured(productControlConfiguration(), 4, .controlled, true);
+    defer scenario.deinit();
+    const id = scenario.task_id;
+    const task = scenario.control.testTask(id).?;
+    for ([_][]const u8{ "first", "second" }) |message| _ = try scenario.control.sendInput(message, id, .{ .text = message });
+    try interruptWithQueued(&scenario.control, id, "second");
+    try scenario.control.stopTask(id);
+    try settleInputScenario(scenario);
+    for ([_][]const u8{ "first", "second" }) |message| {
+        const record = findSubmission(task, message).?;
+        try std.testing.expectEqual(.cancelled, record.state);
+        try std.testing.expect(record.retry_payload != null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+}
+
+test "a Skill's Run makes way for a message with files, and that one for a Skill" {
+    fake_core.reset();
+    fake_core.setNextPlan(.controlled);
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const home = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var skill_enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_storage);
+    var attachment_store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, root_storage[0..root_len]);
+    defer attachment_store.deinit();
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 4,
+    }, .{
+        .change_notifier = default_change_notifier,
+        .directories = .{ .canonical_user_home = home },
+        .skill_enablement = .{ .file_store = &skill_enablement_store },
+        .attachment_store = &attachment_store,
+        .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage },
+    });
+    defer control.deinit();
+    defer fake_core.releaseControlled();
+    try installControlExecution(&control);
+    const workspace_id = try control.openWorkspace(productControlTaskInput());
+    const catalog = try waitCatalogReady(&control, workspace_id);
+    const task_id = try control.createTaskInWorkspace(workspace_id, try control.workspaceEpoch(workspace_id), try product_control.TestSupport.fixtureModelSelection(&control), catalog.revision, catalog.selection_revision, .{ .interactive = null });
+    const skill: product_control.TaskRunInput = .{ .skill = .{ .skill_id = fixture.fixture_skill_id, .catalog_revision = catalog.revision, .selection_revision = catalog.selection_revision.?, .argument_values = &.{ "src/main.zig", "correctness" } } };
+    _ = try runPreparedTask(&control, task_id, skill);
+    try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
+    const files = [_]product_control.AttachmentCandidate{.{ .display_name = "sales.xlsx", .bytes = "PK\x03\x04sheet" }};
+    var descriptor_storage: [1]product_control.AttachmentDescriptor = undefined;
+    const descriptors = try control.stageAttachments(&files, &descriptor_storage);
+    _ = try control.sendInput("words", task_id, .{ .text = "words" });
+    _ = try control.sendInput("skill", task_id, skill);
+    _ = try control.sendInput("files", task_id, .{ .multimodal = .{ .text = "Read this", .attachment_ids = &.{descriptors[0].id} } });
+    const task = control.testTask(task_id).?;
+
+    try interruptWithQueued(&control, task_id, "files");
+    // While that Run stops, the row says so rather than what an insert lacks.
+    try std.testing.expectEqual(.run_stopping, task_policy.insertBlocker(task, findSubmission(task, "skill").?).?);
+    try waitRunInput(&control, task_id, .multimodal);
+    try interruptWithQueued(&control, task_id, "skill");
+    try waitRunInput(&control, task_id, .skill);
+    fake_core.releaseControlled();
+    try waitRunInput(&control, task_id, .text);
+    var settled = beginControlWait(&control);
+    while (true) : (try settled.next()) {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+    }
+    const inputs = [_]std.meta.Tag(@FieldType(task_state.RunRecord, "input")){ .skill, .multimodal, .skill, .text };
+    for (inputs, task.durable.runs[0..inputs.len]) |expected, run| try std.testing.expectEqual(expected, std.meta.activeTag(run.?.input));
+    try std.testing.expectEqual(inputs.len, fake_core.run_calls);
+}
+
+/// Waits until a Run with input of this kind is in flight or over.
+fn waitRunInput(control: *product_control.Runtime, task_id: u64, kind: std.meta.Tag(@FieldType(task_state.RunRecord, "input"))) !void {
+    const task = control.testTask(task_id).?;
+    var wait = beginControlWait(control);
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        const run = task_state.findRun(task.durable.runs, task.runtime.active_run_id).?;
+        if (run.input == kind and !task.runtime.cancel_requested) return;
+    }
 }
 
 fn expectFakeConversation(index: usize, message_count: usize) !void {
@@ -17529,8 +18822,18 @@ fn checkLiveApprovalCrash(case: CrashProfileCase) !void {
     const baseline = task.durable.checkpoint.?.blob;
     fake_core.setSessionPlan(.controlled);
     fake_core.rearmControlled();
+    // Like real Core, announce this Run: once `first` has taken `starting`, the
+    // Run is in Core and a mode change is not answered `busy`. It is taken
+    // before `restored` exists, which drains the same composition's queue and
+    // knows none of `first`'s Sessions.
+    fake_core.input_enabled = true;
     const active = try runPreparedTask(&first, id, .{ .text = "still running at restart" });
-    try waitControlSnapshot(&first, "\"currentRunPhase\":\"running\"");
+    var announced = beginControlWait(&first);
+    while (true) : (try announced.next()) {
+        try first.drainAgentEvents();
+        if (task.durable.runs[1].?.agent_phase == .starting) break;
+    }
+    fake_core.input_enabled = false;
     var revision = task.durable.approval_revision;
     const changes: []const task_state.ApprovalMode = switch (case) {
         .no_switch => &.{},
@@ -20124,91 +21427,32 @@ test "a working directory that is not explicitly trusted, and a scheduled Task, 
 const DeliveredFile = struct {
     now: []const u8,
     next: ?[]const u8 = null,
-    copies: usize = 0,
-    /// Holds a copy that has begun until it is set.
-    copy_gate: ?*std.Io.Event = null,
-    copying: fixture.Reached = .{},
+    /// What cuts the last read of it short.
+    cut: ?*const std.atomic.Value(bool) = null,
 
-    fn contentOf(bytes: []const u8) product_task.output_store.Content {
-        var content: product_task.output_store.Content = .{ .size_bytes = bytes.len, .sha256 = undefined };
+    fn contentOf(bytes: []const u8) task_state.OutputRecord.Digest {
+        var content: task_state.OutputRecord.Digest = .{ .size_bytes = bytes.len, .sha256 = undefined };
         std.crypto.hash.sha2.Sha256.hash(bytes, &content.sha256, .{});
         return content;
     }
 
     fn prepare(context: *anyopaque, _: fixture.product_workspace.TaskAuthority) ?product_task.OwnedFileDelivery {
-        return .{ .input = .{ .context = context, .inspect_fn = inspect }, .release_fn = release, .copy_fn = copy };
+        return .{ .input = .{ .context = context, .inspect_fn = inspect }, .release_fn = release };
     }
 
-    fn inspect(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) lifecycle.FileDeliveryInspection {
+    fn inspect(context: *anyopaque, _: []const u8, cancelled: *const std.atomic.Value(bool)) lifecycle.FileDeliveryInspection {
         const self: *DeliveredFile = @ptrCast(@alignCast(context));
+        self.cut = cancelled;
         const content = contentOf(self.now);
         if (self.next) |next| self.now = next;
         self.next = null;
         return .{ .verified = .{ .size_bytes = content.size_bytes, .sha256 = content.sha256, .kind = .file, .modified_ns = 0 } };
     }
 
-    fn copy(context: *anyopaque, path: []const u8, _: *const std.atomic.Value(bool), file: std.Io.File) anyerror!product_task.output_store.Content {
-        const self: *DeliveredFile = @ptrCast(@alignCast(context));
-        try std.testing.expectEqualStrings("report.docx", path);
-        self.copies += 1;
-        if (self.copy_gate) |gate| {
-            self.copying.mark();
-            gate.waitUncancelable(std.testing.io);
-        }
-        try file.writeStreamingAll(std.testing.io, self.now);
-        return contentOf(self.now);
-    }
-
     fn release(_: *anyopaque) void {}
 };
 
-/// A Save dialog nobody has answered yet: what it was asked with.
-const AskedSave = struct {
-    name: [32]u8 = undefined,
-    name_len: usize = 0,
-
-    fn port(self: *AskedSave) product_control.FileSavePort {
-        return .{ .context = self, .validate_path_fn = validate, .begin_fn = begin, .cancel_fn = cancel };
-    }
-
-    fn validate(_: []const u8) error{InvalidOutputPath}!void {}
-
-    fn begin(context: *anyopaque, id: u64, _: u64, name: []const u8, _: *const product_control.FileSavePort.Completion) !u64 {
-        const self: *AskedSave = @ptrCast(@alignCast(context));
-        @memcpy(self.name[0..name.len], name);
-        self.name_len = name.len;
-        return id;
-    }
-
-    fn cancel(_: *anyopaque, _: u64) void {}
-};
-
-/// What a preview gave, read to its end.
-const PreviewedText = struct {
-    state: ?product_control.FilePreviewState = null,
-    bytes: [16]u8 = undefined,
-    len: usize = 0,
-
-    fn receive(context: *anyopaque, result: product_control.FilePreviewResult) void {
-        const self: *PreviewedText = @ptrCast(@alignCast(context));
-        self.state = result.state;
-        self.len = @min(result.content.len, self.bytes.len);
-        @memcpy(self.bytes[0..self.len], result.content[0..self.len]);
-    }
-
-    fn read(self: *PreviewedText, control: *product_control.Runtime, target: product_control.FileTarget) ![]const u8 {
-        try std.testing.expectEqual(.queued, std.meta.activeTag(control.beginFilePreview(1, target)));
-        var done = beginControlWait(control);
-        while (true) : (try done.next()) {
-            control.drainFilePreviewCompletions(.{ .context = self, .complete_fn = receive });
-            if (self.state != null) break;
-        }
-        try std.testing.expectEqual(.ready, self.state.?);
-        return self.bytes[0..self.len];
-    }
-};
-
-test "what a Run leaves in a delivered file is kept as its version, cleared for later ones over the limit, and goes with its Task" {
+test "what a Run leaves in a file delivered earlier is the latest content the conversation lists, a stopped Run's too" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
     defer {
@@ -20217,65 +21461,38 @@ test "what a Run leaves in a delivered file is kept as its version, cleared for 
     }
     var files = try InstructionFiles.init();
     defer files.deinit();
-    var engine: @import("metawork_fs_engine").Engine = undefined;
-    engine.init(std.testing.io);
-    defer engine.deinit();
-    try files.tmp.dir.createDirPath(std.testing.io, "outputs");
-    const directory = try files.tmp.dir.realPathFileAlloc(std.testing.io, "outputs", std.testing.allocator);
-    defer std.testing.allocator.free(directory);
-    var store: product_task.output_store.Store = .init(std.testing.io, engine.files(0), directory, try files.tmp.dir.openDir(std.testing.io, "outputs", .{ .iterate = true }));
-    defer store.deinit();
     var configuration = productControlConfiguration();
     configuration.directories.canonical_user_home = files.home;
-    configuration.output_store = &store;
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
         .max_tasks = 1,
-        .max_runs_per_task = 6,
+        .max_runs_per_task = 4,
     }, configuration);
     defer control.deinit();
     try installControlExecution(&control);
     var file: DeliveredFile = .{ .now = "one" };
     control.setFileDeliveryPreparation(.{ .context = &file, .prepare_fn = DeliveredFile.prepare });
     const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
-
-    // Delivered before copies were kept.
     const first = try runInstructionTurn(&control, task_id, "first");
-    const id: [16]u8 = @splat(1);
     try first.outputs.append(std.testing.allocator, .{
-        .id = id,
+        .id = @splat(1),
         .locator = try std.testing.allocator.dupe(u8, "report.docx"),
         .kind = .file,
         .anchor = null,
         .digest = DeliveredFile.contentOf("one"),
     });
     control.projection_bytes += "report.docx".len;
-    const version = struct {
-        fn of(from: *const product_control.Runtime, task_number: u64, run_id: u64) ?product_control.FileVersion {
-            return from.fileVersion(.{ .output_version = .{ .task_id = task_number, .run_id = run_id, .id = id } });
-        }
-    }.of;
 
-    // Found as it was left, and left as it was found: nothing to keep.
+    // Left as it was found: not changed.
     const unchanged = try runInstructionTurn(&control, task_id, "unchanged");
     try std.testing.expectEqual(@as(usize, 0), unchanged.updated_outputs.len);
-    try std.testing.expectEqual(@as(u64, 0), try store.highestTaskNumber());
-
     // Changed without being shown again.
     file.next = "two";
     const second = try runInstructionTurn(&control, task_id, "second");
     try std.testing.expectEqual(DeliveredFile.contentOf("two"), second.updated_outputs[0].digest().?);
-    try std.testing.expectEqual(product_control.FileVersion{ .number = 1, .copy = .not_kept }, version(&control, task_id, first.id).?);
-    try std.testing.expectEqual(product_control.FileVersion{ .number = 2, .copy = .kept }, version(&control, task_id, second.id).?);
-    try std.testing.expect(version(&control, task_id, unchanged.id) == null);
-    var shown: PreviewedText = .{};
-    try std.testing.expectEqualStrings("two", try shown.read(&control, .{ .output_version = .{ .task_id = task_id, .run_id = second.id, .id = id } }));
-    // There is nothing to show of the first, and no other file stands in.
-    try std.testing.expectEqual(.immediate, std.meta.activeTag(control.beginFilePreview(2, .{ .output_version = .{ .task_id = task_id, .run_id = first.id, .id = id } })));
 
-    // Stopped halfway: what the Run left is a version of its own, kept, and the
-    // turn before it is an earlier one that opens as it was.
+    // Stopped halfway: what the Run left there is the latest all the same.
     fake_core.setSessionPlan(.controlled);
     fake_core.rearmControlled();
     file.next = "half";
@@ -20288,124 +21505,17 @@ test "what a Run leaves in a delivered file is kept as its version, cleared for 
         try control.drainAgentEvents();
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
     }
-    fake_core.setSessionPlan(.immediate);
-    fake_core.rearmControlled();
     const stopped = task_state.findRun(task.durable.runs, stopped_id).?;
     try std.testing.expectEqual(@as(?task_state.RunCause, .user_cancel), task_state.productTerminalFacts(stopped).?.cause);
     try std.testing.expectEqual(DeliveredFile.contentOf("half"), stopped.updated_outputs[0].digest().?);
     const latest = "\"displayPath\":\"report.docx\",\"kind\":\"file\",\"anchor\":null,\"sizeBytes\":\"4\",\"contentVersion\":\"";
     var listed: [latest.len + 16]u8 = undefined;
     try waitControlSnapshot(&control, try std.fmt.bufPrint(&listed, latest ++ "{s}", .{std.fmt.bytesToHex(DeliveredFile.contentOf("half").sha256[0..8], .lower)}));
-    try std.testing.expectEqual(product_control.FileVersion{ .number = 2, .copy = .kept }, version(&control, task_id, second.id).?);
-    try std.testing.expectEqual(product_control.FileVersion{ .number = 3, .copy = .kept }, version(&control, task_id, stopped_id).?);
-    shown = .{};
-    try std.testing.expectEqualStrings("two", try shown.read(&control, .{ .output_version = .{ .task_id = task_id, .run_id = second.id, .id = id } }));
 
-    // An earlier version can be saved elsewhere: its copy, checked against
-    // what it was kept for, under a name that is not the file's own.
-    const saved: product_control.FileTarget = .{ .output_version = .{ .task_id = task_id, .run_id = second.id, .id = id } };
-    var asked: AskedSave = .{};
-    control.setFileSave(asked.port());
-    try std.testing.expect(control.beginFileAction(1, saved, .save) == .choosing);
-    const unused: product_control.FileSavePort.Completion = undefined;
-    _ = try control.requestFileSave(1, 1, &unused);
-    try std.testing.expectEqualStrings("report-v2.docx", asked.name[0..asked.name_len]);
-    const source = try control.borrowFileSaveSource(1);
-    try std.testing.expectEqualStrings(directory, source.workspace_root);
-    try std.testing.expectEqual(DeliveredFile.contentOf("two"), source.expected.?);
-    try std.testing.expectEqual(.cancelled, control.completeFileSave(1, .cancelled).immediate);
-
-    store.max_task_bytes = "three".len;
-    file.next = "three";
-    const third = try runInstructionTurn(&control, task_id, "third");
-    try std.testing.expect(third.execution == null);
-    try std.testing.expectEqual(product_control.FileVersion{ .number = 2, .copy = .cleared }, version(&control, task_id, second.id).?);
-    try std.testing.expectEqual(product_control.FileVersion{ .number = 4, .copy = .kept }, version(&control, task_id, third.id).?);
-
-    const listed_target: product_control.FileTarget.Output = .{ .task_id = task_id, .run_id = first.id, .id = id };
-    {
-        const versions = try control.outputVersions(std.testing.allocator, listed_target);
-        defer std.testing.allocator.free(versions);
-        try std.testing.expectEqualSlices(product_control.OutputVersion, &.{
-            .{ .run_id = first.id, .size_bytes = 3, .version = .{ .number = 1, .copy = .not_kept } },
-            .{ .run_id = second.id, .size_bytes = 3, .version = .{ .number = 2, .copy = .cleared } },
-            .{ .run_id = stopped_id, .size_bytes = 4, .version = .{ .number = 3, .copy = .cleared } },
-            .{ .run_id = third.id, .size_bytes = 5, .version = .{ .number = 4, .copy = .kept } },
-        }, versions);
-    }
-    // Cleared since it was listed: said so, and no dialog opens.
-    try std.testing.expectEqual(.missing, control.beginFileAction(2, saved, .save).immediate);
-
-    // Deleted while a Run is at work: that Run's copies are made before the
-    // Task's directory goes, so none is left behind.
-    var gate: std.Io.Event = .unset;
-    defer gate.set(std.testing.io);
-    file.copy_gate = &gate;
-    file.next = "last";
-    fake_core.setSessionPlan(.controlled);
-    fake_core.rearmControlled();
-    _ = try runPreparedTask(&control, task_id, .{ .text = "deleted" });
-    fake_core.waitRunEntered();
-    try control.deleteTask(task_id);
-    try file.copying.wait();
-    for (0..3) |_| {
-        try control.drainAgentEvents();
-        control.syncLifecycle();
-    }
-    try std.testing.expect(control.task_runtime.taskWorkspaceId(task_id) != null);
-    try std.testing.expectEqual(@as(usize, 0), (try control.outputVersions(std.testing.allocator, listed_target)).len);
-    try std.testing.expectEqual(task_id, try store.highestTaskNumber());
-    gate.set(std.testing.io);
-    var released = beginControlWait(&control);
-    while (true) : (try released.next()) {
-        try control.drainAgentEvents();
-        control.syncLifecycle();
-        if (control.task_runtime.taskWorkspaceId(task_id) == null) break;
-    }
-    try std.testing.expectEqual(@as(u64, 0), try store.highestTaskNumber());
-    // The exit's first step, before anything it waits for.
+    // Only the exit cuts a read of the file short, and it does so first.
+    try std.testing.expect(!file.cut.?.load(.acquire));
     control.beginShutdown();
-    try std.testing.expect(store.stopping.load(.acquire));
-}
-
-test "a Run whose save waits for the history writer has its version kept, once" {
-    var w: WaitingSave = undefined;
-    try w.start(.projection);
-    defer w.deinit();
-    const control = &w.c.control;
-    const task_id = w.task.durable.id;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(directory);
-    var engine: @import("metawork_fs_engine").Engine = undefined;
-    engine.init(std.testing.io);
-    defer engine.deinit();
-    var store: product_task.output_store.Store = .init(std.testing.io, engine.files(0), directory, try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }));
-    defer store.deinit();
-    control.output_store = &store;
-    defer control.output_store = null;
-    var file: DeliveredFile = .{ .now = "one", .next = "two" };
-    control.setFileDeliveryPreparation(.{ .context = &file, .prepare_fn = DeliveredFile.prepare });
-    try w.task.durable.runs[0].?.outputs.append(std.testing.allocator, .{
-        .id = @splat(1),
-        .locator = try std.testing.allocator.dupe(u8, "report.docx"),
-        .kind = .file,
-        .anchor = null,
-        .digest = DeliveredFile.contentOf("one"),
-    });
-    control.projection_bytes += "report.docx".len;
-
-    try w.work();
-    try w.hold(.projection);
-    const run = w.source();
-    try w.endRun();
-    try w.expectWaiting(&run.checkpoint);
-    try w.release();
-    try w.expectSaved(run.id);
-    try std.testing.expectEqual(DeliveredFile.contentOf("two"), run.updated_outputs[0].digest().?);
-    try std.testing.expectEqual(.kept, store.find(task_id, DeliveredFile.contentOf("two")));
-    try std.testing.expectEqual(@as(usize, 1), file.copies);
+    try std.testing.expect(file.cut.?.load(.acquire));
 }
 
 // Memory rides a Run's profile with the user's instructions: installed

@@ -69,6 +69,8 @@
 | [正式版身份：安装器退役旧安装](#正式版身份安装器退役旧安装) | 过渡 | Windows 0.3.5 至 0.3.9 的前一个版本 |
 | [旧版本留下的程序目录](#旧版本留下的程序目录) | 过渡 | 0.2.7–0.3.8 |
 | [小配置与消息缓存的新位置](#小配置与消息缓存的新位置) | 过渡 | 0.1.0–0.3.10 |
+| [0.3.11 留下的成果副本](#0311-留下的成果副本) | 过渡 | 0.3.11 |
+| [旧任务和旧计划的推理强度](#旧任务和旧计划的推理强度) | 过渡 | 0.3.7–0.3.11 |
 | [为旧版发布浏览器清单](#为旧版发布浏览器清单) | 过渡 | 0.2.8–0.3.8 |
 | [读取工具认旧路径](#读取工具认旧路径) | 长期 | macOS 0.1.0 至 0.3.9 的前一个版本 |
 | [MCP 静态请求头旧值](#mcp-静态请求头旧值) | 长期 | 待核实 |
@@ -76,6 +78,7 @@
 | [历史中的旧成果形状](#历史中的旧成果形状) | 长期 | 0.3.9 及之前 |
 | [历史中的旧工具名 DeliverFile](#历史中的旧工具名-deliverfile) | 长期 | 0.3.9 及之前 |
 | [定时任务旧间隔规则的编辑](#定时任务旧间隔规则的编辑) | 长期 | 0.1.0–0.2.11 |
+| [共享之前的任务](#共享之前的任务) | 长期 | 打开共享会话的第一个版本之前的所有版本 |
 
 ### Inno 安装迁移
 
@@ -252,6 +255,28 @@
 - **删除条件**：和[正式版身份迁移](#正式版身份迁移)在同一个变更里删除，因为清理旧凭据时也要看旧位置。
 - **删除后旧版本用户怎么升级**：0.3.10 及更早的用户先安装删除之前的最后一个对外版本，打开到配置搬完为止，再升级：一般一次，连接器有没做完的变更、或者有文件搬不动时要再开一次。直接升级时配置从空开始，旧文件留在原处，没有程序再读。
 
+### 0.3.11 留下的成果副本
+
+- **做什么**：每次启动在后台把数据目录下的 `outputs` 按名字整个删掉，不逐个判断里面的文件：这个目录只有 0.3.11 写过。遇到链接只删链接本身。删不掉就记日志 `storage.cleanup_failed`，下次启动再试，不影响启动。没删掉之前它仍在受保护目录里，规则同[旧版本留下的程序目录](#旧版本留下的程序目录)。
+- **代码**：`src/app/earlier_output_copies.zig`，入口是 `directory`，只由 `src/app.zig` 交给 `src/app/storage_cleanup.zig` 的 `Places.retired`；目录登记表 `src/app/data_directories.zig` 里的 `outputs`。guard：`scripts/architecture-boundaries.test.mjs` 的 `transition T8 names the output copies of 0.3.11 in one module`，用违规样本证明生效。测试在同一个模块里（`zig build test-storage-cleanup`）：认不出的名字、写到一半的临时文件、只读文件、目录里和目录本身的链接、被占用时留到下次。
+- **owner**：Application。
+- **为什么需要**：0.3.11 在每一轮结束时把交付过或改动过的成果各复制一份，放在 `<数据目录>/outputs/<任务编号>/<SHA-256>`，一个任务最多 1 GB。之后的版本里成果只有工作目录里的当前文件，没有程序再读这些副本。副本里是用户文件以前的内容，删掉后不能找回；工作目录里的文件不受影响。
+- **删除条件**：不再写副本的第一个对外版本之后，再发出两个对外版本。
+- **删除后旧版本用户怎么升级**：升级路径不变。从 0.3.11 直接升到删除之后的版本时，`outputs` 留在用户机器上，占着空间，也不再受保护，要自己删。
+
+### 旧任务和旧计划的推理强度
+
+- **做什么**：升级后第一次启动时，给没有记录推理强度的 Task 和定时任务各补一次：它的模型在 `reasoning-efforts.json` 里有上次选的档位就用那一档，没有就记 `unset`（没选过）。这样升级本身不改变任何一个的档位，之后各管各的。
+  - 只补空的，已经记着档位或 `unset` 的不动；补过一次就没有空的，以后每次启动都无事可做。
+  - Task 用一条 `UPDATE` 在一个事务里补完，在读出历史之前；定时任务改完整份文件提交一次。两边互不影响。
+  - 没有 `reasoning-efforts.json`，或者它坏了，都按没人选过，全部记 `unset`；坏文件仍由 Models 另存。文件在但读不出来时，这次两边都不补。
+  - 写不进去时记日志 `storage.upgrade_failed`，这次照原样使用，空的按没选过处理，下次启动再补。不影响启动，也不影响历史库继续写入。
+- **代码**：`src/product/control/earlier_reasoning_efforts.zig` 的 `EarlierReasoningEfforts`，由 `src/product/control.zig` 导出；`src/app/stores.zig` 读文件并补定时任务，`src/app/history_store.zig` 的 `Store.take` 补 Task。guard：`scripts/architecture-boundaries.test.mjs` 的 `transition T9 fills the efforts of old Tasks and plans in one module`，用违规样本证明生效。测试：`src/app/earlier_reasoning_efforts_test.zig`。
+- **owner**：Product Control。
+- **为什么需要**：0.3.7–0.3.11 只按模型记推理强度，所有 Task 和定时任务共用，存在 `reasoning-efforts.json`。之后的第一个对外版本起，每个 Task 和定时任务记自己的。不补的话，用户以前为模型选过的档位在已有的 Task 和定时任务里不再生效。
+- **删除条件**：待定。建议：每个 Task 记自己推理强度的第一个对外版本发出满 90 天，并且之后至少又发出两个对外版本。
+- **删除后旧版本用户怎么升级**：先安装删除之前的最后一个对外版本，打开一次，再升级。直接升级时，已有的 Task 和定时任务都按没选过处理，用模型默认的档位；内容不丢，用户可以重新选。新建的 Task 不受影响，仍从上次选的开始。
+
 ### 为旧版发布浏览器清单
 
 - **做什么**：每次发版在同一发布窗口更新网站的 `https://metawork.metask-ai.com/manifest.json`，指向新版本的四个安装包，让还读它的旧客户端看到新版本；清单永远不带 `installers` 字段。格式和规则见[发布流程](release.md#浏览器下载清单)。
@@ -264,7 +289,7 @@
 ### 读取工具认旧路径
 
 - **类型**：长期。
-- **做什么**：数据根整体搬走以后，ViewImage 和 ReadOffice 遇到对话和 AgentCore checkpoint 里写着的旧路径时，把正好是旧根或在旧根下面的路径换成新根下面的同一路径，再按现有规则判断能不能读：附件只认本 Task 登记过的原件，工作区文件只认本 Task 自己的 Workspace 根下面。
+- **做什么**：数据根整体搬走以后，ViewImage、ReadOffice 和 GenerateImage 遇到对话和 AgentCore checkpoint 里写着的旧路径时，把正好是旧根或在旧根下面的路径换成新根下面的同一路径，再按现有规则判断能不能读：附件只认本 Task 登记过的原件，工作区文件只认本 Task 自己的 Workspace 根下面。
 - **代码**：`src/product/control/file_readers.zig` 的 `Files.current` 和 `Relocations`，模块注释写明这条规则和边界。搬迁记录由 `src/product/control/persistence/codec.zig` 的 `loadRelocations` 读出，经 `src/app/history_store.zig` 的 `Store.load` 随历史交出（`RecoveredState.relocations`），Product Control 在 `restoreTaskState` 里保存为 `Runtime.data_root_relocations`。测试：`file_readers.zig` 的单元测试；`tests/agent/image_generation_test.zig` 里用正式打开函数读旧附件和旧工作区路径的用例；`history_store.zig` 里搬迁记录随历史交出、不合法的记录让历史读取失败的用例。没有 guard：这一项不含旧身份字面量，也不是过渡模块。
 - **owner**：Product Control。
 - **为什么需要**：0.1.0 至 0.3.9 的前一个版本在 macOS 上把数据放在 `MetaWork Dev`，从 0.3.9 起搬到 `MetaWork/Data`（见[正式版身份迁移](#正式版身份迁移)）。对话和 checkpoint 按合同不改写，只要迁移前的 Task 还在，模型就会按旧路径读附件和自动工作区里的文件。
@@ -319,6 +344,15 @@
 - **owner**：Renderer 定时任务 feature。
 - **为什么需要**：0.1.0–0.2.11 可以新建固定间隔的定时任务，0.2.12 起新建菜单不再提供。
 - **边界**：只对已存在的固定间隔定义显示该种类，新建时不提供。用户保存的定义不随升级改写，所以长期保留。
+
+### 共享之前的任务
+
+- **类型**：长期。
+- **做什么**：没有共享会话绑定的任务照旧只从自己的 checkpoint 恢复，不生成共享副本，也不转成共享任务。规则见 [Product 架构](product-architecture.md#410-共享会话)。
+- **代码**：`src/product/task/policy.zig` 的 `savedSessionToOpen` 对没有绑定的任务返回 `none`；这些任务的每一轮 `shared_copy` 都是 `unknown`，不当成已存。测试在 `src/product/task/sharing/opening.zig` 和 `src/product/task/sharing/adoption.zig`。
+- **owner**：Product Task。
+- **为什么需要**：打开共享会话之前的版本创建的任务没有绑定，checkpoint 里也没有共享副本的内容标识。
+- **边界**：定时任务建的任务、共享目录用不了时建的任务走的是同一条路，所以它不只服务旧数据，长期保留。不按时间或版本猜一个任务该不该共享。
 
 ## 现有条目的已知情况
 

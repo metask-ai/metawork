@@ -93,7 +93,7 @@ pub const Work = struct {
             self.model_format = self.format;
         } else {
             const decoded = try pixels.Image.init(self.buffer[0..@intCast(self.decoded.pixels() * 4)], self.decoded);
-            const encoded = try encodeModel(allocator, decoded, self.decoded.limitSide(attachment.max_image_preview_side), attachment.max_image_preview_bytes);
+            const encoded = try encodeModel(allocator, decoded, self.decoded.limitSide(attachment.max_image_preview_side), attachment.max_image_preview_bytes, attachment.model_image_jpeg_quality);
             self.model = encoded.bytes;
             self.model_format = encoded.format;
         }
@@ -115,16 +115,32 @@ pub const Work = struct {
     }
 };
 
+/// A picture for an image model to edit or follow: always decoded, upright,
+/// and encoded again, so nothing the file says beside its pixels, such as
+/// where it was taken, goes along. Takes `original` and gives it back to
+/// `allocator` as soon as it is decoded; the caller owns the result's bytes.
+pub fn encodeForGeneration(allocator: Allocator, original: []u8, decoder: Decoder) !Encoded {
+    var file = original;
+    defer wipe(allocator, file);
+    const buffer = try allocator.alloc(u8, 4 * attachment.max_generation_image_pixels);
+    defer wipe(allocator, buffer);
+    const size = decoder.decode(file, buffer, attachment.max_generation_image_pixels) catch return error.UnsupportedType;
+    wipe(allocator, file);
+    file = &.{};
+    const decoded = try pixels.Image.init(buffer[0..@intCast(size.pixels() * 4)], size);
+    return encodeModel(allocator, decoded, size.limitSide(attachment.max_generation_image_side), attachment.max_generation_image_bytes, attachment.generation_image_jpeg_quality);
+}
+
 /// Model images keep PNG while it fits the byte budget at the target size,
 /// so screenshots and diagrams stay lossless. An opaque image that does not
-/// fit is sent as JPEG at `model_image_jpeg_quality` instead; one with
-/// transparency, which JPEG cannot carry, keeps shrinking as PNG.
-fn encodeModel(allocator: Allocator, image: pixels.Image, initial: Size, limit: usize) !Encoded {
+/// fit is sent as JPEG at `jpeg_quality` instead; one with transparency,
+/// which JPEG cannot carry, keeps shrinking as PNG.
+fn encodeModel(allocator: Allocator, image: pixels.Image, initial: Size, limit: usize, jpeg_quality: u8) !Encoded {
     if (image.isOpaque()) {
         const png = try encode.encodeScaled(allocator, image, initial, .{ .png = .{} });
         if (png.len <= limit) return .{ .bytes = png, .size = initial, .format = .png };
         wipe(allocator, png);
-        return encodeBounded(allocator, image, initial, limit, .{ .jpeg = .{ .quality = attachment.model_image_jpeg_quality } });
+        return encodeBounded(allocator, image, initial, limit, .{ .jpeg = .{ .quality = jpeg_quality } });
     }
     return encodeBounded(allocator, image, initial, limit, .{ .png = .{} });
 }
@@ -178,6 +194,23 @@ test "an original with a non-normal Exif orientation is re-encoded, not sent as 
         };
         defer work.deinit(a);
         try std.testing.expectEqual(case.passthrough, work.passthrough);
+
+        // For an image model every one is encoded again, as the decoder
+        // turned it, and says nothing else of the original.
+        const Upright = struct {
+            fn decode(_: ?*anyopaque, bytes: []const u8, buffer: []u8, _: usize) anyerror!Size {
+                const turned = (try metadata.read(bytes)).orientation == .rotate_90;
+                @memset(buffer[0 .. 64 * 32 * 4], 200);
+                return if (turned) .{ .width = 32, .height = 64 } else .{ .width = 64, .height = 32 };
+            }
+        };
+        const sent = try encodeForGeneration(a, try a.dupe(u8, work.original), .{ .decode_fn = Upright.decode });
+        defer a.free(sent.bytes);
+        const facts = try metadata.read(sent.bytes);
+        try std.testing.expectEqual(metadata.Format.png, facts.format);
+        try std.testing.expectEqual(.normal, facts.orientation);
+        try std.testing.expectEqual(@as(u32, if (case.orientation == 6) 32 else 64), facts.size.width);
+        try std.testing.expect(std.mem.indexOf(u8, sent.bytes, "Exif") == null);
     }
 }
 
@@ -185,10 +218,17 @@ const texture = struct {
     /// Photo-like value noise with grain, one 16-pixel lattice per channel;
     /// flat alpha unless `alpha` says otherwise.
     fn decode(context: ?*anyopaque, _: []const u8, buffer: []u8, _: usize) anyerror!Size {
-        const alpha: *const u8 = @ptrCast(context.?);
-        const size: Size = .{ .width = 1200, .height = 900 };
+        return fill(buffer, .{ .width = 1200, .height = 900 }, @as(*const u8, @ptrCast(context.?)).*);
+    }
+
+    /// The size a generated picture has.
+    fn decodeGenerated(_: ?*anyopaque, _: []const u8, buffer: []u8, _: usize) anyerror!Size {
+        return fill(buffer, .{ .width = 2048, .height = 2048 }, 255);
+    }
+
+    fn fill(buffer: []u8, size: Size, alpha: u8) Size {
         for (0..size.height) |y| for (0..size.width) |x| {
-            buffer[(y * size.width + x) * 4 ..][0..4].* = .{ value(x, y, 1), value(x, y, 2), value(x, y, 3), alpha.* };
+            buffer[(y * size.width + x) * 4 ..][0..4].* = .{ value(x, y, 1), value(x, y, 2), value(x, y, 3), alpha };
         };
         return size;
     }
@@ -236,4 +276,17 @@ test "a photo with transparency keeps shrinking as PNG" {
     try std.testing.expectEqual(metadata.Format.png, model.format);
     try std.testing.expect(model.size.pixels() < work.decoded.pixels());
     try std.testing.expect(work.model.len <= attachment.max_image_preview_bytes);
+}
+
+test "a picture for an image model keeps a generated picture's size, within the memory one read holds" {
+    // The reservation of the Agent's `view_image.read_bytes`.
+    var limited: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = 112 * 1024 * 1024 };
+    defer std.debug.assert(limited.deinit() == .ok);
+    const a = limited.allocator();
+    const sent = try encodeForGeneration(a, try a.alloc(u8, attachment.max_generation_file_bytes), .{ .decode_fn = texture.decodeGenerated });
+    defer a.free(sent.bytes);
+    // It does not fit as PNG: JPEG keeps every pixel.
+    try std.testing.expectEqual(attachment.Format.jpeg, sent.format);
+    try std.testing.expectEqual(Size{ .width = 2048, .height = 2048 }, (try metadata.read(sent.bytes)).size);
+    try std.testing.expect(sent.bytes.len <= attachment.max_generation_image_bytes);
 }

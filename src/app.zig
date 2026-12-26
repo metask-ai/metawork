@@ -34,9 +34,14 @@ const mcp_management_coordinator = @import("app/mcp_management_coordinator.zig")
 const app_paths = @import("app/paths.zig");
 const data_directories = @import("app/data_directories.zig");
 const sensitive_places = @import("app/sensitive_places.zig");
+const late_sharing = @import("app/late_sharing.zig");
+const shared_sessions = @import("app/shared_sessions.zig");
+const unmade_sessions = @import("app/unmade_sessions.zig");
 const office_skill_root = @import("app/office_skill_root.zig");
 const app_platform = @import("app/platform.zig");
 const web_site = @import("app/web_site.zig");
+const web_pages = @import("app/web_pages.zig");
+const preview_resource = @import("app/preview_resource.zig");
 const attachment_images = @import("app/attachment_images.zig");
 const instance = @import("metawork_app_instance");
 const instance_lease = @import("app/instance_lease.zig");
@@ -90,6 +95,7 @@ const legacy_credentials = @import("app/identity_migration/legacy_import.zig");
 const legacy_credentials_enabled = builtin.os.tag == .macos and app_identity.artifact_kind == .release;
 const drafts_coordinator = @import("app/drafts_coordinator.zig");
 const storage_cleanup = @import("app/storage_cleanup.zig");
+const earlier_output_copies = @import("app/earlier_output_copies.zig");
 const fs_contract = @import("metawork_fs_contract");
 const fs_engine = @import("metawork_fs_engine");
 const product_feedback = @import("metawork_product_feedback");
@@ -195,27 +201,27 @@ const FrozenFileDelivery = struct {
             return null;
         };
         self.* = .{ .io = io, .main_thread_id = main_thread_id, .root = owned };
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError, .stamp_fn = stamp, .copy_fn = copy };
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
     }
 
-    fn copy(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool), destination: std.Io.File) anyerror!product_task.output_store.Content {
-        const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
-        const value = try output_file.copyInto(self.io, .{
-            .workspace_root = self.root,
-            .relative_path = path,
-            .main_thread_id = self.main_thread_id,
-        }, cancelled, destination);
-        return .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 };
-    }
-
-    fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) ?product_task.OwnedFileDelivery.OutputStamp {
+    fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) product_task.OwnedFileDelivery.OutputStamp {
         const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
         const proof = output_file.locate(self.io, .{
             .workspace_root = self.root,
             .relative_path = path,
             .main_thread_id = self.main_thread_id,
-        }, cancelled) catch return null;
-        return .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds };
+        }, cancelled) catch |err| return if (output_file.isGone(self.io, self.root, err)) .gone else .unknown;
+        return .{ .file = .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds } };
+    }
+
+    /// A folder that is gone holds no file.
+    fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ?[]const []const u8 {
+        const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
+        return output_file.filesOfSize(self.io, arena, .{
+            .workspace_root = self.root,
+            .relative_path = folder,
+            .main_thread_id = self.main_thread_id,
+        }, sizes, cancelled) catch |err| if (output_file.isGone(self.io, self.root, err)) &.{} else null;
     }
 
     fn lastError(context: *anyopaque) ?anyerror {
@@ -293,6 +299,8 @@ const App = struct {
     automation_models_vault: ?*models_automation_vault.Vault = null,
     account_started: bool = false,
     models_started: bool = false,
+    /// Whether MetaWork is the application in front. Null until the system says.
+    in_front: ?bool = null,
     control_storage: ?*product_control.Runtime = null,
     control_configuration: product_control.Configuration = .{},
     control_initialized: bool = false,
@@ -315,6 +323,8 @@ const App = struct {
     instance_lease: ?*instance_lease.Lease = null,
     /// Later launches the SDK hands to this primary.
     launches: ?*instance.Launches = null,
+    /// The web pages the Task panel shows; set by run() with the dispatcher.
+    web_pages: ?web_pages.Pages = null,
     office_component: ?office_component.Coordinator = null,
     component_downloads: ?office_component_download.Http = null,
     inbox_transport: ?inbox_http.Adapter = null,
@@ -340,6 +350,12 @@ const App = struct {
     /// Where the cleaner works once Product Control has read the history.
     cleanup_places: ?storage_cleanup.Places = null,
     cleaner: ?storage_cleanup.Cleaner = null,
+    /// Null when there was no memory to decide with. Outlives `control`.
+    sharing: ?*shared_sessions.Decision = null,
+    /// Set with Product Control's port, which it is the context of.
+    new_task_sharing: ?shared_sessions.ForNewTasks = null,
+    unmade_check: ?unmade_sessions.Check = null,
+    late_sharing: ?late_sharing.LateSharing = null,
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
     /// Whether the previous launch ended in a recorded fault.
@@ -565,7 +581,7 @@ const App = struct {
         control_storage.setFileDeliveryPreparation(.{ .context = self, .prepare_fn = prepareFileDelivery, .validate_path_fn = output_file.validatePath });
         control_storage.setFileEffects(self.platform.fileEffects());
         control_storage.setFileSave(self.platform.fileSave());
-        if (self.platform.web_sites) |sites| control_storage.setWorkspaceRevocation(.{ .context = sites, .revoke_fn = web_site.Sites.revokeWorkspaceContext });
+        control_storage.setWorkspaceRevocation(.{ .context = self, .revoke_fn = workspaceRevoked });
         models_management.setProbeNotifier(.{
             .context = &self.platform,
             .notify_fn = app_platform.Adapter.notifyRequired,
@@ -645,6 +661,16 @@ const App = struct {
         if (comptime legacy_credentials_enabled)
             self.dispatcher.?.setLegacyCredentialsHost(.{ .context = self, .run_fn = runLegacyCredentials });
         self.startCleaner(control_storage);
+        if (self.sharing) |decision| {
+            decision.notify(self.agent_events.notifier());
+            self.new_task_sharing = .{ .decision = decision, .settings = self.settings.? };
+            const new_tasks = &self.new_task_sharing.?;
+            // Before the reason not to use it, as in `drainAgentEvents`.
+            const directory = decision.directoryNames();
+            control_storage.setSharingPort(.{ .context = new_tasks, .new_task_root_fn = shared_sessions.ForNewTasks.root, .directory_fn = shared_sessions.ForNewTasks.directory, .not_shared = new_tasks.notShared(), .folder = decision.folder(), .directory = directory });
+            unmade_sessions.Check.start(&self.unmade_check, std.heap.c_allocator, self.io, decision, control_storage, self.agent_events.notifier());
+            if (self.execution) |owner| self.late_sharing = .{ .io = self.io, .decision = decision, .execution = .of(owner), .wake = self.agent_events.notifier() };
+        }
         self.startDrafts(control_storage);
         self.startMemory(control_storage);
 
@@ -917,10 +943,13 @@ const App = struct {
         if (change.display_language) |language| candidate.display_language = settingsLanguage(language);
         if (change.automatic_error_reports) |value| candidate.automatic_error_reports = value;
         if (change.model_setup_introduced) |value| candidate.model_setup_introduced = value;
+        if (change.share_new_tasks) |value| candidate.share_new_tasks = value;
         store.commit(candidate) catch |err| {
             store.recordCommitFailure(.update, err);
             return false;
         };
+        // The view tells it: it is brought up to date on the next pass.
+        if (change.share_new_tasks != null) _ = self.agent_events.notifier().notify();
         return true;
     }
     /// Main thread: reads the platform credential store.
@@ -1022,6 +1051,9 @@ const App = struct {
         // before the Bridge proves quiescence.
         if (self.control) |control| control.setDraftsPort(null);
         if (self.drafts) |*coordinator| coordinator.shutdown(drafts_coordinator.shutdown_ms);
+        if (self.sharing) |decision| decision.notify(null);
+        if (self.control) |control| control.setSharingPort(null);
+        unmade_sessions.Check.stop(&self.unmade_check);
         if (self.control) |control| control.setCleanupPort(null);
         if (self.cleaner) |*cleaner| cleaner.shutdown();
         self.cleaner = null;
@@ -1077,6 +1109,7 @@ const App = struct {
             owner.shutdown();
             self.agent_shutdown = true;
         }
+        if (self.late_sharing) |*late| late.shutdown();
         self.drainAgentEvents();
         if (self.control) |control| {
             control.syncLifecycle();
@@ -1094,6 +1127,12 @@ const App = struct {
         self.control = null;
         self.account_started = false;
         self.models_started = false;
+    }
+
+    /// Quitting waited long enough for a call. `stop` ends it again, in turn.
+    fn endExecution(context: ?*anyopaque) void {
+        const self: *App = @ptrCast(@alignCast(context.?));
+        if (self.execution) |owner| owner.shutdown();
     }
 
     /// What is left to close once the runner returns, in the one order every
@@ -1116,6 +1155,7 @@ const App = struct {
         // fail: whatever Sessions the process held end with it.
         if (!self.agent_shutdown) {
             if (self.execution) |owner| owner.shutdown();
+            if (self.late_sharing) |*late| late.shutdown();
             self.agent_shutdown = true;
         }
         if (control) |initialized| {
@@ -1137,11 +1177,44 @@ const App = struct {
         return false;
     }
 
+    /// Product no longer lets the Workspace at `root` be read: nothing is
+    /// served from it after this, and no page shows what it served.
+    fn workspaceRevoked(context: *anyopaque, root: []const u8) void {
+        const self: *App = @ptrCast(@alignCast(context));
+        const sites = self.platform.web_sites orelse return;
+        sites.revokeWorkspace(root);
+        if (self.web_pages) |*pages| pages.closeStopped();
+    }
+
+    /// Tells the connected Renderer what became of a web page it opened.
+    fn emitWebPage(context: *anyopaque, page: u64, news: bridge_api.web_page.Event) void {
+        const dispatcher: *bridge_api.Dispatcher = @ptrCast(@alignCast(context));
+        dispatcher.emitWebPage(page, news);
+    }
+
     fn webViewGone(self: *App, runtime: *native_sdk.Runtime, gone: native_sdk.platform.WebViewProcessGoneEvent) void {
-        if (gone.window_id != app_window.main_window_id or !std.mem.eql(u8, gone.label, "main")) return;
+        if (gone.window_id != app_window.main_window_id) return;
+        const gone_origin = switch (gone.reason) {
+            .unknown => log.Origin.unknown,
+            .crashed, .killed, .out_of_memory, .launch_failed, .exited => log.Origin.environment,
+        };
+        if (!std.mem.eql(u8, gone.label, "main")) {
+            // A web page the panel shows. The browser process is shared, so
+            // its exit ends the interface too, which is recovered below.
+            if (self.web_pages) |*pages| pages.ended(gone);
+            if (logging.sink()) |sink| sink.record(.warn, .@"app.web_page_process_gone", .{
+                .window_id = gone.window_id,
+                .process = gone.process,
+                .reason = gone.reason,
+                .platform_code = gone.platform_code,
+                .origin = gone_origin,
+            });
+            return;
+        }
         if (self.dispatcher) |dispatcher| {
             if (dispatcher.connectedWindow() == gone.window_id) dispatcher.breakConnection();
         }
+        if (self.web_pages) |*pages| pages.closeAll();
         const elapsed: ?u64 = if (self.last_auto_reload_ns) |last| gone.timestamp_ns -| last else null;
         const attempt = elapsed == null or elapsed.? >= 30 * std.time.ns_per_s;
         var failure: ?anyerror = null;
@@ -1149,7 +1222,7 @@ const App = struct {
             self.cancelRecoveryDialog(runtime);
             self.recovery_deferred = null;
             self.last_auto_reload_ns = gone.timestamp_ns;
-            runtime.reloadWindows(self.app()) catch |err| {
+            self.reloadInterface(runtime) catch |err| {
                 failure = err;
             };
         }
@@ -1163,12 +1236,16 @@ const App = struct {
             .since_last_auto_ms = if (elapsed) |ns| @as(?u64, ns / std.time.ns_per_ms) else null,
             .decision = decision,
             .@"error" = failure,
-            .origin = if (failure) |err| reloadFailureOrigin(err) else switch (gone.reason) {
-                .unknown => log.Origin.unknown,
-                .crashed, .killed, .out_of_memory, .launch_failed, .exited => log.Origin.environment,
-            },
+            .origin = if (failure) |err| reloadFailureOrigin(err) else gone_origin,
         });
         self.promptRecovery(runtime);
+    }
+
+    /// Loads the interface again, whoever asked. The SDK reloads the main
+    /// WebView alone, so the web pages beside it are closed first.
+    fn reloadInterface(self: *App, runtime: *native_sdk.Runtime) !void {
+        if (self.web_pages) |*pages| pages.closeAll();
+        try runtime.reloadWindows(self.app());
     }
 
     fn cancelRecoveryDialog(self: *App, runtime: *native_sdk.Runtime) void {
@@ -1244,7 +1321,7 @@ const App = struct {
                 .primary => {
                     logging.record(.@"app.webview_recovery_dialog", .{ .result = .reload, .request_id = result.id, .origin = .user });
                     self.last_auto_reload_ns = null;
-                    runtime.reloadWindows(self.app()) catch |err| {
+                    self.reloadInterface(runtime) catch |err| {
                         if (logging.sink()) |sink| sink.record(.@"error", .@"app.webview_manual_reload", .{ .entry = .dialog, .decision = .reload_failed, .@"error" = err, .origin = reloadFailureOrigin(err) });
                         self.promptRecovery(runtime);
                         return;
@@ -1284,6 +1361,9 @@ const App = struct {
         }
         switch (value) {
             .webview_process_gone => |gone| self.webViewGone(native_runtime, gone),
+            .webview_navigation => |navigation| if (self.web_pages) |*pages| pages.navigated(navigation),
+            .webview_new_window => |request| if (self.web_pages) |*pages| pages.askedForWindow(request),
+            .webview_download => |download| if (self.web_pages) |*pages| pages.downloaded(download),
             .effects_wake => {
                 // The SDK adopts dialog results before this wake, so a
                 // dialog that kept the prompt busy may have settled now.
@@ -1292,6 +1372,7 @@ const App = struct {
                 if (self.inbox) |*coordinator| coordinator.drain();
                 if (self.feedback) |*coordinator| coordinator.drain();
                 if (self.drafts) |*coordinator| coordinator.drain();
+                if (self.web_pages) |*pages| pages.incompleteChanged();
                 self.drainLaunches();
                 if (self.account_coordinator) |coordinator|
                     coordinator.drain();
@@ -1367,9 +1448,25 @@ const App = struct {
                     }
                     return;
                 }
+                if (timer.id == app_platform.shared_watch_timer_id) {
+                    if (self.control) |control| {
+                        control.onSharedWatchTimer();
+                        if (self.dispatcher) |dispatcher|
+                            try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
                 if (timer.id == app_platform.history_readback_timer_id) {
                     if (self.control) |control| {
                         control.onHistoryReadbackTimer();
+                        if (self.dispatcher) |dispatcher|
+                            try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
+                if (timer.id == app_platform.shared_session_timer_id) {
+                    if (self.control) |control| {
+                        control.onSharedSessionTimer();
                         if (self.dispatcher) |dispatcher|
                             try dispatcher.emitProductChanged();
                     }
@@ -1421,7 +1518,13 @@ const App = struct {
                     if (builtin.os.tag == .macos) self.platform.activateMainWindow();
                     self.promptRecovery(native_runtime);
                 }
-                if (self.inbox) |*coordinator| coordinator.setActive(phase == .activate);
+                const in_front = phase == .activate;
+                if (self.in_front != in_front) {
+                    self.in_front = in_front;
+                    logging.record(.@"app.activation_changed", .{ .in_front = in_front });
+                }
+                if (self.inbox) |*coordinator| coordinator.setActive(in_front);
+                if (self.control) |control| control.setInFront(in_front);
                 if (self.models_started) if (self.models_coordinator) |coordinator| coordinator.setActive(phase == .activate);
                 if (phase == .activate) if (self.account_coordinator) |coordinator| coordinator.activate();
                 if (self.dispatcher) |dispatcher| if (dispatcher.connectedWindow() != null) try dispatcher.emitProductChanged();
@@ -1438,6 +1541,17 @@ const App = struct {
 
     fn drainAgentEvents(self: *@This()) void {
         const control = self.control orelse return;
+        unmade_sessions.Check.finish(&self.unmade_check, control);
+        if (self.late_sharing) |*late| if (late.step(control.hasActiveTaskOperation()) == .replaced) {
+            // What the process before said of them went with it.
+            control.expireMcpCatalog();
+            control.expireSkillCatalogs();
+        };
+        if (self.new_task_sharing) |*new_tasks| {
+            // First, so that a reason not to use it is there whenever it is.
+            const directory = new_tasks.decision.directoryNames();
+            control.setSharedFolder(new_tasks.notShared(), new_tasks.decision.folder(), directory);
+        }
         self.agent_events.drain(control.agentEventConsumer());
         // After the drain, so whatever a dead process sent is applied before
         // its Sessions are given up.
@@ -1506,14 +1620,16 @@ fn createAgentRuntime(
     io: std.Io,
     notifier: agent.EventReadyNotifier,
     state_dir: []const u8,
+    sessions: ?agent.SharedSessions,
     protected_write_patterns: []const []const u8,
     session_id_floor: u64,
 ) !*agent.Runtime {
-    comptime agent.checkPermissionRules(data_directories.deny_pattern_count, sensitiveCommandWords());
+    comptime agent.checkPermissionRules(data_directories.deny_pattern_count + execution_host.max_sessions_closed, sensitiveCommandWords());
     return agent.Runtime.init(io, std.heap.c_allocator, .{
         .log_sink = logging.sink(),
         .max_sessions = 50,
         .state_dir = state_dir,
+        .shared_sessions = sessions,
         .protected_write_patterns = protected_write_patterns,
         .sensitive_command_words = sensitiveCommandWords(),
         .max_ui_request_bytes = pending_ui_json_capacity,
@@ -1571,12 +1687,35 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
         io: std.Io,
         floor: u64,
         state_dir: []const u8,
+        shared: ?execution_host.SharedSessions,
         protected_write_patterns: []const []const u8,
+        /// Set when a process started the same way would not run either.
+        refusal: ?agent_link.rpc.StartRefusal = null,
         runtime: ?*agent.Runtime = null,
+
+        fn whyRefused(context: ?*anyopaque) ?agent_link.rpc.StartRefusal {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            return self.refusal;
+        }
 
         fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            const runtime = createAgentRuntime(self.io, notifier, self.state_dir, self.protected_write_patterns, self.floor) catch return null;
+            if (self.refusal != null) return null;
+            const sessions: ?agent.SharedSessions = if (self.shared) |shared| found: {
+                const same = shared_sessions.stillLeads(self.io, std.heap.c_allocator, shared) catch return null;
+                if (!same) {
+                    self.refusal = .shared_sessions_moved;
+                    return null;
+                }
+                break :found .{ .directory = shared.place(), .writer_product = shared_sessions.writer_product, .write_patterns = shared.closed };
+            } else null;
+            const runtime = createAgentRuntime(self.io, notifier, self.state_dir, sessions, self.protected_write_patterns, self.floor) catch |err| {
+                switch (err) {
+                    error.SharedSessionsUncovered, error.SharedSessionsRulesTooLarge => self.refusal = .shared_sessions_unprotected,
+                    else => {},
+                }
+                return null;
+            };
             self.runtime = runtime;
             return .{ .port = runtime.runtimePort(), .context = self, .shutdown_fn = shutdown };
         }
@@ -1599,6 +1738,17 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     // MetaWork's own data, closed to built-in Write and Edit in every mode.
     const protected_write_patterns = data_directories.agentDenyPatterns(init.gpa, data_root) catch
         execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
+    // Only the window decides whether sessions are shared, where, and what
+    // closes them. This process uses that as it came, or does not run: it says
+    // so once the link is up.
+    var refusal: ?agent_link.rpc.StartRefusal = null;
+    const shared = execution_host.sharedSessions(init.minimal.args, init.arena.allocator()) catch |err| switch (err) {
+        error.InvalidSharedSessions => refused: {
+            refusal = .shared_sessions_arguments;
+            break :refused null;
+        },
+        error.OutOfMemory => execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable)),
+    };
     const capturing = installed: {
         fault.install(init.io, .{
             .role = .execution,
@@ -1614,11 +1764,13 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
         .io = init.io,
         .floor = floor,
         .state_dir = state_dir,
+        .shared = shared,
         .protected_write_patterns = protected_write_patterns,
+        .refusal = refusal,
     };
     const options: execution_server.Options = .{
         .log_sink = logging.sink(),
-        .factory = .{ .context = &factory, .create_fn = Factory.create },
+        .factory = .{ .context = &factory, .create_fn = Factory.create, .refusal_fn = Factory.whyRefused },
         .run_breadcrumbs = if (capturing) .{ .begin_fn = fault.beginRun, .finish_fn = fault.finishRun } else null,
         .commit_headroom = link_commit_headroom,
     };
@@ -1889,6 +2041,18 @@ pub fn run(init: std.process.Init) !void {
     app.crash_fault = previous_run.faultOfLastExit() != null;
     app.faults_directory = fault_options.directory;
 
+    const sharing = shared_sessions.Decision.begin(std.heap.c_allocator, init.io, .{
+        .kind = app_identity.artifact_kind,
+        .environment = init.environ_map,
+        .core_directory = paths_state.directory(.agentcore),
+        .user_home = paths_state.canonical_user_home,
+        .data_root = paths_state.dataDir(),
+        .command_words = sensitiveCommandWords(),
+        .sink = logging.sink(),
+    });
+    defer if (sharing) |decision| decision.release();
+    app.sharing = sharing;
+
     // AgentCore runs in a process of its own. Nothing is started here: the
     // first call that needs the execution process starts it.
     const execution_owner = try std.heap.c_allocator.create(execution_client.Owner);
@@ -1902,6 +2066,7 @@ pub fn run(init: std.process.Init) !void {
         .log_sink = logging.sink(),
         .wake = app.agent_events.notifier(),
         .data_root = paths_state.dataDir(),
+        .shared_sessions = if (sharing) |decision| .{ .context = decision, .settle_fn = shared_sessions.Decision.settleShared } else null,
         .commit_headroom = link_commit_headroom,
     });
     // After Product has let go of every Session, which the teardown below
@@ -1944,10 +2109,7 @@ pub fn run(init: std.process.Init) !void {
             relocating = migration;
         }
     };
-    stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, .{
-        .configs = &configs,
-        .outputs = fs_engine_state.files(@intFromEnum(fs_clients.Client.outputs)),
-    }, history_relocation);
+    stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, &configs, history_relocation);
     defer stores_state.deinit();
     if (relocating) |migration| if (migration.after_history) |step| step(.{
         .io = init.io,
@@ -1961,19 +2123,20 @@ pub fn run(init: std.process.Init) !void {
     app.migration_data_dir = paths_state.dataDir();
     var settings_state = app_settings.Store.open(std.heap.c_allocator, configs.file(.settings), log_sink);
     app.settings = &settings_state;
-    // HTML outputs in a folder of their Workspace open as local web sites.
-    // Nothing is read or bound until the first one opens.
+    // HTML files open as local web sites. Nothing is read or bound until the
+    // first one opens.
     var web_sites_state: web_site.Sites = undefined;
     web_sites_state.init(std.heap.c_allocator, .{
         .registry = configs.file(.web_sites),
         .ports = web_site.portsFor(app_identity.artifact_kind),
         .log_sink = log_sink,
+        .notifier = .{ .context = &app.platform, .wake_fn = app_platform.Adapter.notifySites },
     });
     defer web_sites_state.deinit();
     app.platform.web_sites = &web_sites_state;
     app.drafts_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.drafts));
     app.drafts_directory = paths_state.directory(.drafts);
-    const retired_directories = [_][]const u8{ paths_state.directory(.updates), paths_state.directory(.@"builtin-office") };
+    const retired_directories = [_][]const u8{ paths_state.directory(.updates), paths_state.directory(.@"builtin-office"), earlier_output_copies.directory(&paths_state) };
     app.cleanup_places = .{
         .agentcore = paths_state.directory(.agentcore),
         .workspaces = paths_state.automaticWorkspaceSystemRoot(),
@@ -1989,6 +2152,14 @@ pub fn run(init: std.process.Init) !void {
     defer std.heap.c_allocator.free(inbox_mirror_path);
     app.inbox_mirror_path = inbox_mirror_path;
     app.components_directory = paths_state.directory(.components);
+    // The instance lease is held, so no other launch is showing any of these.
+    const preview_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.previews));
+    const preview_directory: ?std.Io.Dir = data_directories.open(init.io, preview_files, paths_state.directory(.previews), .{}) catch |err| failed: {
+        if (log_sink) |sink| sink.record(.@"error", .@"storage.open_failed", .{ .store = log.literal("previews"), .@"error" = @as(anyerror, err), .origin = log.storageFailureOrigin(err) });
+        break :failed null;
+    };
+    defer if (preview_directory) |directory| directory.close(init.io);
+    if (preview_directory) |directory| _ = preview_files.sweep(init.io, directory, product_control.FilePreviewCopies.prefix);
     app.mcp_configuration_store = if (stores_state.mcp_configuration) |*store| store else null;
 
     // The Application Account coordinator and Dispatcher need stable Product Control addresses before
@@ -2033,11 +2204,28 @@ pub fn run(init: std.process.Init) !void {
             .arm_at = app_platform.Adapter.armUnattendedWaitTimer,
             .cancel = app_platform.Adapter.cancelUnattendedWaitTimer,
         },
+        .shared_watch = .{
+            .timer = .{
+                .context = &app.platform,
+                .enabled = sharing != null,
+                .arm_after = app_platform.Adapter.armSharedWatchTimer,
+                .cancel = app_platform.Adapter.cancelSharedWatchTimer,
+            },
+            .root_context = if (sharing) |decision| decision else null,
+            .root_fn = shared_sessions.Decision.watchedRoot,
+        },
         .history_readback_timer = .{
             .context = &app.platform,
             .enabled = true,
             .arm_after = app_platform.Adapter.armHistoryReadbackTimer,
             .cancel = app_platform.Adapter.cancelHistoryReadbackTimer,
+        },
+        .end_execution = .{ .context = &app, .end_fn = App.endExecution },
+        .shared_session_timer = .{
+            .context = &app.platform,
+            .enabled = true,
+            .arm_after = app_platform.Adapter.armSharedSessionTimer,
+            .cancel = app_platform.Adapter.cancelSharedSessionTimer,
         },
         .run_clock = .{
             .context = &app.platform,
@@ -2090,11 +2278,15 @@ pub fn run(init: std.process.Init) !void {
         .attachment_store = if (stores_state.attachments) |*store| store else null,
         .file_readers = .{ .decoder = .{ .context = &app.platform, .decode_fn = attachment_images.decode }, .transport = app.completion_transport.transport(), .open_file = output_file.openImageSource, .office_reader = @import("office_reader").read },
         .attachment_images = .{ .context = &app.platform, .decode_fn = attachment_images.decode },
+        .preview_copies = if (preview_directory) |directory| .{
+            .files = preview_files,
+            .dir = directory,
+            .path = paths_state.directory(.previews),
+        } else null,
         .attachment_archive_tool = archive_tool,
         .file_change_store = .{
             .file_store = if (stores_state.file_change) |*store| store else null,
         },
-        .output_store = if (stores_state.outputs) |*store| store else null,
         .schedule_notifier = .{
             .context = &app.platform,
             .enabled = true,
@@ -2198,7 +2390,17 @@ pub fn run(init: std.process.Init) !void {
     dispatcher.stopIngress();
     defer dispatcher.deinit();
     app.dispatcher = &dispatcher;
+    app.web_pages = .{ .runtime = &app.platform.native_runtime, .sites = &web_sites_state, .sink = .{ .context = &dispatcher, .emit_fn = App.emitWebPage } };
+    app.platform.web_pages = &app.web_pages.?;
+    dispatcher.setWebPageHost(app.web_pages.?.host());
     const mode = frontend.mode(init.environ_map);
+    var previews: preview_resource.Resource = .{
+        .dispatcher = &dispatcher,
+        .runtime = &app.platform.native_runtime,
+        .page_origin = bridge_api.policy.developmentPageOrigin(mode),
+    };
+    var preview_address_buffer: [128]u8 = undefined;
+    dispatcher.setPreviewAddresses(try previews.handler().absoluteUrl(&preview_address_buffer));
 
     var icon_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try runner.runWithOptions(app.app(), .{
@@ -2209,18 +2411,25 @@ pub fn run(init: std.process.Init) !void {
         .bridge = app.bridge(mode),
         .builtin_bridge = app.automation.builtinPolicy(bridge_api.policy.builtin(mode)),
         .js_window_api = false,
-        .security = .{
-            // `filesystem` is only for Runtime.openPath, which hands an HTML
-            // output to the default browser. `updates` lets the built-in
-            // bridge answer the five `native-sdk.updates.*` requests its
-            // policy lists; it lists nothing else, the JavaScript window API
-            // stays off, and MetaWork uses no SDK Effects (architecture guard).
-            .permissions = &.{ native_sdk.security.permission_filesystem, native_sdk.security.permission_updates },
-            .navigation = .{
-                .allowed_origins = app.automation.allowedOrigins(bridge_api.policy.origins(mode)),
-            },
-        },
+        .web_resource = previews.handler(),
+        .security = securityPolicy(app.automation.allowedOrigins(bridge_api.policy.origins(mode))),
     }, init);
+}
+
+/// What the runner is given, whole: the manifest's own security block is not
+/// merged into it.
+fn securityPolicy(main_origins: []const []const u8) native_sdk.SecurityPolicy {
+    return .{
+        // `filesystem` is only for Runtime.openPath, which hands an HTML
+        // output to the default browser. `updates` lets the built-in
+        // bridge answer the five `native-sdk.updates.*` requests its
+        // policy lists; it lists nothing else, the JavaScript window API
+        // stays off, and MetaWork uses no SDK Effects (architecture guard).
+        .permissions = &.{ native_sdk.security.permission_filesystem, native_sdk.security.permission_updates },
+        .navigation = .{ .allowed_origins = main_origins },
+        // The Task panel's web pages, and nothing else, reach the web.
+        .webviews = &web_pages.policies,
+    };
 }
 
 /// The computer's own time, in the zone the system names now.
@@ -2292,6 +2501,322 @@ test "identity migration runs only in the release build" {
     try std.testing.expectEqual(@as(usize, 1), startupMigrationsFor(.release).len);
     // This build's own list follows the same rule.
     try std.testing.expectEqual(app_identity.artifact_kind == .release, startup_migrations.len == 1);
+}
+
+test "file preview resource Application test roots" {
+    std.testing.refAllDecls(preview_resource);
+}
+
+test "web pages Application test roots" {
+    std.testing.refAllDecls(web_pages);
+}
+
+test "web pages reach the web under the policy the runner is given, and the main WebView does not" {
+    const allocator = std.testing.allocator;
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    const policy = securityPolicy(bridge_api.policy.origins(.release));
+    harness.runtime.options.security = policy;
+    _ = try harness.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    try std.testing.expectEqual(@as(usize, web_pages.capacity), policy.webviews.len);
+    try std.testing.expect(policy.webView("main") == null);
+    try std.testing.expectEqual(native_sdk.security.ExternalLinkAction.deny, policy.navigation.external_links.action);
+    try std.testing.expectEqual(@as(usize, 1), policy.navigation.allowed_origins.len);
+    try std.testing.expectEqualStrings("zero://app", policy.navigation.allowed_origins[0]);
+    for (policy.webviews) |view| {
+        // Whatever the app-wide answer is, these views refuse.
+        inline for (.{ .ask, .allow, .deny }) |answer| {
+            const resolved = view.permissions.resolve(.{ .camera = answer, .microphone = answer, .geolocation = answer, .notifications = answer, .clipboard_read = answer });
+            inline for (std.meta.fields(@TypeOf(resolved))) |field|
+                try std.testing.expectEqual(native_sdk.security.WebViewPermissionPolicy.deny, @field(resolved, field.name));
+        }
+        for ([_][]const u8{ "file:///C:/Windows/win.ini", "zero://app/index.html", "metawork://settings", "javascript:alert(1)" }) |url|
+            try std.testing.expectError(error.NavigationDenied, harness.runtime.createView(.{ .label = view.label, .kind = .webview, .url = url, .frame = .init(0, 0, 10, 10) }));
+        for ([_][]const u8{ "https://example.com/", "http://127.0.0.1:8080/" }) |url| {
+            _ = try harness.runtime.createView(.{ .label = view.label, .kind = .webview, .url = url, .frame = .init(0, 0, 10, 10) });
+            try harness.runtime.closeView(1, view.label);
+        }
+    }
+    try std.testing.expectError(error.NavigationDenied, harness.runtime.createView(.{ .label = "web-page-7", .kind = .webview, .url = "https://example.com/", .frame = .init(0, 0, 10, 10) }));
+}
+
+test "web pages lose only themselves when their process ends, and are gone before the interface loads again" {
+    const allocator = std.testing.allocator;
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    const runtime = &harness.runtime;
+    runtime.options.security = securityPolicy(bridge_api.policy.origins(.release));
+    _ = try runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    harness.null_platform.useAsyncDialogs(&runtime.options.platform.services);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var host: App = .{ .io = std.testing.io, .main_thread_id = std.Thread.getCurrentId(), .env_map = &env, .frontend_asset_root = "dist", .automation = undefined, .completion_transport = undefined, .platform = app_platform.Adapter.init(std.testing.io, std.Thread.getCurrentId()) };
+    host.platform.native_runtime = runtime;
+    const app = host.app();
+    const Spy = struct {
+        var platform: *native_sdk.NullPlatform = undefined;
+        var loads: usize = 0;
+        var beside: usize = 0;
+        var problem: ?bridge_api.web_page.Problem = null;
+        var asked: usize = 0;
+        var refused: usize = 0;
+        fn load(_: ?*anyopaque, _: u64, _: native_sdk.WebViewSource) anyerror!void {
+            loads += 1;
+            beside += platform.webview_count;
+        }
+        fn news(_: *anyopaque, _: u64, event: bridge_api.web_page.Event) void {
+            switch (event) {
+                .state => |state| problem = state.problem,
+                .new_window => asked += 1,
+                .download_refused => refused += 1,
+                .file_window, .released => {},
+            }
+        }
+    };
+    Spy.platform = &harness.null_platform;
+    Spy.loads = 0;
+    Spy.beside = 0;
+    Spy.problem = null;
+    Spy.asked = 0;
+    Spy.refused = 0;
+    runtime.options.platform.services.load_window_webview_fn = Spy.load;
+    host.web_pages = .{ .runtime = &host.platform.native_runtime, .sink = .{ .context = &host, .emit_fn = Spy.news } };
+    const port = host.web_pages.?.host();
+    const bounds: bridge_api.web_page.Bounds = .{ .x = 0, .y = 0, .width = 400, .height = 600, .scale = 1 };
+    for (1..3) |id| _ = try port.open_fn(port.context, id, "https://example.com/", bounds);
+    const label = web_pages.policies[0].label;
+
+    try runtime.dispatchPlatformEvent(app, .{ .webview_navigation = .{ .window_id = 1, .label = label, .url = "https://example.com/", .can_go_back = false, .can_go_forward = false } });
+    try runtime.dispatchPlatformEvent(app, .{ .webview_new_window = .{ .window_id = 1, .label = label, .url = "https://example.com/new" } });
+    try runtime.dispatchPlatformEvent(app, .{ .webview_download = .{ .window_id = 1, .label = label, .id = 1, .state = .cancelled, .url = "https://example.com/a.zip" } });
+    try std.testing.expectEqual(1, Spy.asked);
+    try std.testing.expectEqual(1, Spy.refused);
+
+    // A page whose engine did not start is reported as the browser's end.
+    try runtime.dispatchPlatformEvent(app, .{ .webview_process_gone = .{ .window_id = 1, .label = label, .process = .browser, .reason = .launch_failed, .timestamp_ns = 1 } });
+    try std.testing.expectEqual(bridge_api.web_page.Problem.ended, Spy.problem.?);
+    try std.testing.expectEqual(0, Spy.loads);
+    try std.testing.expect(host.last_auto_reload_ns == null and !host.recovery_pending);
+    try std.testing.expectEqual(2, harness.null_platform.webview_count);
+
+    const ns = std.time.ns_per_s;
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 2));
+    try std.testing.expectEqual(1, Spy.loads);
+    // Too soon to load again by itself: the user is asked, and does.
+    _ = try port.open_fn(port.context, 3, "https://example.com/", bounds);
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 5 * ns));
+    try std.testing.expectEqual(1, Spy.loads);
+    try std.testing.expectEqual(0, harness.null_platform.webview_count);
+    _ = try port.open_fn(port.context, 4, "https://example.com/", bounds);
+    try harness.null_platform.finishDialog(host.recovery_dialog.?, .selected, "", .primary);
+    runtime.adoptDialogResults();
+    try std.testing.expectEqual(2, Spy.loads);
+    try std.testing.expectEqual(0, Spy.beside);
+}
+
+test "web pages show a file only as far as its Workspace allows, and end with it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const cleanup = @import("app/storage_cleanup.zig");
+    const key = "0123456789abcdef";
+    var data: cleanup.Site = undefined;
+    try data.init();
+    defer data.deinit();
+    var chosen_dir = std.testing.tmpDir(.{});
+    defer chosen_dir.cleanup();
+    const chosen = try chosen_dir.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(chosen);
+    const own = data.fixture.paths.automaticWorkspaceSystemRoot().?;
+    for ([_][]const u8{ "report.html", "other.html", "private.json" }) |name| {
+        try cleanup.Site.makeFile(own, key, name);
+        try chosen_dir.dir.writeFile(io, .{ .sub_path = name, .data = "kept words" });
+    }
+    // Task 1 has a directory MetaWork made for it, Task 2 one the user chose.
+    try data.writeHistory(&.{ .{ .key = key }, .{ .chosen = chosen } }, false);
+    var start: @import("app/stores.zig").testing.Start = undefined;
+    try start.start(&data.fixture);
+    defer start.stop();
+    const control = start.control;
+
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    harness.runtime.options.security = securityPolicy(bridge_api.policy.origins(.release));
+    harness.null_platform.default_app_id = "browser.app";
+    _ = try harness.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    const Browser = struct {
+        var url: [web_site.max_url_bytes]u8 = undefined;
+        var url_len: usize = 0;
+        fn open(_: ?*anyopaque, value: []const u8) !void {
+            @memcpy(url[0..value.len], value);
+            url_len = value.len;
+        }
+    };
+    Browser.url_len = 0;
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var engine: fs_engine.Engine = undefined;
+    engine.init(io);
+    defer engine.deinit();
+    var registry_dir = std.testing.tmpDir(.{});
+    defer registry_dir.cleanup();
+    const registry_path = try registry_dir.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(registry_path);
+    var registry = @import("config_file").testing.file(.web_sites, registry_path);
+    registry.files = engine.files(0);
+    const Seen = struct {
+        states: [8]product_control.FileActionState = undefined,
+        count: usize = 0,
+        /// Which pages were last told to be incomplete.
+        incomplete: [4]bool = @splat(false),
+        released: [2]u64 = undefined,
+        released_count: usize = 0,
+        logged: std.ArrayList(u8) = .empty,
+        mutex: std.Io.Mutex = .init,
+
+        fn active(_: *anyopaque, _: u64) bool {
+            return true;
+        }
+        fn complete(context: *anyopaque, result: product_control.FileActionResult) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.states[self.count] = result.state;
+            self.count += 1;
+        }
+        fn news(context: *anyopaque, page: u64, event: bridge_api.web_page.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (event == .state) self.incomplete[page] = event.state.incomplete;
+            if (event != .released) return;
+            self.released[self.released_count] = page;
+            self.released_count += 1;
+        }
+        fn log_record(context: *anyopaque, _: log.Level, event: log.Event, fields: *const log.Fields) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.mutex.lockUncancelable(std.testing.io);
+            defer self.mutex.unlock(std.testing.io);
+            self.logged.print(std.testing.allocator, "{s} {s}\n", .{ @tagName(event), fields.json() }) catch unreachable;
+        }
+        /// The status a client gets for `name` from the site a page shows.
+        fn status(pages: *web_pages.Pages, index: usize, name: []const u8) !u16 {
+            const url = pages.pages[index].file.?.site.url();
+            var buffer: [web_site.max_url_bytes]u8 = undefined;
+            var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+            defer client.deinit();
+            const result = try client.fetch(.{ .location = .{ .url = try std.fmt.bufPrint(&buffer, "{s}{s}", .{ url[0 .. std.mem.lastIndexOfScalar(u8, url, '/').? + 1], name }) }, .keep_alive = false });
+            return @intFromEnum(result.status);
+        }
+        fn refused(url: []const u8) !void {
+            var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+            defer client.deinit();
+            if (client.fetch(.{ .location = .{ .url = url }, .keep_alive = false })) |_| return error.StillServed else |_| {}
+        }
+    };
+    var seen: Seen = .{};
+    defer seen.logged.deinit(allocator);
+    const log_sink = log.testing.sink(&seen, Seen.log_record);
+    var sites: web_site.Sites = undefined;
+    sites.init(allocator, .{ .registry = registry, .ports = web_site.portsFor(.automation), .log_sink = log_sink });
+    defer sites.deinit();
+    var host: App = .{ .io = io, .main_thread_id = std.Thread.getCurrentId(), .env_map = &env, .frontend_asset_root = "dist", .automation = undefined, .completion_transport = undefined, .platform = app_platform.Adapter.init(io, std.Thread.getCurrentId()) };
+    host.platform.native_runtime = &harness.runtime;
+    host.platform.platform_services = harness.runtime.options.platform.services;
+    host.platform.platform_services.?.open_external_url_fn = Browser.open;
+    host.platform.web_sites = &sites;
+    host.web_pages = .{ .runtime = &host.platform.native_runtime, .sites = &sites, .sink = .{ .context = &seen, .emit_fn = Seen.news } };
+    const pages = &host.web_pages.?;
+    defer pages.closeAll();
+    host.platform.web_pages = pages;
+    control.setFileEffects(host.platform.fileEffects());
+    control.setWorkspaceRevocation(.{ .context = &host, .revoke_fn = App.workspaceRevoked });
+    control.log_sink = log_sink;
+
+    const Open = struct {
+        fn target(task: u64, path: []const u8) product_control.FileTarget {
+            return .{ .workspace = .{ .task_id = task, .workspace_id = task + 1, .workspace_epoch = 1, .path = path } };
+        }
+        fn run(runtime: *product_control.Runtime, watcher: *Seen, page: u64, file: product_control.FileTarget) !product_control.FileActionState {
+            return settle(runtime, watcher, runtime.beginFilePage(page, file, .{ .id = page, .bounds = .{ .x = 0, .y = 0, .width = 400, .height = 600, .scale = 1 } }));
+        }
+        fn settle(runtime: *product_control.Runtime, watcher: *Seen, admission: product_control.Runtime.FileActionAdmission) !product_control.FileActionState {
+            if (admission == .immediate) return admission.immediate;
+            const told = watcher.count;
+            for (0..5000) |_| {
+                runtime.drainFileActions(.{ .context = watcher, .request_active_fn = Seen.active, .complete_fn = Seen.complete });
+                if (watcher.count != told) return watcher.states[told];
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestTimeout;
+        }
+    };
+    try std.testing.expectEqual(.opened, try Open.run(control, &seen, 1, Open.target(1, "report.html")));
+    try std.testing.expectEqual(.opened, try Open.run(control, &seen, 2, Open.target(2, "report.html")));
+    try std.testing.expectEqual(.opened, try Open.run(control, &seen, 3, Open.target(2, "other.html")));
+    // Task 1's own directory is served whole; the user's gives each page its
+    // one file.
+    for ([_][3]u16{ .{ 200, 200, 200 }, .{ 200, 404, 404 }, .{ 404, 200, 404 } }, 0..) |expected, index| {
+        for ([_][]const u8{ "report.html", "other.html", "private.json" }, expected) |name, status|
+            try std.testing.expectEqual(status, try Seen.status(pages, index, name));
+    }
+    // Pages 2 and 3 are of their Workspace's root and just asked for files
+    // beside them; what page 1 shows may read them. A page's tab is told so
+    // only while it shows the file.
+    const Second = struct {
+        fn at(owner: *web_pages.Pages, url: []const u8, loading: bool) void {
+            owner.navigated(.{ .window_id = 1, .label = web_pages.policies[1].label, .url = url, .loading = loading, .can_go_back = true, .can_go_forward = false });
+        }
+    };
+    pages.incompleteChanged();
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, true }, &seen.incomplete);
+    const file_url = pages.pages[1].file.?.site.url();
+    Second.at(pages, "https://example.com/", false);
+    try std.testing.expect(!seen.incomplete[2]);
+    // It loads again and asks for nothing: what was told stands until it has
+    // loaded, and goes then.
+    Second.at(pages, file_url, true);
+    try std.testing.expectEqual(200, try Seen.status(pages, 1, "report.html"));
+    pages.incompleteChanged();
+    Second.at(pages, file_url, true);
+    try std.testing.expect(seen.incomplete[2]);
+    Second.at(pages, file_url, false);
+    try std.testing.expect(!seen.incomplete[2]);
+    // A file that is not there is no different.
+    try std.testing.expectEqual(404, try Seen.status(pages, 1, "missing.css"));
+    pages.incompleteChanged();
+    try std.testing.expect(seen.incomplete[2]);
+    // The default browser gets Task 1's file from the very site its page is
+    // on, and the user's as the file it is.
+    try std.testing.expectEqual(.opened, try Open.settle(control, &seen, control.beginFileAction(20, Open.target(1, "report.html"), .open)));
+    try std.testing.expectEqualStrings(pages.pages[0].file.?.site.url(), Browser.url[0..Browser.url_len]);
+    try std.testing.expectEqual(@as(usize, 0), harness.null_platform.open_path_count);
+    Browser.url_len = 0;
+    try std.testing.expectEqual(.opened, try Open.settle(control, &seen, control.beginFileAction(21, Open.target(2, "report.html"), .open)));
+    try std.testing.expectEqual(@as(usize, 0), Browser.url_len);
+    try std.testing.expectEqual(@as(usize, 1), harness.null_platform.open_path_count);
+    try std.testing.expectEqualStrings("browser.app", harness.null_platform.lastOpenedApp().?);
+    // What is no web page is not shown as one, and nothing is outside.
+    try std.testing.expectEqual(.restricted, try Open.run(control, &seen, 4, Open.target(2, "private.json")));
+    try std.testing.expectEqual(.restricted, try Open.run(control, &seen, 5, Open.target(2, "../report.html")));
+    try std.testing.expectEqual(3, harness.null_platform.webview_count);
+
+    var urls: [3][web_site.max_url_bytes]u8 = undefined;
+    var served: [3][]const u8 = undefined;
+    for (&urls, &served, 0..) |*buffer, *url, index| url.* = try std.fmt.bufPrint(buffer, "{s}", .{pages.pages[index].file.?.site.url()});
+    // Task 2 left its file for the web meanwhile: its page goes all the same.
+    pages.navigated(.{ .window_id = 1, .label = web_pages.policies[1].label, .url = "https://example.com/", .can_go_back = true, .can_go_forward = false });
+
+    try control.deleteTask(1);
+    try std.testing.expectEqualSlices(u64, &.{1}, seen.released[0..seen.released_count]);
+    try Seen.refused(served[0]);
+    try std.testing.expectEqual(200, try Seen.status(pages, 1, "report.html"));
+    seen.released_count = 0;
+    try control.removeWorkspace(3);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 3 }, seen.released[0..seen.released_count]);
+    for (served[1..]) |url| try Seen.refused(url);
+    try std.testing.expectEqual(0, harness.null_platform.webview_count);
+    try std.testing.expect(try Open.run(control, &seen, 6, Open.target(2, "report.html")) != .opened);
+
+    // The logs say that sites served and stopped, and nothing of what.
+    try std.testing.expect(std.mem.indexOf(u8, seen.logged.items, "web_site.serving") != null);
+    for ([_][]const u8{ "127.0.0.1", "http", "report", "other", "private", "missing", "incomplete", key, std.fs.path.basename(chosen) }) |secret|
+        try std.testing.expect(std.mem.indexOf(u8, seen.logged.items, secret) == null);
 }
 
 test "Windows window chrome Application test roots" {
@@ -2591,6 +3116,8 @@ test {
     std.testing.refAllDecls(fs_clients);
     std.testing.refAllDecls(drafts_coordinator);
     std.testing.refAllDecls(storage_cleanup);
+    _ = @import("app/shared_change_recovery.zig");
+    std.testing.refAllDecls(earlier_output_copies);
     std.testing.refAllDecls(office_skill_root);
     std.testing.refAllDecls(account_coordinator);
     std.testing.refAllDecls(metask_http_transport);
@@ -2671,6 +3198,89 @@ test "Application file delivery freezes Workspace root and keeps all file reads 
     try std.testing.expectEqual(.cancelled, work.outcome.?.failed);
 }
 
+test "Application file delivery follows renamed outputs and gives up only what is certainly gone" {
+    const io = std.testing.io;
+    const TrackedOutput = product_task.testing.state_module.TrackedOutput;
+    // What a Run's worker does, off the main thread.
+    const Work = struct {
+        delivery: *const product_task.OwnedFileDelivery,
+        path: []const u8 = "",
+        shown: []const agent.OutputReceipt = &.{},
+        tracked: []const TrackedOutput = &.{},
+        read: agent.FileDeliveryInspection = .{ .failed = .unavailable },
+        arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
+        missing: anyerror![]const product_task.testing.state_module.MissingOutputs.Entry = error.NotStarted,
+
+        const never: std.atomic.Value(bool) = .init(false);
+        fn check(self: *@This()) void {
+            if (self.path.len != 0) self.read = self.delivery.input.inspect_fn(self.delivery.input.context, self.path, &never);
+            self.missing = product_task.testing.execution_module.missing_outputs.find(self.arena.allocator(), self.delivery, self.shown, self.tracked, &never);
+        }
+        fn execute(self: *@This()) !void {
+            const thread = try std.Thread.spawn(.{}, check, .{self});
+            thread.join();
+        }
+        fn expect(self: *@This(), expected: []const struct { []const u8, ?[]const u8 }) !void {
+            try self.execute();
+            defer _ = self.arena.reset(.free_all);
+            const missing = try self.missing;
+            try std.testing.expectEqual(expected.len, missing.len);
+            for (expected, missing) |wanted, entry| {
+                try std.testing.expectEqualStrings(wanted[0], entry.path);
+                try std.testing.expectEqualStrings(wanted[1] orelse "", entry.now orelse "");
+            }
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "workspace/images");
+    try tmp.dir.createDirPath(io, "workspace/site");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });
+    defer std.testing.allocator.free(root);
+    var delivery = FrozenFileDelivery.prepare(io, std.Thread.getCurrentId(), root).?;
+    defer delivery.deinit();
+
+    // Two pictures of one size, and a document in the Workspace itself.
+    const names = [_][]const u8{ "images/one.png", "images/two.png", "report.docx" };
+    var shown: [names.len]agent.OutputReceipt = undefined;
+    var tracked: [names.len]TrackedOutput = undefined;
+    for (names, &shown, &tracked) |name, *receipt, *output| {
+        var path: [64]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&path, "workspace/{s}", .{name}), .data = name });
+        var reading: Work = .{ .delivery = &delivery, .path = name };
+        try reading.execute();
+        defer reading.arena.deinit();
+        receipt.* = try .init(@splat(1), name, reading.read.verified);
+        output.* = .{ .id = @splat('1'), .locator = @constCast(name), .recorded = .{ .size_bytes = receipt.size_bytes, .sha256 = receipt.sha256 } };
+    }
+    var turn: Work = .{ .delivery = &delivery, .shown = &shown };
+    var later: Work = .{ .delivery = &delivery, .tracked = &tracked };
+    try turn.expect(&.{});
+    try later.expect(&.{});
+
+    try tmp.dir.rename("workspace/images/two.png", tmp.dir, "workspace/images/menu.png", io);
+    try tmp.dir.rename("workspace/report.docx", tmp.dir, "workspace/年度报告.docx", io);
+    for ([_]*Work{ &turn, &later }) |work|
+        try work.expect(&.{ .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } });
+
+    // Moved to another folder: the turn's own output is given up, an earlier
+    // one is left as it is.
+    try tmp.dir.rename("workspace/images/one.png", tmp.dir, "workspace/site/one.png", io);
+    try turn.expect(&.{ .{ "images/one.png", null }, .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } });
+    try later.expect(&.{ .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } });
+
+    // A Workspace that is not there says nothing of its files.
+    try tmp.dir.rename("workspace", tmp.dir, "elsewhere", io);
+    try turn.expect(&.{});
+    try tmp.dir.rename("elsewhere", tmp.dir, "workspace", io);
+
+    // A folder that is gone holds none of its files.
+    try tmp.dir.deleteTree(io, "workspace/images");
+    try turn.expect(&.{ .{ "images/one.png", null }, .{ "images/two.png", null }, .{ "report.docx", "年度报告.docx" } });
+}
+
 // Compiled only by the explicit account-evaluation build entry.
 pub fn runPermissionReviewEvaluation(init: std.process.Init) !void {
     return @import("app/permission_review_account_eval.zig").run(init);
@@ -2695,7 +3305,12 @@ pub fn runMemoryEvaluation(init: std.process.Init) !void {
 test {
     _ = app_stores;
     _ = sensitive_places;
+    _ = shared_sessions;
+    _ = late_sharing;
+    _ = unmade_sessions;
+    _ = @import("app/volume.zig");
     _ = @import("app/history_store.zig");
+    _ = @import("app/earlier_reasoning_efforts_test.zig");
     _ = @import("app/message_cache.zig");
     _ = @import("app/system_time_zone.zig");
 }
@@ -2977,6 +3592,7 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     try composition.instanceHandoff();
     const callbacks: native_sdk.App = .{ .name = "quit-log", .context = &composition, .event_fn = App.event, .stop_fn = App.stop };
     try App.event(&composition, &harness.runtime, .{ .lifecycle = .start });
+    for (0..2) |_| try App.event(&composition, &harness.runtime, .{ .lifecycle = .deactivate });
     try harness.runtime.dispatchCommand(callbacks, .{ .source = .tray, .name = "metawork.tray.quit", .tray_item_id = app_window.tray_quit_id });
     try App.event(&composition, &harness.runtime, .{ .window_closed = .{ .window_id = 1, .label = "main" } });
     try harness.runtime.dispatchPlatformEvent(callbacks, .app_shutdown);
@@ -2987,6 +3603,7 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     };
     if (std.mem.indexOf(u8, bytes, "\"event\":\"app.exited\"") == null) return error.ExitRecordMissingAfterStop;
     try std.testing.expectEqual(1, std.mem.count(u8, bytes, "app.window_closed"));
+    try std.testing.expectEqual(1, std.mem.count(u8, bytes, "\"event\":\"app.activation_changed\",\"fields\":{\"in_front\":false}"));
     for ([_][]const u8{ "app.instance_handoff", "app.tray_command", "app.window_created", "app.window_closed", "app.shutdown_received", "app.exited" }) |event|
         try std.testing.expect(std.mem.indexOf(u8, bytes, event) != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"reason\":\"user_quit\"") != null);
@@ -3294,6 +3911,77 @@ test "SDK consumption app activation restores the main window only on macOS" {
     try std.testing.expect(harness.null_platform.window_minimized[0]);
 }
 
+test "shared sessions: the rules the window checked are the ones the execution process gives, and only its own where nothing is shared" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "data (work)", "home (work)", "home" }) |name| try tmp.dir.createDirPath(std.testing.io, name);
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    const data_root = try std.fs.path.join(arena, &.{ root, "data (work)" });
+    for ([_]bool{ true, false }) |on| {
+        // Without a home there is no directory to share.
+        var environment = std.process.Environ.Map.init(arena);
+        if (on) try environment.put("HOME", try std.fs.path.join(arena, &.{ root, "home (work)" }));
+        // The window: what run() hands the decision.
+        const decision = shared_sessions.Decision.begin(std.testing.allocator, std.testing.io, .{
+            .kind = .release,
+            .environment = &environment,
+            .describe = shared_sessions.answerFrom(&environment),
+            .core_directory = try data_directories.path(arena, data_root, .agentcore),
+            .data_root = data_root,
+            .command_words = sensitiveCommandWords(),
+            .sink = null,
+            .limit_ms = 60_000,
+        }) orelse return error.NothingDecided;
+        defer {
+            shared_sessions.waitForThread(decision);
+            decision.release();
+        }
+        const settled = shared_sessions.Decision.settleShared(decision);
+        try std.testing.expectEqual(on, settled != null);
+        const window = try agent.permissionRuleTextsForTesting(arena, .{
+            .max_sessions = 1,
+            .protected_write_patterns = try data_directories.agentDenyPatterns(arena, data_root),
+            .shared_sessions = if (settled) |shared| .{ .directory = shared.place(), .writer_product = shared_sessions.writer_product, .write_patterns = shared.closed } else null,
+            .sensitive_command_words = sensitiveCommandWords(),
+        });
+        // The start arguments, and the execution process's reading of them.
+        var roots: execution_client.RootArguments = .{};
+        var storage: [execution_host.Host.max_extra_arguments][]const u8 = undefined;
+        var arguments: std.ArrayList([]const u8) = .initBuffer(&storage);
+        roots.append(&arguments, data_root, settled);
+        try std.testing.expectEqual(@as(usize, if (on) 3 else 1), arguments.items.len);
+        const Reading = struct {
+            items: []const []const u8,
+            pub fn next(self: *@This()) ?[]const u8 {
+                if (self.items.len == 0) return null;
+                defer self.items = self.items[1..];
+                return self.items[0];
+            }
+        };
+        var reading: Reading = .{ .items = arguments.items };
+        const shared = try execution_host.readSharedSessions(&reading, arena);
+        const received_root = arguments.items[0][execution_host.data_root_flag.len..];
+        const execution = try agent.permissionRuleTextsForTesting(arena, .{
+            .max_sessions = 1,
+            .protected_write_patterns = try data_directories.agentDenyPatterns(arena, received_root),
+            .shared_sessions = if (shared) |value| .{ .directory = value.place(), .writer_product = shared_sessions.writer_product, .write_patterns = value.closed } else null,
+            .sensitive_command_words = sensitiveCommandWords(),
+        });
+        try std.testing.expectEqual(window.len, execution.len);
+        for (window, execution) |left, right| try std.testing.expectEqualStrings(left, right);
+        // Every data directory pattern made its rules, and where nothing is
+        // shared nothing else did.
+        const own = data_directories.deny_pattern_count * 2 + sensitiveCommandWords().len + 7;
+        // Two that close the directory, and one for each way a command names it
+        // or all of the one above.
+        const shared_rules = 2 + agent.permission_facts.name_separators.len * (1 + 2 * agent.permission_facts.above_ends.len);
+        try std.testing.expectEqual(own + if (on) shared_rules else 0, execution.len);
+    }
+}
+
 test "single-instance secondary file contains only header and result" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3598,6 +4286,10 @@ fn executionStatus(context: *anyopaque) product_control.ExecutionStatus {
             .paused => .paused,
         },
         .restart_available = status.restart_available,
+        .refusal = if (status.refusal) |refusal| switch (refusal) {
+            .shared_sessions_moved => .shared_folder_moved,
+            .shared_sessions_arguments, .shared_sessions_unprotected => .shared_folder_unusable,
+        } else null,
     };
 }
 

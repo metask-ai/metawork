@@ -47,6 +47,23 @@ pub fn parameterBytes(items: []const sql.Mutation) usize {
 /// out, exactly as the build that wrote that store would have. A migration
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "context_compacted", .version = 38 },
+    .{ .column = "title_by_user", .version = 43 },
+    .{ .column = "share_state", .version = 42 },
+    .{ .column = "shared_session_id", .version = 42 },
+    .{ .column = "share_origin", .version = 42 },
+    .{ .column = "share_root", .version = 42 },
+    .{ .column = "share_published", .version = 42 },
+    .{ .column = "share_deleting", .version = 42 },
+    .{ .column = "synced_title", .version = 42 },
+    .{ .column = "synced_archived", .version = 42 },
+    .{ .column = "own_content_id", .version = 42 },
+    .{ .column = "own_count", .version = 42 },
+    .{ .column = "own_tail_digest", .version = 42 },
+    .{ .column = "checkpoint_told_run_id", .version = 42 },
+    .{ .column = "checkpoint_told_compact_id", .version = 42 },
+    .{ .column = "shared_copy", .version = 42 },
+    .{ .column = "reasoning_effort", .version = 39 },
     .{ .column = "updated_output_contents_json", .version = 35 },
     .{ .column = "mcp_tool_name", .version = 34 },
     .{ .column = "checkpoint_context_source_id", .version = 33 },

@@ -111,6 +111,9 @@ pub const Runtime = struct {
 pub const Factory = struct {
     context: ?*anyopaque,
     create_fn: *const fn (?*anyopaque, contract.control.EventReadyNotifier) ?Runtime,
+    /// Asked after `create_fn` made none: why this process will not run as it
+    /// was started, or null when what failed may work the next time.
+    refusal_fn: ?*const fn (?*anyopaque) ?rpc.StartRefusal = null,
 };
 
 pub const Options = struct {
@@ -189,7 +192,10 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
     self.runtime = options.factory.create_fn(options.factory.context, .{
         .context = self,
         .notify_fn = notifyEvents,
-    }) orelse return .resource_unavailable;
+    }) orelse {
+        if (options.factory.refusal_fn) |refusal| if (refusal(options.factory.context)) |why| self.refuse(why);
+        return .resource_unavailable;
+    };
     if (self.log_sink) |sink| sink.record(.info, .@"execution.serving", .{});
 
     const forwarder = std.Thread.spawn(
@@ -304,6 +310,21 @@ const Server = struct {
             if (reported) _ = self.outbound.awaitFinal(until);
         }
         hardExit(@intFromEnum(exit));
+    }
+
+    /// Ends the process because it will not run as it was started, telling the
+    /// UI half so in a last frame: it starts none after this one on its own.
+    fn refuse(self: *Server, why: rpc.StartRefusal) noreturn {
+        const until = logging.deadline(self.io, fail_report_ms);
+        var bytes: [channel.max_control_payload_bytes]u8 = undefined;
+        const written = payload.encode(rpc.Control, .{ .start_refused = why }, &bytes);
+        const reported = self.outbound.queueFinal(bytes[0..written]);
+        if (self.log_sink) |sink| {
+            sink.record(.@"error", .@"execution.start_refused", .{ .origin = .environment, .reason = why });
+            _ = logging.flush(until);
+        }
+        if (reported) _ = self.outbound.awaitFinal(until);
+        hardExit(@intFromEnum(Exit.start_refused));
     }
 
     /// After a refusal at `site` that may pass: returns once it is worth
@@ -752,7 +773,7 @@ fn deliver(context: ?*anyopaque, kind: agent_link.Kind, correlation: u64, bytes:
                     // gone quiet is summed up here.
                     self.shortage.poll();
                 },
-                .pong, .cancel, .resource_failure => {
+                .pong, .cancel, .resource_failure, .start_refused => {
                     self.violated.store(true, .release);
                     return .stop;
                 },
@@ -919,14 +940,7 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
                 .session = opened.options,
                 .checkpoint_limits = request.checkpoint_limits,
                 .source = source.source(),
-                .expectation = .{
-                    .revoke_session_grants = request.expectation.revoke_session_grants,
-                    .logical_session_id = request.expectation.logical_session_id,
-                    .checkpoint_generation = request.expectation.checkpoint_generation,
-                    .last_run_id = request.expectation.last_run_id,
-                    .last_compact_id = request.expectation.last_compact_id,
-                    .model = request.expectation.model,
-                },
+                .expectation = request.expectation.into(),
             };
             const route = runtime.restoreSessionRoute(options) catch |err| return replyError(self, err);
             const id = self.need(.bookkeeping, Registry.add, .{ &self.registry, self, route.id, request.session.task_id, route.session });
@@ -934,6 +948,13 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
         },
         .request_run_termination => return reply(self, method, runtime.requestRunTermination(request.session_id, request.run_id, request.signal)),
         .restore_admission => return reply(self, method, runtime.restoreAdmission(request.releasing_route_id)),
+        .shared_rename => return reply(self, method, runtime.changeSaved(request.target, .{ .rename = request.rename })),
+        .shared_set_archived => return reply(self, method, runtime.changeSaved(request.target, .{ .set_archived = request.archived })),
+        .shared_delete => return reply(self, method, runtime.changeSaved(request.target, .{ .delete = request.expected })),
+        .shared_poll_handoff => {
+            const polled = runtime.pollHandoffs(request.route_ids, arena) catch |err| return replyError(self, err);
+            return reply(self, method, polled);
+        },
         .activate_mcp => {
             const outcome = runtime.activateMcp() catch |err| return replyError(self, err);
             return replyActivation(self, method, outcome, arena);
@@ -969,6 +990,9 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
                 .issues = projection.issues,
             });
         },
+        .shared_occupancy => return reply(self, method, runtime.lookAtShared(arena, request)),
+        .shared_read_messages => return reply(self, method, runtime.readShared(arena, request)),
+        .shared_request_handoff => return reply(self, method, runtime.requestSharedHandoff(arena, request)),
         .probe_mcp => {
             var input = self.retry(.bookkeeping, standInMembership, .{ self, request, true }) catch |err| switch (err) {
                 error.OutOfMemory => unreachable, // waited out, or the process is gone
@@ -1089,10 +1113,13 @@ fn answerSession(
         .clear_skill_policy => reply(self, method, session.clearSkillPolicy()),
         .set_model => reply(self, method, session.setModel(request.model)),
         .set_reasoning_effort => reply(self, method, session.setReasoningEffort(request.effort)),
+        .shared_answer_handoff => reply(self, method, session.answerHandoff(request.answer)),
         .snapshot => reply(self, method, session.snapshot()),
         .update_permission_mode => reply(self, method, session.updatePermissionMode(request.expected, request.target)),
         .conversation_bounds => reply(self, method, session.conversationBounds()),
-        .rewind_to_user_message => reply(self, method, session.rewindToUserMessage(request.position)),
+        .rewind_to_user_message => reply(self, method, if (request.prepared_run_id != 0) session.rewindForPreparedRun(request.prepared_run_id, request.position) else session.rewindToUserMessage(request.position)),
+        .confirm_synced => reply(self, method, session.confirmSynced(request.content_id)),
+        .saved_turns => reply(self, method, session.savedTurns(arena, request.session_id, request.from)),
         .set_instructions => reply(self, method, session.setInstructions(request)),
         .update_credential => reply(self, method, session.updateCredential(request.credential)),
         .request_termination => reply(self, method, session.requestTermination(request.run_id, request.signal)),
@@ -1145,6 +1172,7 @@ fn answerSession(
         .request_compact_cancellation => reply(self, method, session.requestCompactCancellation(request.operation_id, request.interruption)),
         .respond_permission => reply(self, method, session.respondPermission(request.run_id, request.request_id, request.choice)),
         .release_ui_unanswered => reply(self, method, session.releaseUiUnanswered(request.run_id, request.request_id)),
+        .cancel_ui_request => reply(self, method, session.cancelUiRequest(request.run_id, request.request_id)),
         .answer_scheduled_tasks => reply(self, method, session.answerScheduledTasks(request.run_id, request.request_id, request.succeeded, request.bytes)),
         .answer_memory => reply(self, method, session.answerMemory(request.run_id, request.request_id, request.succeeded, request.bytes)),
         .fail_ui_request_identity_contract => reply(self, method, session.failUiRequestIdentityContract(request.run_id)),
@@ -1270,12 +1298,19 @@ fn answerSession(
         .restore_session,
         .request_run_termination,
         .restore_admission,
+        .shared_poll_handoff,
         .activate_mcp,
         .create_mcp_admission_selection,
         .apply_mcp_configuration,
         .probe_mcp,
         .query_skill_catalog,
         .release_skill_catalog,
+        .shared_rename,
+        .shared_set_archived,
+        .shared_delete,
+        .shared_occupancy,
+        .shared_read_messages,
+        .shared_request_handoff,
         => comptime unreachable,
     };
 }
@@ -1727,6 +1762,7 @@ const RunEffects = struct {
                 .output = .{ .context = self, .commit_fn = commitImage },
             },
             .transport = .{ .context = &self.image_side, .perform_fn = perform },
+            .images = .{ .context = self, .read_fn = ReadImage(.image_read).read },
         };
     }
 
@@ -1780,24 +1816,28 @@ const RunEffects = struct {
             .credential = .{ .context = &self.vision_side, .read_fn = readCredential },
             .transport = .{ .context = &self.vision_side, .perform_fn = perform },
             .context = self,
-            .read_fn = readVision,
+            .read_fn = ReadImage(.vision_read).read,
         };
     }
 
-    fn readVision(ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8, cancellation: *const contract.CompletionCancellation) contract.view_image.Read {
-        const self: *RunEffects = @ptrCast(@alignCast(ctx));
-        var answer = callBackChecked(self.server, .vision_read, self.handle, .{ .run_id = self.run_id, .path = path }, .http(cancellation)) catch |err| return .{
-            .failed = if (cancellation.isRequested()) .cancelled else .{ .service_failed = switch (err) {
-                error.CallbackUnavailable => .callback_unavailable,
-                error.LinkClosed => .link_closed,
-            } },
+    fn ReadImage(comptime callback: rpc.Callback) type {
+        return struct {
+            fn read(ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8, cancellation: *const contract.CompletionCancellation) contract.view_image.Read {
+                const self: *RunEffects = @ptrCast(@alignCast(ctx));
+                var answer = callBackChecked(self.server, callback, self.handle, .{ .run_id = self.run_id, .path = path }, .http(cancellation)) catch |err| return .{
+                    .failed = if (cancellation.isRequested()) .cancelled else .{ .service_failed = switch (err) {
+                        error.CallbackUnavailable => .callback_unavailable,
+                        error.LinkClosed => .link_closed,
+                    } },
+                };
+                defer answer.deinit();
+                const image = switch (answer.value) {
+                    .failed => return answer.value,
+                    .image => |img| img,
+                };
+                return .{ .image = .{ .format = image.format, .bytes = allocator.dupe(u8, image.bytes) catch return .{ .failed = .{ .size_limit = .resource } } } };
+            }
         };
-        defer answer.deinit();
-        const image = switch (answer.value) {
-            .failed => return answer.value,
-            .image => |img| img,
-        };
-        return .{ .image = .{ .format = image.format, .bytes = allocator.dupe(u8, image.bytes) catch return .{ .failed = .{ .size_limit = .resource } } } };
     }
 
     fn deliveryInput(self: *RunEffects) contract.FileDeliveryInput {

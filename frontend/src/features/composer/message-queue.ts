@@ -90,6 +90,22 @@ export function insertUnavailable(message: QueuedMessage): MessageId | null {
   return blocker === null ? null : `queue.insert_blocker.${blocker}`;
 }
 
+/**
+ * Why "stop and send" is unavailable for this row, or null when it is not.
+ * What only keeps a message out of the Run in flight does not keep it from
+ * going next in that Run's place.
+ */
+export function interruptUnavailable(message: QueuedMessage): MessageId | null {
+  switch (message.queue.insertBlocker) {
+    case "unsupported_input":
+    case "skill_run":
+    case "capacity_reached":
+      return null;
+    default:
+      return insertUnavailable(message);
+  }
+}
+
 /** The first queued message in FIFO order that can be inserted now, if any. */
 export function firstInsertableQueuedMessage(
   messages: readonly QueuedMessage[],

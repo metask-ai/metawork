@@ -1172,6 +1172,43 @@ test("a model's reasoning effort is set through Models and its two refusals stay
   }
 });
 
+test("a Task's reasoning effort is set for the model it is shown with, and each refusal keeps its reason", async () => {
+  const calls = [];
+  const results = [
+    { accepted: true, taskId: "11", reason: null },
+    { accepted: false, taskId: "11", reason: "model_changed" },
+    { accepted: false, taskId: "11", reason: "persistence_failed" },
+  ];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return results[calls.length - 1];
+    }),
+  });
+  const kimi = { sourceId: "metask", modelId: "kimi-k3.1-pro" };
+  for (const expected of results)
+    assert.deepEqual(
+      await client.tasks.setReasoningEffort("11", kimi, "low"),
+      expected,
+    );
+  assert.deepEqual(calls[0], {
+    command: "metawork.tasks.setReasoningEffort",
+    payload: { taskId: "11", modelRef: kimi, reasoningEffort: "low" },
+  });
+  for (const malformed of [
+    { accepted: true, taskId: "12", reason: null },
+    { accepted: true, taskId: "11", reason: "model_changed" },
+    { accepted: false, taskId: "11", reason: null },
+    { accepted: false, taskId: "11", reason: "unavailable" },
+    { accepted: true, taskId: "11", reason: null, selectionRevision: "2" },
+  ]) {
+    const rejecting = new BridgeClient({
+      bridge: bridgeWith(async () => malformed),
+    });
+    await assert.rejects(rejecting.tasks.setReasoningEffort("11", kimi, "low"));
+  }
+});
+
 test("Run wire preserves expanded UTF-8 text with JSON escapes", async () => {
   const text = '界\n"'.repeat(52428) + "xxxx";
   assert.equal(new TextEncoder().encode(text).byteLength, 256 * 1024);
@@ -1228,6 +1265,34 @@ test("sendInput addresses Task acceptance and validates its exact operation", as
     );
     Object.assign(receipt, original);
   }
+});
+
+test("asking for a queued message in place of a Run names the Run", async () => {
+  const calls = [];
+  const answer = {
+    taskId: "1",
+    operationId: "input-1",
+    accepted: false,
+    reason: "run_changed",
+  };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return answer;
+    }),
+  });
+  assert.deepEqual(
+    await client.tasks.interruptWithInput("1", "4", "input-1"),
+    answer,
+  );
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.tasks.interruptWithInput",
+      payload: { taskId: "1", runId: "4", operationId: "input-1" },
+    },
+  ]);
+  answer.operationId = "input-2";
+  await assert.rejects(client.tasks.interruptWithInput("1", "4", "input-1"));
 });
 
 test("queued and stopped message commands name the message, and Stop names only the Task", async () => {

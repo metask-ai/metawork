@@ -2902,6 +2902,9 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
         pongs: usize = 0,
         deletes: usize = 0,
         failure: ?anyerror = null,
+        /// What the peer is doing, for the report of a failed scenario.
+        step: []const u8 = "accept the tool call",
+        const request_timeout_ms = 5000;
         const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}";
         const pong = "{\"jsonrpc\":\"2.0\",\"id\":\"server-ping\",\"result\":{}}";
         const result = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"value\":42}}";
@@ -2932,6 +2935,15 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
             const count = try reader.readSliceShort(storage);
             return storage[0..count];
         }
+        /// Sends a whole answer. The client may be done, and the test cancel
+        /// this peer, as soon as the bytes arrive. Windows then reports the
+        /// delivered send as canceled, which reads as a failed write, so a
+        /// cancellation waits until the send has ended.
+        fn send(self: *@This(), writer: *std.Io.net.Stream.Writer) !void {
+            const protection = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(protection);
+            writer.interface.flush() catch return writer.err.?;
+        }
         fn serve(self: *@This()) !void {
             var original = try self.listener.accept(self.io);
             defer original.close(self.io);
@@ -2940,6 +2952,7 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
             var original_reader = original.reader(self.io, &original_read);
             var original_writer = original.writer(self.io, &original_write);
             var server: std.http.Server = .init(&original_reader.interface, &original_writer.interface);
+            self.step = "read the tool call";
             var request = try server.receiveHead();
             try headers(&request, "Bearer access-one", "");
             var request_storage: [512]u8 = undefined;
@@ -2959,7 +2972,9 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
                 try response.writer.print("data: {s}\n\n", .{result});
             }
             try response.writer.flush();
-            try response.flush();
+            self.step = "send the stream with the ping";
+            try self.send(&original_writer);
+            self.step = "accept the pong";
             var reply_stream = try self.listener.accept(self.io);
             defer reply_stream.close(self.io);
             var reply_read: [4096]u8 = undefined;
@@ -2967,6 +2982,7 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
             var reply_reader = reply_stream.reader(self.io, &reply_read);
             var reply_writer = reply_stream.writer(self.io, &reply_write);
             var reply_server: std.http.Server = .init(&reply_reader.interface, &reply_writer.interface);
+            self.step = "read the pong";
             var reply = try reply_server.receiveHead();
             try headers(&reply, "Bearer access-one", "stream-session");
             var reply_storage: [512]u8 = undefined;
@@ -2974,26 +2990,41 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
             if (std.mem.eql(u8, reply_body, rpc)) self.tool_posts += 1 else self.pongs += 1;
             if (!std.mem.eql(u8, reply_body, pong)) return error.UnexpectedPong;
             if (self.scenario == .cancel_pong) {
+                self.step = "leave the pong unanswered";
                 self.cancelled.store(true, .release);
                 try std.Io.sleep(self.io, .fromSeconds(60), .awake);
                 return error.ExpectedCancellation;
             }
             if (self.scenario == .auth or self.scenario == .scope_echo) {
-                try reply.respond("{\"error\":\"denied\"}", .{ .status = .unauthorized, .keep_alive = false, .extra_headers = &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "WWW-Authenticate", .value = if (self.scenario == .scope_echo) "Bearer scope=\"access-two\"" else "Bearer scope=\"files.read\"" } } });
+                try reply.respondUnflushed("{\"error\":\"denied\"}", .{ .status = .unauthorized, .keep_alive = false, .extra_headers = &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "WWW-Authenticate", .value = if (self.scenario == .scope_echo) "Bearer scope=\"access-two\"" else "Bearer scope=\"files.read\"" } } });
             } else {
-                try reply.respond("", .{ .status = .accepted, .keep_alive = false, .extra_headers = if (self.scenario == .wrong_session) &.{.{ .name = "Mcp-Session-Id", .value = "wrong-session" }} else &.{} });
+                try reply.respondUnflushed("", .{ .status = .accepted, .keep_alive = false, .extra_headers = if (self.scenario == .wrong_session) &.{.{ .name = "Mcp-Session-Id", .value = "wrong-session" }} else &.{} });
             }
+            self.step = "answer the pong";
+            try self.send(&reply_writer);
             if (self.scenario == .timeout_stream) {
+                // The client closes the pong's connection once it has the
+                // answer. Only then does its request reach the deadline.
+                self.step = "wait for the client to finish the pong";
+                if (reply_reader.interface.takeByte()) |_| return error.UnexpectedRequest else |err| switch (err) {
+                    error.EndOfStream => {},
+                    error.ReadFailed => return reply_reader.err.?,
+                }
+                self.step = "leave the stream open past the deadline";
+                testing.Clock.skip(request_timeout_ms);
                 try std.Io.sleep(self.io, .fromSeconds(60), .awake);
                 return error.ExpectedTimeout;
             }
             if (self.scenario == .waiting) {
                 try response.writer.print("data: {s}\n\n", .{result});
                 try response.writer.flush();
-                try response.flush();
+                self.step = "send the result";
+                try self.send(&original_writer);
             }
-            _ = original_reader.interface.discardRemaining() catch {};
+            self.step = "wait for the client to leave the stream";
+            _ = original_reader.interface.discardRemaining() catch if (original_reader.err.? == error.Canceled) return error.Canceled;
             if (self.scenario != .buffered and self.scenario != .waiting) return;
+            self.step = "accept the DELETE";
             var close_stream = try self.listener.accept(self.io);
             defer close_stream.close(self.io);
             var close_read: [4096]u8 = undefined;
@@ -3001,11 +3032,14 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
             var close_reader = close_stream.reader(self.io, &close_read);
             var close_writer = close_stream.writer(self.io, &close_write);
             var close_server: std.http.Server = .init(&close_reader.interface, &close_writer.interface);
+            self.step = "read the DELETE";
             var close = try close_server.receiveHead();
             if (close.head.method != .DELETE) return error.UnexpectedRequest;
             try headers(&close, "Bearer access-two", "stream-session");
             self.deletes += 1;
-            try close.respond("", .{ .keep_alive = false });
+            try close.respondUnflushed("", .{ .keep_alive = false });
+            self.step = "answer the DELETE";
+            try self.send(&close_writer);
         }
     };
     for (std.enums.values(Scenario)) |scenario| {
@@ -3013,6 +3047,8 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
         var threaded = std.Io.Threaded.init(allocator, .{ .async_limit = .nothing });
         defer threaded.deinit();
         const io = threaded.io();
+        var clock: testing.Clock = undefined;
+        const client_io = clock.start(io);
         const slot = try HttpAuthSlot.create(allocator, io, "server", @splat(0), 1, 1, .{ .access_token = "access-one", .refresh_token = "refresh-one", .client_secret = "client-secret" });
         defer slot.release();
         const slots = try allocator.alloc(*HttpAuthSlot, 1);
@@ -3025,21 +3061,22 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
         const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/mcp", .{listener.socket.address.getPort()});
         defer allocator.free(url);
         var engine: http_execution.Engine = undefined;
-        engine.init(allocator, io);
+        engine.init(allocator, client_io);
         defer engine.deinit();
-        var context: HttpContext = .{ .http_engine = &engine, .isolation = .public, .allocator = allocator, .io = io, .arena = .init(allocator), .url = url, .custom_headers = &.{}, .secret_values = &.{}, .authorization = slot, .backend = undefined };
+        var context: HttpContext = .{ .http_engine = &engine, .isolation = .public, .allocator = allocator, .io = client_io, .arena = .init(allocator), .url = url, .custom_headers = &.{}, .secret_values = &.{}, .authorization = slot, .backend = undefined };
         defer context.arena.deinit();
-        context.backend = try agent.McpHttpBackend.init(.{ .io = io, .allocator = allocator, .endpoint = context.endpoint(), .max_response_bytes = 4096 });
+        context.backend = try agent.McpHttpBackend.init(.{ .io = client_io, .allocator = allocator, .endpoint = context.endpoint(), .max_response_bytes = 4096 });
         defer context.backend.deinit() catch unreachable;
         const transport = context.backend.transport();
         const connection = transport.open_fn(transport.context, .actual, .compat_2025_11_25, 5000).connection;
         var open = true;
         defer if (open) transport.close_fn(connection);
         var peer: Peer = .{ .io = io, .listener = &listener, .authorizations = &authorizations, .scenario = scenario };
+        errdefer std.debug.print("MCP HTTP ping scenario {t} failed; the peer's last step: {s}\n", .{ scenario, peer.step });
         var task = try std.Io.concurrent(io, Peer.run, .{&peer});
         var running = true;
         defer if (running) task.cancel(io);
-        const outcome = transport.request_fn(connection, allocator, Peer.rpc, if (scenario == .timeout_stream) 200 else 5000, .{ .context = &peer, .is_cancelled_fn = Peer.isCancelled });
+        const outcome = transport.request_fn(connection, allocator, Peer.rpc, Peer.request_timeout_ms, .{ .context = &peer, .is_cancelled_fn = Peer.isCancelled });
         transport.close_fn(connection);
         open = false;
         task.cancel(io);
@@ -3075,6 +3112,40 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
 }
 
 pub const testing = if (builtin.is_test) struct {
+    /// The clock an HTTP client under test times its requests by. It runs with
+    /// the machine until the test skips ahead, so a request reaches its
+    /// timeout when the test says and not because the machine is slow. The
+    /// HTTP engine looks at its clock at least once a second, which is how
+    /// soon a request notices. One test at a time uses it.
+    pub const Clock = struct {
+        var machine: std.Io = undefined;
+        var skipped_ms: std.atomic.Value(i64) = .init(0);
+        vtable: std.Io.VTable,
+
+        pub fn start(self: *Clock, io: std.Io) std.Io {
+            machine = io;
+            skipped_ms.store(0, .release);
+            self.vtable = io.vtable.*;
+            self.vtable.now = now;
+            self.vtable.sleep = sleep;
+            return .{ .userdata = io.userdata, .vtable = &self.vtable };
+        }
+
+        pub fn skip(milliseconds: u32) void {
+            _ = skipped_ms.fetchAdd(milliseconds, .acq_rel);
+        }
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            return machine.vtable.now(userdata, clock).addDuration(.fromMilliseconds(skipped_ms.load(.acquire)));
+        }
+
+        fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            var until = timeout;
+            if (until == .deadline) until.deadline.raw = until.deadline.raw.subDuration(.fromMilliseconds(skipped_ms.load(.acquire)));
+            return machine.vtable.sleep(userdata, until);
+        }
+    };
+
     pub fn pendingAuthorizations(allocator: std.mem.Allocator, io: std.Io) !HttpAuthorizations {
         const slot = try HttpAuthSlot.create(allocator, io, "server", @splat(0), 1, 1, .{ .access_token = "fixture-access" });
         errdefer slot.release();

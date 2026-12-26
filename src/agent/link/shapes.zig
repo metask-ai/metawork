@@ -231,6 +231,7 @@ pub const TerminalResult = struct {
     permission_verification: ?control.PermissionVerification = null,
     environment_fault: ?control.EnvironmentFault = null,
     refused_before_admission: bool = false,
+    saved_copy: control.SavedCopy = .none,
 
     pub fn from(value: *const control.TerminalResult) TerminalResult {
         return .{
@@ -260,6 +261,7 @@ pub const TerminalResult = struct {
             .permission_verification = value.permission_verification,
             .environment_fault = value.environment_fault,
             .refused_before_admission = value.refused_before_admission,
+            .saved_copy = value.saved_copy,
         };
     }
 
@@ -303,6 +305,7 @@ pub const TerminalResult = struct {
             .permission_verification = self.permission_verification,
             .environment_fault = self.environment_fault,
             .refused_before_admission = self.refused_before_admission,
+            .saved_copy = self.saved_copy,
         };
     }
 };
@@ -325,6 +328,7 @@ pub const CompactTerminalResult = struct {
     interruption: ?control.ExternalInterruption,
     failure: ?control.TerminalFailure,
     session_disposition_at_completion: control.SessionDisposition,
+    saved_copy: control.SavedCopy = .none,
 
     pub fn from(value: *const control.CompactTerminalResult) CompactTerminalResult {
         return .{
@@ -342,6 +346,7 @@ pub const CompactTerminalResult = struct {
             .cache_read_input_tokens = value.cache_read_input_tokens,
             .cache_creation_input_tokens = value.cache_creation_input_tokens,
             .interruption = value.interruption,
+            .saved_copy = value.saved_copy,
             .failure = value.failure,
             .session_disposition_at_completion = value.session_disposition_at_completion,
         };
@@ -369,6 +374,7 @@ pub const CompactTerminalResult = struct {
             .cache_read_input_tokens = self.cache_read_input_tokens,
             .cache_creation_input_tokens = self.cache_creation_input_tokens,
             .interruption = self.interruption,
+            .saved_copy = self.saved_copy,
             .failure = self.failure,
             .session_disposition_at_completion = self.session_disposition_at_completion,
         };
@@ -384,6 +390,7 @@ pub const CheckpointDescription = struct {
     registered: bool,
     last_run_id: u64,
     last_compact_id: u64,
+    told: checkpoint.OperationIds,
     checkpoint_generation: u64,
     permission_mode: @FieldType(checkpoint.Description, "permission_mode"),
     policy_generation: u64,
@@ -414,6 +421,7 @@ pub const CheckpointDescription = struct {
     invalidated_skill_authority: u32,
     invalidated_permission_rules: u32,
     invalidated_mcp_bindings: u32,
+    content_id: ?[]const u8,
 
     /// Allocated here, freed by `checkpoint.Description.deinit` through the
     /// `allocator` field this sets: the caller's half owns its own copy and
@@ -432,15 +440,19 @@ pub const CheckpointDescription = struct {
             null;
         errdefer if (revision) |value| allocator.free(value);
         const fingerprint = try allocator.dupe(u8, self.mcp_selection_fingerprint);
+        errdefer allocator.free(fingerprint);
+        const content_id: ?[]u8 = if (self.content_id) |value| try allocator.dupe(u8, value) else null;
 
         return .{
             .allocator = allocator,
+            .content_id = content_id,
             .session_id = session_id,
             .origin = self.origin,
             .lifecycle = self.lifecycle,
             .registered = self.registered,
             .last_run_id = self.last_run_id,
             .last_compact_id = self.last_compact_id,
+            .told = self.told,
             .checkpoint_generation = self.checkpoint_generation,
             .permission_mode = self.permission_mode,
             .policy_generation = self.policy_generation,
@@ -560,6 +572,9 @@ pub const SessionOpenOptions = struct {
     /// Runtime checks exactly as it checks one of its own.
     mcp_selection: ?contract.mcp.catalog.SelectionWire,
     operation_id_floor: surface.OperationIdFloor,
+    saved_session: surface.SavedSession,
+    sync_gate: bool,
+    shared_directory_used: bool,
 };
 
 const model_binding_type = @FieldType(surface.SessionOpenOptions, "model_binding");

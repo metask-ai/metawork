@@ -33,6 +33,73 @@ test("Product view decodes the exact Host fixture without reconstructing missing
   assert.equal(view.scheduledTasks, null);
 });
 
+test("Product view says why new Tasks are not shared only when the Host does", () => {
+  assert.equal("newTasksNotShared" in decodeAppSnapshot(fixture), false);
+  const told = (value) =>
+    decodeAppSnapshot({
+      ...fixture,
+      context: { ...fixture.context, newTasksNotShared: value },
+    }).newTasksNotShared;
+  for (const value of [
+    { reason: "metacodes_elsewhere", path: "/other/sessions" },
+    { reason: "metacodes_fell_back", path: null },
+    { reason: "network_path", path: "/share/sessions" },
+    { reason: "confirming", path: "/slow/sessions" },
+    { reason: "unconfirmed", path: null },
+    { reason: "directory_missing", path: "/drive/sessions" },
+    { reason: "cannot_open", path: "/home/u/.metask/sessions" },
+    { reason: "not_absolute", path: "sessions" },
+    { reason: "overlaps_metawork", path: "/data/sessions" },
+    { reason: "path_unusable", path: null },
+    { reason: "no_home", path: null },
+  ])
+    assert.deepEqual(told(value), value);
+  for (const value of [
+    null,
+    { reason: "unresolved", path: null },
+    { reason: "network_path", path: "" },
+    { reason: "network_path" },
+  ])
+    assert.throws(() => told(value), /newTasksNotShared/);
+});
+
+test("Product view says where new Tasks are shared, and never beside a reason why they are not", () => {
+  assert.equal("newTasksShared" in decodeAppSnapshot(fixture), false);
+  const told = (context) =>
+    decodeAppSnapshot({
+      ...fixture,
+      context: { ...fixture.context, ...context },
+    });
+  for (const newTasksShared of [
+    { path: "/home/u/.metask/sessions" },
+    { path: null },
+  ])
+    assert.deepEqual(told({ newTasksShared }).newTasksShared, newTasksShared);
+  for (const newTasksShared of [null, {}, { path: "" }])
+    assert.throws(() => told({ newTasksShared }), /newTasksShared/);
+  assert.throws(
+    () =>
+      told({
+        newTasksShared: { path: null },
+        newTasksNotShared: { reason: "no_home", path: null },
+      }),
+    /either shared or not/,
+  );
+});
+
+test("Product view says of the shared folder only that it may come, or not in this run", () => {
+  assert.equal("sharedFolder" in decodeAppSnapshot(fixture), false);
+  const told = (value) =>
+    decodeAppSnapshot({
+      ...fixture,
+      context: { ...fixture.context, sharedFolder: value },
+    }).sharedFolder;
+  for (const value of ["confirming", "not_this_run"])
+    assert.equal(told(value), value);
+  for (const value of [null, "usable", ""])
+    assert.throws(() => told(value), /sharedFolder/);
+});
+
 test("process groups accept every Host tool kind, including ManageMcp in flight", () => {
   const { kinds, segment } = processToolsFixture;
   const view = structuredClone(fixture);
@@ -51,7 +118,7 @@ test("process groups accept every Host tool kind, including ManageMcp in flight"
     const [group] =
       decodeAppSnapshot(view).taskPage.task.runs[0].process.segments;
     assert.deepEqual(group.tools, { [kind]: 1 });
-    assert.equal(group.firstTool.kind, kind);
+    assert.equal(group.lastTool.kind, kind);
     assert.equal(group.running.kind, kind);
   }
   process.segments = [{ ...segment, tools: { future_tool: 2 } }];
@@ -67,7 +134,7 @@ test("a connector's calls decode with the names the Host kept for them", () => {
     return decodeAppSnapshot(view).taskPage.task.runs[0].process.segments[0];
   };
   assert.deepEqual(decode(connectorSegment), connectorSegment);
-  for (const entry of ["firstTool", "running"]) {
+  for (const entry of ["lastTool", "running"]) {
     const { connectorNamespace: ignored, ...without } = connectorSegment[entry];
     assert.throws(() => decode({ ...connectorSegment, [entry]: without }));
     assert.throws(() =>
@@ -579,11 +646,6 @@ test("the conversation lists each output once per path, whatever made it", () =>
   const decoded = decodeAppSnapshot(list(generated, delivered)).taskPage.task;
   assert.deepEqual(decoded.conversationOutputs[0], generated);
   assert.deepEqual(decoded.conversationOutputs[1], delivered);
-  const versioned = { ...delivered, versionCount: 2 };
-  assert.deepEqual(
-    decodeAppSnapshot(list(versioned)).taskPage.task.conversationOutputs,
-    [versioned],
-  );
   // Media generated before every output was read: no bytes to check.
   const video = {
     ...generated,
@@ -609,9 +671,6 @@ test("the conversation lists each output once per path, whatever made it", () =>
     [{ ...generated, fileReferenceId: "file-3-1-4-1" }],
     [{ ...generated, kind: "file", sizeBytes: null, contentVersion: null }],
     [{ ...generated, contentVersion: null }],
-    [{ ...generated, versionCount: 1 }],
-    [{ ...generated, versionCount: "2" }],
-    [{ ...hidden, versionCount: 2 }],
     [{ ...hidden, contentVersion: generated.contentVersion }],
     [{ ...generated, runId: "999" }],
     [{ ...generated, displayPath: "../sky.png" }],

@@ -6,6 +6,10 @@ import {
   type CSSProperties,
   type RefObject,
 } from "react";
+import {
+  maxFittedImagePixels,
+  maxFittedImageSide,
+} from "../../contracts/contracts.ts";
 import type {
   FilePreview,
   FileTarget,
@@ -16,11 +20,13 @@ import {
   FileMenuScope,
   useFileMenuTrigger,
 } from "../../components/FileMenu.tsx";
-import { originalImageCopy } from "../../components/preview-image-copy.ts";
+import {
+  originalImageCopy,
+  withinWebView,
+} from "../../components/preview-image-copy.ts";
 import { PreviewImageView } from "../../components/PreviewImageView.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { MediaLightbox } from "../../components/MediaLightbox.tsx";
-import { VersionNote } from "../../components/VersionNote.tsx";
 import { MediaChoices } from "./MediaChoices.tsx";
 import { fileName } from "./FileCard.tsx";
 import { DescribedFileCard } from "./DescribedFileCard.tsx";
@@ -32,7 +38,6 @@ import {
   type FileThumbnailLoader,
 } from "./reply-files.ts";
 
-import { useFileDescription } from "./useFileDescription.ts";
 import { itemSlots, navigateMedia, type MediaSlot } from "./media-grid.ts";
 import { MediaStatusTile } from "./MediaStatusTile.tsx";
 
@@ -47,8 +52,6 @@ export type ReplyImageItem = {
   openable?: boolean;
   /** A new one is other content: the picture is read again. */
   contentVersion?: string | null;
-  /** Of an earlier version: opens the file as it is now. */
-  onLatest?: (opener: HTMLButtonElement | null) => void;
 };
 
 type ImageOptions = {
@@ -108,6 +111,24 @@ function thumbnailBox(size: MediaSize): CSSProperties {
   };
 }
 
+/**
+ * The size the viewer tier delivers an original at, as its sides tell: its own,
+ * or about that of the Host's fit. One past the limits by its bytes alone comes
+ * smaller, in the same shape.
+ */
+function deliveredSize(original: MediaSize): MediaSize {
+  if (withinWebView(original)) return original;
+  const { width, height } = original;
+  const scale = Math.min(
+    maxFittedImageSide / Math.max(width, height),
+    Math.sqrt(maxFittedImagePixels / (width * height)),
+  );
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
 const failure: Picture = {
   state: "error",
   content: "",
@@ -115,9 +136,14 @@ const failure: Picture = {
   redacted: false,
 };
 
-/** One read of a picture: its file, the content it is read for, and the try. */
+/** One read of a picture: its file, where it is, the content, and the try. */
 function imageRequest(item: ReplyImageItem, attempt: number): string {
-  return JSON.stringify([item.target, item.contentVersion ?? null, attempt]);
+  return JSON.stringify([
+    item.target,
+    item.displayPath,
+    item.contentVersion ?? null,
+    attempt,
+  ]);
 }
 
 // The inline picture and the viewer's thumbnail share one prefetch lease of
@@ -197,7 +223,7 @@ function ImageRequest({
       (result) => {
         const value = reducedPicture(result);
         if (signal.aborted) return value.release?.();
-        if (previewNotInline(target, value)) {
+        if (previewNotInline(value)) {
           asCard.current = true;
           value.release?.();
           publish(id, value);
@@ -278,6 +304,8 @@ function ImageGroupContent({
   const [viewerRail, setViewerRail] = useState<HTMLDivElement | null>(null);
   const opener = useRef<HTMLButtonElement>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  // The read of the selected picture as it was selected.
+  const [viewed, setViewed] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   // What each read gave, by the read.
   const [previews, setPreviews] = useState<ReadonlyMap<string, Picture>>(
@@ -321,14 +349,13 @@ function ImageGroupContent({
   const selected = selectedId ? Math.max(0, ids.indexOf(selectedId)) : 0;
   const id = ids[selected];
   const item = items[selected];
+  function select(index: number) {
+    setSelectedId(ids[index]);
+    setViewed(requests[index]);
+  }
   const menu =
     item &&
     menuFile(item.target, item.displayPath, { openable: item.openable });
-  const { t } = useI18n();
-  const version = useFileDescription(
-    expanded && item?.target.kind === "outputVersion" ? item.target : null,
-    describe,
-  )?.version;
   // Only the viewer steps through a group; in the reply it is a grid.
   const choices = () =>
     items.length > 1 ? (
@@ -344,9 +371,21 @@ function ImageGroupContent({
             <PreviewImageView key={request} image={image} alt="" />
           ) : null;
         }}
-        select={(index) => setSelectedId(ids[index])}
+        select={select}
       />
     ) : null;
+  // The viewer opens on the picture its tile has, but never on one of other
+  // content than the original it is about to read.
+  const shown =
+    viewed === requests[selected] ? previews.get(viewed) : undefined;
+  const standIn =
+    shown?.image && shown.source
+      ? {
+          image: shown.image,
+          original: shown.source,
+          size: deliveredSize(shown.source),
+        }
+      : undefined;
   function figure(index: number) {
     const picture = items[index];
     const key = ids[index];
@@ -359,7 +398,7 @@ function ImageGroupContent({
     const size = thumbnail ? (known ?? picture.size ?? image) : undefined;
     if (
       preview &&
-      previewNotInline(picture.target, preview) &&
+      previewNotInline(preview) &&
       (!expanded || index !== selected)
     )
       return (
@@ -397,7 +436,7 @@ function ImageGroupContent({
         onOpen={
           !thumbnail && load
             ? () => {
-                setSelectedId(key);
+                select(index);
                 setExpanded(true);
               }
             : onOpen
@@ -457,30 +496,12 @@ function ImageGroupContent({
             )
           : item && figure(selected)}
       </div>
-      {expanded && item && (
+      {expanded && item && menu && (
         <MediaLightbox
           target={{ media: item.target, name: fileName(item.displayPath) }}
           load={load}
-          file={menu ?? undefined}
-          note={
-            version && (
-              <VersionNote
-                version={version}
-                onLatest={
-                  item.onLatest &&
-                  (() => {
-                    setExpanded(false);
-                    item.onLatest?.(opener.current);
-                  })
-                }
-              />
-            )
-          }
-          unavailable={
-            version?.unavailable
-              ? t(`outputs.version.${version.unavailable}`)
-              : undefined
-          }
+          standIn={standIn}
+          file={menu}
           finalFocus={opener}
           animateFromTrigger
           navigation={choices()}
@@ -527,13 +548,10 @@ function ImageFigure({
   const { target, displayPath, openable } = item;
   const image = preview?.image;
   // The picture is the Host's reduced image: a copy is of the original.
-  const file = menuFile(target, displayPath, { openable });
-  const trigger = useFileMenuTrigger(
-    file && {
-      ...file,
-      ...originalImageCopy(readOriginal, decoded, preview?.source),
-    },
-  );
+  const trigger = useFileMenuTrigger({
+    ...menuFile(target, displayPath, { openable }),
+    ...originalImageCopy(readOriginal, decoded, preview?.source),
+  });
   const state =
     image || preview?.state === "ready" ? undefined : preview?.state;
   const message = !enabled

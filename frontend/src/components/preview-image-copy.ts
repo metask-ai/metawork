@@ -8,6 +8,8 @@ import type { PreviewImageResource } from "./PreviewImageView.tsx";
 /** An image that also knows whether what it was checked under still holds. */
 export interface CopyableImage extends PreviewImageResource {
   current: () => boolean;
+  /** What `src` is of, where its release revokes that. */
+  readonly bytes?: Blob | null;
 }
 
 /** What a file menu says about copying an image. */
@@ -19,7 +21,7 @@ const tooLarge: ImageCopy = {
 };
 
 /** The WebView limits an original is delivered within (Bridge contract). */
-function withinWebView(size: { width: number; height: number }) {
+export function withinWebView(size: { width: number; height: number }) {
   return (
     Math.max(size.width, size.height) <= 8192 &&
     size.width * size.height <= 16777216
@@ -41,6 +43,20 @@ export function previewImageCopy(
   if (image?.original) return tooLarge;
   if (!image || !decoded) return { copyImage: null };
   return { copyImage: (signal) => copyPreviewImage(image, signal) };
+}
+
+/**
+ * The same while a smaller picture stands in for the original: the copy waits
+ * for that, unless it will not be one to copy.
+ */
+export function pendingImageCopy(original: {
+  width: number;
+  height: number;
+}): ImageCopy {
+  if (!imageClipboardAvailable()) return { copyImage: undefined };
+  return withinWebView(original)
+    ? { copyImage: null, copyImageNote: "outputs.copy_image_loading" }
+    : tooLarge;
 }
 
 /** The viewer tier's answer for one image, as the copy below reads it. */
@@ -113,7 +129,8 @@ async function copyPreviewImage(
 ): Promise<FileMenuOutcome> {
   // Its release once it is out of view does not take the pixels back; a change
   // of what it was checked under does.
-  const source = image.src;
+  const held = image.bytes ? URL.createObjectURL(image.bytes) : null;
+  const source = held ?? image.src;
   try {
     await writeImageClipboard(async () => {
       const png = await encodePng(source);
@@ -130,6 +147,8 @@ async function copyPreviewImage(
         ? "outputs.state.copy_failed"
         : "outputs.state.stale_security",
     };
+  } finally {
+    if (held) URL.revokeObjectURL(held);
   }
 }
 

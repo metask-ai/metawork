@@ -102,6 +102,17 @@ pub fn commitRemoval(h: Handle, workspace_id: u64) protocol.RemovalResult {
 }
 
 // guard: exec-table
+pub fn commitDeletionMark(h: Handle) protocol.RemovalResult {
+    const self = controlOf(h);
+    self.history_writer.commitIfConfigured(.required) catch |err| return switch (err) {
+        error.TaskBusy => .writer_busy,
+        error.TaskPersistenceOutcomeUnknown => .outcome_unknown,
+        else => .failed,
+    };
+    return .committed;
+}
+
+// guard: exec-table
 pub fn retireCredentialOutside(h: Handle, credential: []const u8) protocol.RetirementResult {
     const self = controlOf(h);
     return self.retireTaskCredentialOutside(credential);

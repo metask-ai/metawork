@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { resolveObjectURL } from "node:buffer";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement, Fragment } from "react";
 import { createServer } from "vite";
+import { previewImageCopy } from "../frontend/src/components/preview-image-copy.ts";
 import { deriveTaskReadingPlan } from "../frontend/src/features/tasks/assistant-output.ts";
 import { formatFileSize } from "../frontend/src/i18n/formatters.ts";
+import { PreviewImagePool } from "../frontend/src/services/preview-image-pool.ts";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   pretendToBeVisual: true,
@@ -53,7 +56,7 @@ const { FileMenuProvider, FileMenuScope } = await vite.ssrLoadModule(
 const { FileCard } = await vite.ssrLoadModule(
   "/src/features/tasks/FileCard.tsx",
 );
-const { ReplyImage } = await vite.ssrLoadModule(
+const { ReplyImage, ReplyImageGroup } = await vite.ssrLoadModule(
   "/src/features/tasks/ReplyImage.tsx",
 );
 const { ReplyVideo, ReplyVideoGroup } = await vite.ssrLoadModule(
@@ -973,6 +976,41 @@ test("an image is copied within the click, in its own size and as PNG alone", as
   assert.deepEqual(calls, []);
 });
 
+test("an image let go while it is copied is copied all the same, and nothing of it stays", async (t) => {
+  let finishDecode;
+  const { writes } = installImageEncoding(t, {
+    decode: () =>
+      new Promise((resolve) => {
+        finishDecode = resolve;
+      }),
+  });
+  const made = [];
+  const create = t.mock.method(URL, "createObjectURL");
+  const live = () => made.filter((address) => resolveObjectURL(address));
+  const pool = new PreviewImagePool();
+  const { image, release, setSource } = pool.reserve({
+    id: "image",
+    mediaType: "image/jpeg",
+    sizeBytes: 5,
+    width: 40,
+    height: 20,
+    securityEpoch: "1",
+  });
+  setSource(new Blob(["bytes"], { type: "image/jpeg" }));
+  const { copyImage } = previewImageCopy(image, true);
+  const copied = copyImage(new AbortController().signal);
+  // It scrolls out of view, or its viewer closes.
+  release();
+  assert.equal(image.src, "");
+  made.push(...create.mock.calls.map((call) => call.result));
+  assert.equal(live().length, 1);
+  assert.equal(await resolveObjectURL(live()[0]).text(), "bytes");
+  finishDecode();
+  assert.equal(await copied, null);
+  assert.equal(await (await writes[0].items["image/png"]).text(), "png");
+  assert.deepEqual(live(), []);
+});
+
 test("an image that cannot be copied says why and writes nothing", async (t) => {
   const failed = "Could not copy. Try again.";
   for (const { setup, meanwhile, message } of [
@@ -1285,150 +1323,6 @@ test("two generated and two presented images of a reply share one grid, one tile
   assert.ok(mounted.container.querySelector(".reply-image-choice") === null);
 });
 
-test("what a later turn changed shows as this turn left it, read only, with the way to the latest", async (t) => {
-  installImageEncoding(t, { decode: async () => {} });
-  const { handler } = handlerFixture();
-  const versionOf = (outputId) => ({
-    ...outputTarget(outputId),
-    kind: "outputVersion",
-  });
-  const answers = {
-    report: { ...described.opaque, version: { number: 2, unavailable: null } },
-    huge: {
-      state: "missing",
-      file: null,
-      version: { number: 1, unavailable: "too_large" },
-    },
-    lost: {
-      state: "missing",
-      file: null,
-      version: { number: 3, unavailable: "not_kept" },
-    },
-    photo: {
-      ...described.image,
-      version: { number: 4, unavailable: null },
-    },
-    latest: described.text,
-  };
-  const asked = [];
-  const opened = [];
-  const latest = [];
-  const original = {
-    state: "ready",
-    content: "",
-    truncated: false,
-    redacted: false,
-    image: imageResource().image,
-    release: () => {},
-  };
-  const mounted = render(
-    outputsView(
-      handler,
-      [
-        output("report", "results/report.docx", { open: "default_app" }),
-        output("huge", "results/huge.zip"),
-        output("latest", "results/notes.md"),
-        output("photo", "pictures/photo.png", { kind: "image" }),
-        output("lost", "pictures/lost.png", { kind: "image" }),
-      ],
-      {
-        earlier: {
-          has: (id) => id !== "latest",
-          open: (target, version, opener) =>
-            opened.push([target, version, opener.textContent]),
-          openLatest: (id, opener) => latest.push([id, opener?.ariaLabel]),
-        },
-        onOpen: (path) => opened.push(path),
-        describe: async (target) => {
-          asked.push(target);
-          return answers[target.outputId];
-        },
-        load: async (target) => {
-          asked.push(target);
-          return target.outputId === "lost" ? { state: "missing" } : original;
-        },
-        loadThumbnail: async (target) =>
-          target.outputId === "lost"
-            ? { state: "missing" }
-            : reducedOf(target.outputId, 1024, 768, null),
-      },
-    ),
-  );
-  const user = userEvent.setup({ document: dom.window.document });
-  // The version and what the copy holds, or why there is none.
-  const report = await screen.findByRole("button", {
-    name: "Preview report.docx, Version 2, 2.3 MB",
-  });
-  const huge = screen.getByRole("button", {
-    name: "Preview huge.zip, Version 1, Too large to keep",
-  });
-  // The Host's copy can be saved elsewhere, and there is nothing else to do
-  // with it; without one there is nothing at all.
-  fireEvent.contextMenu(huge);
-  assert.ok(!screen.queryByRole("menu"));
-  assert.equal(huge.hasAttribute("aria-keyshortcuts"), false);
-  fireEvent.contextMenu(report);
-  assert.deepEqual(
-    within(await screen.findByRole("menu"))
-      .getAllByRole("menuitem")
-      .map((item) => item.textContent),
-    ["Save as…"],
-  );
-  await user.keyboard("{Escape}");
-  await waitFor(() => assert.ok(!screen.queryByRole("menu")));
-  await user.click(report);
-  await user.click(huge);
-  await user.click(
-    screen.getByRole("button", { name: "Preview notes.md, 1.5 KB" }),
-  );
-  assert.deepEqual(
-    opened.map((call) => (Array.isArray(call) ? call.slice(0, 2) : call)),
-    [
-      [versionOf("report"), answers.report.version],
-      [versionOf("huge"), answers.huge.version],
-      "results/notes.md",
-    ],
-  );
-  // In place of a picture that has no copy, a card that opens nothing.
-  const lost = await screen.findByRole("group", {
-    name: "lost.png, Version 3, Not kept at the time",
-  });
-  assert.ok(lost.closest(".reply-media-tile"));
-  fireEvent.contextMenu(lost);
-  assert.ok(!screen.queryByRole("menu"));
-
-  const photo = screen.getByRole("button", {
-    name: "Preview pictures/photo.png",
-  });
-  await user.click(photo);
-  const dialog = await screen.findByRole("dialog");
-  await within(dialog).findByText("Version 4");
-  const save = () => within(dialog).queryByRole("button", { name: "Save as…" });
-  await act(async () =>
-    fireEvent.load(dialog.querySelector(".media-lightbox-stage img")),
-  );
-  assert.ok(save());
-  assert.ok(!within(dialog).queryByRole("button", { name: "Open folder" }));
-  // The viewer steps to the picture that has no copy and says why.
-  const choices = within(dialog).getAllByRole("button", { name: /\.png/ });
-  await user.click(choices[1]);
-  await within(dialog).findByText("Version 3");
-  assert.ok(within(dialog).getByText("Not kept at the time"));
-  assert.ok(!save());
-  await user.click(choices[0]);
-  await within(dialog).findByText("Version 4");
-  await user.click(within(dialog).getByRole("button", { name: "View latest" }));
-  await waitFor(() => assert.ok(screen.queryByRole("dialog") === null));
-  assert.deepEqual(latest, [["photo", "Preview pictures/photo.png"]]);
-  // Only the unchanged file was read as it is now.
-  for (const target of asked)
-    assert.equal(
-      target.kind,
-      target.outputId === "latest" ? "output" : "outputVersion",
-    );
-  mounted.unmount();
-});
-
 test("an image the Host will not show in place becomes a card there, and says why", async () => {
   const { handler } = handlerFixture();
   const answers = {
@@ -1439,25 +1333,26 @@ test("an image the Host will not show in place becomes a card there, and says wh
     fine: reducedOf("fine", 1024, 768, null),
   };
   const asked = [];
-  const mounted = render(
+  let holds = described.opaque;
+  const describe = async (target) => {
+    asked.push(target.outputId);
+    return holds;
+  };
+  const load = async () => assert.fail("no viewer was opened");
+  const loadThumbnail = async (target) => answers[target.outputId];
+  const reply = (versions = {}) =>
     outputsView(
       handler,
       Object.keys(answers).map((id) =>
         output(id, `pictures/${id}.png`, {
           kind: "image",
           open: "default_app",
+          contentVersion: versions[id] ?? "0000000000000001",
         }),
       ),
-      {
-        describe: async (target) => {
-          asked.push(target.outputId);
-          return described.opaque;
-        },
-        load: async () => assert.fail("no viewer was opened"),
-        loadThumbnail: async (target) => answers[target.outputId],
-      },
-    ),
-  );
+      { describe, load, loadThumbnail },
+    );
+  const mounted = render(reply());
   const why = (reason) =>
     `, ${translate("en-US", `file_preview.state.${reason}`)}`;
   for (const [id, reason] of [
@@ -1483,6 +1378,14 @@ test("an image the Host will not show in place becomes a card there, and says wh
     mounted.container.querySelectorAll(".reply-media-tile img").length,
     1,
   );
+  // Other content that is not shown in place either has its own size.
+  asked.length = 0;
+  holds = described.text;
+  mounted.rerender(reply({ huge: "0000000000000002" }));
+  await screen.findByRole("group", {
+    name: `huge.png, 1.5 KB${why("image_limit")}`,
+  });
+  assert.deepEqual(asked, ["huge"]);
 });
 
 test("a reply keeps its files while they cannot be read and asks again when one is delivered again", async () => {
@@ -1537,6 +1440,49 @@ test("a reply keeps its files while they cannot be read and asks again when one 
     assert.equal(asked.at(-1), id);
   }
   assert.equal(asked.length, 6);
+});
+
+test("a picture whose file was found under another name is read again, and only then", async (t) => {
+  installImageEncoding(t, { decode: async () => {} });
+  const { handler } = handlerFixture();
+  let found = false;
+  let reads = 0;
+  const loadThumbnail = async () => {
+    reads++;
+    return found
+      ? { state: "ready", image: resized("menu", null), release: () => {} }
+      : { state: "missing" };
+  };
+  const group = (displayPath) =>
+    view(
+      handler,
+      createElement(ReplyImageGroup, {
+        items: [
+          {
+            target: outputTarget("a"),
+            displayPath,
+            contentVersion: "0000000000000001",
+          },
+        ],
+        enabled: true,
+        load: async () => ({ state: "missing" }),
+        loadThumbnail,
+      }),
+    );
+  const mounted = render(group("image-1.png"));
+  await waitFor(() =>
+    assert.match(mounted.container.textContent, /no longer available/),
+  );
+  await act(async () => mounted.rerender(group("image-1.png")));
+  assert.equal(reads, 1);
+  // The turn that ended followed the file: the content is the same.
+  found = true;
+  await act(async () => mounted.rerender(group("menu-1.png")));
+  await waitFor(() =>
+    assert.ok(mounted.container.querySelector(".reply-media-tile img")),
+  );
+  assert.equal(reads, 2);
+  assert.doesNotMatch(mounted.container.textContent, /no longer available/);
 });
 
 test("each available reply file opens its panel directly even when its contents cannot be previewed", async () => {
@@ -2730,4 +2676,460 @@ test("a picture shown reduced copies its original, and says why when the origina
         assert.equal(drawn[0].source, read.image.src);
       }
     });
+});
+
+const resized = (id, original) => ({
+  ...imageResource().image,
+  id,
+  src: `data:image/png;base64,${Buffer.from(id).toString("base64")}`,
+  original,
+});
+const previewOf = (values) => ({
+  state: "ready",
+  content: "",
+  truncated: false,
+  redacted: false,
+  release: () => {},
+  ...values,
+});
+
+/** A reply's two pictures, the viewer's stage at 800 by 600, and each original
+ * out until it is answered. `source` is the first original's size. */
+async function replyPictures(t, source) {
+  installImageEncoding(t, { decode: async () => {} });
+  const bounds = HTMLElement.prototype.getBoundingClientRect;
+  t.mock.method(HTMLElement.prototype, "getBoundingClientRect", function () {
+    if (this.className === "media-lightbox-stage")
+      return new window.DOMRect(0, 0, 800, 600);
+    if (this.classList.contains("reply-image-open"))
+      return new window.DOMRect(10, 10, 180, 180);
+    return bounds.call(this);
+  });
+  const motion = { played: 0, cancelled: 0 };
+  HTMLElement.prototype.animate = () => {
+    motion.played++;
+    return { cancel: () => motion.cancelled++ };
+  };
+  t.after(() => delete HTMLElement.prototype.animate);
+  const originals = [];
+  const small = { a: async () => resized("small-a", null) };
+  const items = (contentVersion) =>
+    ["a", "b"].map((id) => ({
+      target: outputTarget(id),
+      displayPath: `${id}.png`,
+      contentVersion: id === "a" ? contentVersion : "1",
+    }));
+  const { handler, calls } = handlerFixture();
+  const load = (target, options) =>
+    new Promise((resolve) =>
+      originals.push({ id: target.outputId, options, resolve }),
+    );
+  const loadThumbnail = async ({ outputId }) => ({
+    state: "ready",
+    image: await (small[outputId]?.() ?? resized("small-b", null)),
+    source: outputId === "a" ? source : { width: 600, height: 300 },
+    release: () => {},
+  });
+  const group = (contentVersion) =>
+    view(
+      handler,
+      createElement(ReplyImageGroup, {
+        items: items(contentVersion),
+        enabled: true,
+        load,
+        loadThumbnail,
+      }),
+    );
+  const mounted = render(group("1"));
+  const decode = (img, width, height) => {
+    Object.defineProperties(img, {
+      naturalWidth: { configurable: true, value: width },
+      naturalHeight: { configurable: true, value: height },
+    });
+    return act(async () => fireEvent.load(img));
+  };
+  const tiles = () => [
+    ...mounted.container.querySelectorAll(".reply-media-tile img"),
+  ];
+  await waitFor(() => assert.equal(tiles().length, 2));
+  for (const img of tiles()) await decode(img, 1024, 512);
+  const dialog = () => screen.queryByRole("dialog");
+  const pictures = () => [
+    ...dialog().querySelectorAll(".media-lightbox-image img"),
+  ];
+  return {
+    calls,
+    decode,
+    dialog,
+    motion,
+    originals,
+    pictures,
+    small,
+    show: (contentVersion) =>
+      act(async () => mounted.rerender(group(contentVersion))),
+    async open(name) {
+      await act(async () =>
+        fireEvent.click(
+          screen.getByRole("button", { name: `Preview ${name}.png` }),
+        ),
+      );
+    },
+    /** What the stage shows, which picture is in it, and where. */
+    stage() {
+      const frame = dialog().querySelector(".media-lightbox-image");
+      const seen = pictures()
+        .filter(
+          (img) =>
+            !img.closest("[hidden]") &&
+            img.closest(".file-preview-decoded").dataset.ready === "true",
+        )
+        .map((img) => atob(img.src.split(",")[1]));
+      return {
+        seen,
+        place: frame && [
+          frame.style.width,
+          frame.style.height,
+          frame.style.transform,
+        ],
+        scale: dialog().querySelector(".media-lightbox-toolbar output")
+          ?.textContent,
+        says: [...dialog().querySelectorAll(".media-lightbox-stage > p")].map(
+          (line) => [line.className, line.textContent],
+        ),
+      };
+    },
+    button: (name) => within(dialog()).getByRole("button", { name }),
+  };
+}
+
+test("the viewer opens on the reply's own picture, and the original takes its place unseen", async (t) => {
+  for (const placed of [false, true])
+    await t.test(`zoomed and moved first: ${placed}`, async (t) => {
+      const it = await replyPictures(t, { width: 4000, height: 2000 });
+      await it.open("a");
+      assert.deepEqual(
+        it.originals.map(({ id, options }) => [id, options.priority]),
+        [["a", "interactive"]],
+      );
+      await it.decode(it.pictures()[0], 1024, 512);
+      const loading = [["sr-only", loadingText]];
+      assert.deepEqual(it.stage(), {
+        seen: ["small-a"],
+        place: ["800px", "400px", "translate(0px, 0px)"],
+        scale: "20%",
+        says: loading,
+      });
+      assert.deepEqual(it.motion, { played: 1, cancelled: 0 });
+      // The Host acts on the file itself; only a copy needs the original.
+      const copy = it.button("Copy image");
+      assert.equal(copy.disabled, true);
+      assert.equal(
+        copy.getAttribute("title"),
+        translate("en-US", "outputs.copy_image_loading"),
+      );
+      await act(async () => fireEvent.click(it.button("Save as…")));
+      assert.deepEqual(
+        it.calls.map(({ action }) => action),
+        ["save"],
+      );
+      if (placed) {
+        const frame = it.dialog().querySelector(".media-lightbox-image");
+        frame.setPointerCapture = () => {};
+        await act(async () => {
+          fireEvent.click(it.button("Actual size (1:1)"));
+        });
+        await act(async () => {
+          fireEvent.pointerDown(frame, {
+            pointerId: 1,
+            button: 0,
+            clientX: 0,
+            clientY: 0,
+          });
+          fireEvent.pointerMove(frame, {
+            pointerId: 1,
+            clientX: -90,
+            clientY: 40,
+          });
+        });
+      }
+      const before = it.stage();
+      assert.deepEqual(
+        before.place,
+        placed
+          ? ["4000px", "2000px", "translate(-90px, 40px)"]
+          : ["800px", "400px", "translate(0px, 0px)"],
+      );
+      const { cancelled } = it.motion;
+      await act(async () =>
+        it.originals[0].resolve(
+          previewOf({ image: resized("original-a", null) }),
+        ),
+      );
+      // Here, but not decoded: nothing changes.
+      assert.equal(it.pictures().length, 2);
+      assert.deepEqual(it.stage(), before);
+      assert.ok(it.pictures()[1].closest("[hidden]"), "it is read out twice");
+      assert.equal(copy.disabled, true);
+      await it.decode(it.pictures()[1], 4000, 2000);
+      assert.equal(it.pictures().length, 1);
+      assert.deepEqual(it.stage(), {
+        ...before,
+        seen: ["original-a"],
+        says: [],
+      });
+      assert.deepEqual(it.motion, { played: 1, cancelled });
+      assert.equal(copy.disabled, false);
+      if (!placed) return;
+      // The same press goes on moving it.
+      const frame = it.dialog().querySelector(".media-lightbox-image");
+      await act(async () =>
+        fireEvent.pointerMove(frame, {
+          pointerId: 1,
+          clientX: -100,
+          clientY: 50,
+        }),
+      );
+      assert.equal(it.stage().place[2], "translate(-100px, 50px)");
+    });
+});
+
+test("a fit takes the reply picture's place without moving it, whatever its sides were rounded to", async (t) => {
+  for (const { name, source, fit, scales, copies } of [
+    // Its sides are past the limits, so its size is known but for rounding.
+    {
+      name: "past the limits by its sides",
+      source: { width: 6000, height: 4000 },
+      fit: { width: 3526, height: 2350 },
+      scales: ["23%", "23%"],
+      copies: "outputs.copy_image_too_large",
+    },
+    // Only its bytes are, which is known once it is read.
+    {
+      name: "past the limits by its bytes",
+      source: { width: 3840, height: 4096 },
+      fit: { width: 2788, height: 2974 },
+      scales: ["15%", "20%"],
+      copies: "outputs.copy_image_loading",
+    },
+  ])
+    await t.test(name, async (t) => {
+      const it = await replyPictures(t, source);
+      await it.open("a");
+      await it.decode(it.pictures()[0], 1024, 683);
+      const before = it.stage();
+      assert.equal(before.scale, scales[0]);
+      assert.equal(
+        it.button("Copy image").getAttribute("title"),
+        translate("en-US", copies),
+      );
+      await act(async () =>
+        it.originals[0].resolve(previewOf({ image: resized("fit-a", source) })),
+      );
+      await it.decode(it.pictures()[1], fit.width, fit.height);
+      assert.deepEqual(it.stage(), {
+        seen: ["fit-a"],
+        place: before.place,
+        scale: scales[1],
+        says: [],
+      });
+      assert.equal(
+        it.button("Copy image").getAttribute("title"),
+        translate("en-US", "outputs.copy_image_too_large"),
+      );
+      // Its 1:1 is its own pixels, and as far as it goes.
+      await act(async () => {
+        fireEvent.click(it.button("Actual size (1:1)"));
+      });
+      assert.equal(it.stage().place[0], `${fit.width}px`);
+      assert.equal(it.stage().scale, "100%");
+      assert.equal(it.button("Zoom in").disabled, true);
+    });
+});
+
+test("a picture zoomed past its fit's own pixels stays there, and zooms out from there", async (t) => {
+  const source = { width: 3840, height: 4096 };
+  const it = await replyPictures(t, source);
+  await it.open("a");
+  await it.decode(it.pictures()[0], 960, 1024);
+  for (let presses = 0; presses < 12; presses++)
+    await act(async () => fireEvent.keyDown(it.dialog(), { key: "+" }));
+  const { place } = it.stage();
+  assert.ok(Number.parseFloat(place[0]) > 2788);
+  await act(async () =>
+    it.originals[0].resolve(previewOf({ image: resized("fit-a", source) })),
+  );
+  await it.decode(it.pictures()[1], 2788, 2974);
+  assert.deepEqual(it.stage().place, place);
+  await act(async () => fireEvent.keyDown(it.dialog(), { key: "+" }));
+  assert.deepEqual(it.stage().place, place);
+  await act(async () => fireEvent.keyDown(it.dialog(), { key: "-" }));
+  assert.equal(
+    Math.round(Number.parseFloat(it.stage().place[0])),
+    Math.round(Number.parseFloat(place[0]) / 1.25),
+  );
+});
+
+test("the viewer waits rather than open on a picture of other content", async (t) => {
+  const it = await replyPictures(t, { width: 4000, height: 2000 });
+  const dark = {
+    seen: [],
+    place: null,
+    scale: undefined,
+    says: [["sr-only", loadingText]],
+  };
+  // The tile keeps its earlier picture while the new one is read.
+  let arrive;
+  it.small.a = () => new Promise((resolve) => (arrive = resolve));
+  await it.show("2");
+  await it.open("a");
+  assert.deepEqual(it.stage(), dark);
+  await act(async () => arrive(resized("newer-a", null)));
+  await it.decode(it.pictures()[0], 1024, 512);
+  assert.deepEqual(it.stage().seen, ["newer-a"]);
+  // The original may be of either content from now on.
+  it.small.a = async () => resized("newest-a", null);
+  await it.show("3");
+  assert.deepEqual(it.stage(), dark);
+  await act(async () =>
+    it.originals[0].resolve(previewOf({ image: resized("original-a", null) })),
+  );
+  await it.decode(it.pictures()[0], 1000, 1000);
+  assert.deepEqual(it.stage(), {
+    seen: ["original-a"],
+    place: ["600px", "600px", "translate(0px, 0px)"],
+    scale: "60%",
+    says: [],
+  });
+});
+
+test("the reply's picture gives way to why its original cannot be shown", async (t) => {
+  const it = await replyPictures(t, { width: 4000, height: 2000 });
+  await it.open("a");
+  await it.decode(it.pictures()[0], 1024, 512);
+  const line = it.dialog().querySelector(".media-lightbox-stage > p");
+  await act(async () =>
+    it.originals[0].resolve({ ...previewOf({}), state: "missing" }),
+  );
+  assert.ok(line.isConnected, "the viewer replaced its live region");
+  assert.deepEqual(it.stage(), {
+    seen: [],
+    place: null,
+    scale: undefined,
+    says: [
+      [
+        "media-lightbox-state",
+        translate("en-US", "file_preview.state.missing"),
+      ],
+    ],
+  });
+});
+
+test("another picture of the strip shows at once too, in its own place", async (t) => {
+  const it = await replyPictures(t, { width: 4000, height: 2000 });
+  await it.open("a");
+  await it.decode(it.pictures()[0], 1024, 512);
+  await act(async () => fireEvent.click(it.button("Zoom in")));
+  await act(async () => fireEvent.click(it.button("2 / 2 · b.png")));
+  await it.decode(it.pictures()[0], 600, 300);
+  assert.deepEqual(it.stage(), {
+    seen: ["small-b"],
+    place: ["600px", "300px", "translate(0px, 0px)"],
+    scale: "100%",
+    says: [["sr-only", loadingText]],
+  });
+  // Closed before the original is there, it still goes back into its tile.
+  const { played } = it.motion;
+  await act(async () => fireEvent.keyDown(it.dialog(), { key: "Escape" }));
+  assert.equal(it.motion.played, played + 1);
+  await waitFor(() => assert.ok(it.dialog() === null));
+  assert.equal(it.originals[1].options.signal.aborted, true);
+});
+
+test("the video viewer shows the cover until the player has a frame of its own", async (t) => {
+  installImageEncoding(t, { decode: async () => {} });
+  t.mock.method(dom.window.HTMLMediaElement.prototype, "play", async () => {});
+  const { handler } = handlerFixture();
+  const waiting = [];
+  const playback = (id) => ({
+    src: `blob:${id}`,
+    version: id,
+    valid: () => true,
+    subscribe: () => () => {},
+  });
+  const mounted = render(
+    view(
+      handler,
+      createElement(ReplyVideoGroup, {
+        items: ["wave", "lake"].map((id) => ({
+          target: outputTarget(id),
+          displayPath: `${id}.mp4`,
+        })),
+        load: (target, options) =>
+          options.priority === "interactive"
+            ? new Promise((resolve, reject) =>
+                waiting.push({ id: target.outputId, resolve, reject }),
+              )
+            : Promise.resolve(previewOf({ video: playback(target.outputId) })),
+      }),
+    ),
+  );
+  const drawFrame = (video) => {
+    Object.defineProperties(video, {
+      videoWidth: { configurable: true, value: 720 },
+      videoHeight: { configurable: true, value: 1280 },
+    });
+    return act(async () => {
+      fireEvent.loadedMetadata(video);
+      fireEvent.loadedData(video);
+    });
+  };
+  // One cover is read after the other.
+  for (let covers = 0; covers < 2; covers++) {
+    await waitFor(() =>
+      assert.ok(mounted.container.querySelector(".reply-video-open video")),
+    );
+    await drawFrame(mounted.container.querySelector(".reply-video-open video"));
+  }
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Preview lake.mp4" })),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "lake.mp4" });
+  const stage = () => ({
+    shows: [
+      ...dialog.querySelectorAll(".media-lightbox-video > :is(video, canvas)"),
+    ].map((element) => element.localName),
+    says: [...dialog.querySelectorAll("p[role=status]")].map((line) => [
+      line.className,
+      line.textContent,
+    ]),
+  });
+  const loading = [["sr-only", loadingText]];
+  assert.deepEqual(stage(), { shows: ["canvas"], says: loading });
+  await act(async () =>
+    waiting.at(-1).resolve(previewOf({ video: playback("lake") })),
+  );
+  assert.deepEqual(stage(), { shows: ["video", "canvas"], says: loading });
+  await drawFrame(dialog.querySelector(".media-lightbox-video video"));
+  assert.deepEqual(stage(), { shows: ["video"], says: [] });
+  // Chosen again, it goes on playing.
+  await act(async () =>
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "2 / 2 · lake.mp4" }),
+    ),
+  );
+  assert.deepEqual(stage(), { shows: ["video"], says: [] });
+  // The next of the strip, which then cannot be read.
+  await act(async () =>
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "1 / 2 · wave.mp4" }),
+    ),
+  );
+  assert.deepEqual(stage(), { shows: ["canvas"], says: loading });
+  await act(async () => waiting.at(-1).reject(new Error("unreadable")));
+  assert.deepEqual(stage(), {
+    shows: [],
+    says: [
+      ["media-lightbox-state", translate("en-US", "video_preview.failed")],
+    ],
+  });
 });

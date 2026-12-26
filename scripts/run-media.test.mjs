@@ -74,6 +74,7 @@ function generation(order, state, values = {}) {
     errorDetail: null,
     mcpToolName: null,
     connectorNamespace: null,
+    approvalRequestId: null,
     id: `call-${order}`,
     order: String(order),
     name: "GenerateImage",
@@ -193,6 +194,41 @@ test("an image no generation made joins where it was registered", () => {
   ]);
 });
 
+test("a renamed image stays in the tile of the call that made it, and a deleted one leaves none", () => {
+  // The file a call saved and its output have one identity.
+  const calls = [2, 3, 4, 5].map((order) =>
+    mediaCall(
+      generation(order, "saved", {
+        fileRefs: [
+          {
+            id: `out-${order}`,
+            title: "",
+            displayPath: `generated-images/${order}.png`,
+          },
+        ],
+      }),
+    ),
+  );
+  // They finished in another order than they started.
+  const saved = [generated(5, 6), generated(3, 7), generated(2, 8)];
+  const tiles = ["call:2=out-2", "call:3=out-3", "call:5=out-5"];
+  assert.deepEqual(tileLabels(mediaTiles(saved, calls, true)), tiles);
+  const renamed = saved.map((item) =>
+    item.id === "out-5"
+      ? item
+      : { ...item, displayPath: `menu/${item.id}.png` },
+  );
+  assert.deepEqual(tileLabels(mediaTiles(renamed, calls, true)), tiles);
+  // While the turn works its new name, shown by the model, is a file more.
+  const shown = [...saved, image("shown", "menu/2.png", 9)];
+  assert.deepEqual(tileLabels(mediaTiles(shown, calls.slice(0, 2), false)), [
+    "call:2=out-2",
+    "call:3=out-3",
+    "output:out-5=out-5",
+    "output:shown=shown",
+  ]);
+});
+
 test("a failed or stopped generation says why while the turn works, and leaves no tile once it ended", () => {
   const calls = [
     mediaCall(generation(2, "saved")),
@@ -242,6 +278,18 @@ test("a generation's failure reads as the reason its result names, and as a plai
     [
       "Not sent: the previous video's outcome is unknown",
       "上一个视频结果未知，未重复提交",
+    ],
+  );
+  assert.deepEqual(
+    says({
+      status: "not_sent",
+      reason: "shared_sessions_unlocated",
+      image: 1,
+      hint: "…",
+    }),
+    [
+      "Not sent: couldn't find out where the shared folder is",
+      "未发送：查不清共享文件夹在哪里",
     ],
   );
   // Before the Host names reasons, after a reason this version does not
@@ -330,10 +378,10 @@ test("a turn's images read after its content from the first generation on, and s
   assert.deepEqual(labels(flowOf(started)), [
     [0],
     "group",
-    "7:media:image[]",
     "supplement",
+    "7:media:image[]",
   ]);
-  // What the model writes next reads above it.
+  // What the model writes next, and what it does, read above it.
   const writing = turn({
     output: { ...drawing, provisional: "Here it is" },
     tools: [generation(2, "saved")],
@@ -343,8 +391,8 @@ test("a turn's images read after its content from the first generation on, and s
     [0],
     "group",
     [1],
-    "7:media:image[out-2]",
     "supplement",
+    "7:media:image[out-2]",
   ]);
   // Completed: the same component, still after the answer and above the
   // reply's status bar.
@@ -400,8 +448,8 @@ test("after an interjection the model's reply reads above the images, which move
     "group",
     "user:1",
     [1],
-    "7:media:image[]",
     "supplement",
+    "7:media:image[]",
   ]);
 });
 
@@ -565,7 +613,10 @@ test("a failed step's process row says why in words, never its result's JSON, wh
       cache: runToolsCacheFor({ id: "3", runs: [run] }, "1"),
       revision: run.process.revision,
     },
-    terminal: true,
+    connectorNames: new Map(),
+    approvals: new Map(),
+    expanded: true,
+    onExpandedChange: () => {},
     expandedToolIds,
     onToolExpandedChange: () => {},
   });
@@ -575,7 +626,7 @@ test("a failed step's process row says why in words, never its result's JSON, wh
   );
   const rows = () => [...mounted.container.querySelectorAll("li")];
   const reasons = rows().map(
-    (row) => row.querySelector(".run-process-tool-failure")?.textContent ?? "",
+    (row) => row.querySelector(".run-step-reason")?.textContent ?? "",
   );
   assert.deepEqual(reasons, [
     "Authorized quota used up",

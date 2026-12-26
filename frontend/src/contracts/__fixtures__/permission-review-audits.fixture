@@ -168,6 +168,45 @@
     }
   },
   {
+    "path": "insert",
+    "phase": "never",
+    "interaction": "interactive",
+    "state": "skipped_for_input",
+    "answeredBy": null,
+    "policyBasis": null,
+    "review": null
+  },
+  {
+    "path": "insert",
+    "phase": "reviewing",
+    "interaction": "interactive",
+    "state": "skipped_for_input",
+    "answeredBy": null,
+    "policyBasis": null,
+    "review": {
+      "outcome": "superseded",
+      "cause": null,
+      "reason": false,
+      "durationMs": true,
+      "usage": false
+    }
+  },
+  {
+    "path": "insert",
+    "phase": "handed_deny",
+    "interaction": "interactive",
+    "state": "skipped_for_input",
+    "answeredBy": null,
+    "policyBasis": null,
+    "review": {
+      "outcome": "deny",
+      "cause": "reviewer_concern",
+      "reason": true,
+      "durationMs": true,
+      "usage": true
+    }
+  },
+  {
     "path": "mode_switch_answer",
     "phase": "reviewing",
     "interaction": "interactive",

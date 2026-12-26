@@ -106,6 +106,9 @@ const TASK_INTERNAL_MODULES = [
   "product_task_view",
   "product_task_terminal",
   "product_task_checkpoint_record",
+  "product_task_shared_session",
+  "product_task_sharing",
+  "product_task_sharing_job",
   "product_task_checkpoint_store",
 ];
 
@@ -155,8 +158,6 @@ const TASK_CAPABILITIES = [
   "task/state.zig:OwnedMediaJobExecution",
   "task/state.zig:OwnedFileDelivery",
   "task/state.zig:OwnedFileReaders",
-  // OwnedFileDelivery's copy of one file, as the copies store is handed it.
-  "task/output_store.zig:Source",
   "task/view.zig:TextProjection",
   "task/view.zig:CatalogProjection",
   "task/view.zig:PendingUiProjection",
@@ -181,6 +182,16 @@ const TASK_EXPORTS = [
   "ApprovalRequest",
   "CreateEntry",
   "CreateReport",
+  // Sharing a Task's saved session (docs/product-architecture.md §4.10):
+  // the id and directory Control creates the Task with, and the sessions a
+  // crash may have kept from being made, which Application looks for.
+  "SharedCreate",
+  "newSharedSessionId",
+  "UnmadeSession",
+  "SharedSessionPresence",
+  // The shared directory by its names, as Application says them: Task reads it
+  // by the rule of MetaWork's own data.
+  "SharedDirectory",
   "scrubPreservedHistory",
   "HandoffLink",
   "PreparedModelIntent",
@@ -247,6 +258,8 @@ const TASK_EXPORTS = [
   "ProjectionEffects",
   "ProcessPage",
   "ProcessPageState",
+  "FileChangeCursor",
+  "FileChangesPage",
   "RestoreOrigin",
   "RecoveryWorkspaceTrust",
   "ProjectedText",
@@ -295,14 +308,31 @@ const TASK_EXPORTS = [
   "FileReferenceRange",
   "ProjectionError",
   "max_permission_presentation_bytes",
+  "max_shared_path_bytes",
   "ProjectionText",
   "FileOpenKind",
   "FileOpen",
+  // What a Workspace's root is, from its kind: Control says it with the
+  // facts of the projection, and the opening rule Application answers takes
+  // it with the file's name.
+  "RootKind",
   "ToolProjection",
   "writeInput",
   "writeSendInputResult",
   "writeInputAcceptance",
   "ModelSelectionAvailability",
+  // A shared conversation's events and actions, which Control sends to
+  // `stepSharing` and carries out (control/shared_tasks.zig). Pure values.
+  "sharing",
+  // A change of the shared copy, which Control asks AgentCore for on a thread
+  // of its own (task/shared_changes.zig), what followed from its answer, and
+  // what a look at the copy says.
+  "PreparedSharedChange",
+  "SharedChangeSettled",
+  "SharedTold",
+  // The side that has the Session: what Control borrows to ask AgentCore
+  // (control/shared_holder.zig).
+  "holding",
   "history",
   "checkpoint_store",
   // The id that names what AgentCore keeps for a Session, and its check:
@@ -310,7 +340,6 @@ const TASK_EXPORTS = [
   "SessionId",
   "parseSessionId",
   "file_change_store",
-  "output_store",
   "testing",
   "SendInputResult",
   "InputAcceptance",
@@ -528,6 +557,7 @@ const TASK_CALLBACKS = {
   "src/product/task/runtime.zig parameter or local of ExecutorPort.enqueue": 2,
   // The projection's authority query and its output path validator.
   "src/product/task/runtime.zig function type in ProjectionEffects": 2,
+  "src/product/task/view.zig parameter or local of (file).writeFileChange": 1,
   "src/product/task/view.zig parameter or local of (file).writeFileChanges": 1,
   "src/product/task/view.zig parameter or local of (file).writeRun": 1,
   // A Session's process number, for the Run's log.

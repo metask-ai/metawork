@@ -254,6 +254,7 @@ function renderCompletedSurface(
     uiHistory = [],
     conversationCoverage = "included",
     forgotten = false,
+    contextCompacted = false,
     outputs = [],
     outputsEnabled = false,
     loadAttachmentThumbnail,
@@ -270,6 +271,7 @@ function renderCompletedSurface(
         editAdmitted: false,
         recovery: null,
         forgotten,
+        contextCompacted,
         phase: pendingUi ? "waiting_ui" : "completed",
         execution: {
           generation: "1",
@@ -750,11 +752,11 @@ test("pending UI follows the unified Assistant output without technical history"
   const assistant = markup.indexOf("Review this before continuing");
   const pending = markup.indexOf("Pending decision");
   assert.ok(assistant < pending);
-  assert.match(markup, />Needs attention</);
+  assert.match(markup, />Waiting for you</);
   // The running Run keeps its tool group as a closed summary row.
   assert.match(markup, /run-process-group" data-expanded="false"/);
-  assert.match(markup, /<strong>Read<\/strong>/);
-  assert.doesNotMatch(markup, /run-process-tools/);
+  assert.match(markup, />1 file read</);
+  assert.doesNotMatch(markup, /run-steps/);
   assert.doesNotMatch(markup, /fixture\.txt|>ready<|Resolved decision/);
 });
 
@@ -917,23 +919,52 @@ test("Task content marks redacted Text and Skill inputs consistently", () => {
   assert.match(skill, /Sensitive values were hidden/);
 });
 
-test("Task content does not project manual Compact history", () => {
-  const markup = renderCompletedSurface("Release is ready", undefined, [
-    {
-      operationId: "11",
-      afterRunId: "9",
-      conversationCoverage: "included",
-      phase: "compacted",
-      cause: null,
-      beforeContextTokens: "100",
-      afterContextTokens: "40",
-      usage: { input: "5", output: "2", cacheRead: "0", cacheCreation: "0" },
-    },
-  ]);
-  assert.doesNotMatch(
-    markup,
-    /conversation-compaction|Context compacted|100|40/,
+test("a compaction leaves one line that closes its turn, with no size and nothing to press", () => {
+  const manual = (phase, cause = null) => ({
+    operationId: "11",
+    afterRunId: "9",
+    conversationCoverage: "included",
+    phase,
+    cause,
+    beforeContextTokens: "10000",
+    afterContextTokens: "4000",
+    usage: { input: "5", output: "2", cacheRead: "0", cacheCreation: "0" },
+  });
+  const line =
+    /<p class="conversation-compaction" data-state="([a-z]+)" role="status">(.*?)<\/p>/g;
+  const lines = (compacts, options) => {
+    const markup = renderCompletedSurface(
+      "Release is ready",
+      undefined,
+      compacts,
+      options,
+    );
+    assert.doesNotMatch(markup, /10000|4000|10K|4K/);
+    const found = [...markup.matchAll(line)];
+    for (const match of found) {
+      assert.doesNotMatch(match[2], /<button|<a /);
+      assert.ok(match.index > markup.indexOf("Release is ready"));
+    }
+    return found.map((match) => [
+      match[1],
+      match[2].match(/<span>(.*?)<\/span>/)[1],
+    ]);
+  };
+  const done = [["compacted", "Context compacted"]];
+  assert.deepEqual(lines([]), []);
+  assert.deepEqual(lines([manual("compacted")]), done);
+  assert.deepEqual(lines([], { contextCompacted: true }), done);
+  assert.deepEqual(
+    lines([manual("compacted")], { contextCompacted: true }),
+    done,
   );
+  assert.deepEqual(lines([manual("compacting")]), [
+    ["compacting", "Compacting context…"],
+  ]);
+  assert.deepEqual(lines([manual("failed", "agent_failure")]), [
+    ["failed", "Context compaction failed"],
+  ]);
+  assert.deepEqual(lines([manual("no_change")]), []);
 });
 
 test("new Task places the Composer after the outcome prompt", () => {
@@ -1934,8 +1965,50 @@ test("a waiting retry reads as Retry in the queue and can only be removed", () =
   assert.deepEqual(labels(retry), ["Queued messages", "Delete"]);
   assert.deepEqual(
     labels(row({ kind: "text", text: "hello", redacted: false })).length,
-    4,
+    5,
   );
+});
+
+test("the first queued message says that it waits for the history, where that is what it waits for", () => {
+  const list = (historyUnconfirmed, phase = "queued") =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        {
+          value: {
+            locale: "en-US",
+            setLocale() {},
+            t: (id, values) => translate("en-US", id, values),
+          },
+        },
+        createElement(MessageQueue, {
+          messages: ["first", "second"].map((operationId) => ({
+            submission: {
+              operationId,
+              receivedAtUnixMs: null,
+              presentationOrder: null,
+              anchorRunId: null,
+              afterOutputCount: 0,
+            },
+            input: { kind: "text", text: operationId, redacted: false },
+            state: "waiting",
+            reason: null,
+            queue: { phase, insertBlocker: null, insertNotice: null },
+          })),
+          draft: { kind: "text", quotes: [], text: "" },
+          draftOf: () => null,
+          historyUnconfirmed,
+          onAction() {},
+        }),
+      ),
+    );
+  const note = translate("en-US", "input.waiting_for_history");
+  const said = list(true).split(note);
+  assert.equal(said.length, 2);
+  assert.match(said[0], />first</);
+  assert.doesNotMatch(said[0], />second</);
+  for (const html of [list(false), list(true, "starting")])
+    assert.ok(!html.includes(note));
 });
 
 test("A failed queued resume names the Task blocking its Session", () => {

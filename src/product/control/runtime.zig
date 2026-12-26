@@ -35,7 +35,13 @@ const file_target = @import("product_control_file_target");
 const media_source = @import("product_control_media_source");
 const file_action = @import("file_action.zig");
 const permission_job = @import("permission_job.zig");
+pub const shared_tasks = @import("shared_tasks.zig");
+pub const shared_watch = @import("shared_watch.zig");
+const shared_holder = @import("shared_holder.zig");
+const shared_tail = @import("shared_tail.zig");
+const shared_page = @import("shared_page.zig");
 const title_job = @import("title_job.zig");
+const shared_change_job = @import("shared_change_job.zig");
 const permission_review = @import("product_permission_review");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const attachment_staging = @import("product_attachment_staging");
@@ -59,6 +65,7 @@ const file_change_store = product_task.file_change_store;
 const catalog_snapshot = @import("metawork_product_skill").catalog;
 const task_runtime = product_task;
 pub const SensitivePlace = product_task.SensitivePlace;
+pub const SharedDirectory = product_task.SharedDirectory;
 pub const sensitive_places = product_task.sensitive_places;
 const task_testing = product_task.testing;
 const task_test_execution_binding = if (builtin.is_test) task_testing.execution_binding_module else struct {};
@@ -220,6 +227,7 @@ const input_admission_dispositions = struct {
         .{ .err = error.MissingInstruction, .queued_run = .{ .fail = .missing_instruction }, .reason = .missing_instruction },
         .{ .err = error.RewindCompacted, .queued_run = .{ .fail = .rewind_compacted }, .reason = .rewind_compacted },
         .{ .err = error.RewindPositionRejected, .queued_run = .{ .fail = .rewind_position_rejected }, .reason = .rewind_position_rejected },
+        .{ .err = error.ContinuedElsewhere, .queued_run = .{ .fail = .edit_continued_elsewhere }, .reason = .edit_continued_elsewhere },
         .{ .err = error.RewindFailed, .queued_run = .{ .fail = .rewind_failed }, .reason = .rewind_failed },
         .{ .err = error.RunCapacity, .queued_run = .{ .fail = .capacity_reached }, .reason = .capacity_reached },
         .{ .err = error.RunGenerationExhausted, .queued_run = .{ .fail = .capacity_reached }, .reason = .capacity_reached },
@@ -245,6 +253,13 @@ const input_admission_dispositions = struct {
 
 test {
     _ = task_rejection;
+    _ = shared_tasks;
+    _ = shared_watch;
+    _ = shared_page;
+    _ = @import("shared_reading.zig");
+    _ = shared_change_job;
+    _ = shared_holder;
+    _ = shared_tail;
 }
 test "Product ownership: input admission dispositions are pinned (S0 table a)" {
     for (input_admission_dispositions.rows) |row| {
@@ -761,6 +776,15 @@ pub const ExecutionStatus = struct {
     /// Whether `restartExecution` would let an ask start a process that it
     /// would not start now.
     restart_available: bool,
+    /// Why the process will not run as this window starts it, while starts are
+    /// paused for that.
+    refusal: ?ExecutionRefusal = null,
+};
+pub const ExecutionRefusal = enum {
+    /// The shared folder is no longer where it was when the window started.
+    shared_folder_moved,
+    /// It cannot be used with what this window decided about it.
+    shared_folder_unusable,
 };
 pub const ExecutionRestart = enum { resumed, not_held, shutting_down };
 pub const ExecutionStatusPort = struct {
@@ -907,6 +931,18 @@ pub const ScheduledTaskDefinitionInput = struct {
     local_recurrence: ?ScheduledTaskLocalRecurrence = null,
     approval_mode: ApprovalMode,
     timezone: ?ScheduledTaskTimeZone = null,
+    reasoning_effort: ScheduledTaskEffort = .unsaid,
+};
+
+/// Where a plan's effort comes from.
+pub const ScheduledTaskEffort = union(enum) {
+    /// The plan's own while its model stays; for a new plan or another model,
+    /// the one last chosen for that model.
+    unsaid,
+    /// Picked on the page. It is no choice for new Tasks.
+    picked: models_contract.ReasoningEffort,
+    /// The one of the Run that makes the plan, with its model.
+    run: models_contract.KeptReasoningEffort,
 };
 
 pub const WorkspaceAuthorization = product_workspace.Authorization;
@@ -999,17 +1035,24 @@ pub const Configuration = struct {
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// The history writer's readback backoff (history_writer.zig).
     history_readback_timer: history_writer.ReadbackTimer = .{},
+    /// Once a second while a Task has a shared Session (shared_holder.zig).
+    shared_session_timer: shared_holder.Timer = .{},
+    /// For quitting while a call about a shared conversation does not end.
+    end_execution: shared_holder.EndExecution = .{},
     mcp_refresh_timer: McpRefreshTimer = .{},
+    shared_watch: shared_watch.Configuration = .{},
     mcp_catalog: ?product_mcp.Catalog = null,
     schedule_persistence: SchedulePersistence = .{},
     task_persistence: TaskPersistence = .{},
     checkpoint_store: CheckpointStoreConfiguration = .{},
     file_change_store: FileChangeStoreConfiguration = .{},
-    output_store: ?*product_task.output_store.Store = null,
     attachment_store: ?*product_attachment.FileStore = null,
     /// The platform image decoder. Attachment staging and File Preview's
     /// derived previews both decode with it, on their own workers.
     attachment_images: product_attachment.ImagePreparation = .{},
+    /// Where checked images, video and audio are copied for the interface to
+    /// load. Borrowed; it outlives Product Control.
+    preview_copies: ?FilePreviewCopies = null,
     attachment_archive_tool: ?AttachmentArchiveTool = null,
     schedule_notifier: ScheduleNotifier = .{},
     run_notifier: RunNotifier = .{},
@@ -1471,7 +1514,8 @@ pub const SystemTimeZone = struct {
 
 /// A one-shot wall-clock timer for unattended approval waits, armed at a
 /// unix time in milliseconds. Not the schedule's timer: a wait still ends
-/// after its plan is paused or deleted.
+/// after its plan is paused or deleted. A message that waits for its Session's
+/// close is timed by it too.
 pub const UnattendedWaitTimer = struct {
     context: ?*anyopaque = null,
     enabled: bool = false,
@@ -1656,6 +1700,7 @@ pub const McpApproval = control_ports.McpApproval;
 pub const McpHostOutcome = control_ports.McpHostOutcome;
 pub const FileSavePort = control_ports.FileSave;
 pub const FileSaveInput = control_ports.FileSaveInput;
+pub const PageBounds = control_ports.PageBounds;
 pub const FileActionCancel = enum { pending_cancelled, job_cancelling, committed, not_found };
 pub const FileActionState = file_action.State;
 pub const FileActionResult = struct { completion_id: u64, state: FileActionState, committed: bool = false };
@@ -1683,11 +1728,12 @@ pub fn filePreviewAuthorityState(err: file_target.Error) FilePreviewState {
 
 pub const ProcessPage = task_runtime.ProcessPage;
 pub const ProcessPageState = task_runtime.ProcessPageState;
+pub const FileChangeCursor = task_runtime.FileChangeCursor;
+pub const FileChangesPage = task_runtime.FileChangesPage;
 /// Source text one Tool page formats on the main thread. A page always
 /// carries a remaining record, so this bounds the work, not the history.
 pub const tool_page_source_bytes: usize = 256 * 1024;
 pub const DirectoryEntry = file_preview.DirectoryEntry;
-pub const file_preview_chunk_bytes = file_preview.media_chunk_bytes;
 pub const max_file_preview_media = file_preview.max_media_slots;
 pub const file_preview_scan_bytes = 256 * 1024;
 
@@ -1704,10 +1750,28 @@ pub const FilePreviewMedia = struct {
     /// The original's upright size when this image is the Host's fit of an
     /// original past the WebView limits; null when it is the original.
     original: ?@import("metawork_image_pixels").Size = null,
+    /// Of the content: the same content has the same one.
+    version: u64,
 };
+/// One image, video or audio file between its read and its release.
+pub const PreviewMediaSlot = struct {
+    taken: file_preview.Taken,
+    security_epoch: u64,
+    overlap: usize,
+    scanned: usize = 0,
+    /// A worker is writing its copy.
+    copying: bool = false,
+    announced: bool = false,
+    /// Handed over to be played.
+    settled: bool = false,
+    cancelled: bool = false,
+    media_type: []const u8 = "",
+    created_at: std.Io.Timestamp,
+};
+pub const FilePreviewCopies = file_preview.Copies;
+/// Where one load of a preview's copy finds it.
+pub const FilePreviewCopy = struct { path: []const u8, media_type: []const u8 };
 pub const FileDescription = file_preview.Description;
-pub const FileVersion = control_files.FileVersion;
-pub const OutputVersion = control_files.OutputVersion;
 
 comptime {
     // A generated video and a delivered one are played by the same element
@@ -1945,6 +2009,79 @@ pub const CleanupPort = struct {
     remove_workspace_fn: *const fn (*anyopaque, []const u8) void,
 };
 
+/// Application's answer whether a Task created now is shared with other
+/// products. Not whether the shared directory is in use at all: Tasks already
+/// in it stay there either way.
+pub const SharingPort = struct {
+    context: *anyopaque,
+    /// The shared directory's real path, borrowed for the call that asked.
+    /// Null keeps the new Task in MetaWork alone.
+    new_task_root_fn: *const fn (*anyopaque) ?[]const u8,
+    /// Why it does, for Settings. Null while that is not known, and when
+    /// nothing shows it. Never `directory_missing`: that is found out here.
+    not_shared: ?NewTasksNotShared = null,
+    folder: SharedFolder = .usable,
+    /// The directory by its names, as long-lived as the port: a Task reads it by
+    /// the rule of MetaWork's own data.
+    directory: SharedDirectory = .{},
+    /// The same at the moment of the call, on any thread and waiting for
+    /// nothing. A Run asks as it reads a picture, also after the port is taken
+    /// back: the context and what it names stay until Product Control is gone.
+    directory_fn: *const fn (*anyopaque) SharedDirectory,
+};
+
+/// The shared directory, to someone whose Task is in it.
+pub const SharedFolder = enum {
+    /// Also when nothing is known of it yet.
+    usable,
+    /// Whether it can be used is still being found out.
+    confirming,
+    /// It cannot, for as long as this window runs.
+    not_this_run,
+};
+
+/// What there is to show for new Tasks not being shared.
+pub const NewTasksNotShared = struct {
+    reason: Reason,
+    /// The directory MetaCodes uses, or else the shared one. As long-lived as
+    /// the port. Null when there is none to show.
+    path: ?[]const u8,
+
+    pub const Reason = enum {
+        /// The person turned it off. The path is that of the Tasks shared
+        /// already.
+        turned_off,
+        /// MetaCodes is set up to keep its sessions in another directory.
+        metacodes_elsewhere,
+        /// MetaCodes cannot write the shared directory and went back to its
+        /// earlier one.
+        metacodes_fell_back,
+        /// The shared directory is not on this machine's own disk.
+        network_path,
+        /// Whether the shared directory can be used is still being found out.
+        confirming,
+        /// That was not found out in time for this run of the window.
+        unconfirmed,
+        /// The shared directory was used and is not there now, as when its
+        /// drive is not connected.
+        directory_missing,
+        /// What the shared directory is on the way to is not there, or this
+        /// user may not go there.
+        cannot_open,
+        /// It was not named by a whole path.
+        not_absolute,
+        /// It is, holds, or lies in a directory of MetaWork's own.
+        overlaps_metawork,
+        /// Its path is too long, or has what MetaWork cannot hand over.
+        path_unusable,
+        /// This user has no home to keep it in.
+        no_home,
+    };
+};
+
+pub const UnmadeSession = task_runtime.UnmadeSession;
+pub const SharedSessionPresence = task_runtime.SharedSessionPresence;
+
 /// What the cleaner leaves alone when it goes through the directories at start.
 pub const CleanupKeeps = struct {
     session_ids: []product_task.SessionId,
@@ -1993,6 +2130,8 @@ pub const Runtime = struct {
     drafts_port: ?DraftsPort = null,
     /// Set by Application while its cleaner runs.
     cleanup_port: ?CleanupPort = null,
+    /// Set by Application, and null without one: nothing is shared then.
+    sharing_port: ?SharingPort = null,
     /// Set by Application when an execution link supervises the process
     /// Runs execute in; null means nothing holds starts back (#701 P3).
     execution_status: ?ExecutionStatusPort = null,
@@ -2011,6 +2150,10 @@ pub const Runtime = struct {
     change_notifier: ChangeNotifier,
     run_notifier: RunNotifier,
     system_time_zone: SystemTimeZone = .{},
+    /// The shared Sessions this process has, and giving them up.
+    shared_holder: shared_holder.Holder = .{},
+    /// Reading how much of each shared conversation is MetaWork's own.
+    shared_tails: shared_tail.Tails = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// What the timer is armed at, so a pass that changes nothing re-arms
     /// nothing. Cleared when it fires.
@@ -2029,21 +2172,12 @@ pub const Runtime = struct {
     attachment_lane: *attachment_staging.Lane,
     preview_executor: *executor_impl.Executor,
     preview_lane: *file_preview.Lane,
-    preview_media: [file_preview.max_media_slots]?struct {
-        taken: file_preview.Taken,
-        security_epoch: u64,
-        overlap: usize,
-        scanned: usize = 0,
-        next_offset: usize = 0,
-        announced: bool = false,
-        cancelled: bool = false,
-        created_at: std.Io.Timestamp,
-        touched_at: std.Io.Timestamp,
-    } = @splat(null),
+    preview_media: [file_preview.max_media_slots]?PreviewMediaSlot = @splat(null),
     file_change_store: ?*file_change_store.FileStore,
-    output_store: ?*product_task.output_store.Store,
     file_change_executor: ?*executor_impl.Executor,
     file_change_lane: ?*file_change_io.Lane,
+    /// Who has the conversations Tasks share, and what was written there.
+    shared_watch: shared_watch.Watch = .{},
     shutting_down: bool = false,
     executor_shutdown: bool = false,
     attachment_executor_shutdown: bool = false,
@@ -2088,6 +2222,7 @@ pub const Runtime = struct {
     pending_file_saves: [file_action.max_in_flight]?struct { id: u64, input: file_action.Input } = @splat(null),
     permission_jobs: permission_job.Jobs = .{},
     automatic_title_jobs: title_job.Jobs = .{},
+    shared_change_jobs: shared_change_job.Jobs = .{},
     mcp: ?mcp_runtime.Runtime = null,
 
     pub fn init(
@@ -2175,6 +2310,7 @@ pub const Runtime = struct {
             },
         );
         errdefer workspace.deinitEmpty();
+        workspace.restores_chosen = !build_options.automation;
         var attachments = try product_attachment.Runtime.init(allocator, .{
             .max_files = limits.max_attachments_per_draft,
             .max_display_name_bytes = limits.max_attachment_display_name_bytes,
@@ -2266,6 +2402,7 @@ pub const Runtime = struct {
             .context = configuration.change_notifier.context,
             .wake_fn = configuration.change_notifier.wake,
         }, filePreviewExecutor(preview_executor), configuration.attachment_images);
+        preview_lane.copies = configuration.preview_copies;
         var preview_lane_owned = true;
         errdefer if (preview_lane_owned) {
             preview_lane.stopAdmission();
@@ -2355,6 +2492,7 @@ pub const Runtime = struct {
             .run_notifier = configuration.run_notifier,
             .unattended_wait_timer = configuration.unattended_wait_timer,
             .history_writer = .{ .timer = configuration.history_readback_timer, .health = task_persistence_health },
+            .shared_holder = .{ .timer = configuration.shared_session_timer, .end_execution = configuration.end_execution },
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
             .inbox = .init(allocator),
@@ -2366,8 +2504,6 @@ pub const Runtime = struct {
             .preview_executor = preview_executor,
             .preview_lane = preview_lane,
             .file_change_store = configuration.file_change_store.file_store,
-            .output_store = configuration.output_store,
-            .file_actions = .{ .outputs = configuration.output_store },
             .file_change_executor = file_change_executor_value,
             .file_change_lane = file_change_lane_value,
             .account_projection = account_projection_state,
@@ -2380,6 +2516,7 @@ pub const Runtime = struct {
         };
         io.random(&control.office_cursor_secret);
         control.inbox.log_sink = configuration.log_sink;
+        control.shared_watch.configuration = configuration.shared_watch;
         skill_owned = false;
         executor_owned = false;
         approval_executor_owned = false;
@@ -2413,7 +2550,6 @@ pub const Runtime = struct {
         control.reserveTaskNumbersNoFail(history_next_task_id);
         control.reconcileCheckpointStoreNoFail();
         control.cleanupFileChangeStoreNoFail();
-        if (control.history_writer.health == .ready) if (control.output_store) |store| control.task_runtime.cleanupOutputStoreNoFail(store);
         control.cleanupAttachmentStoreNoFail();
         // Skill records name Workspace ids; the allocator must never hand out
         // an id they still claim, whatever history survived.
@@ -2459,6 +2595,7 @@ pub const Runtime = struct {
     const workspaceLocation = control_files.workspaceLocation;
     pub const beginFileAction = control_files.beginFileAction;
     const registrationLocation = control_files.registrationLocation;
+    pub const beginFilePage = control_files.beginFilePage;
     pub const beginOutputRegistration = control_files.beginOutputRegistration;
     const revalidateFileAction = control_files.revalidateFileAction;
     const revalidateFileLocation = control_files.revalidateFileLocation;
@@ -2490,8 +2627,6 @@ pub const Runtime = struct {
     pub const drainAttachmentStagingCompletions = control_files.drainAttachmentStagingCompletions;
     pub const beginFilePreview = control_files.beginFilePreview;
     pub const beginFileDescription = control_files.beginFileDescription;
-    pub const fileVersion = control_files.fileVersion;
-    pub const outputVersions = control_files.outputVersions;
     pub const beginFileThumbnail = control_files.beginFileThumbnail;
     pub const beginDirectory = control_files.beginDirectory;
     const queueFilePreview = control_files.queueFilePreview;
@@ -2507,7 +2642,7 @@ pub const Runtime = struct {
     pub const drainFilePreviewCompletions = control_files.drainFilePreviewCompletions;
     const filePreviewCredentialOverlap = control_files.filePreviewCredentialOverlap;
     pub const releaseFilePreview = control_files.releaseFilePreview;
-    pub const readFilePreviewMedia = control_files.readFilePreviewMedia;
+    pub const filePreviewCopy = control_files.filePreviewCopy;
     pub const hasFilePreviews = control_files.hasFilePreviews;
     pub const hasFilePreviewMedia = control_files.hasFilePreviewMedia;
     const enqueueFileChangeDiff = control_files.enqueueFileChangeDiff;
@@ -3835,8 +3970,9 @@ pub const Runtime = struct {
         });
     }
 
-    /// The Automatic Workspace root became unavailable at start, before anyone
-    /// asked: Settings shows it as unavailable, and this is the record of why.
+    /// The Automatic Workspace root became unavailable without anyone asking,
+    /// at start or when a Task first needed a directory in it: Settings shows
+    /// it as unavailable, and this is the record of why.
     /// New Tasks still run in the Workspaces the user picks.
     fn recordAutomaticRootFailure(self: *Runtime) void {
         const failure = self.workspace.takeRootFailure() orelse return;
@@ -4167,8 +4303,9 @@ pub const Runtime = struct {
         allow_unowned_automatic: bool,
         project: TaskInitialProject,
     ) Error!u64 {
-        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task);
-        errdefer prepared.rollback(self);
+        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task, .by_default);
+        var prepared_live = true;
+        errdefer if (prepared_live) prepared.rollback(self);
         const created_project = project == .workspace and try self.workspace.ensureProjectEntry(workspace_id, expected_workspace_epoch);
         errdefer if (created_project) {
             _ = self.workspace.setProjectEntry(workspace_id, expected_workspace_epoch, false) catch unreachable;
@@ -4178,8 +4315,30 @@ pub const Runtime = struct {
             .workspace => workspace_id,
         };
         _ = self.task_runtime.setProject(prepared.id(), project_id) catch unreachable;
-        try self.history_writer.commitBestEffort();
+        if (self.task_runtime.sharesSession(prepared.id())) {
+            // A session is made only under an id the history is known to hold.
+            if (self.history_writer.commitIfConfigured(.projection)) |_|
+                self.task_runtime.noteSharedIdRecorded(prepared.id())
+            else |err| switch (err) {
+                // It is busy, and takes the id once it is not: at the latest
+                // before the first message makes the session.
+                error.TaskBusy, error.TaskPersistenceOutcomeUnknown => {},
+                // It cannot take it. The Task is made anew, sharing nothing: that
+                // one has its Session from the start, and its first message needs
+                // no history.
+                else => {
+                    prepared_live = false;
+                    prepared.rollback(self);
+                    prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task, .never);
+                    prepared_live = true;
+                    _ = self.task_runtime.setProject(prepared.id(), project_id) catch unreachable;
+                    try self.history_writer.commitBestEffort();
+                },
+            }
+        } else try self.history_writer.commitBestEffort();
         const task_id = prepared.complete(self);
+        // It would be shared, were it not for the history.
+        if (!self.task_runtime.sharesSession(task_id) and self.newSharedRoot(permission) != null) self.task_runtime.noteNotShared(task_id);
         if (permission == .interactive) self.rememberTaskModelPreference(task_id);
         self.bumpRevision();
         return task_id;
@@ -4246,6 +4405,79 @@ pub const Runtime = struct {
 
     pub fn setCleanupPort(self: *Runtime, port: ?CleanupPort) void {
         self.cleanup_port = port;
+    }
+
+    pub fn setSharingPort(self: *Runtime, port: ?SharingPort) void {
+        self.sharing_port = port;
+        self.task_runtime.setSharedDirectory(if (port) |value| value.directory else .{});
+    }
+
+    /// Main thread: what Application has to say of the shared directory now.
+    pub fn setSharedFolder(self: *Runtime, not_shared: ?NewTasksNotShared, folder: SharedFolder, directory: SharedDirectory) void {
+        const port = if (self.sharing_port) |*port| port else return;
+        const same_directory = port.directory.eql(directory);
+        port.directory = directory;
+        self.task_runtime.setSharedDirectory(directory);
+        const same = if (port.not_shared) |before| if (not_shared) |after|
+            before.reason == after.reason and std.mem.eql(u8, before.path orelse "", after.path orelse "")
+        else
+            false else not_shared == null;
+        if (same and same_directory and port.folder == folder) return;
+        port.not_shared = not_shared;
+        port.folder = folder;
+        self.bumpRevision();
+    }
+
+    /// Why a Task created now is not shared, while there is something to show.
+    /// What Application says goes before what was found out in the directory.
+    pub fn newTasksNotShared(self: *const Runtime) ?NewTasksNotShared {
+        const port = self.sharing_port orelse return null;
+        if (port.not_shared) |reason| return reason;
+        return .{ .reason = .directory_missing, .path = self.shared_watch.folder_gone orelse return null };
+    }
+
+    /// The directory a Task created now is shared in, for a person to see. Null
+    /// while it is not known to be, and with a reason why it is not.
+    pub fn newTasksSharedIn(self: *const Runtime) ?[]const u8 {
+        const port = self.sharing_port orelse return null;
+        return if (self.newTasksNotShared() == null) port.directory.shown() else null;
+    }
+
+    /// Whether a Task is being opened or worked on. A Task that merely is open
+    /// is not.
+    pub fn hasActiveTaskOperation(self: *const Runtime) bool {
+        return self.task_runtime.hasActiveOperation(null);
+    }
+
+    /// The sessions a crash may have kept from being made, for Application to
+    /// look for. The caller's, each `root` too.
+    pub fn unmadeSharedSessions(self: *const Runtime, allocator: std.mem.Allocator) std.mem.Allocator.Error![]UnmadeSession {
+        return self.task_runtime.unmadeSharedSessions(allocator);
+    }
+
+    /// Main thread: what looking for one of them found.
+    pub fn settleUnmadeSharedSession(self: *Runtime, session: *const UnmadeSession, presence: SharedSessionPresence) void {
+        if (!self.task_runtime.settleUnmadeSharedSession(session, presence)) return;
+        // Whoever looks at it is told, and nothing is asked about it any more.
+        if (!self.task_runtime.sharesSession(session.task_id)) _ = shared_tasks.send(self, session.task_id, .unshared);
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+    }
+
+    /// Where a Task created now has its saved session. Only a person's Task: a
+    /// schedule makes one every time it is due.
+    fn newSharedRoot(self: *const Runtime, permission: TaskPermissionRequest) ?[]const u8 {
+        const port = self.sharing_port orelse return null;
+        return if (permission == .interactive) port.new_task_root_fn(port.context) else null;
+    }
+
+    /// The saved session a Task created now shares. Not where the history cannot
+    /// take its id before anything is made under it; that it is busy just now is
+    /// no reason.
+    fn sharedForNewTask(self: *Runtime, permission: TaskPermissionRequest) ?task_runtime.SharedCreate {
+        const root = self.newSharedRoot(permission) orelse return null;
+        if (!self.history_writer.willWrite()) return null;
+        return .{ .session_id = task_runtime.newSharedSessionId(self.io), .root = root };
     }
 
     /// Asked at start, before any Session opens. Null while the history was
@@ -4326,7 +4558,7 @@ pub const Runtime = struct {
         try self.validateProject(project_id);
         const manual = workspace.manual;
         const facts = self.workspace.facts(manual.workspace_id) orelse return error.UnknownWorkspace;
-        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, catalog, skills, .{ .interactive = approval }, false, .handoff);
+        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, null, catalog, skills, .{ .interactive = approval }, false, .handoff, .by_default);
         const id = created.id();
         const plan = plan: {
             errdefer created.rollback(self);
@@ -4355,11 +4587,15 @@ pub const Runtime = struct {
         workspace_id: u64,
         expected_workspace_epoch: u64,
         model_selection: NewTaskModelSelectionInput,
+        /// A plan's own effort. Null starts at the one last chosen for the
+        /// model, copied here: later choices elsewhere leave the Task alone.
+        plan_effort: ?models_contract.KeptReasoningEffort,
         expected_skill_catalog_revision: ?[]const u8,
         expected_skill_selection_revision: ?u64,
         permission: TaskPermissionRequest,
         allow_unowned_automatic: bool,
         entry: task_runtime.CreateEntry,
+        shares: enum { by_default, never },
     ) Error!PreparedTaskCreate {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         try self.validateNewTaskModelAdmission(model_selection);
@@ -4427,13 +4663,16 @@ pub const Runtime = struct {
         };
         const mcp_admission = try self.taskMcpTarget();
         try self.checkMetaskAuthorization(execution_input.target.provider_id);
+        const shared = if (shares == .by_default) self.sharedForNewTask(permission) else null;
         const task_input: task_runtime.CreateTaskInput = .{
+            .shared = shared,
             .agent_runtime = self.agent_runtime.*,
             .durable_budget = durable_budget,
             .execution = execution_input,
             .protocol = execution_input.target.protocol,
             .model = execution_input.target.model,
             .model_ref = model_selection.target,
+            .reasoning_effort = plan_effort orelse self.custom_providers.lastReasoningEffort(model_selection.target),
             .source_generation = model_selection.expected_source_generation,
             .credential_generation = credential_generation,
             .approval = permission,
@@ -4448,7 +4687,9 @@ pub const Runtime = struct {
             .canonical_user_home = self.canonical_user_home orelse "",
             .skill_catalog = catalog_lease,
             .granted_skill_ids = granted_skill_ids.items,
-            .mcp_selection = mcp_admission.selection,
+            // Without a Session there is nothing to select for: its first Run
+            // brings the selection, as after a restart.
+            .mcp_selection = if (shared == null) mcp_admission.selection else null,
             .mcp_authority = taskMcpAuthorityFor(mcp_admission),
             .mcp_digest = mcp_admission.digest,
             .empty_mcp_digest = mcp_runtime.emptyMembershipDigest(),
@@ -4808,6 +5049,7 @@ pub const Runtime = struct {
             return result;
         };
         result.outcome = .accepted;
+        self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -4826,6 +5068,21 @@ pub const Runtime = struct {
         const outcome = self.task_runtime.requestInsert(task_id, operation_id);
         if (outcome != .accepted) return outcome;
         self.advanceTaskInputs();
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+        return outcome;
+    }
+
+    pub const InterruptOutcome = task_runtime.Runtime.InterruptOutcome;
+
+    /// The user asks for a queued message in place of the Run they see: that
+    /// Run stops as `stopTask` stops it, and the queue goes on with this one.
+    // guard: reentry-root
+    pub fn interruptWithTaskInput(self: *Runtime, task_id: u64, run_id: u64, operation_id: []const u8) Error!InterruptOutcome {
+        _ = self.syncLifecycleFacts();
+        defer self.reconcileMcpInstallation(null);
+        const outcome = try self.task_runtime.interruptWithInput(task_id, run_id, operation_id, self.taskRuntimeOperationEffects());
+        if (outcome != .accepted) return outcome;
         self.history_writer.commitProjection();
         self.bumpRevision();
         return outcome;
@@ -4884,6 +5141,7 @@ pub const Runtime = struct {
         };
         result.outcome = .accepted;
         self.reapTaskInputResources();
+        self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -4945,6 +5203,7 @@ pub const Runtime = struct {
             return result;
         };
         result.outcome = .accepted;
+        self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -5116,6 +5375,7 @@ pub const Runtime = struct {
             .accepted => {},
         }
         result.outcome = .accepted;
+        self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -5315,7 +5575,40 @@ pub const Runtime = struct {
         // writer decides whether that write may start.
         const gate = self.history_writer.gate(.model_intent);
         if (gate == .busy) return error.TaskBusy;
-        const revision = try self.task_runtime.prepareModelIntent(task_id, input.expected_selection_revision, input.target);
+        const revision = try self.task_runtime.prepareModelIntent(task_id, input.expected_selection_revision, input.target, self.custom_providers.lastReasoningEffort(input.target));
+        try self.commitPreparedModelIntent(gate);
+        return revision;
+    }
+
+    /// Commits the effort a person chose in a Task for `target`, the model of
+    /// its next Run, and nothing else: no other Task and no plan sees it. It
+    /// becomes the one last chosen for that model, which new Tasks start with.
+    // guard: reentry-root
+    pub fn selectTaskReasoningEffort(self: *Runtime, task_id: u64, target: models_contract.ModelRef, effort: models_contract.ReasoningEffort) Error!void {
+        return self.selectTaskReasoningEffortUnrecorded(task_id, target, effort) catch |err| {
+            self.recordCommandRejected(.select_model, err, task_id);
+            return err;
+        };
+    }
+
+    fn selectTaskReasoningEffortUnrecorded(self: *Runtime, task_id: u64, target: models_contract.ModelRef, effort: models_contract.ReasoningEffort) Error!void {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        self.syncLifecycle();
+        const gate = self.history_writer.gate(.model_intent);
+        if (gate == .busy) return error.TaskBusy;
+        // Task says first whether the model is still its own: an effort for
+        // the model just left is refused, whatever that one offers.
+        try self.task_runtime.prepareReasoningEffort(task_id, target, effort);
+        if (!self.custom_providers.offersReasoningEffort(target, effort)) {
+            _ = self.task_runtime.settleModelIntent(.failed);
+            return error.ModelSelectionChanged;
+        }
+        try self.commitPreparedModelIntent(gate);
+    }
+
+    /// Writes what `task_runtime` holds prepared, and settles it by what the
+    /// write came to.
+    fn commitPreparedModelIntent(self: *Runtime, gate: history_writer.Gate) Error!void {
         var rollback = true;
         defer if (rollback) {
             _ = self.task_runtime.settleModelIntent(.failed);
@@ -5332,16 +5625,14 @@ pub const Runtime = struct {
             },
             .busy, .outcome_unknown => unreachable,
         }
-        const settled_task_id = self.task_runtime.settleModelIntent(.committed).?;
-        std.debug.assert(settled_task_id == task_id);
+        const installed = self.task_runtime.settleModelIntent(.committed).?;
         rollback = false;
-        self.rememberTaskModelPreference(task_id);
+        self.rememberInstalledModelIntent(installed);
         self.bumpRevision();
-        return revision;
     }
 
-    /// Remembers the effort a Metask model is chosen at. Every Task's next
-    /// Run on that model uses it; a Run underway keeps its own.
+    /// Remembers the effort a Metask model was last chosen at outside a Task:
+    /// the next new Task on it starts there. No Task that exists sees it.
     pub fn setModelReasoningEffort(
         self: *Runtime,
         target: models_contract.ModelRef,
@@ -5353,10 +5644,19 @@ pub const Runtime = struct {
         return result;
     }
 
-    /// The effort Models remembers for the model a Task's next Run uses.
+    /// The effort the menu shows selected in a Task and its next Run uses;
+    /// null when the model of that Run offers no choice.
     pub fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
-        return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null);
+        return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null, self.task_runtime.reasoningEffortChoice(task_id));
+    }
+
+    /// Models remembers a confirmed choice for the Tasks that come after. The
+    /// Task's own stands whether or not that is saved.
+    pub fn rememberInstalledModelIntent(self: *Runtime, installed: task_runtime.Runtime.InstalledModelIntent) void {
+        const effort = installed.effort orelse return self.rememberTaskModelPreference(installed.task_id);
+        const facts = self.task_runtime.modelFacts(installed.task_id) orelse return;
+        _ = self.custom_providers.setReasoningEffort(facts.next_model orelse return, effort);
     }
 
     pub fn rememberTaskModelPreference(self: *Runtime, task_id: u64) void {
@@ -5371,12 +5671,10 @@ pub const Runtime = struct {
         self.scheduled_task_requests.close(self.io);
         self.memory_requests.close(self.io);
         self.inbox.stop();
-        // The exit waits for the worker that copies, maybe a large file.
-        if (self.output_store) |store| store.stop();
         self.file_actions.stopAdmission();
         self.cancelSnapshot();
         self.shutting_down = true;
-        self.task_runtime.cancelWaitingInputsForShutdown();
+        self.task_runtime.beginShutdown();
         self.reapTaskInputResources();
     }
 
@@ -5516,6 +5814,10 @@ pub const Runtime = struct {
             return error.UnknownTask;
         if (expected_binding_epoch == 0 or expected_binding_epoch != binding_epoch)
             return error.BindingEpochMismatch;
+        if (self.task_runtime.openSharedForCompact(task_id)) {
+            self.syncLifecycle();
+            return error.RestoreBusy;
+        }
         // Compaction declares that it calls the model, so the Task must hold
         // the current login's credential before it starts. It is admitted
         // through the same plan as every other model entry, including the
@@ -5735,6 +6037,8 @@ pub const Runtime = struct {
             self.taskRuntimeTextProjection(),
         );
         self.history_writer.commitProjection();
+        // The shared copy gets it now, or once it can be written again.
+        _ = self.syncSharedChanges();
         self.bumpRevision();
     }
 
@@ -5858,6 +6162,50 @@ pub const Runtime = struct {
         self.syncLifecycle();
     }
 
+    /// The timer behind watching shared conversations fired.
+    pub fn onSharedWatchTimer(self: *Runtime) void {
+        shared_watch.onTimer(self);
+    }
+
+    /// What the window shows of shared conversations: the open Task and the
+    /// rows in sight. Task ids that share nothing are passed over.
+    pub fn watchShared(self: *Runtime, screen: ?u64, rows: []const u64) Error!void {
+        try shared_watch.attend(self, screen, rows);
+    }
+
+    pub const SharedAction = enum { take_over, confirm, cancel, retry, open_from_copy, dismiss };
+
+    /// What the user did about a conversation another application has. False
+    /// when the Task shares none.
+    pub fn actOnShared(self: *Runtime, task_id: u64, action: SharedAction) bool {
+        if (self.shutting_down) return false;
+        return shared_tasks.send(self, task_id, switch (action) {
+            .take_over => .takeover_pressed,
+            .confirm => .takeover_confirmed,
+            .cancel => .takeover_cancelled,
+            .retry => return shared_watch.retry(self, task_id),
+            .open_from_copy => .open_from_copy,
+            .dismiss => {
+                // One of them is told of a Task that shares nothing any more.
+                const told = self.task_runtime.dismissSharedNote(task_id);
+                if (told) self.bumpRevision();
+                return told or self.task_runtime.sharedTarget(task_id) != null;
+            },
+        });
+    }
+
+    /// MetaWork came to the front, or went behind another application.
+    pub fn setInFront(self: *Runtime, in_front: bool) void {
+        shared_watch.setInFront(self, in_front);
+    }
+
+    /// The shared Session timer fired.
+    pub fn onSharedSessionTimer(self: *Runtime) void {
+        if (self.shutting_down) return;
+        self.shared_holder.onTimer(self);
+        self.syncLifecycle();
+    }
+
     /// The history writer's readback timer fired.
     pub fn onHistoryReadbackTimer(self: *Runtime) void {
         self.history_writer.onTimer();
@@ -5880,9 +6228,13 @@ pub const Runtime = struct {
     }
 
     pub fn rearmUnattendedWaitTimerNoFail(self: *Runtime) void {
+        const closes = self.task_runtime.timeCloses(self.run_clock.nowUnixMs());
+        // A pass that found out after its messages went on has no timer left.
+        if (closes.ran_out and !self.shutting_down) _ = self.change_notifier.notify();
         const timer = self.unattended_wait_timer;
         if (!timer.enabled) return;
-        const due = if (self.shutting_down) null else self.task_runtime.earliestUnattendedExpiry();
+        const wait_due = self.task_runtime.earliestUnattendedExpiry();
+        const due = if (self.shutting_down) null else if (wait_due) |at| @min(at, closes.due_unix_ms orelse at) else closes.due_unix_ms;
         if (due == self.unattended_wait_armed_at) return;
         if (due) |at| {
             // A timer the platform refused is tried again on every pass: the
@@ -5902,6 +6254,10 @@ pub const Runtime = struct {
             self.history_writer.commitProjection();
             self.bumpRevision();
         }
+        // A shared Task's Session is let go of, its copy archived, and only
+        // then the Task.
+        if (self.task_runtime.archiveWaitsForSession(task_id)) _ = shared_tasks.send(self, task_id, .{ .let_go = .archive });
+        if (self.syncSharedChanges()) self.bumpRevision();
     }
 
     pub fn markTaskCompletionSeen(
@@ -5920,7 +6276,12 @@ pub const Runtime = struct {
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
         defer self.reconcileMcpInstallation(null);
-        const requested = switch (try self.task_runtime.beginDeletion(task_id, self.taskRuntimeOperationEffects())) {
+        const began = self.task_runtime.beginDeletion(task_id, self.taskRuntimeOperationEffects()) catch |err| {
+            // The Task then says why, when it is the shared copy.
+            self.bumpRevision();
+            return err;
+        };
+        const requested = switch (began) {
             .unchanged => false,
             .requested => true,
             .stop_failed => |err| {
@@ -5936,7 +6297,8 @@ pub const Runtime = struct {
         }
 
         const deletion = task_driver.driveDeletions(self);
-        if (requested or deletion.changed) self.bumpRevision();
+        const shared = self.syncSharedChanges();
+        if (requested or shared or deletion.changed) self.bumpRevision();
         if (deletion.failed) |failure| if (failure.task_id == task_id) {
             if (failure.write == .outcome_unknown)
                 return error.TaskPersistenceOutcomeUnknown;
@@ -6220,6 +6582,107 @@ pub const Runtime = struct {
             self.task_runtime.abandonAutomaticTitle(job.work.prepared.identity);
             title_job.Jobs.destroy(job);
         }
+    }
+
+    /// Takes what AgentCore answered about shared copies, and asks for the next
+    /// changes. True when what is shown changed.
+    // guard: reentry-root
+    pub fn syncSharedChanges(self: *Runtime) bool {
+        var changed = false;
+        var durable = false;
+        while (self.shared_change_jobs.reap()) |job| {
+            defer shared_change_job.Jobs.destroy(job);
+            const task_id = job.work.prepared.task_id;
+            const settled = self.settleSharedChange(&job.work.prepared, job.work.outcome);
+            changed = true;
+            durable = durable or settled.durable;
+            // The copy is gone; the Task goes in the deletion pass.
+            if (settled.deletion) _ = shared_tasks.send(self, task_id, .unshared) else shared_watch.changeOver(self, task_id);
+        }
+        if (durable) {
+            self.reapTaskInputResources();
+            self.history_writer.noteDurableChange();
+            self.history_writer.commitProjection();
+        }
+        while (!self.shutting_down and !self.shared_change_jobs.full()) {
+            const prepared = self.task_runtime.prepareNextSharedChange(shared_tasks.nowMs(self)) orelse break;
+            changed = true;
+            _ = self.shared_change_jobs.start(self.allocator, .{
+                .io = self.io,
+                .prepared = prepared,
+                .agent_runtime = self.agent_runtime.*,
+            }, .{}, self.auxiliaryWake()) catch {
+                self.task_runtime.abandonSharedChange(&prepared);
+                shared_watch.changeOver(self, prepared.task_id);
+                var owned = prepared;
+                owned.deinit();
+                break;
+            };
+        }
+        return changed;
+    }
+
+    fn settleSharedChange(self: *Runtime, prepared: *const product_task.PreparedSharedChange, outcome: lifecycle.saved_change.Outcome) product_task.SharedChangeSettled {
+        var settled = self.task_runtime.settleSharedChange(prepared, outcome, shared_tasks.nowMs(self));
+        if (settled.titled) |*title| if (self.task_runtime.takeSharedTitle(prepared.task_id, title, self.limits.max_task_title_bytes, self.taskRuntimeTextProjection())) {
+            settled.durable = true;
+        };
+        return settled;
+    }
+
+    /// Writes the title MetaWork still owes the shared copy before it lets go
+    /// of the Session on quitting. The Session is open here, so nobody else is
+    /// in the way; what cannot be written waits for the next start.
+    pub fn writeLastSharedTitle(self: *Runtime, task_id: u64) void {
+        std.debug.assert(self.executor_shutdown);
+        var prepared = self.task_runtime.prepareLastSharedTitle(task_id) orelse return;
+        defer prepared.deinit();
+        const outcome = self.agent_runtime.changeSaved(prepared.target, prepared.change);
+        if (self.settleSharedChange(&prepared, outcome).durable) self.history_writer.noteDurableChange();
+    }
+
+    /// A deletion that was under way keeps its mark in the history, and the
+    /// next start goes on with it.
+    fn shutdownSharedChangeJobs(self: *Runtime) void {
+        while (self.shared_change_jobs.stop()) |job| {
+            defer shared_change_job.Jobs.destroy(job);
+            if (self.settleSharedChange(&job.work.prepared, job.work.outcome).durable) {
+                self.history_writer.noteDurableChange();
+                self.history_writer.commitProjection();
+            }
+        }
+    }
+
+    /// Asks again about a shared copy a deletion could not find anything out
+    /// about.
+    pub fn retrySharedDeletion(self: *Runtime, task_id: u64) Error!void {
+        self.syncLifecycle();
+        if (!try self.task_runtime.retrySharedDeletion(task_id)) return;
+        _ = self.syncSharedChanges();
+        self.bumpRevision();
+    }
+
+    /// Goes on in MetaWork alone with a Task whose shared copy was deleted
+    /// elsewhere.
+    pub fn keepTaskUnshared(self: *Runtime, task_id: u64) Error!void {
+        self.syncLifecycle();
+        if (!self.task_runtime.keepTaskUnshared(task_id)) return error.TaskBusy;
+        _ = shared_tasks.send(self, task_id, .unshared);
+        self.history_writer.noteDurableChange();
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+    }
+
+    /// What a look at a Task's shared copy says of its title and archive mark.
+    pub fn followShared(self: *Runtime, task_id: u64, told: product_task.SharedTold) void {
+        if (self.shutting_down) return;
+        if (self.task_runtime.followShared(task_id, told, self.limits.max_task_title_bytes, self.taskRuntimeTextProjection())) {
+            self.reapTaskInputResources();
+            self.history_writer.noteDurableChange();
+            self.history_writer.commitProjection();
+            self.bumpRevision();
+        }
+        if (self.syncSharedChanges()) self.bumpRevision();
     }
 
     pub fn checkpointStoreHealth(self: *const Runtime) checkpoint_store.Health {
@@ -7153,7 +7616,9 @@ pub const Runtime = struct {
         writer.writeByte('{') catch return error.SnapshotTooLarge;
         if (include_revision) writer.print("\"revision\":\"{d}\",", .{self.revision}) catch return error.SnapshotTooLarge;
         const execution = self.executionStatus();
-        writer.print("\"execution\":{{\"availability\":\"{s}\",\"restartAvailable\":{}}},", .{ @tagName(execution.availability), execution.restart_available }) catch return error.SnapshotTooLarge;
+        writer.print("\"execution\":{{\"availability\":\"{s}\",\"restartAvailable\":{}", .{ @tagName(execution.availability), execution.restart_available }) catch return error.SnapshotTooLarge;
+        if (execution.refusal) |refusal| writer.print(",\"refusal\":\"{t}\"", .{refusal}) catch return error.SnapshotTooLarge;
+        writer.writeAll("},") catch return error.SnapshotTooLarge;
         writer.print("\"capabilities\":{{\"taskHistoryPersistence\":{},\"taskHistoryPersistenceHealth\":\"{s}\",\"taskHistoryRecoveryAvailable\":{},\"retainedTaskHistoryCount\":\"{d}\",\"conversationRecovery\":true,\"executionRebind\":true,\"structuredPlan\":false,\"typedOutputs\":true,\"typedFileChanges\":true,\"persistentWorkspacePermissions\":false,\"permissionProfiles\":{},\"automaticWorkspaces\":{},\"scheduledTasks\":{},\"scheduledTaskPersistence\":{},\"scheduledTaskPersistenceHealth\":\"{s}\",\"scheduledTaskRecoveryAvailable\":{},\"backgroundScheduleWake\":{},\"localSkillManagement\":{},\"skillManagementHealth\":\"{s}\",\"composerSkillVersion\":\"{d}\",\"managementSkillVersion\":\"{d}\",\"customProviderManagement\":{},\"customProviderSecretCapture\":{},\"customModelTest\":{},\"mcpManagement\":{},\"mcpConnectionApproval\":{},\"mcpSecretCapture\":{},\"mcpSecretMaxBytes\":{d},\"mcpOAuth\":{},\"attachments\":{{\"enabled\":{},\"imageFormats\":{s},\"maxFiles\":\"{d}\",\"maxFileBytes\":\"{d}\",\"maxStagedBytes\":\"{d}\"}}}},\"permissions\":{{\"availableProfiles\":", .{
             task_persistence_ready,
             @tagName(self.history_writer.health),
@@ -7206,6 +7671,7 @@ pub const Runtime = struct {
         writer.writeAll(",\"automaticWorkspaceRoot\":") catch
             return error.SnapshotTooLarge;
         try self.writeAutomaticWorkspaceRootConfiguration(writer, text);
+        try snapshot_view.writeSharedFolder(self, writer, text);
         writer.writeAll(",\"mcpConnectors\":") catch return error.SnapshotTooLarge;
         if (self.mcp) |*runtime| try runtime.writeConnectors(writer, .{ .context = text, .contains_sensitive_fn = view_read.Text.containsCallback, .write_json_fn = view_read.Text.writeCallback }) else writer.writeAll("[]") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"mcpInstallation\":") catch return error.SnapshotTooLarge;
@@ -7285,6 +7751,7 @@ pub const Runtime = struct {
         if (self.memory_store) |*store| store.deinit();
         self.scheduled_task_requests.deinit();
         self.memory_requests.deinit();
+        self.shared_watch.deinit(self.allocator);
         self.history_writer.releaseHandoff();
         self.task_runtime.deinitTasks(self.taskRuntimeReleaseEffects());
         self.task_runtime.deinitStorage();
@@ -7309,6 +7776,8 @@ pub const Runtime = struct {
         self.file_actions.deinit();
         self.executor.deinit();
         self.approval_executor.deinit();
+        self.shared_holder.deinit(self.allocator);
+        self.shared_tails.deinit(self.allocator);
         if (self.mcp_executor) |lane| lane.deinit();
         for (&self.preview_media) |*slot| if (slot.*) |image| {
             self.preview_lane.release(image.taken);
@@ -7383,12 +7852,23 @@ pub const Runtime = struct {
         // a Run's terminal is sent only after the events its Session already
         // queued, and only this thread makes room for them: stopping delivery
         // stops the producers waiting, not the terminal.
-        self.executor.shutdownConsuming(.{
-            .context = self,
-            .consume_fn = consumeAgentEventsWhileJoining,
-        });
+        //
+        // A Run is waited for however long it takes: what it did is saved by
+        // the end of it. Once only shared conversations are still being
+        // opened, nothing is lost with the execution process but answers that
+        // do not come.
+        var guard: shared_holder.QuitGuard = .{ .io = self.io, .end = self.shared_holder.end_execution };
+        defer guard.finish();
+        const shares = self.task_runtime.nextSharedTask(0) != null;
+        var joining: Joining = .{ .control = self, .guard = if (shares) &guard else null };
+        self.executor.shutdownConsuming(.{ .context = &joining, .consume_fn = consumeAgentEventsWhileJoining });
+        // A mode being changed is not saved work: cut off, it stays what it was.
+        if (shares) guard.start();
         self.approval_executor.shutdown();
         self.executor_shutdown = true;
+        shared_watch.quit(self);
+        self.shutdownSharedChangeJobs();
+        self.shared_holder.stop(self);
         // Adopt confirmed history and release approval leases after join,
         // before the final event/checkpoint barrier. No new work is admitted.
         _ = task_driver.driveApproval(self);
@@ -7405,10 +7885,21 @@ pub const Runtime = struct {
             if (!self.agent_runtime.hasPendingEvents()) break;
         }
         self.settleCheckpointTransactionsForShutdown();
+        self.task_runtime.dropSharingJobs();
         self.task_runtime.excludePendingConversationTailAfterShutdown();
+        self.shared_tails.take(self);
+        self.shared_holder.quit(self);
+        self.shared_tails.quit(self);
         self.history_writer.readBackAtShutdown();
         self.history_writer.commitProjection();
     }
+
+    /// What `shutdownExecutor` goes on with while it waits for the workers.
+    const Joining = struct {
+        control: *Runtime,
+        /// Null where no Task is shared.
+        guard: ?*shared_holder.QuitGuard,
+    };
 
     /// The same drain as the barrier after the join, run while the join
     /// waits. A projection error is the Run's own and is recorded there, as
@@ -7416,8 +7907,11 @@ pub const Runtime = struct {
     /// Control's own shutdown, on this thread.
     // guard: control-internal
     fn consumeAgentEventsWhileJoining(context: *anyopaque) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
+        const joining: *Joining = @ptrCast(@alignCast(context));
+        const self: *Runtime = joining.control;
         self.drainAgentEvents() catch {};
+        const guard = joining.guard orelse return;
+        if (self.task_runtime.onlyOpensShared(self.executor.running())) guard.start();
     }
 
     /// The Sessions with route ids in `[first, end)` lived in an execution
@@ -7468,7 +7962,9 @@ pub const Runtime = struct {
         query: task_runtime.ProjectionAuthorityQuery,
     ) task_runtime.ProjectionAuthority {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.observeTaskRecoveryAuthority(query);
+        var authority = self.observeTaskRecoveryAuthority(query);
+        authority.reasoning_effort = self.taskReasoningEffort(query.task_id);
+        return authority;
     }
 
     /// MCP is applying its configuration, and no Session is restored or
@@ -7499,6 +7995,7 @@ pub const Runtime = struct {
                 self.checkpoint_store_health.load(.acquire) == .ready,
             .execution_admission = if (binding == .blocked) .unavailable else .available,
             .workspace_identity_exact = workspace.identity_exact,
+            .workspace_root = control_files.rootKindOf(workspace.kind),
             .automatic_owner_exact = workspace.automatic_owner_exact,
             // What the Agent answers. Whether a full Runtime with an idle
             // Session to yield is enough is Task's to read.
@@ -7953,7 +8450,6 @@ pub const Runtime = struct {
         };
         reservation.claim(if (self.checkpoint_store) |store| store.highestTaskNumber() catch null else null);
         reservation.claim(if (self.file_change_store) |store| store.highestTaskNumber() catch null else null);
-        reservation.claim(if (self.output_store) |store| store.highestTaskNumber() catch null else null);
         reservation.claim(self.attachments.highestTaskNumber());
         // Occurrence records name Tasks but hold no directory, so records
         // that cannot be read hide none: the reservation stays complete.
@@ -8162,6 +8658,8 @@ pub const Runtime = struct {
         };
         switch (outcome) {
             .committed => if (removed_workspace) |*removed| {
+                // Before the directory goes: what still serves from it stops.
+                if (self.workspace_revocation) |revocation| revocation.revoke_fn(revocation.context, removed.record.canonical_root);
                 if (self.cleanup_port) |port| port.remove_workspace_fn(port.context, removed.record.canonical_root);
                 std.debug.assert(self.skill.unregisterWorkspace(
                     workspace_id,
@@ -8193,7 +8691,6 @@ pub const Runtime = struct {
     pub fn deleteRemovedTaskStorage(self: *Runtime, task_id: u64) void {
         if (self.checkpoint_store) |store| store.deleteTask(task_id);
         if (self.file_change_store) |store| store.deleteTask(task_id);
-        if (self.output_store) |store| store.deleteTask(task_id);
         self.attachments.deleteTaskFiles(task_id);
     }
 
@@ -8397,7 +8894,6 @@ pub const Runtime = struct {
                     .store_health = &self.checkpoint_store_health,
                     .limits = checkpoint_export_limits,
                 },
-                .outputs = self.output_store,
             },
             .limits = .{
                 .max_user_message_bytes = self.limits.max_user_message_bytes,
@@ -8435,7 +8931,6 @@ pub const Runtime = struct {
             .retire_outside_task_fn = retireTaskRuntimeCredentialOutside,
             .release_projection_bytes_fn = releaseTaskRuntimeProjectionBytes,
             .discard_retry_attachment_fn = discardRetryAttachment,
-            .outputs = self.output_store,
             .redaction = self.taskRedactionEffects(),
         };
     }
@@ -8456,7 +8951,10 @@ pub const Runtime = struct {
             self.workspaceStorage(),
             self.skill.identitySourceTrusted(),
         ) catch |err| {
-            if (had_root and !self.workspace.automaticRootAvailable()) self.bumpRevision();
+            if (had_root and !self.workspace.automaticRootAvailable()) {
+                self.recordAutomaticRootFailure();
+                self.bumpRevision();
+            }
             return err;
         };
         errdefer if (preparation.isActive()) {
@@ -8974,7 +9472,7 @@ pub const Runtime = struct {
     /// A Run's file readers, prepared from what Control gathers for them
     /// (S12): the readers never hold Control.
     // guard: owner-callback
-    fn prepareTaskFileReaders(ctx: *anyopaque, root: []const u8, record: *const task_runtime.FileReaderPreparation.Task, execution: *task_runtime.FileReaderPreparation.Execution, input: task_runtime.RunInput, interaction: task_runtime.PermissionInteraction) std.mem.Allocator.Error!?task_runtime.OwnedFileReaders {
+    fn prepareTaskFileReaders(ctx: *anyopaque, root: []const u8, record: *const task_runtime.FileReaderPreparation.Task, execution: *task_runtime.FileReaderPreparation.Execution, input: task_runtime.RunInput, interaction: task_runtime.PermissionInteraction, sensitive: []const product_task.sensitive_places.Root) std.mem.Allocator.Error!?task_runtime.OwnedFileReaders {
         const self: *Runtime = @ptrCast(@alignCast(ctx));
         const effects = self.file_readers orelse return null;
         return @import("file_readers.zig").prepare(.{
@@ -8988,8 +9486,9 @@ pub const Runtime = struct {
             .office_python = &self.office_python,
             .office_jobs = self.office_jobs,
             .office_handoff = &self.office_handoff,
+            .shared_directory = if (self.sharing_port) |port| .{ .context = port.context, .ask_fn = port.directory_fn } else null,
             .notifier = .{ .context = self.change_notifier.context, .wake = self.change_notifier.wake },
-        }, root, record, execution, input, interaction);
+        }, root, record, execution, input, interaction, sensitive);
     }
 
     pub fn taskRedactionEffects(self: *Runtime) task_runtime.RedactionEffects {
@@ -9935,6 +10434,22 @@ pub const Runtime = struct {
         return self.projection_security_epoch;
     }
 
+    pub const SharedPage = shared_page.Page;
+
+    /// Messages others wrote into the conversation a Task shares, from the
+    /// version its view names. Main-thread only; the output is borrowed.
+    pub fn writeSharedPage(self: *Runtime, output: []u8, task_id: u64, version: u64, from: u64) (Error || error{InvalidViewRequest})!SharedPage {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        if (self.projection_security_epoch == 0) return error.InvalidViewRequest;
+        const pieces = self.shared_watch.piecesOf(task_id, version) orelse return .{ .state = .stale };
+        var credentials: ProjectionCredentials = .{ .allocator = self.allocator };
+        defer credentials.deinit();
+        try self.visitOwnerCredentials(&credentials, ProjectionCredentials.visit);
+        try self.task_runtime.visitExecutionCredentials(&credentials, ProjectionCredentials.visit);
+        const text = credentials.text(self.allocator);
+        return shared_page.write(output, text, credentials.values.items, pieces, from) catch |err| return @errorCast(err);
+    }
+
     /// One page of a Run's Tool records for the Renderer, sanitized with the
     /// live credential set. Main-thread only; the output is borrowed.
     pub fn writeProcessPage(self: *Runtime, output: []u8, task_id: u64, run_id: u64, after_order: u64, through_order: ?u64) (Error || error{InvalidViewRequest})!ProcessPage {
@@ -9949,6 +10464,19 @@ pub const Runtime = struct {
         try self.task_runtime.visitExecutionCredentials(&credentials, ProjectionCredentials.visit);
         const text = credentials.text(self.allocator);
         return self.task_runtime.writeProcessPage(self.allocator, output, text.task(), task_id, run_id, after_order, through_order, tool_page_source_bytes) catch |err| return @errorCast(err);
+    }
+
+    /// One page of what a Task's Runs changed, sanitized with the live
+    /// credential set. Main-thread only; the output is borrowed.
+    pub fn writeFileChangesPage(self: *Runtime, output: []u8, task_id: u64, after: FileChangeCursor) (Error || error{InvalidViewRequest})!FileChangesPage {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        if (self.projection_security_epoch == 0) return error.InvalidViewRequest;
+        var credentials: ProjectionCredentials = .{ .allocator = self.allocator };
+        defer credentials.deinit();
+        try self.visitOwnerCredentials(&credentials, ProjectionCredentials.visit);
+        try self.task_runtime.visitExecutionCredentials(&credentials, ProjectionCredentials.visit);
+        const text = credentials.text(self.allocator);
+        return self.task_runtime.writeFileChangesPage(output, self.taskRuntimeProjectionEffects(&text), task_id, after) catch |err| return @errorCast(err);
     }
 };
 
@@ -10069,6 +10597,28 @@ test "a refused Office answer is logged with its reason, a refused continuation 
     try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":false,\"canContinue\":false,\"continueBlocker\":\"shutting_down\"}") != null);
     control.shutting_down = false;
     control.bumpRevision();
+    // Another application has the conversation. Continuing is refused also when
+    // the card did not know that yet, and the request stays to be answered.
+    {
+        const task = control.testTaskSlots()[0].?;
+        task.durable.shared = .{ .shared = try .init(std.testing.allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+        defer {
+            task.durable.shared.deinit(std.testing.allocator);
+            task.durable.shared = .none;
+            task.shared_shown = null;
+            control.bumpRevision();
+        }
+        task.shared_shown = .{ .state = .held_idle };
+        control.bumpRevision();
+        const held = "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":false,\"canContinue\":false,\"continueBlocker\":\"shared_conversation_unavailable\"}";
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), held) != null);
+        try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .@"continue", "continue"));
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), held) != null);
+        try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
+        task.shared_shown = .{ .state = .free, .controls = .{ .send = true } };
+        control.bumpRevision();
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"canContinue\":true,\"continueBlocker\":null}") != null);
+    }
     // Ready, and the Task would take it, but not this sentence: the
     // message the Task refuses is logged as a refused message.
     try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .@"continue", "   "));
@@ -10140,6 +10690,10 @@ pub const TestSupport = if (builtin.is_test) struct {
     pub const officeOpen = @import("file_readers.zig").testOfficeOpen;
     pub const attachment_images = product_attachment.testing;
     pub const viewFixture = testRuntime;
+    /// The same working Run 7 of Task 3, on a store of the caller's.
+    pub const workingFixture = testRuntimeWith;
+    pub const applyWorkingEvent = applyProcessFixture;
+    pub const recordAnswerFixture = recordAnswer;
 
     pub fn snapshotProgress(control: *const Runtime) struct { id: u64, produced: usize } {
         return .{ .id = control.snapshot.plan.id, .produced = control.snapshot.plan.produced };
@@ -10238,12 +10792,19 @@ pub const TestSupport = if (builtin.is_test) struct {
         return control.containsKnownCredential(text);
     }
 
+    /// Where a test sees what previews hand over.
+    pub const PreviewCopyDirectory = file_preview.testing.CopyDirectory;
+
+    pub fn setPreviewCopies(control: *Runtime, copies: ?FilePreviewCopies) void {
+        control.preview_lane.copies = copies;
+    }
+
     pub fn invalidatePreviewSecurity(control: *Runtime) void {
         control.invalidateProjectionSecurity();
     }
     pub fn expirePreview(control: *Runtime, id: u64) void {
         for (&control.preview_media) |*entry| if (entry.*) |*image| {
-            if (image.taken.completion.completion_id == id) image.touched_at = image.touched_at.subDuration(.fromMilliseconds(16000));
+            if (image.taken.completion.completion_id == id) image.created_at = image.created_at.subDuration(.fromMilliseconds(31_000));
         };
     }
     pub const maximumFixture = maximumProjectionFixture;
@@ -10450,6 +11011,14 @@ pub const TestSupport = if (builtin.is_test) struct {
             default_revision,
             catalog_generation,
         );
+        control.finishModelsCommitNoFail();
+    }
+
+    /// The account's next catalog, as the service sends it.
+    pub fn refreshMetaskCatalogResponse(control: *Runtime, response_body: []const u8) !void {
+        const principal = try std.testing.allocator.dupe(u8, control.modelsView().providers[0].principal_ref);
+        defer std.testing.allocator.free(principal);
+        try std.testing.expectEqual(models_contract.ModelsError.none, try models_aggregate.TestSupport.refreshMetaskCatalogResponse(&control.custom_providers, principal, response_body));
         control.finishModelsCommitNoFail();
     }
 
@@ -12345,6 +12914,12 @@ test "automatic Workspace root bootstrap restores a committed custom root" {
         view.mode.?,
     );
     try std.testing.expectEqualStrings(custom_storage[0..custom_len], view.canonical_root.?);
+    var first = try control.prepareAutomaticWorkspace();
+    defer first.rollback(&control);
+    try std.testing.expect(product_workspace.automaticPathStrictlyWithin(
+        custom_storage[0..custom_len],
+        first.facts(&control).canonical_root,
+    ));
 }
 
 test "automatic Workspace root that cannot be opened at start is recorded once with the system's error" {
@@ -12394,6 +12969,112 @@ test "automatic Workspace root that cannot be opened at start is recorded once w
             .over_limit = false,
         },
     });
+}
+
+/// `std.testing.io`, except that everything opened by its path in `folder` is
+/// counted, and refused while `refuses` is set.
+const WatchedFolder = struct {
+    var folder: []const u8 = "";
+    var refuses = false;
+    var opens: usize = 0;
+    var table: std.Io.VTable = undefined;
+
+    fn start(path: []const u8) std.Io {
+        folder = path;
+        refuses = false;
+        opens = 0;
+        table = std.testing.io.vtable.*;
+        table.dirOpenDir = openDir;
+        table.dirOpenFile = openFile;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    }
+
+    fn refused(path: []const u8) bool {
+        if (!std.mem.startsWith(u8, path, folder)) return false;
+        opens += 1;
+        return refuses;
+    }
+
+    fn openDir(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+        if (refused(path)) return error.AccessDenied;
+        return std.testing.io.vtable.dirOpenDir(userdata, dir, path, options);
+    }
+
+    fn openFile(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+        if (refused(path)) return error.AccessDenied;
+        return std.testing.io.vtable.dirOpenFile(userdata, dir, path, options);
+    }
+};
+
+test "startup finds the folders the person chose without opening them" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    try tmp.dir.createDirPath(std.testing.io, "default");
+    try tmp.dir.createDirPath(std.testing.io, "chosen/project");
+    try tmp.dir.createDirPath(std.testing.io, "chosen/automatic");
+    const default = try tmp.dir.realPathFileAlloc(std.testing.io, "default", allocator);
+    defer allocator.free(default);
+    const chosen = try tmp.dir.realPathFileAlloc(std.testing.io, "chosen", allocator);
+    defer allocator.free(chosen);
+    const project = try std.fs.path.join(allocator, &.{ chosen, "project" });
+    defer allocator.free(project);
+    const automatic = try std.fs.path.join(allocator, &.{ chosen, "automatic" });
+    defer allocator.free(automatic);
+
+    const store_path: config_file.testing.Directory = try .of(tmp.dir);
+    var store: product_workspace.AutomaticRootConfigurationFileStore = .{ .file = store_path.file(.automatic_workspaces) };
+    var configuration = try product_workspace.AutomaticRootConfiguration.custom(allocator, automatic);
+    defer configuration.deinit();
+    var encoded_storage: [product_workspace.automatic_root_configuration.max_store_bytes]u8 = undefined;
+    try store.commit(try product_workspace.automatic_root_configuration.encode(&encoded_storage, &configuration));
+    const history = try allocator.alloc(u8, 1024 * 1024);
+    defer allocator.free(history);
+    var persistence = TestTaskPersistence{ .storage = history };
+    const project_id = id: {
+        var earlier = try Runtime.init(allocator, std.testing.io, test_agent_port, testLimits(), .{ .task_persistence = persistence.capability(null) });
+        defer earlier.deinit();
+        break :id try earlier.openWorkspace(.{ .workspace_root = project, .trust = .explicitly_trusted });
+    };
+
+    var records: TestRunLog = .{ .only = .@"workspace.operation_failed" };
+    const io = WatchedFolder.start(chosen);
+    var control = try Runtime.init(allocator, io, test_agent_port, testLimits(), .{
+        .directories = .{
+            .automatic_workspace_system_root = default,
+            .automatic_workspace_configuration_store = &store,
+        },
+        .task_persistence = persistence.capability(persistence.storage[0..persistence.len]),
+        .log_sink = records.sink(),
+    });
+    defer control.deinit();
+    try std.testing.expectEqual(@as(usize, 0), WatchedFolder.opens);
+    try std.testing.expectEqual(WorkspaceAuthorization.available, control.workspace.facts(project_id).?.authorization);
+    const found = control.automaticWorkspaceRootConfiguration();
+    try std.testing.expectEqual(product_workspace.AutomaticRootConfigurationHealth.ready, found.health);
+    try std.testing.expectEqualStrings(automatic, found.canonical_root.?);
+    try std.testing.expect(control.automaticWorkspacesAvailable());
+
+    // Whether the automatic root opens shows when a Task needs a directory in it.
+    WatchedFolder.refuses = true;
+    try std.testing.expectError(error.WorkspaceUnavailable, control.prepareAutomaticWorkspace());
+    const refused = control.automaticWorkspaceRootConfiguration();
+    try std.testing.expectEqual(product_workspace.AutomaticRootConfigurationHealth.path_unavailable, refused.health);
+    try std.testing.expectEqualStrings(automatic, refused.canonical_root.?);
+    try std.testing.expect(!control.automaticWorkspacesAvailable());
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"workspace.operation_failed", .warn, .{
+        .operation = "open_automatic_root",
+        .@"error" = "AccessDenied",
+        .origin = "environment",
+        .path = product_log.PathFeatures.init(automatic, .external, false),
+    });
+
+    WatchedFolder.refuses = false;
+    try control.retryAutomaticWorkspaceRoot(refused.generation);
+    var retried = try control.prepareAutomaticWorkspace();
+    defer retried.rollback(&control);
+    try std.testing.expect(product_workspace.automaticPathStrictlyWithin(automatic, retried.facts(&control).canonical_root));
 }
 
 test "Workspace registry owns empty selection recent use authorization and capacity" {
@@ -12623,6 +13304,75 @@ test "Project removal survives Host restart while Workspace authority remains av
     try std.testing.expectEqual(WorkspaceAuthorization.available, workspace.authorization);
     try std.testing.expectEqual(@as(u64, 1), try restored.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
     try std.testing.expect(restored.workspace.facts(1).?.project_entry);
+}
+
+/// Chooses a directory with an AGENTS.md in it, has `change` happen to it, and
+/// starts again. Whether the file is read then, and whether a Task may work there.
+fn expectChosenAfterRestart(change: enum { none, off_the_project_list, revoked, replaced_by_a_link }, read: bool) !void {
+    if (build_options.automation) return error.SkipZigTest;
+    errdefer std.debug.print("{t}\n", .{change});
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "chosen", "other" }) |name| {
+        try tmp.dir.createDir(io, name, .default_dir);
+        var directory = try tmp.dir.openDir(io, name, .{});
+        defer directory.close(io);
+        try directory.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Use tabs." });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, "chosen", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var persistence = TestTaskPersistence{ .storage = storage };
+    const limits: Limits = .{ .max_tasks = 1 };
+    const id = id: {
+        var control = try Runtime.init(std.testing.allocator, io, test_agent_port, limits, .{ .task_persistence = persistence.capability(null) });
+        defer control.deinit();
+        const id = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
+        var before = try control.prepareRunInstructions(0, control.workspace.recoveryBinding(id).?, false);
+        defer before.deinit();
+        try std.testing.expect(before.found.changed.project.? == .document);
+        switch (change) {
+            .none, .replaced_by_a_link => {},
+            .off_the_project_list => try control.removeProjectAtEpoch(id, 1),
+            .revoked => try control.removeWorkspace(id),
+        }
+        break :id id;
+    };
+    if (change == .replaced_by_a_link) {
+        try tmp.dir.deleteTree(io, "chosen");
+        tmp.dir.symLink(io, "other", "chosen", .{ .is_directory = true }) catch |err| {
+            // Windows makes links only for administrators or in Developer Mode.
+            if (builtin.os.tag == .windows) return error.SkipZigTest;
+            return err;
+        };
+    }
+    var restored = try Runtime.init(std.testing.allocator, io, test_agent_port, limits, .{ .task_persistence = persistence.capability(persistence.storage[0..persistence.len]) });
+    defer restored.deinit();
+    // A revoked one that nothing refers to need not be kept.
+    const workspace = restored.workspace.recoveryBinding(id) orelse return std.testing.expect(change == .revoked);
+    if (read)
+        _ = try restored.workspace.taskRunAuthority(id, workspace.epoch)
+    else
+        try std.testing.expectError(error.WorkspaceUnavailable, restored.workspace.taskRunAuthority(id, workspace.epoch));
+    var after = try restored.prepareRunInstructions(0, workspace, false);
+    defer after.deinit();
+    try std.testing.expectEqual(read, after.project_path != null);
+    if (read)
+        try std.testing.expectEqualStrings("Use tabs.", after.found.changed.project.?.document.text)
+    else
+        try std.testing.expect(after.found.changed.project == null);
+}
+
+test "the AGENTS.md of a chosen directory is read after a restart, on the project list or off it, and not once it was revoked" {
+    try expectChosenAfterRestart(.none, true);
+    try expectChosenAfterRestart(.off_the_project_list, true);
+    try expectChosenAfterRestart(.revoked, false);
+}
+
+test "the AGENTS.md behind a link in the place of a chosen directory is not read after a restart" {
+    try expectChosenAfterRestart(.replaced_by_a_link, false);
 }
 
 test "Project removal retains running Task state, Workspace epoch and durable Task authority" {
@@ -12962,6 +13712,130 @@ test "Product Control snapshot serializer matches the Renderer contract fixture"
     try std.testing.expect(
         std.mem.indexOf(u8, snapshot, "\"baseUrl\"") == null,
     );
+}
+
+test "a snapshot says why the execution process will not run, and nothing of it otherwise" {
+    const Port = struct {
+        refusal: ?ExecutionRefusal,
+
+        fn status(context: *anyopaque) ExecutionStatus {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return .{ .availability = .paused, .restart_available = true, .refusal = self.refusal };
+        }
+        fn restart(_: *anyopaque) ExecutionRestart {
+            return .resumed;
+        }
+    };
+    var control = try testRuntime();
+    defer control.deinit();
+    var storage: [16 * 1024]u8 = undefined;
+    for ([_]struct { ?ExecutionRefusal, []const u8 }{
+        .{ null, "\"execution\":{\"availability\":\"paused\",\"restartAvailable\":true}," },
+        .{ .shared_folder_moved, "\"execution\":{\"availability\":\"paused\",\"restartAvailable\":true,\"refusal\":\"shared_folder_moved\"}," },
+        .{ .shared_folder_unusable, "\"execution\":{\"availability\":\"paused\",\"restartAvailable\":true,\"refusal\":\"shared_folder_unusable\"}," },
+    }) |case| {
+        var port: Port = .{ .refusal = case[0] };
+        control.setExecutionStatusPort(.{ .context = &port, .status_fn = Port.status, .restart_fn = Port.restart });
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), case[1]) != null);
+    }
+    control.setExecutionStatusPort(null);
+}
+
+test "a snapshot says why new Tasks are not shared only while there is something to show" {
+    const Shared = struct {
+        fn root(_: *anyopaque) ?[]const u8 {
+            return null;
+        }
+        fn directory(_: *anyopaque) SharedDirectory {
+            return .{};
+        }
+    };
+    const field = "newTasksNotShared";
+    var control = try testRuntime();
+    defer control.deinit();
+    var storage: [16 * 1024]u8 = undefined;
+    const without = try std.testing.allocator.dupe(u8, try control.writeAggregateFixture(&storage));
+    defer std.testing.allocator.free(without);
+    try std.testing.expect(std.mem.indexOf(u8, without, field) == null);
+    // Without a port there is nobody to have a reason.
+    control.setSharedFolder(.{ .reason = .metacodes_elsewhere, .path = "/other" }, .not_this_run, .{});
+    try std.testing.expectEqualStrings(without, try control.writeAggregateFixture(&storage));
+
+    var context: u8 = 0;
+    for ([_]struct { NewTasksNotShared, []const u8 }{
+        .{ .{ .reason = .metacodes_elsewhere, .path = "/other \"place\"" }, "{\"reason\":\"metacodes_elsewhere\",\"path\":\"/other \\\"place\\\"\"}" },
+        .{ .{ .reason = .metacodes_fell_back, .path = null }, "{\"reason\":\"metacodes_fell_back\",\"path\":null}" },
+        .{ .{ .reason = .turned_off, .path = "/home/u/.metask/sessions" }, "{\"reason\":\"turned_off\",\"path\":\"/home/u/.metask/sessions\"}" },
+        // The reason is told also when the path cannot be.
+        .{ .{ .reason = .confirming, .path = "/slow" }, "{\"reason\":\"confirming\",\"path\":\"/slow\"}" },
+        .{ .{ .reason = .unconfirmed, .path = "/slow" }, "{\"reason\":\"unconfirmed\",\"path\":\"/slow\"}" },
+        .{ .{ .reason = .network_path, .path = "/share/SECRET-KEY" }, "{\"reason\":\"network_path\",\"path\":null}" },
+        .{ .{ .reason = .network_path, .path = "/" ++ "n" ** product_task.max_shared_path_bytes }, "{\"reason\":\"network_path\",\"path\":null}" },
+    }) |case| {
+        control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root, .directory_fn = Shared.directory });
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), field) == null);
+        const revision = control.revision;
+        control.setSharedFolder(case[0], .usable, .{});
+        try std.testing.expectEqual(revision + 1, control.revision);
+        const snapshot = try control.writeAggregateFixture(&storage);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, case[1]) != null);
+        // The same again is not news.
+        control.setSharedFolder(case[0], .usable, .{});
+        try std.testing.expectEqual(revision + 1, control.revision);
+        // An answer that came later takes it back.
+        control.setSharedFolder(null, .usable, .{});
+        try std.testing.expectEqual(revision + 2, control.revision);
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), field) == null);
+    }
+    // The directory was found to be gone. Application's reason goes first: with
+    // that, a directory that came back changes nothing.
+    control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root, .directory_fn = Shared.directory });
+    control.shared_watch.folder_gone = "/drive/sessions";
+    const missing = "{\"reason\":\"directory_missing\",\"path\":\"/drive/sessions\"}";
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), missing) != null);
+    control.setSharedFolder(.{ .reason = .metacodes_elsewhere, .path = "/other" }, .usable, .{});
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), missing) == null);
+    control.shared_watch.folder_gone = null;
+    // What a Task in the folder is told is there only while there is something.
+    for ([_]struct { SharedFolder, []const u8 }{
+        .{ .confirming, "\"sharedFolder\":\"confirming\"" },
+        .{ .not_this_run, "\"sharedFolder\":\"not_this_run\"" },
+    }) |case| {
+        const revision = control.revision;
+        control.setSharedFolder(null, case[0], .{});
+        try std.testing.expectEqual(revision + 1, control.revision);
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), case[1]) != null);
+    }
+    control.setSharedFolder(null, .usable, .{});
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), "sharedFolder") == null);
+    // What a Task reads by the rule of MetaWork's data follows what is said of
+    // the directory, and goes with whoever said it.
+    const directory: SharedDirectory = .{ .named = "/home/u/.metask/sessions", .real = "/drive/sessions" };
+    const known = control.revision;
+    control.setSharedFolder(null, .usable, directory);
+    try std.testing.expectEqual(known + 1, control.revision);
+    control.setSharedFolder(null, .usable, directory);
+    try std.testing.expectEqual(known + 1, control.revision);
+    try std.testing.expectEqualDeep(directory, control.task_runtime.shared_directory);
+    // Where new Tasks are shared is told beside no reason why they are not.
+    const in_use = "\"newTasksShared\":{\"path\":\"/drive/sessions\"}";
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), in_use) != null);
+    for ([_]NewTasksNotShared.Reason{ .metacodes_elsewhere, .cannot_open, .unconfirmed }) |reason| {
+        control.setSharedFolder(.{ .reason = reason, .path = "/other" }, .usable, directory);
+        const snapshot = try control.writeAggregateFixture(&storage);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, "newTasksShared") == null);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, field) != null);
+    }
+    // Not even where it is told of when the path holds a credential.
+    control.setSharedFolder(null, .usable, .{ .named = "/share/SECRET-KEY", .real = "/share/SECRET-KEY" });
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), "\"newTasksShared\":{\"path\":null}") != null);
+    control.setSharedFolder(null, .usable, directory);
+    control.setSharedFolder(null, .usable, .{});
+    try std.testing.expectEqualDeep(SharedDirectory{}, control.task_runtime.shared_directory);
+    control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root, .directory_fn = Shared.directory, .directory = directory });
+    try std.testing.expectEqualDeep(directory, control.task_runtime.shared_directory);
+    control.setSharingPort(null);
+    try std.testing.expectEqualDeep(SharedDirectory{}, control.task_runtime.shared_directory);
 }
 
 test "Product Control snapshot serializer keeps model intent independent of installed execution" {
@@ -13812,6 +14686,34 @@ test "ordinary unknown retains its token, backs off, and backfills newer memory 
     var restored = try task_persistence.decode(std.testing.allocator, persistence.storage[0..persistence.len], control.taskPersistenceLimits());
     defer restored.deinit();
     try std.testing.expectEqualStrings("newer memory", restored.value.tasks[0].title);
+}
+
+test "the shared Session timer and thread exist only while a Task has a shared Session" {
+    const Timer = struct {
+        armed: usize = 0,
+        cancels: usize = 0,
+        fn arm(context: ?*anyopaque, delay_ms: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            std.debug.assert(delay_ms == shared_holder.poll_interval_ms);
+            self.armed += 1;
+            return true;
+        }
+        fn cancel(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.cancels += 1;
+        }
+    };
+    var timer: Timer = .{};
+    var control = try testRuntimeWith(.{ .shared_session_timer = .{ .context = &timer, .enabled = true, .arm_after = Timer.arm, .cancel = Timer.cancel } });
+    defer control.deinit();
+    control.syncLifecycle();
+    control.onSharedSessionTimer();
+    try std.testing.expectEqual(@as(usize, 0), timer.armed);
+    try std.testing.expect(control.shared_holder.lane == null);
+    try std.testing.expect(control.shared_tails.lane == null);
+    try std.testing.expectEqual(@as(usize, 0), control.shared_holder.jobs.items.len);
+    // An event for a Task that shares nothing changes nothing.
+    try std.testing.expect(!shared_tasks.send(&control, 1, .tick));
 }
 
 test "a history readback that stays unknown backs off from one second to one minute on the writer's timer" {
@@ -14920,6 +15822,7 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
         .cap = .auto_review,
         .source_id = binding.model_ref.source_id,
         .model_id = binding.model_ref.model_id,
+        .reasoning_effort = .low,
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -14942,6 +15845,8 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
     const stored = product_schedule.testing.item(&control.schedule, task.id).?;
     try std.testing.expectEqual(@as(?u64, 1_797_469_200), stored.next_run_at_unix_seconds);
     try std.testing.expectEqual(product_schedule.PermissionProfile.auto_review, control.schedule.itemView(task.id).?.permission_profile);
+    // The Run's own effort goes with its model.
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .low), (try control.schedule.bindingAt(task.id, task.revision)).reasoning_effort);
 
     const listed = try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"list\"}"));
     try std.testing.expectEqual(@as(usize, 1), listed.listed.len);
@@ -14960,6 +15865,7 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
     try std.testing.expectEqual(@as(?u16, 600), moved.task.schedule.minute);
     try std.testing.expectEqual(task.revision + 1, moved.task.revision);
     try std.testing.expectEqual(@as(?u64, 1_797_472_800), product_schedule.testing.item(&control.schedule, task.id).?.next_run_at_unix_seconds);
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .low), (try control.schedule.bindingAt(task.id, moved.task.revision)).reasoning_effort);
     // The same call again names a revision that is gone.
     try std.testing.expectEqual(tool.Refusal.changed, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, moved_json))).refused.reason);
     try std.testing.expectEqual(tool.Refusal.not_found, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"delete\",\"id\":\"99\",\"revision\":\"1\"}"))).refused.reason);
@@ -17881,10 +18787,10 @@ test "a connector's tool carries the name its server gives it, matched by its ca
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
     defer parsed.deinit();
     const segment = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items[0].object;
-    inline for (.{ .{ "firstTool", "qa__stamp" }, .{ "running", longest } }) |expected| {
+    inline for (.{ .{ "running", longest }, .{ "lastTool", null } }) |expected| {
         const tool = segment.get(expected[0]).?.object;
         try std.testing.expectEqualStrings("mcp", tool.get("kind").?.string);
-        try std.testing.expectEqualStrings(expected[1], tool.get("target").?.string);
+        if (@as(?[]const u8, expected[1])) |name| try std.testing.expectEqualStrings(name, tool.get("target").?.string) else try std.testing.expect(tool.get("target").? == .null);
         try std.testing.expectEqualStrings("demo", tool.get("connectorNamespace").?.string);
     }
 }
@@ -17949,12 +18855,11 @@ test "a connector tool's name hides a credential, also one learned while it wait
     try std.testing.expectEqual(0, run.pending_mcp_tool_names.capacity);
 }
 
-test "45 continuous tools expose the running call in the third compact group" {
+test "45 continuous calls are one group that says what they did and what runs" {
     var limits = testLimits();
     limits.max_history_bytes = 1024 * 1024;
     var control = try testRuntimeWithLimits(limits, .{});
     defer control.deinit();
-    // The leading thinking block shares the first group without consuming a tool slot.
     try applyProcessFixture(&control, "{\"thinking_chunk\":\"choose\"}");
     for (1..45) |i| try applyLongRunTool(&control, 3, 7, i, "ok", false);
     try applyProcessFixture(&control, "{\"tool_start\":{\"id\":\"last\",\"name\":\"Edit\",\"input\":\"{\\\"file_path\\\":\\\"x.md\\\"}\"}}");
@@ -17964,21 +18869,227 @@ test "45 continuous tools expose the running call in the third compact group" {
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
     defer parsed.deinit();
     const segments = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items;
-    try std.testing.expectEqual(3, segments.len);
-    for (segments, 0..) |segment, i| {
-        const group = segment.object;
-        try std.testing.expectEqual(if (i == 2) @as(i64, 4) else 20, group.get("tools").?.object.get("read").?.integer);
-        try std.testing.expectEqual(@intFromBool(i == 0), group.get("thinking").?.integer);
-        try std.testing.expectEqualStrings("read", group.get("firstTool").?.object.get("kind").?.string);
-        try std.testing.expectEqual(@intFromBool(i == 2), group.get("runningCount").?.integer);
-        if (i != 2) try std.testing.expect(group.get("running").? == .null);
+    try std.testing.expectEqual(1, segments.len);
+    const group = segments[0].object;
+    try std.testing.expectEqualStrings("1", group.get("firstOrder").?.string);
+    try std.testing.expectEqualStrings("46", group.get("lastOrder").?.string);
+    try std.testing.expectEqual(1, group.get("thinking").?.integer);
+    try std.testing.expectEqual(44, group.get("tools").?.object.get("read").?.integer);
+    try std.testing.expectEqual(1, group.get("tools").?.object.get("edit").?.integer);
+    try std.testing.expectEqual(44, group.get("completed").?.object.get("read").?.integer);
+    try std.testing.expect(group.get("completed").?.object.get("edit") == null);
+    try std.testing.expectEqualStrings("running", group.get("lastTool").?.object.get("state").?.string);
+    try std.testing.expectEqual(1, group.get("runningCount").?.integer);
+    const running = group.get("running").?.object;
+    try std.testing.expectEqualStrings("46", running.get("order").?.string);
+    try std.testing.expectEqualStrings("x.md", running.get("target").?.string);
+}
+
+/// One finished call, with the files its result names.
+fn applyStep(control: *Runtime, id: []const u8, name: []const u8, input: []const u8, files: []const []const u8, failed: bool) !void {
+    const Reference = struct { locator: struct { workspace_path: []const u8 }, title: []const u8 = "", kind: []const u8 = "file" };
+    var references: [4]Reference = undefined;
+    for (files, references[0..files.len]) |path, *reference| reference.* = .{ .locator = .{ .workspace_path = path } };
+    const start = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .tool_start = .{ .id = id, .name = name, .input = input } }, .{});
+    defer std.testing.allocator.free(start);
+    try applyProcessFixture(control, start);
+    const result = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .tool_result = .{ .id = id, .name = name, .input = input, .content = "done", .is_error = failed, .elapsed_ms = 1, .file_refs = references[0..files.len] } }, .{});
+    defer std.testing.allocator.free(result);
+    try applyProcessFixture(control, result);
+}
+
+/// The one Run's groups as the Renderer reads them.
+fn expectProcessGroups(control: *Runtime, expected: []const struct { completed: []const u8, changed: []const u8, last: []const u8 }) !void {
+    var storage: [128 * 1024]u8 = undefined;
+    const view = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    defer parsed.deinit();
+    const segments = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items;
+    try std.testing.expectEqual(expected.len, segments.len);
+    for (segments, expected) |segment, group| {
+        inline for (.{ .{ "completed", group.completed }, .{ "changedFiles", group.changed } }) |field| {
+            const actual = try std.json.Stringify.valueAlloc(std.testing.allocator, segment.object.get(field[0]).?, .{});
+            defer std.testing.allocator.free(actual);
+            try std.testing.expectEqualStrings(field[1], actual);
+        }
+        const last = segment.object.get("lastTool").?.object;
+        var storage_last: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(group.last, try std.fmt.bufPrint(&storage_last, "{s} {s}", .{ last.get("kind").?.string, last.get("state").?.string }));
     }
-    const last = segments[2].object;
-    try std.testing.expectEqualStrings("42", last.get("firstOrder").?.string);
-    try std.testing.expectEqualStrings("46", last.get("lastOrder").?.string);
-    try std.testing.expectEqual(1, last.get("tools").?.object.get("edit").?.integer);
-    try std.testing.expectEqualStrings("46", last.get("running").?.object.get("order").?.string);
-    try std.testing.expectEqualStrings("x.md", last.get("running").?.object.get("target").?.string);
+}
+
+test "a process group counts what succeeded, a file once, and says how its last call ended" {
+    var control = try testRuntime();
+    defer control.deinit();
+    // The page is written, checked, corrected twice and read again.
+    try applyStep(&control, "write", "Write", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "check", "Bash", "{\"command\":\"check\"}", &.{}, true);
+    try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1}", .changed = "[{\"kind\":\"write\",\"path\":\"page.html\"}]", .last = "bash failed" }});
+    try applyStep(&control, "edit-1", "Edit", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "edit-2", "Edit", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "read-1", "Read", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "read-2", "Read", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "again", "Bash", "{\"command\":\"check\"}", &.{}, false);
+    try applyStep(&control, "style", "Edit", "{}", &.{"style.css"}, false);
+    // A change that failed changed nothing.
+    try applyStep(&control, "failed", "Edit", "{}", &.{"other.css"}, true);
+    const two = "[{\"kind\":\"write\",\"path\":\"page.html\"},{\"kind\":\"edit\",\"path\":\"style.css\"}]";
+    try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1,\"read\":1,\"bash\":1,\"edit\":1}", .changed = two, .last = "edit failed" }});
+    // Past two files only their number is told.
+    try applyStep(&control, "third", "Edit", "{}", &.{"third.css"}, false);
+    try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1,\"read\":1,\"bash\":1,\"edit\":2}", .changed = "[]", .last = "edit completed" }});
+}
+
+test "a process group names no changed file it cannot name whole" {
+    for ([_][]const []const u8{ &.{}, &.{ "a.css", "b.css" }, &.{"SECRET-KEY.css"}, &.{"d/" ** 512 ++ "x"} }) |files| {
+        var control = try testRuntime();
+        defer control.deinit();
+        try applyStep(&control, "named", "Write", "{}", &.{"page.html"}, false);
+        try applyStep(&control, "unnamed", "Edit", "{}", files, false);
+        try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1,\"edit\":1}", .changed = "[]", .last = "edit completed" }});
+    }
+}
+
+test "many groups of long paths stop naming files at their budget and still tell their number" {
+    var limits = testLimits();
+    limits.max_history_bytes = 8 * 1024 * 1024;
+    limits.max_snapshot_bytes = (Limits{}).max_snapshot_bytes;
+    limits.max_file_ref_field_bytes = 8192;
+    var control = try testRuntimeWithLimits(limits, .{});
+    defer control.deinit();
+    const long = "d" ** 1000;
+    const groups = 300;
+    for (0..groups * 2) |index| {
+        var id: [16]u8 = undefined;
+        var path: [1024]u8 = undefined;
+        try applyStep(&control, try std.fmt.bufPrint(&id, "write-{d}", .{index}), "Write", "{}", &.{try std.fmt.bufPrint(&path, "{s}/{d}", .{ long, index })}, false);
+    }
+    // Every two calls follow a text of their own.
+    for (control.testTaskSlots()[0].?.durable.runs[0].?.tools, 0..) |*slot, index| if (slot.*) |*tool| {
+        tool.after_output_count = @intCast(index / 2);
+    };
+    const storage = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    const view = try control.writeViewFixture(storage, .{ .task_id = 3 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    defer parsed.deinit();
+    const process = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?;
+    const segments = process.object.get("segments").?.array.items;
+    try std.testing.expectEqual(groups, segments.len);
+    var named: usize = 0;
+    var bytes: usize = 0;
+    for (segments, 0..) |segment, index| {
+        try std.testing.expectEqual(2, segment.object.get("completed").?.object.get("write").?.integer);
+        const files = segment.object.get("changedFiles").?.array.items;
+        if (files.len == 0) continue;
+        // Both or none, and never one after a group that went without.
+        try std.testing.expectEqual(2, files.len);
+        try std.testing.expectEqual(named, index);
+        named += 1;
+        for (files) |file| bytes += file.object.get("path").?.string.len;
+    }
+    try std.testing.expect(named > 0 and named < groups);
+    try std.testing.expect(bytes <= task_test_view.run_changed_file_source_bytes);
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, process, .{});
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expect(encoded.len < 256 * 1024);
+}
+
+test "a file handed over divides no process group" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+    try applyStep(&control, "write", "Write", "{}", &.{"page.html"}, false);
+    var delivered = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"verified\",\"is_error\":false}}");
+    defer delivered.deinit();
+    try attachTestReceipts(&delivered, &.{try testOutputReceipt(1, "page.html", 10, .file)});
+    try control.applyEvent(&delivered);
+    try std.testing.expect(run.outputs.items[0].anchor != null);
+    try applyStep(&control, "after", "Read", "{}", &.{"notes.md"}, false);
+    try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1,\"deliver_file\":1,\"read\":1}", .changed = "[{\"kind\":\"write\",\"path\":\"page.html\"}]", .last = "read completed" }});
+}
+
+/// An answered request of the Run, recorded before its call is reported; the
+/// call is the one `applyStep` reports under the same id.
+fn recordAnswer(control: *Runtime, request_id: u64, state: task_test_state.UiRecordState, call: []const u8, tool: []const u8, arguments: []const u8) *UiRecord {
+    const task = control.testTaskSlots()[0].?;
+    const run = &task.durable.runs[0].?;
+    var record: UiRecord = .{ .request_id = request_id, .run_id = run.id, .order = run.next_activity_order, .kind = .permission, .state = state, .answered_by = if (state == .unanswered or state == .skipped_for_input) null else .user };
+    run.next_activity_order += 1;
+    var request = testPermissionRequest(tool, arguments);
+    request.tool_call_id = call;
+    task_testing.fillUiRecord(&record, request, &.{});
+    const slot = &task.durable.ui_history[task.durable.ui_history_next];
+    slot.* = record;
+    task.durable.ui_history_next += 1;
+    task.durable.ui_history_count += 1;
+    return &slot.*.?;
+}
+
+test "a call names the request that asked about it, whatever another call looks like" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const long = "{\"file_path\":\"page.html\",\"content\":\"" ++ "x" ** 2048;
+    const check = "{\"command\":\"check\"}";
+    // A batch asks about each of its calls before the first one starts. The
+    // record keeps the start of the arguments, which both writes share.
+    _ = recordAnswer(&control, 11, .allowed_once, "one", "Write", long ++ "a\"}");
+    _ = recordAnswer(&control, 12, .denied, "two", "Bash", check);
+    _ = recordAnswer(&control, 13, .allowed_once, "three", "Bash", check);
+    // From before a record kept its call: nothing is inferred.
+    recordAnswer(&control, 14, .allowed_once, "four", "Bash", check).tool_call = null;
+    // A write like the first one that nobody asked about comes before it.
+    try applyStep(&control, "unasked", "Write", long ++ "b\"}", &.{}, false);
+    try applyStep(&control, "one", "Write", long ++ "a\"}", &.{}, false);
+    try applyStep(&control, "two", "Bash", check, &.{}, true);
+    try applyStep(&control, "three", "Bash", check, &.{}, false);
+    try applyStep(&control, "four", "Bash", check, &.{}, false);
+    try expectStepRequests(&control, &.{ null, "11", "12", "13", null });
+}
+
+test "a call the conversation says did not run is no part of the work around it" {
+    for ([_]task_test_state.UiRecordState{ .denied, .denied_session, .unanswered, .skipped_for_input }) |refusal| for ([_]bool{ true, false }) |refused_first| {
+        var control = try testRuntime();
+        defer control.deinit();
+        const check = "{\"command\":\"check\"}";
+        _ = recordAnswer(&control, 21, if (refused_first) refusal else .allowed_once, "one", "Bash", check);
+        _ = recordAnswer(&control, 22, if (refused_first) .allowed_once else refusal, "two", "Bash", check);
+        // Both are reported, the refused one as failed.
+        try applyStep(&control, "one", "Bash", check, &.{}, refused_first);
+        try applyStep(&control, "two", "Bash", check, &.{}, !refused_first);
+        try expectStepRequests(&control, &.{ "21", "22" });
+        try expectProcessGroups(&control, &.{.{ .completed = "{\"bash\":1}", .changed = "[]", .last = "bash completed" }});
+    };
+    // A call asked about again goes by the last answer.
+    for ([_][2]task_test_state.UiRecordState{ .{ .allowed_once, .denied }, .{ .denied, .allowed_once } }) |answers| {
+        var control = try testRuntime();
+        defer control.deinit();
+        const ran = answers[1] == .allowed_once;
+        for (answers, 24..) |answer, id| _ = recordAnswer(&control, id, answer, "one", "Bash", "{}");
+        try applyStep(&control, "one", "Bash", "{}", &.{}, !ran);
+        try expectStepRequests(&control, &.{"25"});
+        if (ran) try expectProcessGroups(&control, &.{.{ .completed = "{\"bash\":1}", .changed = "[]", .last = "bash completed" }}) else try expectProcessGroups(&control, &.{});
+    }
+    // One recorded before its call was kept counts as any that failed.
+    var control = try testRuntime();
+    defer control.deinit();
+    recordAnswer(&control, 23, .denied, "one", "Bash", "{}").tool_call = null;
+    try applyStep(&control, "one", "Bash", "{}", &.{}, true);
+    try expectProcessGroups(&control, &.{.{ .completed = "{}", .changed = "[]", .last = "bash failed" }});
+}
+
+/// The request each call of the one Run names, in the order of the calls.
+fn expectStepRequests(control: *Runtime, expected: []const ?[]const u8) !void {
+    const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(storage);
+    const page = try control.writeProcessPage(storage, 3, 7, 0, null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page.json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(expected.len, parsed.value.array.items.len);
+    for (expected, parsed.value.array.items) |request, entry| {
+        const actual = entry.object.get("approvalRequestId").?;
+        if (request) |id| try std.testing.expectEqualStrings(id, actual.string) else try std.testing.expect(actual == .null);
+    }
 }
 
 fn expectBashProcessGroups(control: *Runtime, expected_counts: []const i64, expected_approvals: usize) !void {
@@ -18126,7 +19237,7 @@ test "tool started after a classified final stays after the answer" {
     var storage: [96 * 1024]u8 = undefined;
     const snapshot = try control.writeViewFixture(&storage, .{ .task_id = 3 });
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"segments\":[{\"afterOutputCount\":1,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"firstTool\":{\"kind\":\"read\",\"target\":null,\"connectorNamespace\":null}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"lastTool\":{\"order\":\"1\",\"kind\":\"read\",\"target\":null,\"connectorNamespace\":null,\"state\":\"running\"}") != null);
 }
 
 test "tools reserve the continued output slot before a withheld suffix becomes visible" {
@@ -18169,7 +19280,7 @@ test "thinking uses chunk clocks and anchors before a continued final response" 
     defer parsed.deinit();
     const group = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items[0].object;
     try std.testing.expectEqual(0, group.get("afterOutputCount").?.integer);
-    try std.testing.expect(group.get("firstTool").? == .null);
+    try std.testing.expect(group.get("lastTool").? == .null);
     try std.testing.expectEqualStrings("5000", group.get("thinkingElapsedMs").?.string);
     const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
     try std.testing.expectEqual(@as(?u64, 5000), run.thinking.items[0].elapsed_ms);
@@ -19300,7 +20411,8 @@ test "protocol retry is replaced by the next forward activity" {
 
 test "Conversation context observation survives Runs and clears with attachment" {
     var records: TestRunLog = .{ .only = .@"run.context_compacted" };
-    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    var clock: TestMillisecondClock = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink(), .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now } });
     defer control.deinit();
     const task = control.testTaskSlots()[0].?;
     const run = &task.durable.runs[0].?;
@@ -19342,20 +20454,21 @@ test "Conversation context observation survives Runs and clears with attachment"
     defer invalid.deinit();
     try control.applyEvent(&invalid);
     try std.testing.expectEqual(0, records.count);
+    try std.testing.expect(!run.context_compacted);
     var compacted = try testEnvelope(
         route,
         run.id,
-        "{\"auto_compact\":{\"dropped\":4,\"kept\":8,\"before_tokens\":110,\"after_tokens\":70}}",
+        "{\"auto_compact\":{\"dropped\":4,\"kept\":8,\"before_tokens\":110,\"after_tokens\":70,\"cause\":\"pre_sampling_pending_turn_threshold\"}}",
     );
     defer compacted.deinit();
+    clock.now_ms += 37;
+    const content_version = run.projection_content_version;
     try control.applyEvent(&compacted);
     try std.testing.expectEqual(1, records.count);
-    try records.expect(0, .@"run.context_compacted", .info, .{ .task_id = task.durable.id, .run_id = run.id, .before_tokens = 110, .after_tokens = 70, .dropped = 4, .kept = 8 });
+    try records.expect(0, .@"run.context_compacted", .info, .{ .task_id = task.durable.id, .run_id = run.id, .cause = "pre_sampling_pending_turn_threshold", .origin = null, .before_tokens = 110, .after_tokens = 70, .dropped = 4, .kept = 8, .duration_ms = 37 });
     try std.testing.expect(task.conversation_observation.pressure == null);
-    try std.testing.expectEqual(
-        @as(u64, 70),
-        task.conversation_observation.last_auto_compact.?.after_tokens,
-    );
+    try std.testing.expect(run.context_compacted);
+    try std.testing.expect(run.projection_content_version != content_version);
     try std.testing.expectEqual(
         task_test_state.RunActivity.compacting_context,
         task_test_state.currentActivity(run).?,
@@ -19364,8 +20477,9 @@ test "Conversation context observation survives Runs and clears with attachment"
     try std.testing.expect(std.mem.indexOf(
         u8,
         context_snapshot,
-        "\"context\":{\"usage\":{\"usedTokens\":\"70\",\"windowTokens\":\"128\"},\"pressure\":null,\"lastAutoCompact\":{\"sourceRunId\":\"7\",\"dropped\":\"4\",\"kept\":\"8\",\"beforeTokens\":\"110\",\"afterTokens\":\"70\"}}",
+        "\"context\":{\"usage\":{\"usedTokens\":\"70\",\"windowTokens\":\"128\"},\"pressure\":null}",
     ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, context_snapshot, "\"contextCompacted\":true") != null);
     var resumed = try testEnvelope(route, run.id, "{\"run_state\":{\"run_id\":7,\"transition_seq\":2,\"phase\":\"generating\",\"turn\":1,\"tool_calls\":0,\"in_flight_tools\":[]}}");
     defer resumed.deinit();
     try control.applyEvent(&resumed);
@@ -19383,12 +20497,24 @@ test "Conversation context observation survives Runs and clears with attachment"
     defer unmeasured.deinit();
     try control.applyEvent(&unmeasured);
     try std.testing.expect(task.conversation_observation.usage == null);
+    // Outside a compacting phase nothing says how long it took, and a cause
+    // Core did not name in time is `other`.
+    try records.expect(1, .@"run.context_compacted", .info, .{ .cause = "other", .duration_ms = null });
+    // Left without a summary, the earlier messages are simply gone.
+    for ([_][]const u8{ "summary_fallback", "context_window_exceeded_trim" }, 2..) |cause, index| {
+        var payload: [160]u8 = undefined;
+        var unsummarized = try testEnvelope(route, run.id, try std.fmt.bufPrint(&payload, "{{\"auto_compact\":{{\"dropped\":4,\"kept\":8,\"before_tokens\":110,\"after_tokens\":70,\"cause\":\"{s}\"}}}}", .{cause}));
+        defer unsummarized.deinit();
+        try control.applyEvent(&unsummarized);
+        try records.expect(index, .@"run.context_compacted", .warn, .{ .cause = cause, .origin = "unknown" });
+    }
 
     task.conversation_observation.read(.{ .used_tokens = 30, .window_tokens = 128 });
     control.releaseTaskAttachmentNoFail(task, .cold_start);
     try std.testing.expect(task.conversation_observation.usage == null);
     try std.testing.expect(task.conversation_observation.pressure == null);
-    try std.testing.expect(task.conversation_observation.last_auto_compact == null);
+    // What the Run did stays with it.
+    try std.testing.expect(run.context_compacted);
 }
 
 test "AgentCore RunState accepts a zero first transition sequence" {
@@ -20151,6 +21277,7 @@ test "the longest entry of a Run's output fits its snapshot allowance beside its
 test "production pending UI concurrency fits the snapshot store with file changes" {
     var limits = Limits{};
     limits.max_pending_ui_requests = 16;
+    errdefer std.debug.print("the budget is {d} bytes of {d}\n", .{ admittedSnapshotBudgetBytes(limits).?, limits.max_snapshot_bytes });
     try std.testing.expect(admittedSnapshotBudgetBytes(limits).? <= limits.max_snapshot_bytes);
 }
 
@@ -20936,7 +22063,7 @@ test "Bash presentation interprets only bounded known evidence and sanitizes dec
             named.order = std.math.maxInt(u64);
             named.after_output_count = std.math.maxInt(u32);
             var writer = std.Io.Writer.fixed(&storage);
-            try task_test_view.writeToolPageEntry(&writer, control.liveViewText().task(), &named, true);
+            try task_test_view.writeToolPageEntry(&writer, control.liveViewText().task(), &named, std.math.maxInt(u64), true);
             try std.testing.expect(writer.end <= tool_snapshot_overhead + json_string_expansion * (named.id.len + named.name.len +
                 named.mcp_tool_name.?.len + named.input.len + named.progress.len + named.content.len));
         }
@@ -21397,6 +22524,128 @@ test "Runtime projects typed file changes without turning loss into Run failure"
     try std.testing.expectEqual(task_test_state.FileChangeObservation.incomplete, run.file_change_observation.?);
     try std.testing.expect(run.file_changes[1] == null);
     try std.testing.expect(run.event_projection_failure == null);
+}
+
+const ListedFileChange = struct { run_id: u64, order: u64 };
+
+/// Reads a Task's file changes to the end, `output.len` bytes at a time.
+fn testListFileChanges(control: *Runtime, output: []u8, task_id: u64, listed: *std.ArrayList(ListedFileChange)) !usize {
+    var after: FileChangeCursor = .{};
+    var pages: usize = 0;
+    while (true) {
+        const page = try control.writeFileChangesPage(output, task_id, after);
+        pages += 1;
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page.json, .{});
+        defer parsed.deinit();
+        for (parsed.value.array.items) |run| {
+            try std.testing.expect(run.object.get("changes").?.array.items.len > 0);
+            for (run.object.get("changes").?.array.items) |change| try listed.append(std.testing.allocator, .{
+                .run_id = try std.fmt.parseInt(u64, run.object.get("runId").?.string, 10),
+                .order = try std.fmt.parseInt(u64, change.object.get("order").?.string, 10),
+            });
+        }
+        after = page.next orelse return pages;
+    }
+}
+
+test "a Task's file changes are listed for every visible Run, a page at a time" {
+    var control: Runtime = undefined;
+    try maximumProjectionFixtureWithTools(&control, false, .{ .max_tasks = 1, .max_runs_per_task = 6, .max_file_changes_per_run = 4 });
+    defer control.deinit();
+    const runs = control.testTaskSlots()[0].?.durable.runs;
+    const order = runs[0].?.file_changes[0].?.order;
+    // Two more in the second Run, kept out of order by their slots.
+    for ([_]u64{ order + 2, order + 1 }, 1..) |next, slot| runs[1].?.file_changes[slot] = .{
+        .route_digest = [_]u8{@intCast(slot)} ** task_test_state.file_change_route_digest_bytes,
+        .id = try control.copyBounded("later", 128),
+        .order = next,
+        .kind = .moved,
+        .status = .applied,
+        .display_path = try control.copyBounded("to.zig", 128),
+        .from_display_path = try control.copyBounded("from.zig", 128),
+        .before_bytes = 5,
+        .after_bytes = 5,
+        .diff_complete = true,
+    };
+    // A rewind took the fourth turn away, and the fifth changed no file.
+    runs[3].?.superseded_by_run_id = 99;
+    const unchanged = runs[4].?.file_changes[0];
+    runs[4].?.file_changes[0] = null;
+    defer runs[4].?.file_changes[0] = unchanged;
+
+    const expected = [_]ListedFileChange{
+        .{ .run_id = 1, .order = order },
+        .{ .run_id = 2, .order = order },
+        .{ .run_id = 2, .order = order + 1 },
+        .{ .run_id = 2, .order = order + 2 },
+        .{ .run_id = 3, .order = order },
+        .{ .run_id = 6, .order = order },
+    };
+    var listed: std.ArrayList(ListedFileChange) = .empty;
+    defer listed.deinit(std.testing.allocator);
+    var output: [8 * 1024]u8 = undefined;
+    try std.testing.expectEqual(1, try testListFileChanges(&control, &output, 1, &listed));
+    try std.testing.expectEqualSlices(ListedFileChange, &expected, listed.items);
+
+    // Whatever the page size, every record comes once and in order.
+    const whole = (try control.writeFileChangesPage(&output, 1, .{})).json;
+    var one = whole.len;
+    while (one > 0) : (one -= 1) {
+        var small: [8 * 1024]u8 = undefined;
+        listed.clearRetainingCapacity();
+        const pages = testListFileChanges(&control, small[0..one], 1, &listed) catch |err| {
+            // Less than the longest record: refused, never cut.
+            try std.testing.expectEqual(error.SnapshotTooLarge, err);
+            try std.testing.expect(one < 512);
+            break;
+        };
+        try std.testing.expectEqualSlices(ListedFileChange, &expected, listed.items);
+        try std.testing.expect(pages > 1 or one == whole.len);
+    } else return error.TestUnexpectedResult;
+
+    try std.testing.expectEqualStrings("[]", (try control.writeFileChangesPage(&output, 2, .{})).json);
+    control.shutting_down = true;
+    try std.testing.expectError(error.ExecutorShuttingDown, control.writeFileChangesPage(&output, 1, .{}));
+    control.shutting_down = false;
+}
+
+test "a list of file changes is encoded as the Renderer decodes it" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var envelope = try testEnvelope(3, 7, "{\"file_changes\":{\"id\":\"tool-1\",\"name\":\"ApplyPatch\",\"changes\":[" ++
+        "{\"locator\":{\"workspace_path\":\"docs/摘要.md\"},\"kind\":\"created\",\"status\":\"applied\",\"tool\":\"ApplyPatch\",\"tool_use_id\":\"tool-1\",\"agent_depth\":0,\"before_bytes\":0,\"after_bytes\":42,\"diff_complete\":true}," ++
+        "{\"locator\":{\"workspace_path\":\"src/to.zig\"},\"from_locator\":{\"workspace_path\":\"src/from.zig\"},\"kind\":\"moved\",\"status\":\"partial\",\"tool\":\"ApplyPatch\",\"tool_use_id\":\"tool-1\",\"agent_depth\":0,\"before_bytes\":7,\"after_bytes\":9,\"diff_complete\":false}" ++
+        "],\"overflow\":false,\"lost\":false}}");
+    defer envelope.deinit();
+    try control.applyEvent(&envelope);
+    var output: [4096]u8 = undefined;
+    const page = try control.writeFileChangesPage(&output, 3, .{});
+    try std.testing.expect(page.next == null);
+    const encoded = try std.fmt.allocPrint(std.testing.allocator, "{{\"runs\":{s},\"next\":null}}", .{page.json});
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, contract_fixture.file_changes, "\r\n"), encoded);
+}
+
+test "a list of file changes says what the snapshot says and hides a credential" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var envelope = try testEnvelope(3, 7, "{\"file_changes\":{\"id\":\"tool-1\",\"name\":\"Edit\",\"changes\":[{\"locator\":{\"workspace_path\":\"src/main.zig\"},\"kind\":\"modified\",\"status\":\"applied\",\"tool\":\"Edit\",\"tool_use_id\":\"tool-1\",\"agent_depth\":0,\"before_bytes\":3,\"after_bytes\":4,\"diff_complete\":true}],\"overflow\":false,\"lost\":false}}");
+    defer envelope.deinit();
+    try control.applyEvent(&envelope);
+    const change = &control.testTaskSlots()[0].?.durable.runs[0].?.file_changes[0].?;
+    var output: [4096]u8 = undefined;
+    const listed = (try control.writeFileChangesPage(&output, 3, .{})).json;
+    const opening = "[{\"runId\":\"7\",\"changes\":";
+    try std.testing.expect(std.mem.startsWith(u8, listed, opening));
+    const records = listed[opening.len .. listed.len - "}]".len];
+    var view_storage: [96 * 1024]u8 = undefined;
+    const view = try control.writeViewFixture(&view_storage, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, view, records) != null);
+
+    // A path kept from before the credential was known.
+    try control.replaceTracked(&change.display_path, "src/SECRET-KEY.zig", 128);
+    const hidden = (try control.writeFileChangesPage(&output, 3, .{})).json;
+    try std.testing.expect(std.mem.indexOf(u8, hidden, "SECRET-KEY") == null);
 }
 
 test "Runtime preserves the complete visible file change protocol matrix" {
@@ -22386,15 +23635,19 @@ test "file preview plays a generated MP4 output by its content and rejects malfo
     defer std.testing.allocator.free(root);
     const io = std.testing.io;
     const path = "clip.mp4";
-    const bytes = try std.testing.allocator.alloc(u8, file_preview_chunk_bytes + 17);
+    const bytes = try std.testing.allocator.alloc(u8, file_preview_scan_bytes + 17);
     defer std.testing.allocator.free(bytes);
     @memset(bytes, 'a');
     @memcpy(bytes[0..16], "\x00\x00\x00\x10ftypisom\x00\x00\x00\x00");
     try tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testImagePreviewRuntime(control, root);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"generated-video\",\"name\":\"GenerateVideo\",\"input\":\"{}\",\"content\":\"{}\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
     try attachTestReceipts(&envelope, &.{try testOutputReceipt(5, path, bytes.len, .video)});
@@ -22407,10 +23660,7 @@ test "file preview plays a generated MP4 output by its content and rejects malfo
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.ready, capture.state);
     try std.testing.expectEqualStrings("video/mp4", capture.image.?.media_type);
-    const first = try control.readFilePreviewMedia(2, 0);
-    try std.testing.expectEqualSlices(u8, bytes[0..file_preview_chunk_bytes], first);
-    const rest = try control.readFilePreviewMedia(2, first.len);
-    try std.testing.expectEqualSlices(u8, bytes[first.len..], rest);
+    try expectPreviewCopy(control, 2, "video/mp4", bytes);
     try std.testing.expect(control.releaseFilePreview(2));
 
     bytes[4] = 'b';
@@ -22488,10 +23738,14 @@ test "file preview describes and delivers a delivered video in place and leaves 
     defer std.testing.allocator.free(root);
     const bytes = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2 SECRET-KEY is never read to describe";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "clip.mp4", .data = bytes });
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testImagePreviewRuntime(control, root);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     try recordTestOutput(control, @splat(3), "clip.mp4");
     const output: FileTarget = .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(3) } };
     var capture: PreviewTestCapture = .{};
@@ -22532,10 +23786,14 @@ test "file preview describes and delivers audio in its own type, as an output an
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testImagePreviewRuntime(control, root);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     try recordTestOutput(control, @splat(3), "speech.bin");
     const targets = [_]FileTarget{
         .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(3) } },
@@ -22560,7 +23818,7 @@ test "file preview describes and delivers audio in its own type, as an output an
         try capture.wait(control);
         try std.testing.expectEqual(FilePreviewState.ready, capture.state);
         try std.testing.expectEqualStrings(sample[0], capture.image.?.media_type);
-        try std.testing.expectEqualStrings(sample[1], try control.readFilePreviewMedia(id, 0));
+        try expectPreviewCopy(control, id, sample[0], sample[1]);
         try std.testing.expect(control.releaseFilePreview(id));
     };
     // Delivering it scans every byte it holds.
@@ -22676,10 +23934,14 @@ test "file preview derives a thumbnail and fits an original past the limits, sca
     std.mem.writeInt(u16, jpeg[7..9], 6016, .big);
     std.mem.writeInt(u16, jpeg[9..11], 6016, .big);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = &jpeg ++ "trailer SECRET-KEY" });
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try initTestRuntimeWithLimits(control, testLimits(), .{ .attachment_images = .{ .decode_fn = Decoder.decode } });
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     try bindTestImageWorkspace(control, root);
 
     var thumbnail: PreviewTestCapture = .{};
@@ -22704,8 +23966,11 @@ test "file preview derives a thumbnail and fits an original past the limits, sca
     try std.testing.expectEqual(@as(u32, 2880), fit.height);
     try std.testing.expectEqual(@as(u32, 6016), fit.original.?.width);
     try std.testing.expectEqualStrings("image/jpeg", fit.media_type);
-    const first = try control.readFilePreviewMedia(fit.id, 0);
-    try std.testing.expect(std.mem.startsWith(u8, first, "\xff\xd8\xff"));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const encoded = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, (try control.filePreviewCopy(fit.id, &path)).path, std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expectEqual(fit.size_bytes, encoded.len);
+    try std.testing.expect(std.mem.startsWith(u8, encoded, "\xff\xd8\xff"));
     try std.testing.expect(control.releaseFilePreview(fit.id));
 
     // Text has no thumbnail.
@@ -22717,42 +23982,241 @@ test "file preview derives a thumbnail and fits an original past the limits, sca
     try std.testing.expect(text.thumbnail == null);
 }
 
-test "file preview immutable original transfer is sequential and revoked by security epoch" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(root);
-    const bytes = try std.testing.allocator.alloc(u8, file_preview_chunk_bytes + 17);
-    defer std.testing.allocator.free(bytes);
-    @memset(bytes, 'a');
-    const jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00" ++ "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9";
-    @memcpy(bytes[0..jpeg.len], jpeg);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = bytes });
-    const control = try std.testing.allocator.create(Runtime);
-    defer std.testing.allocator.destroy(control);
-    try testImagePreviewRuntime(control, root);
-    defer control.deinit();
-    var capture: PreviewTestCapture = .{};
-    _ = control.beginFilePreview(72, testReference(7, "file-3-1-1-1"));
-    for (0..5000) |_| {
-        control.drainFilePreviewCompletions(capture.sink());
-        if (capture.calls != 0) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+/// A Workspace with `image.jpg` and the MP4 output `clip.mp4`, whose previews
+/// are handed over as copies.
+const PreviewCopyFixture = struct {
+    tmp: std.testing.TmpDir,
+    root: [:0]u8,
+    copies: file_preview.testing.CopyDirectory,
+    control: *Runtime,
+
+    const image: FileTarget = .{ .reference = .{ .task_id = 3, .run_id = 7, .id = "file-3-1-1-1" } };
+    const clip: FileTarget = .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(5) } };
+    const clip_bytes = "\x00\x00\x00\x10ftypisom\x00\x00\x00\x00" ++ "f" ** 400;
+
+    fn init(self: *PreviewCopyFixture) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        self.root = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = staged_jpeg });
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "clip.mp4", .data = clip_bytes });
+        try self.copies.init();
+        self.control = try std.testing.allocator.create(Runtime);
+        try testImagePreviewRuntime(self.control, self.root);
+        self.control.preview_lane.copies = self.copies.copies();
+        var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"generated-video\",\"name\":\"GenerateVideo\",\"input\":\"{}\",\"content\":\"{}\",\"is_error\":false,\"elapsed_ms\":1}}");
+        defer envelope.deinit();
+        try attachTestReceipts(&envelope, &.{try testOutputReceipt(5, "clip.mp4", clip_bytes.len, .video)});
+        try self.control.applyEvent(&envelope);
     }
-    try std.testing.expectEqual(@as(usize, 1), capture.calls);
-    try std.testing.expectEqual(FilePreviewState.ready, capture.state);
-    const image = capture.image.?;
-    try std.testing.expectEqual(bytes.len, image.size_bytes);
-    try std.testing.expectEqualStrings("image/jpeg", image.media_type);
-    try std.testing.expectError(error.InvalidOffset, control.readFilePreviewMedia(image.id, 1));
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = "replaced on disk" });
-    const first = try control.readFilePreviewMedia(image.id, 0);
-    try std.testing.expectEqualSlices(u8, bytes[0..file_preview_chunk_bytes], first);
-    try std.testing.expectError(error.InvalidOffset, control.readFilePreviewMedia(image.id, 0));
-    control.invalidateProjectionSecurity();
-    try std.testing.expectError(error.StaleSecurityEpoch, control.readFilePreviewMedia(image.id, file_preview_chunk_bytes));
+
+    fn deinit(self: *PreviewCopyFixture) void {
+        self.control.deinit();
+        std.testing.allocator.destroy(self.control);
+        self.copies.deinit();
+        std.testing.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    fn open(self: *PreviewCopyFixture, id: u64, target: FileTarget) !PreviewTestCapture {
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, self.control.beginFilePreview(id, target));
+        var capture: PreviewTestCapture = .{};
+        try capture.wait(self.control);
+        return capture;
+    }
+
+    /// Drains until a worker has the copy of `id` to write.
+    fn writing(self: *PreviewCopyFixture, id: u64, capture: *PreviewTestCapture) !void {
+        for (0..5000) |_| {
+            self.control.drainFilePreviewCompletions(capture.sink());
+            for (self.control.preview_media) |slot| if (slot) |image_slot| {
+                if (image_slot.copying and image_slot.taken.completion.completion_id == id) return;
+            };
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.CopyNotBegun;
+    }
+
+    fn expectServed(self: *PreviewCopyFixture, id: u64, media_type: []const u8, bytes: []const u8) !void {
+        try expectPreviewCopy(self.control, id, media_type, bytes);
+    }
+};
+
+/// What a load of the preview `id` gets now.
+fn expectPreviewCopy(control: *Runtime, id: u64, media_type: []const u8, bytes: []const u8) !void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const copy = try control.filePreviewCopy(id, &buffer);
+    try std.testing.expectEqualStrings(media_type, copy.media_type);
+    try std.testing.expect(std.fs.path.isAbsolute(copy.path));
+    const read = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, copy.path, std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(read);
+    try std.testing.expectEqualSlices(u8, bytes, read);
+}
+
+test "file preview hands over a copy of what was checked until it is released" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const control = fixture.control;
+    const picture = try fixture.open(1, PreviewCopyFixture.image);
+    try std.testing.expectEqual(FilePreviewState.ready, picture.state);
+    try std.testing.expectEqual(staged_jpeg.len, picture.image.?.size_bytes);
+    const clip = try fixture.open(2, PreviewCopyFixture.clip);
+    try std.testing.expectEqual(FilePreviewState.ready, clip.state);
+    try std.testing.expect(clip.image.?.version != picture.image.?.version);
+    // The files themselves may change meanwhile.
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = "other" });
+    try fixture.tmp.dir.deleteFile(std.testing.io, "clip.mp4");
+    try fixture.expectServed(1, "image/jpeg", staged_jpeg);
+    for (0..3) |_| try fixture.expectServed(2, "video/mp4", PreviewCopyFixture.clip_bytes);
+    // Nothing of either is in memory, and neither is read in chunks.
+    for (control.preview_media) |slot| if (slot) |held| try std.testing.expectEqual(@as(usize, 0), held.taken.completion.content.len);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expect(control.releaseFilePreview(1));
+    try std.testing.expectError(error.MissingPreview, control.filePreviewCopy(1, &buffer));
+    try std.testing.expectEqual(@as(usize, 1), try fixture.copies.count());
+    // What is being played is not in flight, so no timer runs for it.
     try std.testing.expect(!control.hasFilePreviews());
-    try std.testing.expect(control.releaseFilePreview(image.id));
+    try std.testing.expect(control.releaseFilePreview(2));
+    try std.testing.expectEqual(@as(usize, 0), try fixture.copies.count());
+    // The same content again is known by its version.
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = staged_jpeg });
+    const again = try fixture.open(3, PreviewCopyFixture.image);
+    try std.testing.expectEqual(picture.image.?.version, again.image.?.version);
+    try std.testing.expect(control.releaseFilePreview(3));
+}
+
+test "file preview writes nothing of a file that holds a known credential" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = staged_jpeg ++ " SECRET-KEY" });
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "clip.mp4", .data = PreviewCopyFixture.clip_bytes ++ " SECRET-KEY" });
+    for ([_]FileTarget{ PreviewCopyFixture.image, PreviewCopyFixture.clip }, 1..) |target, id| {
+        const capture = try fixture.open(id, target);
+        try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
+        try std.testing.expect(capture.image == null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.copies.staged);
+}
+
+test "file preview ends a copy with the authority it was handed over under" {
+    const Revoke = struct {
+        fn epoch(control: *Runtime) void {
+            control.invalidateProjectionSecurity();
+        }
+        fn workspace(control: *Runtime) void {
+            control.testTaskSlots()[0].?.durable.workspace_id = 9;
+        }
+    };
+    for ([_]*const fn (*Runtime) void{ Revoke.epoch, Revoke.workspace }, [_]anyerror{ error.StaleSecurityEpoch, error.RestrictedPreview }) |revoke, reason| {
+        // Refused by the next load, or ended by the next drain, whichever is
+        // first.
+        for ([_]bool{ true, false }) |loads| {
+            var fixture: PreviewCopyFixture = undefined;
+            try fixture.init();
+            defer fixture.deinit();
+            const target: FileTarget = .{ .workspace = testWorkspacePath(3, fixture.control.workspace.binding(2).?.epoch, "image.jpg") };
+            try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(1, target)).state);
+            revoke(fixture.control);
+            if (loads) {
+                var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                try std.testing.expectError(reason, fixture.control.filePreviewCopy(1, &buffer));
+            } else {
+                var ended: PreviewTestCapture = .{};
+                fixture.control.drainFilePreviewCompletions(ended.sink());
+                try std.testing.expectEqual(@as(usize, 0), ended.calls);
+            }
+            try std.testing.expect(!fixture.control.hasFilePreviewMedia(1));
+            try std.testing.expectEqual(@as(usize, 0), try fixture.copies.count());
+        }
+    }
+}
+
+test "file preview keeps what is played past every deadline and ends an image that is not fetched" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const control = fixture.control;
+    _ = try fixture.open(1, PreviewCopyFixture.image);
+    _ = try fixture.open(2, PreviewCopyFixture.clip);
+    for (&control.preview_media) |*slot| if (slot.*) |*held| {
+        held.created_at = held.created_at.subDuration(.fromMilliseconds(31_000));
+    };
+    var capture: PreviewTestCapture = .{};
+    control.drainFilePreviewCompletions(capture.sink());
+    try std.testing.expect(!control.hasFilePreviewMedia(1));
+    try fixture.expectServed(2, "video/mp4", PreviewCopyFixture.clip_bytes);
+    try std.testing.expectEqual(@as(usize, 1), try fixture.copies.count());
+}
+
+test "file preview answers once when its copy fails, is cancelled or is too many" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const control = fixture.control;
+    var records: TestSupport.RunLog = .{ .only = .@"file.operation_failed" };
+    control.log_sink = records.sink();
+    defer control.log_sink = null;
+    for ([_]FileTarget{ PreviewCopyFixture.image, PreviewCopyFixture.clip }, 0..) |target, index| {
+        const base = 10 * (index + 1);
+        fixture.copies.fail = .stage;
+        const full = try fixture.open(base, target);
+        try std.testing.expectEqual(FilePreviewState.failed, full.state);
+        fixture.copies.fail = .nothing;
+        try std.testing.expectEqual(index + 1, records.count);
+        // Released while a worker has it: the release waits for the worker,
+        // and the request is answered once, by the drain that ends it.
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(base + 1, target));
+        var capture: PreviewTestCapture = .{};
+        try fixture.writing(base + 1, &capture);
+        try std.testing.expect(!control.releaseFilePreview(base + 1));
+        try capture.wait(control);
+        try std.testing.expectEqual(@as(usize, 1), capture.calls);
+        try std.testing.expectEqual(FilePreviewState.failed, capture.state);
+        try std.testing.expect(!control.hasFilePreviews());
+        try std.testing.expectEqual(@as(usize, 0), try fixture.copies.count());
+        // A cancelled one is no failure to record.
+        try std.testing.expectEqual(index + 1, records.count);
+    }
+    for (0..file_preview.max_playbacks) |index| try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(100 + index, PreviewCopyFixture.clip)).state);
+    try std.testing.expectEqual(FilePreviewState.capacity, (try fixture.open(110, PreviewCopyFixture.clip)).state);
+    // An image has places of its own.
+    try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(111, PreviewCopyFixture.image)).state);
+    try std.testing.expect(control.releaseFilePreview(100));
+    try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(112, PreviewCopyFixture.clip)).state);
+    // Where the directory for them could not be opened each says so.
+    control.preview_lane.copies = null;
+    for ([_]FileTarget{ PreviewCopyFixture.image, PreviewCopyFixture.clip }, 0..) |target, index| {
+        const before = records.count;
+        try std.testing.expectEqual(FilePreviewState.failed, (try fixture.open(120 + index, target)).state);
+        try std.testing.expectEqual(before + 1, records.count);
+    }
+    control.preview_lane.copies = fixture.copies.copies();
+}
+
+test "file preview leaves no copy behind when Product Control ends with some handed over and one being written" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    {
+        defer {
+            fixture.control.deinit();
+            std.testing.allocator.destroy(fixture.control);
+        }
+        _ = try fixture.open(1, PreviewCopyFixture.image);
+        _ = try fixture.open(2, PreviewCopyFixture.clip);
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, fixture.control.beginFilePreview(3, PreviewCopyFixture.clip));
+        var capture: PreviewTestCapture = .{};
+        try fixture.writing(3, &capture);
+        fixture.control.stopFilePreviewAdmission();
+        fixture.control.shutdownFilePreviewExecutor();
+        fixture.control.drainFilePreviewCompletions(capture.sink());
+        try std.testing.expectEqual(@as(usize, 1), capture.calls);
+        try std.testing.expectEqual(FilePreviewState.failed, capture.state);
+    }
+    try std.testing.expectEqual(@as(usize, 0), try fixture.copies.count());
+    fixture.copies.deinit();
+    std.testing.allocator.free(fixture.root);
+    fixture.tmp.cleanup();
 }
 
 fn testAttachmentMediaRuntime(control: *Runtime, store: *AttachmentFileStore) !void {
@@ -22882,10 +24346,14 @@ test "attachment file preview reads the staged original and loses authority with
     defer std.testing.allocator.free(root);
     var store = try AttachmentFileStore.init(std.testing.io, std.testing.allocator, root);
     defer store.deinit();
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testAttachmentMediaRuntime(control, &store);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
 
     var output: [1]product_attachment.Descriptor = undefined;
     const staged = try control.stageAttachments(&.{.{ .display_name = "shot.jpg", .bytes = staged_jpeg }}, &output);
@@ -22903,12 +24371,14 @@ test "attachment file preview reads the staged original and loses authority with
     const image = capture.image.?;
     try std.testing.expectEqual(staged_jpeg.len, image.size_bytes);
     try std.testing.expectEqualStrings("image/jpeg", image.media_type);
-    try std.testing.expectEqualSlices(u8, staged_jpeg, try control.readFilePreviewMedia(image.id, 0));
+    try expectPreviewCopy(control, image.id, "image/jpeg", staged_jpeg);
 
     // The draft owns this target: releasing the attachment revokes a delivered
-    // grant on the spot instead of reading a file the draft no longer owns.
+    // copy on the spot instead of serving a file the draft no longer owns.
     try std.testing.expect(control.releaseAttachment(staged[0].id));
-    try std.testing.expectError(error.RestrictedPreview, control.readFilePreviewMedia(image.id, 0));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expectError(error.RestrictedPreview, control.filePreviewCopy(image.id, &path));
+    try std.testing.expectEqual(@as(usize, 0), try copies.count());
     try std.testing.expect(!control.hasFilePreviews());
     try std.testing.expectEqual(
         Runtime.FilePreviewAdmission{ .immediate = .missing },
@@ -23326,10 +24796,14 @@ test "a sent image attachment serves both media tiers from the identity its mess
     defer std.testing.allocator.free(root);
     var store = try AttachmentFileStore.init(std.testing.io, std.testing.allocator, root);
     defer store.deinit();
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testAttachmentMediaRuntime(control, &store);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
 
     // Accept the image the way sending a message does: borrow the batch for
     // the Task, read the identity while it is still borrowed, retain it.
@@ -23404,8 +24878,9 @@ test "a sent image attachment serves both media tiers from the identity its mess
     const image = capture.image.?;
     try std.testing.expectEqual(staged_jpeg.len, image.size_bytes);
     try std.testing.expectEqualStrings("image/jpeg", image.media_type);
-    try std.testing.expectEqualSlices(u8, staged_jpeg, try control.readFilePreviewMedia(image.id, 0));
+    try expectPreviewCopy(control, image.id, "image/jpeg", staged_jpeg);
     try std.testing.expect(control.releaseFilePreview(image.id));
+    try std.testing.expectEqual(@as(usize, 0), try copies.count());
 
     // A redacted record hands out neither tier, and an image sent before the
     // identity existed has nothing to resolve.
@@ -23795,15 +25270,15 @@ test "a Run keeps all 1000 Tool records and a cold restore reads the same ones" 
         defer parsed.deinit();
         const process = parsed.value.object.get("tasks").?.array.items[0].object.get("runs").?.array.items[0].object.get("process").?;
         const segments = process.object.get("segments").?.array.items;
-        try std.testing.expectEqual(50, segments.len);
-        for (segments, 0..) |segment, i| {
-            try std.testing.expectEqual(20, segment.object.get("tools").?.object.get("read").?.integer);
-            try std.testing.expectEqual(i * 20 + 1, try std.fmt.parseInt(usize, segment.object.get("firstOrder").?.string, 10));
-            try std.testing.expectEqual((i + 1) * 20, try std.fmt.parseInt(usize, segment.object.get("lastOrder").?.string, 10));
-        }
+        try std.testing.expectEqual(1, segments.len);
+        try std.testing.expectEqual(1000, segments[0].object.get("tools").?.object.get("read").?.integer);
+        try std.testing.expectEqualStrings("1", segments[0].object.get("firstOrder").?.string);
+        try std.testing.expectEqualStrings("1000", segments[0].object.get("lastOrder").?.string);
         const summary = try std.json.Stringify.valueAlloc(std.testing.allocator, process, .{});
         defer std.testing.allocator.free(summary);
-        try std.testing.expect(summary.len < 256 * segments.len);
+        // However many calls, they read as one line of facts, not as their
+        // records.
+        try std.testing.expect(summary.len < 512);
         for ([_]usize{ 33, 1000 }) |position| {
             const entry = records.entry(position);
             var expected: [32]u8 = undefined;
@@ -24110,10 +25585,14 @@ test "Tool slots grow while a snapshot read and a file preview are in flight" {
     const jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00" ++ "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9";
     @memcpy(bytes[0..jpeg.len], jpeg);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = &bytes });
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testImagePreviewRuntime(control, root);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     // The preview fixture's Workspace also needs a catalog to be projected.
     try control.skill.registerWorkspaceOwned(.{
         .id = 2,
@@ -27235,6 +28714,99 @@ test "Outputs persist through real history restore and sanitized locators lose f
     try std.testing.expectEqualStrings("generated-images/restored.png", tool.file_refs.?[0].?.locator);
 }
 
+/// What a Run's worker found of the files that were gone as it ended.
+fn setTestMissingOutputs(run: *task_test_state.RunRecord, missing: []const [2]?[]const u8) !void {
+    const execution = run.execution.?;
+    execution.missing_outputs.arena = .init(execution.allocator);
+    const entries = try execution.missing_outputs.arena.?.allocator().alloc(task_test_state.MissingOutputs.Entry, missing.len);
+    for (missing, entries) |entry, *found| found.* = .{ .path = entry[0].?, .now = entry[1] };
+    execution.missing_outputs.items = entries;
+    // A Run has facts to adopt only where it showed a file, or an earlier one did.
+    try execution.terminal_receipts.shown.append(execution.allocator, try testOutputReceipt(99, "shown.txt", 1, .file));
+}
+
+test "renamed outputs stay one output each, in their turn, in later turns and after a restart" {
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var history = TestTaskPersistence{ .storage = storage };
+    {
+        var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
+        defer control.deinit();
+        const task = control.testTask(3).?;
+        for ([_][]const u8{ "one.png", "two.png", "three.png", "secret.png" }, 1..) |name, id| try applyTestGeneratedMedia(&control, @intCast(id), name, .image);
+        try recordTestOutput(&control, @splat(8), "report.docx");
+        try recordTestOutput(&control, @splat(9), "generated-images/menu.png");
+        const run = &task.durable.runs[0].?;
+        const placed = run.outputs.items[0].anchor.?;
+        // A generation's record keeps the identity of the output it made.
+        const reference = run.tools[0].?.file_refs.?[0].?;
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(run.outputs.items[0].id, .lower), reference.id);
+
+        // The first was renamed and shown again, the second only renamed, the
+        // third deleted; the fourth's new name holds a credential.
+        try setTestMissingOutputs(run, &.{
+            .{ "generated-images/one.png", "generated-images/menu.png" },
+            .{ "generated-images/two.png", "generated-images/tea.png" },
+            .{ "generated-images/three.png", null },
+            .{ "generated-images/secret.png", "generated-images/SECRET-KEY.png" },
+        });
+        try finishTestRun(&control, 3, 7);
+        finalizeTestTerminalEvents(&control);
+        try std.testing.expectEqual(@as(usize, 4), run.outputs.items.len);
+        for ([_][]const u8{ "generated-images/menu.png", "generated-images/tea.png", "generated-images/secret.png", "report.docx" }, [_]u8{ 1, 2, 4, 8 }, run.outputs.items) |path, id, output| {
+            try std.testing.expectEqualStrings(path, output.locator);
+            try std.testing.expectEqual(@as([16]u8, @splat(id)), output.id);
+        }
+        try std.testing.expectEqual(placed, run.outputs.items[0].anchor.?);
+        // The file as the turn showed it last, under its first identity.
+        try std.testing.expectEqual(@as(u64, 42), run.outputs.items[0].digest.?.size_bytes);
+
+        // A later turn renames one of them and the document, shows the picture
+        // under its new name, and finds another of them nowhere.
+        task.runtime.active_run_id = 0;
+        const slot = try control.reserveRunRecord(task, .{ .text = "rename them" });
+        const earlier = &task.durable.runs[0].?;
+        const later = &task.durable.runs[slot].?;
+        later.id = 8;
+        later.route_id = task.runtime.routeId();
+        later.agent_handoff.store(.finishing, .release);
+        task.runtime.active_run_id = later.id;
+        task.runtime.active_operation = .{ .run = later.id };
+        var shown = try testEnvelope(3, later.id, "{\"tool_result\":{\"id\":\"again\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"\",\"is_error\":false}}");
+        defer shown.deinit();
+        try attachTestReceipts(&shown, &.{try testOutputReceipt(10, "generated-images/final.png", 42, .image)});
+        try control.applyEvent(&shown);
+        try setTestMissingOutputs(later, &.{ .{ "generated-images/menu.png", "generated-images/final.png" }, .{ "report.docx", "年度报告.docx" } });
+        const version = earlier.projection_content_version;
+        try finishTestRun(&control, 3, later.id);
+        finalizeTestTerminalEvents(&control);
+        try std.testing.expect(earlier.projection_content_version > version);
+        try std.testing.expectEqual(@as(usize, 1), later.outputs.items.len);
+        try std.testing.expect(control.projection_bytes <= control.limits.max_projection_bytes);
+        try TestSupport.commitTaskHistory(&control);
+    }
+    var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), .{
+        .task_persistence = history.capability(storage[0..history.len]),
+    });
+    defer restored.deinit();
+    var parsed = try readTestConversationOutputs(&restored, .{ .task_id = 3 });
+    defer parsed.deinit();
+    // One entry each, under the first identity, where the files are now.
+    const outputs = testConversationOutputs(&parsed);
+    try std.testing.expectEqual(@as(usize, 4), outputs.len);
+    for ([_][]const u8{ "generated-images/final.png", "generated-images/tea.png", "generated-images/secret.png", "年度报告.docx" }, [_]u8{ 1, 2, 4, 8 }, outputs) |path, id, output| {
+        try std.testing.expectEqualStrings(path, output.object.get("displayPath").?.string);
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(@as([16]u8, @splat(id)), .lower), output.object.get("id").?.string);
+    }
+    // The later reply shows the same output, and opens the same file.
+    const runs = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items;
+    const again = runs[1].object.get("outputs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), again.len);
+    try std.testing.expectEqualStrings(outputs[0].object.get("id").?.string, again[0].object.get("id").?.string);
+    for ([_]u64{ 7, 8 }) |run_id|
+        try std.testing.expectEqualStrings("generated-images/final.png", restored.task_runtime.outputFileReference(3, run_id, @splat(1)).?.locator);
+}
+
 test "late credential discovery revokes Output locators in current and durable projections" {
     var storage: [256 * 1024]u8 = undefined;
     var history = TestTaskPersistence{ .storage = &storage };
@@ -27425,12 +28997,15 @@ const FileActionHarness = struct {
     releases: usize = 0,
     requester_active: bool = true,
     kind: control_ports.FileEffect = .locate,
+    root: ?control_ports.RootKind = null,
     reveals: usize = 0,
     copies: usize = 0,
     copy_error: ?anyerror = null,
     /// The error the delivery reports behind a failed inspection.
     delivery_error: ?anyerror = null,
     opens: usize = 0,
+    pages: usize = 0,
+    page_error: ?anyerror = null,
     results: [32]?FileActionResult = @splat(null),
     count: usize = 0,
 
@@ -27456,17 +29031,18 @@ const FileActionHarness = struct {
         return if (cancelled.load(.acquire)) .{ .failed = .cancelled } else self.outcome;
     }
 
-    fn prepareEffect(context: *anyopaque, _: []const u8, relative: []const u8, kind: control_ports.FileEffect) anyerror!control_ports.OwnedFileEffect {
+    fn prepareEffect(context: *anyopaque, _: []const u8, root: control_ports.RootKind, relative: []const u8, kind: control_ports.FileEffect) anyerror!control_ports.OwnedFileEffect {
         const self: *FileActionHarness = @ptrCast(@alignCast(context));
         try std.testing.expectEqual(self.main_thread_id, std.Thread.getCurrentId());
         try std.testing.expectEqualStrings(self.relative, relative);
         self.prepares += 1;
         self.kind = kind;
+        self.root = root;
         return .{ .context = self, .inspect_fn = locate, .perform_fn = perform, .release_fn = release };
     }
 
     /// A list of its own: what it names has nothing to do with the real one.
-    pub fn openKind(_: *anyopaque, relative: []const u8) ?control_ports.FileOpenKind {
+    pub fn openKind(_: *anyopaque, _: control_ports.RootKind, relative: []const u8) ?control_ports.FileOpenKind {
         if (std.mem.endsWith(u8, relative, ".docx") or std.mem.endsWith(u8, relative, ".jpg")) return .default_app;
         return if (std.mem.endsWith(u8, relative, ".html")) .browser else null;
     }
@@ -27491,6 +29067,10 @@ const FileActionHarness = struct {
                 self.copies += 1;
             },
             .open => self.opens += 1,
+            .page => {
+                if (self.page_error) |err| return err;
+                self.pages += 1;
+            },
         }
     }
 
@@ -27525,7 +29105,7 @@ const FileActionHarness = struct {
         control.setFileEffects(.{ .context = self, .open_kind_fn = openKind, .prepare_fn = prepareEffect });
     }
 
-    fn waitEntered(self: *FileActionHarness) !void {
+    pub fn waitEntered(self: *FileActionHarness) !void {
         for (0..5000) |_| {
             if (self.entered.load(.acquire)) return;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
@@ -27701,10 +29281,9 @@ test "Output check deadline and shutdown cancel then join before releasing froze
 }
 
 test "File actions accept each identity exactly as declared" {
-    // Of an earlier version there is only the kept copy, to save elsewhere.
-    const targets = [_]FileTarget{ testReference(7, "file-3-1-1-1"), testOutput(@splat(3)), .{ .workspace = testWorkspacePath(3, 1, "image.jpg") }, .{ .output_version = testOutput(@splat(3)).output } };
+    const targets = [_]FileTarget{ testReference(7, "file-3-1-1-1"), testOutput(@splat(3)), .{ .workspace = testWorkspacePath(3, 1, "image.jpg") } };
     for (targets) |target| for (std.enums.values(FileAction)) |action| {
-        try std.testing.expectEqual(if (target == .output_version) action == .save else action != .check or target == .output, action.accepts(target));
+        try std.testing.expectEqual(action != .check or target == .output, action.accepts(target));
     };
     var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
     var control = try testRuntime();
@@ -27868,6 +29447,52 @@ test "File actions refuse to open an unlisted type before any worker exists, and
     }
 }
 
+test "what opens a file in a Workspace's root is asked by whose directory it is, wherever it is asked" {
+    const OwnOnly = struct {
+        fn kind(_: *anyopaque, root: control_ports.RootKind, relative: []const u8) ?control_ports.FileOpenKind {
+            return if (root == .own and std.mem.endsWith(u8, relative, ".html")) .browser else null;
+        }
+        /// `open` of the one output, as the Run and the conversation list it.
+        fn offered(control: *Runtime) !bool {
+            const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
+            defer std.testing.allocator.free(storage);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try control.writeAggregateFixture(storage), .{});
+            defer parsed.deinit();
+            const view = parsed.value.object.get("tasks").?.array.items[0].object;
+            const in_run = view.get("runs").?.array.items[0].object.get("outputs").?.array.items[0].object.get("open") != null;
+            const in_conversation = view.get("conversationOutputs").?.array.items[0].object.get("open") != null;
+            try std.testing.expectEqual(in_run, in_conversation);
+            return in_run;
+        }
+    };
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .relative = "report.html" };
+    var control = try testRuntime();
+    defer control.deinit();
+    try recordTestOutput(&control, @splat(3), "report.html");
+    control.setFileEffects(.{ .context = &harness, .open_kind_fn = OwnOnly.kind, .prepare_fn = FileActionHarness.prepareEffect });
+    const bounds: control_ports.PageBounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 };
+
+    try std.testing.expect(!try OwnOnly.offered(&control));
+    try std.testing.expectEqual(FileActionState.open_unsupported, control.beginFileAction(1, testOutput(@splat(3)), .open).immediate);
+    try std.testing.expect(control.beginFilePage(2, testOutput(@splat(3)), .{ .id = 7, .bounds = bounds }) == .queued);
+    try std.testing.expectEqual(control_ports.RootKind.chosen, harness.root.?);
+    try harness.drainAll(&control);
+
+    product_workspace.testing.makeAutomatic(&control.workspace, 1, 3);
+    try std.testing.expect(try OwnOnly.offered(&control));
+    for ([_]enum { browser, page }{ .browser, .page }, 3..) |place, id| {
+        harness.root = null;
+        try std.testing.expect((switch (place) {
+            .browser => control.beginFileAction(id, testOutput(@splat(3)), .open),
+            .page => control.beginFilePage(id, testOutput(@splat(3)), .{ .id = 7, .bounds = bounds }),
+        }) == .queued);
+        try std.testing.expectEqual(control_ports.RootKind.own, harness.root.?);
+        try harness.drainAll(&control);
+    }
+    try std.testing.expectEqual(@as(usize, 1), harness.opens);
+    try std.testing.expectEqual(@as(usize, 2), harness.pages);
+}
+
 test "File actions drop their effect when anything admitted changed before the main loop" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -27884,7 +29509,8 @@ test "File actions drop their effect when anything admitted changed before the m
     const reference: FileTarget = testReference(7, "file-3-1-1-1");
     const workspace: FileTarget = .{ .workspace = testWorkspacePath(3, 1, "image.jpg") };
     const Change = enum { deletion, authorization, security, requester, cancelled };
-    const Request = struct { target: FileTarget, action: FileAction };
+    // Without an action it is shown in a web page.
+    const Request = struct { target: FileTarget, action: ?FileAction = null };
     var id: u64 = 0;
     for ([_]Request{
         .{ .target = reference, .action = .reveal },
@@ -27896,12 +29522,19 @@ test "File actions drop their effect when anything admitted changed before the m
         .{ .target = reference, .action = .open },
         .{ .target = workspace, .action = .open },
         .{ .target = testOutput(@splat(3)), .action = .open },
+        .{ .target = reference },
+        .{ .target = workspace },
+        .{ .target = testOutput(@splat(3)) },
     }) |request| for (std.enums.values(Change)) |change| {
         harness.count = 0;
         harness.entered.store(false, .release);
         harness.blocked.store(true, .release);
         id += 1;
-        try std.testing.expect(control.beginFileAction(id, request.target, request.action) == .queued);
+        const admission = if (request.action) |action|
+            control.beginFileAction(id, request.target, action)
+        else
+            control.beginFilePage(id, request.target, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } });
+        try std.testing.expect(admission == .queued);
         try harness.waitEntered();
         switch (change) {
             .deletion => task.deletion = .deleting,
@@ -27925,7 +29558,18 @@ test "File actions drop their effect when anything admitted changed before the m
     try std.testing.expectEqual(@as(usize, 0), harness.reveals);
     try std.testing.expectEqual(@as(usize, 0), harness.copies);
     try std.testing.expectEqual(@as(usize, 0), harness.opens);
+    try std.testing.expectEqual(@as(usize, 0), harness.pages);
     try std.testing.expectEqual(id, harness.releases);
+
+    // Unchanged, it is shown in the page asked for, as a file of a
+    // directory the user chose.
+    harness.count = 0;
+    try std.testing.expect(control.beginFilePage(id + 1, workspace, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } }) == .queued);
+    try harness.drainAll(control);
+    try std.testing.expectEqual(FileActionState.opened, harness.lastState());
+    try std.testing.expectEqual(@as(usize, 1), harness.pages);
+    try std.testing.expectEqual(@as(u64, 7), harness.kind.page.id);
+    try std.testing.expectEqual(control_ports.RootKind.chosen, harness.root.?);
 }
 
 const FileSaveHarness = struct {
@@ -28238,6 +29882,11 @@ test "File actions record what the system refused, and not what Product's rule o
     try std.testing.expect(control.beginFileAction(5, target, .check) == .queued);
     try harness.drainAll(&control);
     try std.testing.expectEqual(FileActionState.failed, harness.lastState());
+    // The user took the Workspace's access away: a page that showed one of
+    // its files asks once more, and is refused by rule.
+    product_workspace.testing.setAuthorization(&control.workspace, 1, .removing);
+    try std.testing.expectEqual(FileActionState.restricted, control.beginFilePage(6, target, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } }).immediate);
+    try std.testing.expectEqual(FileActionState.restricted, control.beginFileAction(7, target, .open).immediate);
 
     try std.testing.expectEqual(@as(usize, 3), records.count);
     try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "copy_path", .stage = "perform", .state = "copy_failed", .@"error" = "ClipboardWriteFailed", .origin = "environment", .completion_id = 1, .task_id = 3, .run_id = 7, .path = test_output_path_features });

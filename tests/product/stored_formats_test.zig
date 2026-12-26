@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const settings = @import("app_settings");
+const web_sites = @import("app_web_site_registry");
 const memory = @import("metawork_product_memory").format;
 const providers = @import("product_models_providers");
 const models = @import("product_models_runtime");
@@ -24,11 +25,14 @@ const drafts = @import("metawork_product_drafts").format;
 const Allocator = std.mem.Allocator;
 
 test "released settings are kept" {
-    try expectKept("settings-1.json", struct {
+    const save = struct {
         fn save(arena: Allocator, bytes: []const u8) ![]const u8 {
             return settings.encode(arena, try settings.decode(arena, bytes));
         }
-    }.save, &.{});
+    }.save;
+    try expectKept("settings-1.json", save, &.{});
+    // And whether new Tasks are shared.
+    try expectKept("settings-share-new-tasks-1.json", save, &.{});
 }
 
 test "the released memory switch is kept" {
@@ -79,12 +83,14 @@ test "released connectors are kept" {
 }
 
 test "released scheduled tasks are kept" {
-    try expectKept("scheduled-tasks-1.json", struct {
+    const save = struct {
         fn save(arena: Allocator, bytes: []const u8) ![]const u8 {
             const store = try schedule.decode(arena, bytes, .{ .max_items = 8, .max_projection_bytes = 64 * 1024 });
             return schedule.encode(try arena.alloc(u8, schedule.max_store_bytes), &store);
         }
-    }.save, &.{});
+    }.save;
+    try expectKept("scheduled-tasks-1.json", save, &.{});
+    try expectKept("scheduled-tasks-effort-1.json", save, &.{});
 }
 
 test "released Skill switches are kept" {
@@ -114,6 +120,20 @@ test "the released automatic Workspace place is kept" {
             return workspace.encode(try arena.alloc(u8, workspace.max_store_bytes), &configuration);
         }
     }.save, &.{});
+}
+
+test "the released ports of local web sites are kept" {
+    const save = struct {
+        fn save(arena: Allocator, bytes: []const u8) ![]const u8 {
+            const registry = try web_sites.Registry.decode(arena, .{ .first = 20000, .last = 29999 }, bytes);
+            return registry.encode(arena);
+        }
+    }.save;
+    // An absolute path is one only on its own system. 0.3.10 knew sites of
+    // whole folders only.
+    const system = if (builtin.os.tag == .windows) "windows" else "posix";
+    try expectKept("web-sites-1." ++ system ++ ".json", save, &.{});
+    try expectKept("web-sites-1-files." ++ system ++ ".json", save, &.{});
 }
 
 test "released drafts are kept" {

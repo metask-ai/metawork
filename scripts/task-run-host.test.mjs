@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -133,6 +133,7 @@ const command = {
   restartExecution: "metawork.execution.restart",
   sendInput: "metawork.tasks.sendInput",
   insertInput: "metawork.tasks.insertInput",
+  interruptWithInput: "metawork.tasks.interruptWithInput",
 };
 
 function deferred() {
@@ -536,6 +537,34 @@ test("an edit leaves the draft as it is: a refused one says why, an accepted one
   );
 });
 
+test("an edit refused for what others wrote keeps its text on screen, also once the message cannot be edited any more", async (ctx) => {
+  const app = await renderApp(ctx, { setup: editableTask });
+  await edit("Edited request");
+  await waitFor(() => assert.equal(app.named(command.editInput).length, 1));
+  await app.answer(
+    command.editInput,
+    refused(
+      "3",
+      app.named(command.editInput)[0][1].operationId,
+      "edit_continued_elsewhere",
+    ),
+  );
+  assert.equal(notices(t("mutation.reason.edit_continued_elsewhere")), 1);
+  await app.viewsRead();
+  app.task.runs[0] = { ...app.task.runs[0], editAdmitted: false };
+  await app.publish();
+  const editor = screen.getByRole("textbox", { name: t("input.edit") });
+  assert.equal(editor.value, "Edited request");
+  // To be copied, and not to be sent.
+  assert.equal(editor.readOnly, true);
+  assert.equal(
+    screen.getByRole("button", { name: t("run.submit") }).disabled,
+    true,
+  );
+  assert.equal(app.named(command.editInput).length, 1);
+  assert.equal(composerInput().value, "");
+});
+
 test("a stopped message resends from its kept copy or is deleted; each reads the view, a lost delete is unconfirmed", async (ctx) => {
   const app = await renderApp(ctx, {
     setup: (task) => (task.inputSubmissions = [stoppedInput()]),
@@ -692,6 +721,31 @@ test("Restart lets the execution process start again and continues nothing; shut
   assert.equal(notices(t("feedback.unconfirmed")), 0);
 });
 
+for (const [refusal, restarts] of [
+  ["shared_folder_moved", 1],
+  ["shared_folder_unusable", 0],
+])
+  test(`${refusal}: why nothing runs is said over the conversation, with what helps`, async (ctx) => {
+    const app = await renderApp(ctx, {
+      setup: (task, snapshot) => {
+        lostTask(task, snapshot);
+        snapshot.execution.refusal = refusal;
+      },
+    });
+    await screen.findByText(t(`run.execution_refused.${refusal}`));
+    screen.getByText(t(`run.execution_refused.${refusal}_help`));
+    const buttons = screen.queryAllByRole("button", {
+      name: t("run.restart_execution"),
+    });
+    assert.equal(buttons.length, restarts);
+    if (restarts === 0) return;
+    fireEvent.click(buttons[0]);
+    await waitFor(() =>
+      assert.equal(app.named(command.restartExecution).length, 1),
+    );
+    await app.answer(command.restartExecution, { outcome: "resumed" });
+  });
+
 test("an edit whose answer is lost says it is unconfirmed and leaves the draft", async (ctx) => {
   const app = await renderApp(ctx, { setup: editableTask });
   const before = app.refreshes.length;
@@ -778,6 +832,86 @@ test("a compaction the Host refuses reads the view before it says why; one that 
     reason: null,
   });
   assert.equal(app.refreshes.length, third + 1);
+});
+
+test("a compaction with nothing to do says so by the input until the Task works again; any other says nothing there", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(task) {
+      task.runs = [finishedRun()];
+      task.compactBlocker = null;
+    },
+  });
+  const told = () => notices(t("compact.no_change"));
+  const record = (operationId, phase, cause = null) => ({
+    operationId,
+    afterRunId: app.task.runs[0].id,
+    conversationCoverage: "included",
+    phase,
+    cause,
+    beforeContextTokens: "0",
+    afterContextTokens: "0",
+    usage: { input: "0", output: "0", cacheRead: "0", cacheCreation: "0" },
+  });
+  /** Asks for a compaction and publishes it under way, then as `ended`. */
+  const compactTo = async (operationId, ...ended) => {
+    const asked = app.named(command.compact).length;
+    await compact();
+    await waitFor(() =>
+      assert.equal(app.named(command.compact).length, asked + 1),
+    );
+    await app.answer(command.compact, {
+      accepted: true,
+      taskId: "3",
+      operationId,
+      reason: null,
+    });
+    app.task.compacts.push(record(operationId, "compacting"));
+    app.task.activeOperation = { kind: "compact", id: operationId };
+    await app.publish();
+    await app.viewsRead();
+    assert.equal(told(), 0);
+    app.task.compacts.splice(-1, 1, record(operationId, ...ended));
+    app.task.activeOperation = null;
+    await app.publish();
+  };
+  await compactTo("1", "no_change");
+  assert.equal(told(), 1);
+  // It is news, not a fault: the neutral mark, and nothing in the
+  // conversation.
+  assert.equal(
+    document.querySelector(".feedback-notice").dataset.tone,
+    "notice",
+  );
+  const lines = () =>
+    document.querySelectorAll(".conversation-compaction").length;
+  assert.equal(lines(), 0);
+  await app.publish();
+  assert.equal(told(), 1);
+
+  // The next one takes it away as it begins, and its own result reads in the
+  // conversation.
+  await compactTo("2", "compacted");
+  assert.equal(told(), 0);
+  assert.equal(lines(), 1);
+  await compactTo("3", "failed", "agent_failure");
+  assert.equal(told(), 0);
+  assert.equal(lines(), 1);
+
+  // So does any other work of the Task.
+  await compactTo("4", "no_change");
+  assert.equal(told(), 1);
+  app.task.runs.push({
+    ...structuredClone(fixture.tasks[0].runs[0]),
+    id: "8",
+    submission: null,
+  });
+  Object.assign(app.task, {
+    currentRunId: "8",
+    currentRunPhase: "running",
+    activeOperation: { kind: "run", id: "8" },
+  });
+  await app.publish();
+  assert.equal(told(), 0);
 });
 
 // What a new generation does to an answer of an older one.
@@ -1091,6 +1225,32 @@ function typeAndSend(text, keys = {}) {
   fireEvent.keyDown(composerInput(), { key: "Enter", ...keys });
 }
 
+// WebKit lays a size container out before nodes just inserted in it have
+// boxes, which pulls the position up from the bottom; jsdom has no layout.
+test("neither the conversation's scroller nor anything around it is a size container", async (ctx) => {
+  await renderApp(ctx, {});
+  const css = readdirSync("frontend/src", { recursive: true })
+    .filter((file) => file.endsWith(".css"))
+    .map((file) => readFileSync(join("frontend/src", file), "utf8"))
+    .join("\n")
+    .replace(/\/\*[\s\S]*?\*\//g, "");
+  const declared = /(?<![\w-])container(?:-type)?\s*:/g;
+  const containers = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, , body]) => body.search(declared) >= 0)
+    .map(([, selector]) => selector.trim());
+  assert.ok(containers.length > 0);
+  assert.equal(containers.length, css.match(declared).length);
+  const found = [];
+  let element = document.querySelector(".ai-conversation-viewport");
+  assert.ok(element !== null);
+  for (; element; element = element.parentElement)
+    found.push(
+      ...containers.filter((selector) => element.matches(selector)),
+      ...[...element.classList].filter((name) => name.startsWith("@container")),
+    );
+  assert.deepEqual(found, []);
+});
+
 test("a message to an idle Task brings a scrolled-up conversation to the latest at once, and a refusal leaves it there", async (ctx) => {
   const view = layOutConversation(ctx, 2000);
   const app = await renderApp(ctx, {
@@ -1107,6 +1267,67 @@ test("a message to an idle Task brings a scrolled-up conversation to the latest 
   await app.viewsRead();
   assert.equal(view.top(), view.latest);
   assert.equal(screen.getAllByText("Check again").length, 1);
+});
+
+test("a message the Host refused is not sent again while another application has the conversation, and can be deleted", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (task) => (task.runs = [finishedRun()]),
+  });
+  typeAndSend("Check again");
+  await waitFor(() => assert.equal(app.named(command.sendInput).length, 1));
+  const [, { operationId }] = app.named(command.sendInput)[0];
+  await app.answer(command.sendInput, refused("3", operationId, "task_busy"));
+  await app.viewsRead();
+  const button = (id) => screen.queryByRole("button", { name: t(id) });
+  assert.equal(button("input.resend").disabled, false);
+
+  const sharing = (send) => ({
+    state: send ? "free" : "held_idle",
+    product: "metacodes",
+    pid: send ? null : 4821,
+    reason: null,
+    sinceMs: null,
+    wakeups: 0,
+    previousExecution: false,
+    checking: false,
+    loading: false,
+    loadFailed: false,
+    newerFormat: false,
+    root: null,
+    takeover: "none",
+    refusal: null,
+    notice: "none",
+    fromCopy: false,
+    wakeupsEnded: 0,
+    messageReturned: false,
+    editReturned: false,
+    loaded: 0,
+    content: null,
+    folder: null,
+    controls: {
+      send,
+      takeOver: send ? null : true,
+      rename: send,
+      archive: send,
+      delete: send,
+      change: send,
+      copy: true,
+    },
+  });
+  app.task.sharing = sharing(false);
+  await app.publish();
+  assert.equal(button("input.resend").disabled, true);
+  assert.equal(button("input.delete").disabled, false);
+  fireEvent.click(button("input.resend"));
+  assert.equal(app.named(command.sendInput).length, 1);
+  assert.equal(screen.getAllByText("Check again").length, 1);
+
+  app.task.sharing = sharing(true);
+  await app.publish();
+  assert.equal(button("input.resend").disabled, false);
+  fireEvent.click(button("input.resend"));
+  await waitFor(() => assert.equal(app.named(command.sendInput).length, 2));
+  assert.equal(app.named(command.sendInput)[1][1].input.text, "Check again");
 });
 
 test("text selected in a reply goes along as a quote, with its card in the draft and in the message", async (ctx) => {
@@ -1176,6 +1397,108 @@ test("a queued message moves nothing when it is sent, waits or starts its turn",
   await app.publish();
   assert.equal(view.top(), 300);
   assert.equal(jumpShown(), true);
+});
+
+/** Task 3 at work on Run 7 with two messages queued, scrolled up. */
+async function queuedBehindRun(ctx, blocker = null) {
+  const view = layOutConversation(ctx, 2000);
+  const app = await renderApp(ctx, {
+    setup: (task) => {
+      working(task, goingRun("7"));
+      task.inputSubmissions = ["queued-1", "queued-2"].map((id) => {
+        const input = queuedInput(id);
+        input.queue.insertBlocker = blocker;
+        return input;
+      });
+    },
+  });
+  view.scrollUp(300);
+  const buttons = () =>
+    screen.getAllByRole("button", { name: t("queue.interrupt") });
+  return { app, view, buttons };
+}
+
+test("Stop and send names the Run on screen, goes once, and follows its turn when that starts", async (ctx) => {
+  const { app, view, buttons } = await queuedBehindRun(ctx);
+  assert.equal(buttons().length, 2);
+  fireEvent.click(buttons()[1]);
+  fireEvent.click(buttons()[1]);
+  await waitFor(() =>
+    assert.equal(app.named(command.interruptWithInput).length, 1),
+  );
+  assert.deepEqual(app.named(command.interruptWithInput)[0][1], {
+    taskId: "3",
+    runId: "7",
+    operationId: "queued-2",
+  });
+  await app.answer(command.interruptWithInput, {
+    taskId: "3",
+    operationId: "queued-2",
+    accepted: true,
+    reason: null,
+  });
+  // The Run is stopping: neither row can ask for that again.
+  app.task.currentRunPhase = "stopping";
+  app.task.runs.at(-1).phase = "stopping";
+  app.task.runs.at(-1).activity = { kind: "stopping" };
+  app.task.inputSubmissions = ["queued-2", "queued-1"].map((id) => {
+    const input = queuedInput(id);
+    input.queue.insertBlocker = "run_stopping";
+    return input;
+  });
+  await app.publish();
+  for (const button of buttons()) {
+    assert.equal(button.disabled, true);
+    assert.equal(button.title, t("queue.insert_blocker.run_stopping"));
+  }
+  assert.equal(view.top(), 300);
+  app.task.inputSubmissions = [queuedInput("queued-1")];
+  working(app.task, finishedRun({ id: "7" }), goingRun("8", "queued-2"));
+  await app.publish();
+  assert.equal(view.top(), view.latest);
+  assert.equal(jumpShown(), false);
+  assert.equal(app.named(command.interruptWithInput).length, 1);
+});
+
+test("Stop and send that comes too late says so and moves nothing", async (ctx) => {
+  const { app, view, buttons } = await queuedBehindRun(ctx);
+  fireEvent.click(buttons()[1]);
+  await waitFor(() =>
+    assert.equal(app.named(command.interruptWithInput).length, 1),
+  );
+  await app.answer(command.interruptWithInput, {
+    taskId: "3",
+    operationId: "queued-2",
+    accepted: false,
+    reason: "run_changed",
+  });
+  await screen.findAllByText(t("queue.interrupt_run_changed"));
+  // The message keeps its place, and starts by itself later.
+  app.task.inputSubmissions = [];
+  working(app.task, finishedRun({ id: "7" }), goingRun("8", "queued-2"));
+  await app.publish();
+  assert.equal(view.top(), 300);
+  assert.equal(jumpShown(), true);
+});
+
+test("Stop and send is offered for a message that cannot be inserted, and not for a waiting retry", async (ctx) => {
+  const { app, buttons } = await queuedBehindRun(ctx, "unsupported_input");
+  for (const button of buttons()) {
+    assert.equal(button.disabled, false);
+    assert.equal(button.title, t("queue.interrupt"));
+  }
+  for (const button of screen.getAllByRole("button", {
+    name: t("queue.insert_now"),
+  }))
+    assert.equal(button.disabled, true);
+  app.task.inputSubmissions = [
+    { ...queuedInput("again"), input: { kind: "retry" } },
+  ];
+  await app.publish();
+  assert.equal(
+    screen.queryAllByRole("button", { name: t("queue.interrupt") }).length,
+    0,
+  );
 });
 
 /** The ways to add to the turn that is going; each leaves its command. */

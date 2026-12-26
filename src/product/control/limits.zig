@@ -26,6 +26,9 @@ pub const default_attachment_file_bytes: usize = 100_000_000;
 comptime {
     std.debug.assert(default_attachment_file_bytes + 2 * 4 * product_attachment.max_image_preview_pixels +
         product_attachment.max_image_preview_bytes <= lifecycle.view_image.read_bytes);
+    // GenerateImage reads a picture within the same reservation.
+    std.debug.assert(product_attachment.max_generation_file_bytes + 4 * product_attachment.max_generation_image_pixels <= lifecycle.view_image.read_bytes);
+    std.debug.assert(product_attachment.max_generation_image_bytes <= lifecycle.image_generation.max_input_image_bytes);
 }
 pub const default_attachment_count: usize = product_attachment.max_files_per_message;
 
@@ -144,7 +147,7 @@ pub const json_string_expansion: usize = 6;
 // A pending request's raw JSON already contains the escaped arguments string.
 // The snapshot retains arguments. Its bounded readable presentation shares the
 // fixed overhead allowance; oversized summaries use the visible-args fallback.
-pub const root_snapshot_overhead: usize = 1024;
+pub const root_snapshot_overhead: usize = 1024 + 128 + product_task.max_shared_path_bytes;
 pub const account_snapshot_text_bytes: usize =
     account_contract.Limits.account_id_bytes +
     account_contract.Limits.display_name_bytes +
@@ -169,6 +172,10 @@ pub const model_metadata_snapshot_bytes: usize = 1024;
 pub const custom_provider_snapshot_overhead: usize = 1024 +
     models_contract.Limits.custom_provider_entries * 256;
 pub const task_snapshot_overhead: usize = 1024;
+/// What a Task tells of the conversation it shares: fixed facts in its row and
+/// its page, the shared folder's path when that is the trouble, and where in
+/// the Task's history others wrote.
+pub const shared_snapshot_overhead: usize = 1024 + product_task.max_shared_path_bytes + product_task.sharing.shown.max_segments * 128;
 pub const scheduled_task_snapshot_overhead: usize = 1024;
 pub const skill_snapshot_structure = skill_runtime.Runtime.snapshotStructureBounds();
 // One output's entry in its Run: identity, flags, kind, place, decimal size
@@ -381,7 +388,7 @@ pub fn admittedSnapshotBudgetBytes(limits: Limits) ?usize {
     total = std.math.add(
         usize,
         total,
-        std.math.mul(usize, limits.max_tasks, task_snapshot_overhead) catch return null,
+        std.math.mul(usize, limits.max_tasks, task_snapshot_overhead + shared_snapshot_overhead) catch return null,
     ) catch return null;
     total = std.math.add(
         usize,

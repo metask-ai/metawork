@@ -97,6 +97,12 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "run_updated_output_contents", "41985c19cd61c97388d9de0cc7a3b18feba7ad8299eadf435e2a0a22a533efca" },
     .{ "audio_outputs", "c2e8c9c2867e1ad7ffbb20f526fb4a4939c61178ca46b5690deacf29541cded4" },
     .{ "message_quotes", "6aa31ee209495fa0847ddd5670b7c53b966786491f34fa735ba7144aeca107a1" },
+    .{ "run_context_compacted", "09b12307d5425eeaf5f97ae953f216f8c562d3fd6f6756dd03fa0e28aab08cf2" },
+    .{ "task_reasoning_effort", "2384afc825bac879e85270dcb2c8bc4fdaa56ba452e34c365bb526c5bdefc689" },
+    .{ "requested_calls", "22045f0c84bb88259b130ac248c4f00e81c16e7dee731d24b23cba4464587e66" },
+    .{ "skipped_requests", "7d7e57a4ac3c246048c4ccedd14084938f09e63a0f3d66c500ad36576d8cb131" },
+    .{ "task_shared_session", "4c069cb86676fb58773b70635e294f2648817466eb92c19d03e7f3be669c95f3" },
+    .{ "task_title_by_user", "32ce74acde6c6dd5bd8c203fe711965ca9bb08497cd25f73a2006b789f54d49a" },
 };
 
 test "a merged history migration never changes" {
@@ -1207,6 +1213,11 @@ test "history schema preserves approval revisions and the approval checkpoint un
         "UPDATE tasks SET checkpoint_terminal_kind='unknown'",
         "UPDATE tasks SET permission_review_delegated=2",
         "UPDATE tasks SET model_intent_json='{'",
+        "UPDATE tasks SET reasoning_effort='none'",
+        "UPDATE tasks SET reasoning_effort=''",
+        "UPDATE tasks SET reasoning_effort=X'6c6f77'",
+        "UPDATE tasks SET title_by_user=2",
+        "UPDATE tasks SET title_by_user='yes'",
         "UPDATE history_state SET failures_json='['",
         "UPDATE runs SET input_json='{'",
         "UPDATE runs SET commentary_ends_json='{'",
@@ -3270,7 +3281,7 @@ test "messages written at 0035, by 0.3.11, and at 0036 read without quotes, and 
         {
             const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
             defer db.destroy() catch unreachable;
-            try std.testing.expectEqual(@as(u32, 37), db.schemaVersion());
+            try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
             try expectSame(a, db.capability(), state);
 
             var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
@@ -3292,8 +3303,456 @@ test "messages written at 0035, by 0.3.11, and at 0036 read without quotes, and 
     }
 }
 
+test "requests answered at 0035, by 0.3.11, and at 0039 name no call, and new ones keep theirs" {
+    try std.testing.expectEqualStrings("requested_calls", schema.migrations[39].name);
+    for ([_]usize{ 35, 39 }) |version| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        var state = try history.fixture(a);
+        const task = &state.tasks[0];
+        const record = &task.ui_history[0];
+        try std.testing.expect(record.tool_order == null);
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, version);
+            // The key those versions did not know is not in what they wrote.
+            const mutation: sql.Mutation = .{ .statement = .{ .sql = "UPDATE task_ui_history SET payload=json_remove(payload,'$.tool_order')" } };
+            try std.testing.expectEqual(sql.MutationOutcome.committed, old.capability().mutate(&.{mutation}));
+            try std.testing.expectEqual(@as(?i64, 0), try countWhere(old.capability(), "SELECT COUNT(*) FROM task_ui_history WHERE instr(payload,'tool_order')"));
+        }
+        {
+            const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+            defer db.destroy() catch unreachable;
+            try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
+            try expectSame(a, db.capability(), state);
+
+            var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+            defer repo.deinit();
+            try repo.seed(state, .{});
+            const run = for (task.runs) |*run| {
+                if (run.id == record.run_id) break run;
+            } else unreachable;
+            // A call is reported after it was asked about, and within its Run.
+            for ([_]u64{ record.order, run.next_activity_order }) |order| {
+                record.tool_order = order;
+                try std.testing.expectError(error.Invalid, repo.prepare(state, .{}, @splat(1)));
+            }
+            record.tool_order = run.next_activity_order;
+            run.next_activity_order += 1;
+            {
+                var tx = try repo.prepare(state, .{}, @splat(1));
+                defer tx.deinit();
+                try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+            }
+            try expectSame(a, db.capability(), state);
+        }
+        // The version before refuses the store and leaves it as it is.
+        try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]));
+    }
+}
+
+test "Runs written by 0.3.11, at 0035, and at 0037 never say they compacted, and new ones keep it" {
+    try std.testing.expectEqualStrings("run_context_compacted", schema.migrations[37].name);
+    for ([_]usize{ 35, 37 }) |version| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        const state = try history.fixture(a);
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, version);
+        }
+        {
+            const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+            defer db.destroy() catch unreachable;
+            try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
+            try expectSame(a, db.capability(), state);
+            const upgraded = try history.load(a, db.capability());
+            for (upgraded.tasks) |task| for (task.runs) |run| try std.testing.expect(!run.context_compacted);
+            // The compactions the user asked for were kept all along.
+            try std.testing.expect(upgraded.tasks[0].compacts.len != 0);
+
+            var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+            defer repo.deinit();
+            try repo.seed(state, .{});
+            state.tasks[0].runs[0].context_compacted = true;
+            {
+                var tx = try repo.prepare(state, .{}, @splat(1));
+                defer tx.deinit();
+                try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+            }
+            try expectSame(a, db.capability(), state);
+            try std.testing.expect((try history.load(a, db.capability())).tasks[0].runs[0].context_compacted);
+            for ([_][]const u8{
+                "UPDATE runs SET context_compacted=2",
+                "UPDATE runs SET context_compacted='yes'",
+                "UPDATE runs SET context_compacted=NULL",
+            }) |text| {
+                const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+                try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
+            }
+        }
+        // The version before refuses the store and leaves it as it is.
+        try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]));
+    }
+}
+
 fn countWhere(database: sql.Database, text: []const u8) !?i64 {
     var count: Count = .{};
     try std.testing.expectEqual(sql.QueryOutcome.ok, database.query(text, &.{}, count.receiver()));
     return count.value;
+}
+
+test "a Task written at 0038, or by 0.3.11, has no effort yet, and one written since keeps its own" {
+    try std.testing.expectEqualStrings("task_reasoning_effort", schema.migrations[38].name);
+    for ([_]usize{ 35, 38 }) |version| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        const state = try history.fixture(a);
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, version);
+        }
+        {
+            const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+            defer db.destroy() catch unreachable;
+            try expectSame(a, db.capability(), state);
+            try std.testing.expect((try history.load(a, db.capability())).tasks[0].reasoning_effort == null);
+
+            var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+            defer repo.deinit();
+            try repo.seed(state, .{});
+            for ([_][]const u8{ "unset", "minimal", "low", "medium", "high", "xhigh", "max" }) |name| {
+                state.tasks[0].reasoning_effort = name;
+                var tx = try repo.prepare(state, .{}, @splat(1));
+                defer tx.deinit();
+                try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+                try expectSame(a, db.capability(), state);
+            }
+        }
+        // The version before refuses the store and leaves it as it is.
+        try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]));
+    }
+}
+
+/// Trial builds had the migration that is 0042 now in the place of 0038, later
+/// of 0039, and then of 0041.
+fn trialMigrations(comptime version: usize) ![version]sql.Migration {
+    var trial = schema.migrations[41];
+    try std.testing.expectEqualStrings("task_shared_session", trial.name);
+    trial.version = version;
+    return schema.migrations[0 .. version - 1].* ++ [_]sql.Migration{trial};
+}
+
+test "a history whose 0038, 0039 or 0041 is the one trial builds had for sharing is refused, and nothing of it changes" {
+    inline for (.{ 38, 39, 41 }) |version| try expectTrialRefused(version);
+}
+
+fn expectTrialRefused(comptime version: usize) !void {
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    const state = try history.fixture(a);
+    const theirs = try trialMigrations(version);
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0 .. version - 1]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, version - 1);
+    }
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, &theirs);
+        defer old.destroy() catch unreachable;
+        try std.testing.expectEqual(@as(u32, version), old.schemaVersion());
+        try std.testing.expectEqual(@as(?i64, 0), try countWhere(old.capability(), "SELECT COUNT(*) FROM tasks WHERE share_state<>'none'"));
+    }
+    const before = try filesIn(a, temporary.dir);
+    try std.testing.expect(before.len != 0);
+    for (0..2) |_| {
+        try std.testing.expectError(error.MigrationMismatch, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations));
+        try std.testing.expectEqualDeep(before, try filesIn(a, temporary.dir));
+    }
+}
+
+test "such a history from a build that crashed is refused too, and loses nothing its log alone still has" {
+    inline for (.{ 38, 39, 41 }) |version| try expectCrashedTrialRefused(version);
+}
+
+fn expectCrashedTrialRefused(comptime version: usize) !void {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const theirs = try trialMigrations(version);
+    const state = try history.fixture(a);
+    const last = "written right before the crash";
+    const has_last = "SELECT COUNT(*) FROM tasks WHERE title=X'" ++ comptime std.fmt.bytesToHex(last, .lower) ++ "'";
+    const rows = "SELECT (SELECT COUNT(*) FROM tasks)*1000000+(SELECT COUNT(*) FROM runs)";
+    {
+        const path = try temporaryPath(a, temporary.dir);
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0 .. version - 1]);
+        {
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, version - 1);
+        }
+        const upgraded = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, &theirs);
+        try upgraded.destroy();
+    }
+    // The files as they are while the database is open: what a crash leaves.
+    try temporary.dir.createDirPath(std.testing.io, "crashed");
+    var crashed = try temporary.dir.openDir(std.testing.io, "crashed", .{ .iterate = true });
+    defer crashed.close(std.testing.io);
+    const kept = kept: {
+        const open = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = try temporaryPath(a, temporary.dir) }, &theirs);
+        defer open.destroy() catch unreachable;
+        const renamed: sql.Mutation = .{
+            .statement = .{ .sql = "UPDATE tasks SET title=? WHERE id=(SELECT MIN(id) FROM tasks)", .params = &.{.{ .blob = last }} },
+            .expected_changes = .{ .exactly = 1 },
+        };
+        try std.testing.expectEqual(sql.MutationOutcome.committed, open.capability().mutate(&.{renamed}));
+        for ([_][]const u8{ "history.db", "history.db-wal" }) |name| try crashed.writeFile(std.testing.io, .{
+            .sub_path = name,
+            .data = try temporary.dir.readFileAlloc(std.testing.io, name, a, .limited(64 * 1024 * 1024)),
+        });
+        break :kept (try countWhere(open.capability(), rows)).?;
+    };
+    const left = try filesIn(a, crashed);
+    try std.testing.expectEqual(2, left.len);
+    try std.testing.expectEqualStrings("history.db", left[0].name);
+    try std.testing.expect(std.mem.indexOf(u8, left[0].bytes, last) == null);
+    try std.testing.expect(std.mem.indexOf(u8, left[1].bytes, last) != null);
+
+    const path = try temporaryPath(a, crashed);
+    for (0..2) |_| try std.testing.expectError(error.MigrationMismatch, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations));
+    // SQLite may have moved the log into the database, so bytes differ. The
+    // build that wrote it still finds everything, and no migration but its own.
+    const again = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, &theirs);
+    defer again.destroy() catch unreachable;
+    try std.testing.expectEqual(@as(u32, version), again.schemaVersion());
+    try std.testing.expectEqual(@as(?i64, 1), try countWhere(again.capability(), has_last));
+    try std.testing.expectEqual(@as(?i64, kept), try countWhere(again.capability(), rows));
+}
+
+const File = struct { name: []const u8, bytes: []const u8 };
+
+/// Every file of a directory with all it holds, by name.
+fn filesIn(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const File {
+    var files: std.ArrayList(File) = .empty;
+    var entries = dir.iterate();
+    while (try entries.next(std.testing.io)) |entry| try files.append(allocator, .{
+        .name = try allocator.dupe(u8, entry.name),
+        .bytes = try dir.readFileAlloc(std.testing.io, entry.name, allocator, .limited(64 * 1024 * 1024)),
+    });
+    std.mem.sort(File, files.items, {}, struct {
+        fn less(_: void, one: File, other: File) bool {
+            return std.mem.lessThan(u8, one.name, other.name);
+        }
+    }.less);
+    return files.items;
+}
+
+test "a history from before sharing upgrades with nothing shared, and a binding round trips whole and with one Task" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    const state = try history.fixture(a);
+    try std.testing.expectEqualStrings("task_shared_session", schema.migrations[41].name);
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..41]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 41);
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    try expectSame(a, db.capability(), state);
+    {
+        const upgraded = try history.load(a, db.capability());
+        for (upgraded.tasks) |task| {
+            try std.testing.expectEqualStrings("none", task.share_state);
+            try std.testing.expect(task.shared == null and task.foreign_segments.len == 0);
+            // Neither in the shared copy nor waiting to be saved there.
+            try std.testing.expect(task.runs.len != 0);
+            for (task.runs) |run| {
+                try std.testing.expectEqualStrings("unknown", run.shared_copy);
+                try std.testing.expect(!std.meta.stringToEnum(history.wire.RunCopy, run.shared_copy).?.awaitsSave());
+            }
+        }
+    }
+
+    var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+    defer repo.deinit();
+    try repo.seed(state, .{});
+    const task = &state.tasks[0];
+    const id = "0123456789abcdef01234567";
+    const saved: history.wire.SharedSessionWire = .{ .session_id = id, .origin = "metawork", .root = "/home/person (work)/.metask/sessions" };
+    var published = saved;
+    published.published = true;
+    published.synced = .{ .title = "", .archived = false };
+    published.own = .{ .content_id = "120:ab:cd", .count = std.math.maxInt(u64) };
+    var deleting = published;
+    deleting.deleting = true;
+    deleting.origin = "metacodes";
+    deleting.synced = .{ .title = "renamed", .archived = true };
+    deleting.own.?.tail_digest = "ab" ** 32;
+    // Saved before the session is made, confirmed, on its way out, and given
+    // up with what others wrote still in its place.
+    for ([_]struct { []const u8, ?history.wire.SharedSessionWire, []const u8, usize }{
+        .{ "shared", saved, "unknown", 0 },
+        .{ "shared", published, "saved", 0 },
+        .{ "shared", published, "unsaved", 0 },
+        .{ "shared", deleting, "left_out", 2 },
+        .{ "detached_copy", null, "rewound", 1 },
+        .{ "none", null, "unknown", 0 },
+    }) |case| {
+        var segments = [_]history.wire.ForeignSegmentWire{
+            .{ .after_run_id = null, .first_message = 0, .last_message = 3, .kind = "metacodes" },
+            .{ .after_run_id = task.runs[0].id, .first_message = 6, .last_message = std.math.maxInt(u64), .kind = "interrupted_run" },
+        };
+        task.share_state, task.shared, task.runs[0].shared_copy, const count = case;
+        task.foreign_segments = segments[0..count];
+        // What its checkpoint says itself, while there is a shared copy and after.
+        task.checkpoint.?.session.told = if (count == 0) null else .{ .last_run_id = 0, .last_compact_id = std.math.maxInt(u64) };
+        var tx = try repo.prepare(state, .{}, @splat(1));
+        defer tx.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+        try expectSame(a, db.capability(), state);
+    }
+    // An older build cannot open the store any more.
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..41]));
+
+    const bound = "UPDATE tasks SET share_state='shared',shared_session_id='" ++ id ++ "',share_origin='metawork',share_root=X'2F72',share_published=0,share_deleting=0";
+    for ([_][]const u8{
+        "UPDATE tasks SET share_state='other'",
+        "UPDATE tasks SET share_state='shared'",
+        "UPDATE tasks SET shared_session_id='" ++ id ++ "'",
+        "UPDATE tasks SET synced_title=X'',synced_archived=0",
+        "UPDATE tasks SET own_content_id='none',own_count=X'0000000000000000'",
+        bound ++ ",shared_session_id='0123456789ABCDEF01234567'",
+        bound ++ ",share_root=X''",
+        bound ++ ",share_root=NULL",
+        bound ++ ",share_published=NULL",
+        bound ++ ",synced_archived=1",
+        bound ++ ",own_count=X'0000000000000001'",
+        bound ++ ",own_content_id='none',own_count=1",
+        "UPDATE tasks SET checkpoint_told_run_id=X'0000000000000000'",
+        "UPDATE tasks SET checkpoint_told_run_id=0,checkpoint_told_compact_id=X'0000000000000000'",
+        "UPDATE tasks SET checkpoint_told_run_id=X'00',checkpoint_told_compact_id=X'0000000000000000'",
+        "UPDATE runs SET shared_copy='kept'",
+        "UPDATE runs SET shared_copy=NULL",
+        "INSERT INTO task_foreign_segments VALUES((SELECT MIN(id) FROM tasks),0,NULL,X'0000000000000002',X'0000000000000001','other')",
+        "INSERT INTO task_foreign_segments VALUES((SELECT MIN(id) FROM tasks),0,NULL,X'0000000000000001',X'0000000000000001','mine')",
+    }) |text| {
+        errdefer std.debug.print("accepted: {s}\n", .{text});
+        const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
+    }
+    const whole: sql.Mutation = .{ .statement = .{ .sql = bound } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{whole}));
+}
+
+test "a Task written by 0.3.11, by main at 0040 or 0041, or at 0042 does not say who gave its title, and one written since does" {
+    try std.testing.expectEqualStrings("task_title_by_user", schema.migrations[42].name);
+    for ([_]usize{ 35, 40, 41, 42 }) |version| {
+        errdefer std.debug.print("written at {d}\n", .{version});
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        const state = try history.fixture(a);
+        const task = &state.tasks[0];
+        // Tasks are shared from 0042 on: what they share stays as it is.
+        if (version == 42) {
+            task.share_state = "shared";
+            task.shared = .{ .session_id = "0123456789abcdef01234567", .origin = "metawork", .root = "/shared", .published = true, .synced = .{ .title = "agreed", .archived = false }, .own = .{ .content_id = "120:ab:cd", .count = 2 } };
+        }
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, version);
+        }
+        {
+            const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+            defer db.destroy() catch unreachable;
+            try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
+            // Nothing else changed, and nobody is said to have given a title.
+            try expectSame(a, db.capability(), state);
+            for ((try history.load(a, db.capability())).tasks) |upgraded| try std.testing.expectEqual(null, upgraded.title_by_user);
+            try std.testing.expectEqual(@as(?i64, 0), try countWhere(db.capability(), "SELECT COUNT(*) FROM tasks WHERE title_by_user IS NOT NULL"));
+
+            var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+            defer repo.deinit();
+            try repo.seed(state, .{});
+            for ([_]?bool{ true, false, null }) |by_user| {
+                task.title_by_user = by_user;
+                var tx = try repo.prepare(state, .{}, @splat(1));
+                defer tx.deinit();
+                try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+                try expectSame(a, db.capability(), state);
+                try std.testing.expectEqual(by_user, (try history.load(a, db.capability())).tasks[0].title_by_user);
+            }
+        }
+        // The version before refuses the store and leaves it as it is.
+        try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]));
+    }
+}
+
+test "history refuses a binding that is not one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const buffer = try a.alloc(u8, history.wire.max_store_bytes);
+    const good: history.wire.SharedSessionWire = .{ .session_id = "0123456789abcdef01234567", .origin = "metawork", .root = "/r", .own = .{ .content_id = "none", .count = 0 } };
+    const Change = enum { none, state, missing, extra, id, origin, root, content_id, digest, copy, segment_order, segment_kind };
+    for (std.enums.values(Change)) |change| {
+        errdefer std.debug.print("change: {t}\n", .{change});
+        const state = try history.fixture(a);
+        const task = &state.tasks[0];
+        task.share_state = "shared";
+        task.shared = good;
+        var segments = [_]history.wire.ForeignSegmentWire{
+            .{ .first_message = 0, .last_message = 1, .kind = "metacodes" },
+            .{ .first_message = 2, .last_message = 3, .kind = "other" },
+        };
+        task.foreign_segments = &segments;
+        switch (change) {
+            .none => {},
+            .state => task.share_state = "sharing",
+            .missing => task.shared = null,
+            .extra => task.share_state = "detached_copy",
+            .id => task.shared.?.session_id = "../3456789abcdef01234567",
+            .origin => task.shared.?.origin = "someone",
+            .root => task.shared.?.root = "",
+            .content_id => task.shared.?.own.?.content_id = "a b",
+            .digest => task.shared.?.own.?.tail_digest = "AB" ** 32,
+            .copy => task.runs[0].shared_copy = "kept",
+            .segment_order => segments[1].first_message = 1,
+            .segment_kind => segments[1].kind = "mine",
+        }
+        if (change == .none)
+            _ = try history.wire.encode(buffer, state, history.limits)
+        else
+            try std.testing.expectError(error.TaskStoreEncodeFailed, history.wire.encode(buffer, state, history.limits));
+    }
 }

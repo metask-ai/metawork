@@ -102,6 +102,8 @@ pub const Refusal = enum {
     component_not_ready,
     run_not_completed,
     task_busy,
+    /// The shared conversation takes no message now: the input waits too.
+    conversation_held,
 };
 
 /// Null when the request for `run_id` admits `answer`. Declining is offered
@@ -119,6 +121,8 @@ pub fn refusal(task: *const Task, run_id: u64, answer: Answer, facts: Facts) ?Re
             .run_not_completed
         else if (task_policy.hasActiveOperation(task))
             .task_busy
+        else if (conversationHeld(task))
+            .conversation_held
         else
             null,
     };
@@ -128,20 +132,25 @@ pub fn admits(task: *const Task, run_id: u64, answer: Answer, facts: Facts) bool
     return refusal(task, run_id, answer, facts) == null;
 }
 
-fn continuable(task: *const Task, run_id: u64, facts: Facts) bool {
-    return admits(task, run_id, .@"continue", facts);
+/// What the input is told of a shared conversation (`sharing.controls.send`).
+/// A Task that shares nothing never waits for that.
+fn conversationHeld(task: *const Task) bool {
+    if (task.durable.shared.bindingConst() == null) return false;
+    return if (task.shared_shown) |shown| !shown.controls.send else true;
 }
 
 /// The card. `input_blocker` is why the Task's input acceptance would
 /// refuse a message now, as the Composer is told; it counts only once the
-/// request could otherwise continue.
+/// request could otherwise continue. So does a shared conversation that takes
+/// no message, which the Task itself knows.
 pub fn projection(task: *const Task, facts: Facts, input_blocker: ?task_state.SendInputReason) ?Projection {
     const run_id = standing(task) orelse return null;
-    const blocker = if (continuable(task, run_id, facts)) input_blocker else null;
+    const why = refusal(task, run_id, .@"continue", facts);
+    const blocker: ?task_state.SendInputReason = if (why == null) input_blocker else if (why == .conversation_held) input_blocker orelse .shared_conversation_unavailable else null;
     return .{
         .run_id = run_id,
         .can_decline = admits(task, run_id, .decline, facts),
-        .can_continue = admits(task, run_id, .@"continue", facts) and blocker == null,
+        .can_continue = why == null and blocker == null,
         .continue_blocker = blocker,
     };
 }
@@ -238,6 +247,38 @@ test "an Office request is raised only by the Task's latest Run, and a Run askin
     try std.testing.expectEqual(@as(?u64, null), standing(&task));
     try std.testing.expect(raise(&task, 2));
     try std.testing.expectEqual(@as(?u64, 2), standing(&task));
+}
+
+test "an Office request waits with its continuation while the shared conversation takes no message" {
+    const allocator = std.testing.allocator;
+    var runs = [_]?task_state.RunRecord{completedRun(4)};
+    var task = testTask(&runs);
+    try std.testing.expect(raise(&task, 4));
+    const offered: Projection = .{ .run_id = 4, .can_decline = false, .can_continue = true, .continue_blocker = null };
+    const held: Projection = .{ .run_id = 4, .can_decline = false, .can_continue = false, .continue_blocker = .shared_conversation_unavailable };
+    // Shared with nobody, whatever was shown before.
+    task.shared_shown = .{ .state = .held_idle };
+    try std.testing.expectEqual(offered, projection(&task, ready, null).?);
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(allocator);
+    for ([_]struct { ?task_state.sharing.shown.Shown, Projection }{
+        // Held elsewhere, not looked at yet, being checked, and free again.
+        .{ .{ .state = .held_idle }, held },
+        .{ null, held },
+        .{ .{ .state = .free, .checking = true }, held },
+        .{ .{ .state = .free, .controls = .{ .send = true } }, offered },
+        .{ .{ .state = .idle, .controls = .{ .send = true } }, offered },
+    }) |case| {
+        task.shared_shown, const expected = case;
+        try std.testing.expectEqual(expected, projection(&task, ready, null).?);
+        // Refused or not, the request is still to be answered.
+        try std.testing.expectEqual(@as(?Refusal, if (expected.can_continue) null else .conversation_held), refusal(&task, 4, .@"continue", ready));
+        try std.testing.expectEqual(State.open, task.office_request.?.state);
+    }
+    // What else is in the way is said first, and a download has no part in it.
+    task.shared_shown = .{ .state = .held_idle };
+    try std.testing.expectEqual(.workspace_unavailable, projection(&task, ready, .workspace_unavailable).?.continue_blocker.?);
+    try std.testing.expectEqual(Projection{ .run_id = 4, .can_decline = true, .can_continue = false, .continue_blocker = null }, projection(&task, absent, null).?);
 }
 
 test "an Office request offers to decline only a download, and to continue once the Task would take the input" {

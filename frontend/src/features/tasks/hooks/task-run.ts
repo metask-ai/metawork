@@ -20,11 +20,11 @@ import {
 } from "../../../services/react/host.tsx";
 import type { FileRequests } from "../../../services/requests/files.ts";
 import type { MediaRequests } from "../../../services/requests/media.ts";
-import type { OutputRequests } from "../../../services/requests/outputs.ts";
 import type { TaskRequests } from "../../../services/requests/tasks.ts";
 import { useI18n, type MessageId } from "../../../i18n/context.ts";
 import {
   attentionStatus,
+  noticeStatus,
   type FeedbackToken,
   type ShellStatus,
   type StatusAudience,
@@ -37,13 +37,11 @@ import {
   narrowHistoryGoals,
   type HistoryGoal,
 } from "../history.ts";
-import type { OutputVersionsLoader } from "../reply-files.ts";
 import { createTaskReadingMemory } from "../TaskContent.tsx";
 
 /**
  * The Host requests the Run sends: its commands in `metawork.tasks`,
  * the previews and descriptions of its files in `metawork.files`, the
- * versions of its outputs in `metawork.outputs`, the
  * thumbnails of the images a message was sent with in `metawork.media`, and
  * the receipt read of a resend whose answer was lost.
  */
@@ -62,7 +60,6 @@ type TaskRunHost = {
   >;
   files: Pick<FileRequests, "preview" | "describe">;
   media: Pick<MediaRequests, "thumbnail">;
-  outputs: Pick<OutputRequests, "versions">;
 } & Pick<BridgeClient, "fetchSnapshot">;
 
 function errorText(error: unknown) {
@@ -136,6 +133,13 @@ export function useTaskRun(input: TaskRunInput) {
   const taskOperation = useHostCommand({ exclusive: true });
   const request = useHostCommand();
   const [inputRetryActions] = useState(() => new Set<string>());
+  const [compaction, setCompaction] = useState<{
+    taskId: string;
+    operationId: string;
+    token: FeedbackToken;
+    /** It had nothing to do, and the user was told. */
+    told: boolean;
+  } | null>(null);
   const [taskReadingMemory] = useState(createTaskReadingMemory);
   useEffect(() => {
     // A security epoch leaves no snapshot until the next read; reading
@@ -214,28 +218,27 @@ export function useTaskRun(input: TaskRunInput) {
       client.files.describe(target, options),
     [client],
   );
-  const loadOutputVersions = useCallback<OutputVersionsLoader>(
-    (taskId, runId, outputId) =>
-      client.outputs.versions(taskId, runId, outputId),
-    [client],
-  );
 
   /**
    * Notes an input the user sends to a Task themselves, as it goes: once it
    * reads in the conversation, the conversation shows it and follows. A
    * message that waits in the Task's queue is not noted, so the reader keeps
-   * their place now and when its turn starts by itself.
+   * their place now and when its turn starts by itself. One the user asked
+   * for `in_place` of the turn that is going starts the next one.
    */
   function noteSentInput(
     taskId: string,
     operationId: string,
-    delivery: InputDelivery = "next_run",
+    delivery: InputDelivery | "in_place" = "next_run",
   ) {
     const working = taskHasWork(
       snapshotStore.get()?.tasks.find((task) => task.id === taskId),
     );
     if (working && delivery === "next_run") return;
-    taskReadingMemory.sent.set(taskId, { operationId, intoRun: working });
+    taskReadingMemory.sent.set(taskId, {
+      operationId,
+      intoRun: working && delivery !== "in_place",
+    });
   }
 
   // The Host result is already committed. A failed follow-up refresh is
@@ -537,6 +540,39 @@ export function useTaskRun(input: TaskRunInput) {
       inputRetryActions.delete(key);
     }
   }
+  // The Host's answer only names a compaction it took; what came of it is in
+  // the views after. The conversation shows every result but one: that there
+  // was nothing to do is said here, until the Task works again.
+  useEffect(() => {
+    if (!compaction || activeTask?.id !== compaction.taskId) return;
+    if (compaction.told) {
+      if (activeTask.activeOperation === null) return;
+    } else {
+      const phase = activeTask.compacts.find(
+        (compact) => compact.operationId === compaction.operationId,
+      )?.phase;
+      if (
+        phase === undefined ||
+        phase === "queued" ||
+        phase === "compacting" ||
+        phase === "stopping"
+      )
+        return;
+      if (phase === "no_change") {
+        feedback.settle(
+          compaction.token,
+          noticeStatus("compact.no_change", {
+            scope: "task",
+            taskId: compaction.taskId,
+          }),
+        );
+        setCompaction({ ...compaction, told: true });
+        return;
+      }
+    }
+    feedback.settle(compaction.token, null);
+    setCompaction(null);
+  }, [activeTask, compaction, feedback]);
   async function compactTask() {
     if (
       viewSyncFailed ||
@@ -573,7 +609,12 @@ export function useTaskRun(input: TaskRunInput) {
         );
         return;
       }
-      feedback.settle(token, null);
+      setCompaction({
+        taskId,
+        operationId: result.operationId,
+        token,
+        told: false,
+      });
       await refreshCommittedView();
       return;
     }
@@ -706,7 +747,6 @@ export function useTaskRun(input: TaskRunInput) {
     loadFilePreview,
     loadFileThumbnail,
     describeFile,
-    loadOutputVersions,
     compact: compactTask,
     retryInput: (taskId: string, operationId: string) =>
       void actOnFailedInput(taskId, operationId, false),

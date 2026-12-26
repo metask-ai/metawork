@@ -3,7 +3,7 @@ const http = @import("metawork_http_contract");
 
 pub const Level = enum { @"error", warn, info, debug };
 pub const Origin = enum { internal, external_service, environment, user, unknown };
-pub const Store = enum { history, checkpoints, attachments, file_changes, schedules, skills, models, mcp_configuration, workbench_config, inbox, settings, drafts, memory, web_sites, outputs };
+pub const Store = enum { history, checkpoints, attachments, file_changes, schedules, skills, models, mcp_configuration, workbench_config, inbox, settings, drafts, memory, web_sites };
 pub const Process = enum { ui, execution, renderer, launch };
 pub const Session = [16]u8;
 pub const max_line = 4096;
@@ -34,6 +34,7 @@ pub const Event = enum {
     @"app.fault_capture_unavailable",
     @"app.office_skill_unavailable",
     @"app.identity_migration",
+    @"app.shared_sessions_resolved",
     @"component.state_changed",
     @"component.retired",
     @"component.requested",
@@ -60,11 +61,11 @@ pub const Event = enum {
     @"task.history_commit_slow",
     @"attachment.cleanup_incomplete",
     @"attachment.operation_failed",
-    @"output.copy_failed",
     @"storage.open_failed",
     @"storage.health_changed",
     @"storage.recovery_failed",
     @"storage.cleanup_failed",
+    @"storage.upgrade_failed",
     @"settings.operation_failed",
     @"web_site.serving",
     @"web_site.stopped",
@@ -103,6 +104,7 @@ pub const Event = enum {
     @"run.finished",
     @"run.budget_limit",
     @"task.checkpoint_limit",
+    @"task.shared_copy_degraded",
     @"run.finished_model_error",
     @"permission.review_finished",
     @"permission.answered",
@@ -114,6 +116,7 @@ pub const Event = enum {
     @"input.rejected",
     @"input.waiting",
     @"input.insert_requested",
+    @"input.interrupt_requested",
     @"input.withdrawn",
     @"input.stopped",
     @"input.deleted",
@@ -122,16 +125,21 @@ pub const Event = enum {
     @"task.recovery_started",
     @"task.recovery_finished",
     @"task.approval_steps_exhausted",
+    @"task.sharing_action_unhandled",
+    @"task.shared_copy_unsaved",
+    @"task.shared_look_slow",
     @"app.exited",
     @"app.shutdown_received",
     @"app.instance_handoff",
     @"app.launch_result",
     @"app.tray_command",
     @"app.webview_process_gone",
+    @"app.web_page_process_gone",
     @"app.webview_recovery_dialog",
     @"app.webview_manual_reload",
     @"app.window_created",
     @"app.window_closed",
+    @"app.activation_changed",
     @"app.webview_engine",
     @"execution.catalog_release_failed",
     @"execution.lost",
@@ -144,6 +152,7 @@ pub const Event = enum {
     @"execution.starts_paused",
     @"execution.restart_requested",
     @"execution.resource_failure_reported",
+    @"execution.start_refused",
     @"execution.sessions_abandoned",
     @"execution.exiting",
     @"execution.shortage_ended",
@@ -154,6 +163,7 @@ pub const Event = enum {
     @"agent.runtime_create_failed",
     @"agent.runtime_shutdown_failed",
     @"agent.write_rules_not_carried",
+    @"agent.observation_dropped",
     @"app.timer_gap",
     @"host_tool.failed",
     @"host_tool.image_saved",
@@ -444,6 +454,15 @@ pub const ModelErrorTag = struct {
     }
 };
 
+/// The name of a kind of observation AgentCore sends, never anything it says.
+pub const ObservationKind = struct {
+    value: CheckedText,
+
+    pub fn init(tag: []const u8) ?ObservationKind {
+        return if (tag.len <= 64 and validWord(tag)) .{ .value = .init(tag) } else null;
+    }
+};
+
 fn validId(value: []const u8, model: bool) bool {
     if (value.len == 0 or value.len > 256) return false;
     for (value, 0..) |c, i| {
@@ -588,7 +607,7 @@ pub const Fields = struct {
                 }
                 if (T == InboxRequestId) return writeText(stream, &value.text(), cap);
                 if (T == RequestId) return writeText(stream, value.bytes(), cap);
-                if (T == Version or T == LanguageTag or T == OpaqueId or T == BuildCommit or T == ModelErrorTag) return writeText(stream, value.value.bytes(), cap);
+                if (T == Version or T == LanguageTag or T == OpaqueId or T == BuildCommit or T == ModelErrorTag or T == ObservationKind) return writeText(stream, value.value.bytes(), cap);
                 if (T == CheckedText) return writeText(stream, value.bytes(), cap);
                 if (T == RendererLocation or T == PathFeatures or T == HttpSummary or T == HttpLatency or T == HttpProbeCounts or T == Model) {
                     try stream.beginObject();
@@ -718,6 +737,16 @@ pub fn storageFailureOrigin(err: anyerror) Origin {
 
 pub fn storageOpenFailed(sink: ?Sink, store: Store, err: anyerror) void {
     if (sink) |observer| observer.record(.@"error", .@"storage.open_failed", .{
+        .store = store,
+        .@"error" = err,
+        .origin = storageFailureOrigin(err),
+    });
+}
+
+/// The store opened, and what an earlier version wrote stays as it was until
+/// the next start.
+pub fn storageUpgradeFailed(sink: ?Sink, store: Store, err: anyerror) void {
+    if (sink) |observer| observer.record(.warn, .@"storage.upgrade_failed", .{
         .store = store,
         .@"error" = err,
         .origin = storageFailureOrigin(err),
@@ -945,6 +974,8 @@ test "model error tags keep provider identifiers but not free text, locations or
     try std.testing.expectEqualStrings(
         \\{"code":"Arrearage","type":"invalid_request_error","numeric":"429"}
     , Fields.init(.{ .code = ModelErrorTag.init("Arrearage"), .type = ModelErrorTag.init("invalid_request_error"), .numeric = ModelErrorTag.init("429") }).json());
+    try std.testing.expectEqualStrings("{\"kind\":\"future_observation\"}", Fields.init(.{ .kind = ObservationKind.init("future_observation") }).json());
+    for ([_][]const u8{ "", "Upper", "a b", "/home/me", "a.b", "trailing_", "a" ** 65 }) |bad| try std.testing.expect(ObservationKind.init(bad) == null);
     try std.testing.expect(ModelErrorTag.init(null) == null);
     for ([_][]const u8{ "", "a" ** 129, "Access denied", "a\nb", "private-log-sentinel", "a@example.com", "https://example.com", "C:\\file", "sk-abc", "err_GhP_secret", "github_pat_abc", "sk_live_abc", "13800000000", "account_13800000000", "***" }) |bad| {
         try std.testing.expect(ModelErrorTag.init(bad) == null);

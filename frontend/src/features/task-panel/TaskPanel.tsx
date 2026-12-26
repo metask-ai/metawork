@@ -19,6 +19,7 @@ import {
 } from "../../components/FileMenu.tsx";
 import { contextMenuProps } from "../../components/ui/context-menu-anchor.ts";
 import type { TaskPanelTab } from "./task-panel-state.ts";
+import type { WebPage } from "./web-pages.ts";
 
 function pathSegments(path: string): string[] {
   return path.split(/[\\/]/).filter(Boolean);
@@ -37,10 +38,7 @@ function revealTaskPanelTab(list: HTMLElement, tab: HTMLElement): void {
 
 export function taskPanelTabLabels(tabs: TaskPanelTab[]): Map<string, string> {
   const labels = new Map<string, string>();
-  // A version's label ends in its number, which no other kind of tab has.
-  const previews = tabs.filter(
-    (tab) => "displayPath" in tab && tab.kind !== "outputVersion",
-  );
+  const previews = tabs.filter((tab) => "displayPath" in tab);
   for (const tab of previews) {
     const fallback = pathSegments(tab.displayPath).at(-1) ?? tab.displayPath;
     const base = tab.title || fallback;
@@ -79,6 +77,15 @@ export function taskPanelTabLabels(tabs: TaskPanelTab[]): Map<string, string> {
   return labels;
 }
 
+/** The host an address names, for a page without a title. */
+function addressHost(address: string): string {
+  try {
+    return new URL(address).host || address;
+  } catch {
+    return address;
+  }
+}
+
 type TaskPanelProps = {
   title: string;
   listSearch?: ReactNode;
@@ -86,6 +93,10 @@ type TaskPanelProps = {
   activeTabId: string | null;
   /** The file a tab shows, whose menu its button opens. */
   fileOf?: (tab: TaskPanelTab) => MenuFile | null;
+  /** The web page a tab shows now, which may be an HTML file's. */
+  webPageOf?: (tab: TaskPanelTab) => WebPage | undefined;
+  /** Opens a tab for a web page; without it there is no button for one. */
+  onOpenWebPage?: (opener: HTMLButtonElement) => void;
   fileTreeOpen: boolean;
   onToggleFileTree: () => void;
   fileTree?: ReactNode;
@@ -113,6 +124,8 @@ function TaskPanelFrame({
   tabs: sessionTabs,
   activeTabId,
   fileOf,
+  webPageOf,
+  onOpenWebPage,
   fileTreeOpen,
   onToggleFileTree,
   fileTree,
@@ -191,10 +204,25 @@ function TaskPanelFrame({
     revealTab(activeTabId);
   }, [activeTabId]);
 
+  /**
+   * Whether a tab shows a page of the web. A file's tab does once its page
+   * has gone there, and then does not go by the file's name.
+   */
+  function onWeb(tab: TaskPanelTab): boolean {
+    if (tab.kind === "web") return true;
+    return webPageOf?.(tab)?.file === null;
+  }
+
   function labelFor(tab: TaskPanelTab): string {
     if (tab.kind === "outputs") return t("outputs.title");
-    if (tab.kind === "outputVersion")
-      return `${tab.title} · ${t("outputs.version", { number: tab.version.number })}`;
+    if (onWeb(tab)) {
+      const page = webPageOf?.(tab);
+      return (
+        page?.title ||
+        (page?.address ? addressHost(page.address) : t("web_page.new_tab"))
+      );
+    }
+    if (tab.kind === "web") return t("web_page.new_tab");
     return tab.kind === "review"
       ? t("file_changes.review")
       : (labels.get(tab.tabId) ?? tab.displayPath);
@@ -279,9 +307,10 @@ function TaskPanelFrame({
                     title={
                       isList
                         ? t("outputs.all_files")
-                        : "displayPath" in tab
+                        : "displayPath" in tab && !onWeb(tab)
                           ? tab.displayPath
-                          : label
+                          : // A page names itself; its address says what it is.
+                            (webPageOf?.(tab)?.address ?? label)
                     }
                     onFocus={() => setFocusedTabId(tab.tabId)}
                     onClick={() => onSelectTab(tab.tabId)}
@@ -300,6 +329,8 @@ function TaskPanelFrame({
                   >
                     {isList ? (
                       <Files size={16} strokeWidth={1.7} aria-hidden="true" />
+                    ) : onWeb(tab) ? (
+                      <Icon name="globe" />
                     ) : "displayPath" in tab ? (
                       <FileTypeIcon name={tab.displayPath} />
                     ) : (
@@ -327,6 +358,27 @@ function TaskPanelFrame({
         <div className="task-panel-header-actions">
           {!listOnly && tabs.length > 0 && (
             <span className="task-panel-context-action-slot">{actions}</span>
+          )}
+          {onOpenWebPage && (
+            <Tooltip.Root>
+              <Tooltip.Trigger
+                render={
+                  <button
+                    type="button"
+                    className="task-panel-header-action focus-ring"
+                    aria-label={t("web_page.open")}
+                    onClick={(event) => onOpenWebPage(event.currentTarget)}
+                  />
+                }
+              >
+                <Icon name="globe" />
+              </Tooltip.Trigger>
+              <Tooltip.Portal>
+                <Tooltip.Positioner side="bottom" align="end">
+                  <Tooltip.Popup>{t("web_page.open")}</Tooltip.Popup>
+                </Tooltip.Positioner>
+              </Tooltip.Portal>
+            </Tooltip.Root>
           )}
           <Tooltip.Root>
             <Tooltip.Trigger

@@ -76,7 +76,7 @@ for (const method of [
 HTMLElement.prototype.hasPointerCapture ??= () => false;
 globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
 
-const { act, cleanup, fireEvent, render, waitFor, within } =
+const { act, cleanup, fireEvent, render, waitFor } =
   await import("./renderer-testing-library.mjs");
 const vite = await createServer({
   root: join(process.cwd(), "frontend"),
@@ -91,15 +91,6 @@ const { AppConnection } = await vite.ssrLoadModule(
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
-const { HostProvider } = await vite.ssrLoadModule(
-  "/src/services/react/host.tsx",
-);
-const { useTaskPanel } = await vite.ssrLoadModule(
-  "/src/features/task-panel/hooks.ts",
-);
-const { FileChangesView } = await vite.ssrLoadModule(
-  "/src/features/task-panel/FileChangesView.tsx",
-);
 
 test.beforeEach(() => {
   window.localStorage.clear();
@@ -116,6 +107,15 @@ const command = {
   connect: "metawork.events.connect",
   diff: "metawork.files.diff",
   registerOutput: "metawork.outputs.register",
+  openLink: "metawork.host.links.openExternal",
+  openPage: "metawork.host.webPages.open",
+  placePage: "metawork.host.webPages.place",
+  openFilePage: "metawork.host.webPages.openFile",
+  actOnPage: "metawork.host.webPages.act",
+  closePage: "metawork.host.webPages.close",
+  preview: "metawork.files.preview",
+  describe: "metawork.files.describe",
+  fileAction: "metawork.files.action",
 };
 
 function deferred() {
@@ -173,9 +173,15 @@ const change = {
  * with Task 3 ("Review target") open: its Run 7 records one applied change
  * the Host admits as an output. The client is connected at its bridge, as
  * a Host connection makes it. `sent` records the panel's commands; each is
- * answered by a deferred the test settles.
+ * answered by a deferred the test settles. The Task's turn has ended, as only
+ * then it offers its changes for review; with no `response` it still works.
  */
-async function renderApp(ctx) {
+async function renderApp(
+  ctx,
+  recorded = change,
+  response = "Changed.",
+  outputs = null,
+) {
   const connections = [];
   ctx.mock.method(AppConnection.prototype, "start", function () {
     connections.push(this);
@@ -198,6 +204,13 @@ async function renderApp(ctx) {
   let generation = "1";
   const sent = [];
   const answers = [];
+  const pageEvents = new Set();
+  // An answer nobody waits for any more would keep the client's timeout, and
+  // with it the process, for half a minute.
+  ctx.after(() => {
+    for (const [, answer] of answers)
+      answer.reject(new Error("The test ended"));
+  });
   const bridge = {
     invoke(name, payload) {
       if (name === command.connect)
@@ -209,15 +222,43 @@ async function renderApp(ctx) {
       answers.push([name, answer]);
       return answer.promise;
     },
-    on: () => () => {},
+    on(name, consume) {
+      if (name === "metawork:web-page") pageEvents.add(consume);
+      return () => pageEvents.delete(consume);
+    },
   };
   ctx.mock.method(BridgeClient.prototype, "bridge", () => bridge);
+  // The page's events come through the bridge the window carries.
+  window.zero = bridge;
+  ctx.after(() => delete window.zero);
 
   const snapshot = structuredClone(fixture);
   const task = snapshot.tasks[0];
   task.title = "Review target";
-  task.runs[0].fileChanges = { observation: "complete", changes: [change] };
+  task.runs[0].fileChanges = { observation: "complete", changes: [recorded] };
   snapshot.capabilities.typedFileChanges = true;
+  if (outputs) {
+    snapshot.capabilities.typedOutputs = true;
+    task.runs[0].outputs = outputs;
+    task.conversationOutputs = outputs.map((output) => ({
+      ...output,
+      runId: task.runs[0].id,
+    }));
+  }
+  if (response !== null) {
+    Object.assign(task, {
+      signal: "idle",
+      activeOperation: null,
+      currentRunId: null,
+      currentRunPhase: null,
+    });
+    Object.assign(task.runs[0], {
+      phase: "completed",
+      activity: null,
+      terminal: { outcome: "completed", cause: null, feedback: {} },
+      output: { ...task.runs[0].output, response, responseKind: "final" },
+    });
+  }
   render(
     createElement(
       I18nContext.Provider,
@@ -244,25 +285,36 @@ async function renderApp(ctx) {
     await raise("onReady", true);
     await raise("onStatus", { kind: "connected", recovered: false });
   };
+  /** Opens Task 3 and answers the scope it asks for. */
+  const openTask = async () => {
+    const row = await waitFor(() => {
+      const found = document.querySelector('.task-list [data-task-id="3"]');
+      assert.ok(found, "Task 3 is listed");
+      return found;
+    });
+    await act(async () => fireEvent.click(row));
+    await waitFor(() => assert.equal(connection().scope?.taskId, "3"));
+    await publish();
+  };
   await connect("1");
-  const row = await waitFor(() => {
-    const found = document.querySelector('.task-list [data-task-id="3"]');
-    assert.ok(found, "Task 3 is listed");
-    return found;
-  });
-  await act(async () => fireEvent.click(row));
-  // The Host answers the scope the open Task asks for.
-  await waitFor(() => assert.equal(connection().scope?.taskId, "3"));
-  await publish();
+  await openTask();
   return {
     sent,
     raise,
     connect,
+    openTask,
     named: (name) => sent.filter(([sentName]) => sentName === name),
-    /** Settles the answer to the latest command of `name` with `value`. */
-    answer: (name, value) =>
+    /** The Host reports a page. */
+    page: (event) =>
       act(async () => {
-        const found = answers.filter(([answered]) => answered === name).at(-1);
+        for (const consume of pageEvents) consume(event);
+      }),
+    /** Settles the answer to a command of `name`, the latest unless said. */
+    answer: (name, value, index = -1) =>
+      act(async () => {
+        const found = answers
+          .filter(([answered]) => answered === name)
+          .at(index);
         assert.ok(found, `${name} was sent`);
         found[1].resolve(value);
         await settled();
@@ -286,23 +338,39 @@ async function openReview() {
     return found;
   });
   await act(async () => fireEvent.click(opener));
+  await waitFor(() =>
+    assert.ok(changedFile() !== null, "the review shows the change"),
+  );
+}
+
+const changedFile = () =>
+  document.querySelector('#task-panel [data-file-key="change-a"]');
+
+/** Opens the changed file's menu and gives the item that registers it. */
+async function openRegisterItem() {
+  await act(async () =>
+    fireEvent.contextMenu(changedFile().querySelector(".file-change-toggle"), {
+      clientX: 5,
+      clientY: 5,
+    }),
+  );
   return waitFor(() => {
-    const section = document.querySelector(
-      '#task-panel [data-change-id="change-a"]',
+    const item = [...document.querySelectorAll('[role="menuitem"]')].find(
+      (entry) => entry.textContent === t("outputs.register"),
     );
-    assert.ok(section, "the review shows the change");
-    return within(section);
+    assert.ok(item, "the menu offers the file as an output");
+    return item;
   });
 }
+const unavailable = (item) => item.hasAttribute("data-disabled");
+const status = () =>
+  document.querySelector("#task-panel .file-menu-status")?.textContent ?? null;
 
 test("a reviewed change registers as an output of its Task and Run", async (ctx) => {
   const app = await renderApp(ctx);
-  const section = await openReview();
-  await act(async () =>
-    fireEvent.click(
-      section.getByRole("button", { name: t("outputs.register") }),
-    ),
-  );
+  await openReview();
+  const item = await openRegisterItem();
+  await act(async () => fireEvent.click(item));
   await waitFor(() =>
     assert.equal(app.named(command.registerOutput).length, 1),
   );
@@ -317,29 +385,21 @@ test("a reviewed change registers as an output of its Task and Run", async (ctx)
       changeId: "change-a",
     },
   );
-  // While it is in flight the button waits.
-  assert.equal(
-    section.getByRole("button", { name: t("outputs.register") }).disabled,
-    true,
-  );
+  // While it is in flight the file takes no other action.
+  assert.equal(unavailable(await openRegisterItem()), true);
   await app.answer(command.registerOutput, {
     generation: "1",
     operationId: payload.operationId,
     state: "registered",
   });
-  await waitFor(() =>
-    assert.ok(section.getByText(t("outputs.state.registered"))),
-  );
-  assertNotShown(
-    section.queryByRole("button", { name: t("outputs.register") }),
-    "the register button",
-  );
+  await waitFor(() => assert.equal(status(), t("outputs.state.registered")));
 });
 
 test("a registration the Host fails says so and can be tried again", async (ctx) => {
   const app = await renderApp(ctx);
-  const section = await openReview();
-  fireEvent.click(section.getByRole("button", { name: t("outputs.register") }));
+  await openReview();
+  const item = await openRegisterItem();
+  await act(async () => fireEvent.click(item));
   await waitFor(() =>
     assert.equal(app.named(command.registerOutput).length, 1),
   );
@@ -349,37 +409,84 @@ test("a registration the Host fails says so and can be tried again", async (ctx)
     operationId: payload.operationId,
     state: "failed",
   });
-  await waitFor(() => assert.ok(section.getByText(t("outputs.state.failed"))));
-  assert.equal(
-    section.getByRole("button", { name: t("outputs.register") }).disabled,
-    false,
+  await waitFor(() => assert.equal(status(), t("outputs.state.failed")));
+  assert.equal(unavailable(await openRegisterItem()), false);
+});
+
+test("a change the Host does not take as an output is not offered as one", async (ctx) => {
+  const { outputRegistrationAdmitted, ...unadmitted } = change;
+  assert.equal(outputRegistrationAdmitted, true);
+  await renderApp(ctx, unadmitted);
+  await openReview();
+  await act(async () =>
+    fireEvent.contextMenu(changedFile().querySelector(".file-change-toggle"), {
+      clientX: 5,
+      clientY: 5,
+    }),
+  );
+  await waitFor(() =>
+    assert.equal(document.querySelectorAll('[role="menuitem"]').length, 5),
   );
 });
 
-// While the session cannot take a command, registering would do nothing:
-// the button shows that it cannot be used (12-14 user rule, an intended
-// change from main, where the button stayed enabled and the command was
-// sent).
+test("text selected in the conversation leaves a reviewed file its own menu", async (ctx) => {
+  window.Range.prototype.getClientRects = () => [
+    new window.DOMRect(10, 20, 30, 10),
+  ];
+  ctx.after(() => delete window.Range.prototype.getClientRects);
+  await renderApp(ctx);
+  await openReview();
+  const message = document.querySelector(
+    ".ai-conversation-viewport [data-quote-source]",
+  );
+  assert.ok(message !== null, "the conversation has text to quote");
+  document.getSelection().selectAllChildren(message);
+  const menus = () =>
+    [".selection-quote-menu", ".file-menu"].map(
+      (menu) => document.querySelector(menu) !== null,
+    );
+  const press = (element) =>
+    act(async () => fireEvent.keyDown(element, { key: "F10", shiftKey: true }));
+  // The key alone asks for the menu of the selection.
+  await press(document.body);
+  await waitFor(() => assert.deepEqual(menus(), [true, false]));
+  await act(async () =>
+    fireEvent.keyDown(document.activeElement, { key: "Escape" }),
+  );
+  await waitFor(() => assert.deepEqual(menus(), [false, false]));
+  // On a file it asks for the file's, by the key and by the button.
+  const toggle = changedFile().querySelector(".file-change-toggle");
+  document.getSelection().selectAllChildren(message);
+  await press(toggle);
+  await waitFor(() => assert.deepEqual(menus(), [false, true]));
+  await act(async () =>
+    fireEvent.keyDown(document.activeElement, { key: "Escape" }),
+  );
+  await waitFor(() => assert.deepEqual(menus(), [false, false]));
+  document.getSelection().selectAllChildren(message);
+  await act(async () => {
+    fireEvent.mouseDown(toggle, { button: 2 });
+    fireEvent.contextMenu(toggle, { clientX: 15, clientY: 25 });
+  });
+  await waitFor(() => assert.deepEqual(menus(), [false, true]));
+});
 
-test("Add to outputs is unavailable while the session is, and available again as soon as it recovers", async (ctx) => {
+test("while the session takes no commands a reviewed file offers nothing, and does again as soon as it recovers", async (ctx) => {
   const app = await renderApp(ctx);
-  const section = await openReview();
-  const button = () =>
-    section.getByRole("button", { name: t("outputs.register") });
-  assert.equal(button().disabled, false);
+  await openReview();
+  const open = () => changedFile().querySelector(".file-change-open");
+  const toggle = () => changedFile().querySelector(".file-change-toggle");
+  assert.equal(open().disabled, false);
   await app.raise("onViewSyncFailed", true);
   // The native attribute, which assistive technology reads as unavailable.
-  await waitFor(() => assert.equal(button().hasAttribute("disabled"), true));
-  fireEvent.click(button());
-  await act(async () => settled());
-  assert.equal(app.named(command.registerOutput).length, 0);
-  assert.ok(
-    section.queryByText(t("outputs.state.failed")) === null,
-    "a failure is shown",
-  );
+  await waitFor(() => assert.equal(open().hasAttribute("disabled"), true));
+  assert.equal(toggle().hasAttribute("aria-keyshortcuts"), false);
+  await act(async () => fireEvent.contextMenu(toggle()));
+  assertNotShown(document.querySelector('[role="menu"]'), "a file menu");
   await app.raise("onViewSyncFailed", false);
-  await waitFor(() => assert.equal(button().disabled, false));
-  fireEvent.click(button());
+  await waitFor(() => assert.equal(open().disabled, false));
+  const item = await openRegisterItem();
+  await act(async () => fireEvent.click(item));
   await waitFor(() =>
     assert.equal(app.named(command.registerOutput).length, 1),
   );
@@ -388,96 +495,517 @@ test("Add to outputs is unavailable while the session is, and available again as
 // Generation semantics: registering an output runs through
 // useHostCommand.
 
-// The review, without the App: in it, a new generation closes the review,
-// and the button's own cleanup drops the answer. Here the review stays
-// mounted across the generation.
-
-test("without a remount, a registration answered in a newer generation shows nothing and frees its button", async (ctx) => {
-  const connections = [];
-  ctx.mock.method(AppConnection.prototype, "start", function () {
-    connections.push(this);
-    return Promise.resolve();
+test("a registration answered in a newer generation says nothing", async (ctx) => {
+  const app = await renderApp(ctx);
+  await openReview();
+  const item = await openRegisterItem();
+  await act(async () => fireEvent.click(item));
+  await waitFor(() =>
+    assert.equal(app.named(command.registerOutput).length, 1),
+  );
+  const [, payload] = app.named(command.registerOutput)[0];
+  await app.connect("2");
+  await app.answer(command.registerOutput, {
+    generation: "1",
+    operationId: payload.operationId,
+    state: "registered",
   });
-  ctx.mock.method(AppConnection.prototype, "stop", async () => {});
-  let generation = "1";
-  const sent = [];
-  const answers = [];
-  ctx.mock.method(BridgeClient.prototype, "bridge", () => ({
-    invoke(name, payload) {
-      if (name === command.connect)
-        return Promise.resolve(connected(generation));
-      sent.push([name, payload]);
-      const answer = deferred();
-      answers.push(answer);
-      return answer.promise;
-    },
-    on: () => () => {},
-  }));
-  function Review() {
-    const panel = useTaskPanel({
-      snapshot: fixture,
-      activeTask: null,
-      activeTaskId: null,
-      retainHistory() {},
+  // The new generation closed the review; opened again, it takes the file.
+  assertNotShown(changedFile(), "the review");
+  await app.openTask();
+  await openReview();
+  assert.equal(status(), null);
+  assert.equal(unavailable(await openRegisterItem()), false);
+});
+
+test("a security invalidation drops the review and what was on its way to it", async (ctx) => {
+  const app = await renderApp(ctx);
+  await openReview();
+  await waitFor(() => assert.equal(app.named(command.diff).length, 1));
+  await app.raise("onSecurityInvalidated", "2", "1");
+  await app.answer(command.diff, {
+    status: "ready",
+    content: "@@ -1 +1 @@\n-old\n+from before\n",
+    complete: true,
+    redacted: false,
+  });
+  assert.equal(
+    document.querySelector("#task-panel").textContent.includes("from before"),
+    false,
+  );
+  assertNotShown(changedFile(), "the review");
+});
+
+const pageTabs = () =>
+  [
+    ...document.querySelectorAll('#task-panel [data-task-panel-tab-id*="web"]'),
+  ].map((tab) => tab.textContent);
+const addressField = () =>
+  document.querySelector(
+    `#task-panel input[aria-label="${t("web_page.address")}"]`,
+  );
+const fileLink = (name) =>
+  waitFor(() => {
+    const found = [
+      ...document.querySelectorAll(".task-stage button, .task-stage a"),
+    ].find((candidate) => candidate.textContent.trim() === name);
+    assert.ok(found, `${name} is a link to a file`);
+    return found;
+  });
+const link = (name) =>
+  waitFor(() => {
+    const found = [...document.querySelectorAll(".task-stage a")].find(
+      (candidate) => candidate.textContent === name,
+    );
+    assert.ok(found, `${name} is a link`);
+    return found;
+  });
+
+/** jsdom lays nothing out: the page's room has a size only here. */
+function layOutPage(ctx) {
+  ctx.mock.method(HTMLElement.prototype, "getBoundingClientRect", function () {
+    const [width, height] = this.classList.contains("web-page-area")
+      ? [400, 600]
+      : [0, 0];
+    return {
+      left: 700,
+      top: 90,
+      right: 700 + width,
+      bottom: 90 + height,
+      width,
+      height,
+    };
+  });
+}
+
+test("a web link of the conversation opens in the panel; Ctrl and mail go to the system", async (ctx) => {
+  const app = await renderApp(
+    ctx,
+    change,
+    "[Guide](https://example.com/guide) and [mail](mailto:a@example.com)",
+  );
+  layOutPage(ctx);
+  const guide = await link("Guide");
+  await act(async () => fireEvent.click(guide, { ctrlKey: true }));
+  await act(async () => fireEvent.click(await link("mail")));
+  assert.deepEqual(
+    app.named(command.openLink).map(([, payload]) => payload.url),
+    ["https://example.com/guide", "mailto:a@example.com"],
+  );
+  assert.deepEqual(pageTabs(), []);
+  for (const index of [0, 1])
+    await app.answer(command.openLink, { outcome: "opened" }, index);
+
+  await act(async () => fireEvent.click(guide));
+  await waitFor(() => assert.equal(app.named(command.openPage).length, 1));
+  const [, opened] = app.named(command.openPage)[0];
+  assert.equal(opened.url, "https://example.com/guide");
+  assert.equal(opened.bounds.width, 400);
+  assert.deepEqual(pageTabs(), ["example.com"]);
+  await app.answer(command.openPage, { outcome: "accepted" });
+  await waitFor(() => assert.equal(app.named(command.placePage).length, 1));
+
+  const page = { generation: "1", pageId: opened.pageId };
+  const state = {
+    ...page,
+    kind: "state",
+    address: "https://login.example/",
+    file: null,
+    incomplete: false,
+    title: "Example guide",
+    loading: false,
+    canGoBack: true,
+    canGoForward: false,
+    problem: null,
+  };
+  await app.page(state);
+  assert.deepEqual(pageTabs(), ["Example guide"]);
+  // The page's own address, whatever its title says.
+  assert.equal(addressField().value, "https://login.example/");
+  await app.page({ ...state, problem: "certificate" });
+  assert.ok(
+    document
+      .querySelector(".web-page-problem")
+      .textContent.includes(t("web_page.problem.certificate")),
+  );
+
+  await app.page({
+    ...page,
+    kind: "new_window",
+    address: "https://b.example/",
+  });
+  assert.deepEqual(pageTabs(), ["Example guide", "b.example"]);
+  // The same link again shows the page that is open at its address.
+  await app.page({ ...state, address: "https://example.com/guide" });
+  await act(async () => fireEvent.click(guide));
+  assert.deepEqual(pageTabs(), ["Example guide", "b.example"]);
+
+  // A new connection keeps no page and closes none of the Host's.
+  await app.connect("2");
+  await app.openTask();
+  assert.deepEqual(pageTabs(), []);
+  assert.equal(app.named(command.closePage).length, 0);
+});
+
+/** The delivered HTML file, as the Host lists it. */
+const page = {
+  id: "03".repeat(16),
+  displayPath: "site/report.html",
+  kind: "file",
+  anchor: null,
+  sizeBytes: "42",
+  contentVersion: "1",
+  redacted: false,
+  updated: false,
+  open: "browser",
+};
+const htmlTabs = () =>
+  [
+    ...document.querySelectorAll("#task-panel button[data-task-panel-tab-id]"),
+  ].map((tab) => tab.textContent.trim());
+const views = () =>
+  Object.fromEntries(
+    [
+      ...document.querySelectorAll(
+        "#task-panel .task-panel-resource-view [role=tab]",
+      ),
+    ].map((tab) => [tab.textContent, tab.getAttribute("aria-selected")]),
+  );
+const view = (name) =>
+  act(async () =>
+    fireEvent.click(
+      [
+        ...document.querySelectorAll(
+          "#task-panel .task-panel-resource-view [role=tab]",
+        ),
+      ].find((tab) => tab.textContent === name),
+    ),
+  );
+const pageField = () =>
+  document.querySelector("#task-panel .web-page-address input");
+
+/** The App with the outputs list open and its HTML file described. */
+async function renderOutputs(ctx) {
+  const app = await renderApp(
+    ctx,
+    change,
+    "See [the report](site/report.html).",
+    [page],
+  );
+  layOutPage(ctx);
+  await act(async () =>
+    fireEvent.click(
+      document.querySelector(`button[aria-label="${t("task_panel.open")}"]`),
+    ),
+  );
+  await waitFor(() => assert.ok(app.named(command.describe).length > 0));
+  for (const index of app.named(command.describe).keys())
+    await app.answer(
+      command.describe,
+      {
+        state: "ready",
+        file: { kind: "file", sizeBytes: "42", previewable: true },
+      },
+      index,
+    );
+  const row = () =>
+    waitFor(() => {
+      const found = document.querySelector(
+        "#task-panel button.run-output-file",
+      );
+      assert.ok(found, "the HTML file can be opened");
+      return found;
     });
-    return createElement(FileChangesView, {
-      changes: [change],
-      diffs: {},
-      expandedFiles: {},
-      focus: null,
-      scrollTop: 0,
-      onFileExpandedChange() {},
-      onFocusHandled() {},
-      onScrollTopChange() {},
-      onLoad() {},
-      onRegister: (changeId, signal) =>
-        panel.registerOutput("3", "7", changeId, signal),
-    });
-  }
-  render(
-    createElement(
-      I18nContext.Provider,
-      { value: { locale: "en-US", setLocale() {}, t } },
-      createElement(
-        HostProvider,
-        { client: new BridgeClient() },
-        createElement(Review),
+  return { app, row };
+}
+
+test("an HTML output opens as the web page it is, by its identity, and its tab follows it to the web", async (ctx) => {
+  const { app, row } = await renderOutputs(ctx);
+  await act(async () => fireEvent.click(await row()));
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 1));
+  const [, request] = app.named(command.openFilePage)[0];
+  assert.deepEqual(request.target, {
+    kind: "workspace",
+    taskId: "3",
+    workspaceId: "1",
+    workspaceEpoch: "1",
+    path: "site/report.html",
+  });
+  assert.equal(request.bounds.width, 400);
+  assert.equal("url" in request, false);
+  // Nothing reads the source to show the page.
+  assert.equal(app.named(command.preview).length, 0);
+  assert.deepEqual(views(), {
+    [t("web_page.title")]: "true",
+    [t("file_preview.source")]: "false",
+  });
+  await app.answer(command.openFilePage, {
+    generation: "1",
+    operationId: request.operationId,
+    state: "opened",
+  });
+  await waitFor(() => assert.equal(app.named(command.placePage).length, 1));
+  const state = {
+    generation: "1",
+    pageId: request.pageId,
+    kind: "state",
+    address: null,
+    file: "site/report.html",
+    incomplete: false,
+    title: "",
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+    problem: null,
+  };
+  await app.page(state);
+  assert.equal(pageField().value, "report.html");
+  assert.equal(pageField().readOnly, true);
+  assert.ok(htmlTabs().includes("report.html"));
+
+  // The system browser gets the file by its identity, not an address.
+  await act(async () =>
+    fireEvent.click(
+      document.querySelector(
+        `#task-panel button[aria-label="${t("web_page.open_in_browser")}"]`,
       ),
     ),
   );
-  await waitFor(() => assert.equal(connections.length, 1));
-  const raise = (name, ...values) =>
-    act(() => connections.at(-1).callbacks[name](...values));
-  const connect = async (next) => {
-    generation = next;
-    await act(() => connections.at(-1).client.connect());
-    await raise("onGeneration", next);
-    await raise("onSecurityInvalidated", "1", next);
-    await raise("onReady", true);
-  };
-  await connect("1");
-  const button = () =>
-    within(document.body).getByRole("button", {
-      name: t("outputs.register"),
-    });
-  fireEvent.click(button());
-  await waitFor(() => assert.equal(sent.length, 1));
-  const [name, payload] = sent[0];
-  assert.equal(name, command.registerOutput);
-  await waitFor(() => assert.equal(button().disabled, true));
-  await connect("2");
-  await act(async () => {
-    answers[0].resolve({
-      generation: "1",
-      operationId: payload.operationId,
-      state: "registered",
-    });
-    await settled();
+  assert.equal(app.named(command.openLink).length, 0);
+  const [, opened] = app.named(command.fileAction)[0];
+  assert.equal(opened.action, "open");
+  assert.equal(opened.target.path, "site/report.html");
+
+  // On the web the page goes by its address and no longer by the file.
+  await app.page({
+    ...state,
+    address: "https://example.com/login",
+    file: null,
+    title: "Sign in",
   });
-  // The wait is over, and nothing is said about the older answer.
-  await waitFor(() => assert.equal(button().disabled, false));
-  assertNotShown(
-    document.querySelector(".task-panel-change-state [role=status]"),
-    "a registration state",
+  assert.equal(pageField().value, "https://example.com/login");
+  assert.equal(pageField().readOnly, false);
+  assert.ok(htmlTabs().includes("Sign in"));
+  assert.ok(!htmlTabs().includes("report.html"));
+
+  // The link in the reply names the same file: the same tab, read again.
+  await act(async () => fireEvent.click(await fileLink("the report")));
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 2));
+  assert.equal(app.named(command.openFilePage)[1][1].pageId, request.pageId);
+  assert.equal(pageField().value, "report.html");
+
+  // A window the page asks for on another file is that file's own tab.
+  await app.answer(command.openFilePage, {
+    generation: "1",
+    operationId: app.named(command.openFilePage)[1][1].operationId,
+    state: "opened",
+  });
+  await app.page({
+    generation: "1",
+    pageId: request.pageId,
+    kind: "file_window",
+    file: "site/other.html",
+  });
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 3));
+  const [, other] = app.named(command.openFilePage)[2];
+  assert.equal(other.target.path, "site/other.html");
+  assert.notEqual(other.pageId, request.pageId);
+  // Closing a file's tab closes its page.
+  await act(async () =>
+    fireEvent.click(
+      document.querySelector(
+        '#task-panel [data-active="true"] .task-panel-tab-close',
+      ),
+    ),
   );
+  assert.deepEqual(
+    app.named(command.closePage).map(([, payload]) => payload.pageId),
+    [other.pageId],
+  );
+});
+
+test("an HTML file handed over while the turn still works opens as its page, from a card below what the turn does", async (ctx) => {
+  const app = await renderApp(ctx, change, null, [page]);
+  layOutPage(ctx);
+  const conversation = document.querySelector(".run-reading-flow");
+  await waitFor(() => assert.ok(app.named(command.describe).length > 0));
+  await app.answer(command.describe, {
+    state: "ready",
+    file: { kind: "file", sizeBytes: "42", previewable: true },
+  });
+  const card = await waitFor(() => {
+    const found = conversation.querySelector("[data-output-id] button");
+    assert.ok(found, "the card opens the file");
+    return found;
+  });
+  const line = conversation.querySelector(".run-stage, .run-process-group");
+  assert.ok(line, "the turn says what it does");
+  assert.ok(
+    line.compareDocumentPosition(card) &
+      window.Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  await act(async () => fireEvent.click(card));
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 1));
+  assert.equal(
+    app.named(command.openFilePage)[0][1].target.path,
+    "site/report.html",
+  );
+  assert.ok(htmlTabs().includes("report.html"));
+});
+
+test("a file's page that asked for a file beside it says that it is incomplete, until it is not", async (ctx) => {
+  const { app, row } = await renderOutputs(ctx);
+  await act(async () => fireEvent.click(await row()));
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 1));
+  const [, request] = app.named(command.openFilePage)[0];
+  await app.answer(command.openFilePage, {
+    generation: "1",
+    operationId: request.operationId,
+    state: "opened",
+  });
+  const state = {
+    generation: "1",
+    pageId: request.pageId,
+    kind: "state",
+    address: null,
+    file: "site/report.html",
+    incomplete: false,
+    title: "",
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+    problem: null,
+  };
+  const said = () =>
+    document.querySelector("#task-panel .web-page-notice")?.textContent ?? null;
+  await app.page(state);
+  assert.equal(said(), null);
+  await app.page({ ...state, incomplete: true });
+  assert.equal(said(), t("web_page.incomplete"));
+  // What the user just asked for and did not get comes first.
+  await app.page({
+    generation: "1",
+    pageId: request.pageId,
+    kind: "download_refused",
+  });
+  assert.equal(said(), t("web_page.download_refused"));
+  await app.page({ ...state, incomplete: true, loading: true });
+  assert.equal(said(), t("web_page.incomplete"));
+  // Loaded again and complete, or gone to the web: nothing stays.
+  await app.page(state);
+  assert.equal(said(), null);
+  await app.page({ ...state, incomplete: true });
+  await app.page({ ...state, address: "https://example.com/", file: null });
+  assert.equal(said(), null);
+});
+
+test("the source of an HTML output is read without opening its page", async (ctx) => {
+  const { app, row } = await renderOutputs(ctx);
+  await row();
+  await act(async () =>
+    fireEvent.click(document.querySelector("#task-panel .run-output-more")),
+  );
+  const source = await waitFor(() => {
+    const item = [...document.querySelectorAll('[role="menuitem"]')].find(
+      (entry) => entry.textContent === t("outputs.view_source"),
+    );
+    assert.ok(item);
+    return item;
+  });
+  await act(async () => fireEvent.click(source));
+  await waitFor(() => assert.equal(app.named(command.preview).length, 1));
+  assert.deepEqual(views(), {
+    [t("web_page.title")]: "false",
+    [t("file_preview.source")]: "true",
+  });
+  assert.equal(app.named(command.openFilePage).length, 0);
+  // Asked for, the page opens; back at the source, the page stays as it is
+  // and the source is read again.
+  await view(t("web_page.title"));
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 1));
+  const [, request] = app.named(command.openFilePage)[0];
+  await app.answer(command.openFilePage, {
+    generation: "1",
+    operationId: request.operationId,
+    state: "opened",
+  });
+  await view(t("file_preview.source"));
+  assert.ok(pageField() === null);
+  assert.deepEqual(app.named(command.placePage).at(-1)[1].bounds, null);
+  await view(t("web_page.title"));
+  assert.ok(pageField() !== null);
+  assert.equal(app.named(command.openFilePage).length, 1);
+  assert.equal(app.named(command.closePage).length, 0);
+});
+
+test("a closed tab gives up its page before the next tab asks for one", async (ctx) => {
+  const app = await renderApp(ctx, change, "[Guide](https://a.example/)");
+  layOutPage(ctx);
+  const guide = await link("Guide");
+  await act(async () => fireEvent.click(guide));
+  await waitFor(() => assert.equal(app.named(command.openPage).length, 1));
+  await app.answer(command.openPage, { outcome: "accepted" });
+  const first = app.named(command.openPage)[0][1].pageId;
+  const page = { generation: "1", pageId: first };
+  await app.page({
+    ...page,
+    kind: "new_window",
+    address: "https://b.example/",
+  });
+  await waitFor(() => assert.equal(app.named(command.openPage).length, 2));
+  await app.answer(command.openPage, { outcome: "accepted" });
+  const second = app.named(command.openPage)[1][1].pageId;
+  // The Host made room by releasing the page not on show.
+  await app.page({ ...page, kind: "released" });
+
+  const from = app.sent.length;
+  await act(async () =>
+    fireEvent.click(
+      document.querySelector(
+        '#task-panel [data-active="true"] .task-panel-tab-close',
+      ),
+    ),
+  );
+  await waitFor(() => assert.equal(app.named(command.openPage).length, 3));
+  assert.deepEqual(
+    app.sent
+      .slice(from)
+      .filter(([name]) => [command.closePage, command.openPage].includes(name))
+      .map(([name, payload]) => [name, payload.pageId]),
+    [
+      [command.closePage, second],
+      [command.openPage, first],
+    ],
+  );
+  assert.deepEqual(pageTabs(), ["a.example"]);
+});
+
+test("the panel's button opens an empty page tab in its address field", async (ctx) => {
+  await renderApp(ctx);
+  const press = (label) =>
+    act(async () =>
+      fireEvent.click(document.querySelector(`button[aria-label="${label}"]`)),
+    );
+  await press(t("task_panel.open"));
+  await press(t("web_page.open"));
+  assert.deepEqual(pageTabs(), [t("web_page.new_tab")]);
+  await waitFor(() => assert.ok(document.activeElement === addressField()));
+  fireEvent.change(addressField(), { target: { value: "weather today" } });
+  await act(async () => fireEvent.submit(addressField().form));
+  assert.equal(
+    document.querySelector(".web-page-notice")?.textContent,
+    t("web_page.not_address"),
+  );
+  assert.equal(addressField().value, "weather today");
+  fireEvent.change(addressField(), { target: { value: "localhost:3000" } });
+  await act(async () => fireEvent.submit(addressField().form));
+  assert.ok(document.querySelector(".web-page-notice") === null);
+  assert.equal(addressField().value, "http://localhost:3000/");
+  // All the interface sees of a press on the page is the keyboard leaving.
+  const menu = () =>
+    document.querySelector('[role="menu"][data-open]') !== null;
+  await press(t("composer.add"));
+  await waitFor(() => assert.ok(menu()));
+  await act(async () => window.dispatchEvent(new dom.window.Event("blur")));
+  await waitFor(() => assert.ok(!menu()));
 });

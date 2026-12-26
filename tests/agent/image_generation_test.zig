@@ -28,7 +28,8 @@ const CoreProbe = struct {
     session_api: sdk.types.SessionApiV1,
     control_api: sdk.types.SessionControlApiV1,
     original: sdk.Api,
-    changed_schema: bool = false,
+    /// A GenerateImage schema to register in place of the current one.
+    image_schema: ?[]const u8 = null,
     /// A ReadOffice declaration to register in place of the current one.
     office_description: ?[]const u8 = null,
     office_schema: ?[]const u8 = null,
@@ -45,7 +46,8 @@ const CoreProbe = struct {
 
     fn init(self: *CoreProbe, changed: bool) !void {
         const original = try sdk.Api.discover();
-        self.* = .{ .api = original.raw.*, .runtime_api = original.raw.runtime.?.*, .session_api = original.raw.session.?.*, .control_api = original.raw.session_control.?.*, .original = original, .changed_schema = changed };
+        self.* = .{ .api = original.raw.*, .runtime_api = original.raw.runtime.?.*, .session_api = original.raw.session.?.*, .control_api = original.raw.session_control.?.*, .original = original };
+        if (changed) self.image_schema = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":1000},\"aspect_ratio\":{\"type\":\"string\"},\"images\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"prompt\"],\"additionalProperties\":false}";
         self.runtime_api.create = create;
         self.session_api.create = createSession;
         self.control_api.restore = restore;
@@ -90,11 +92,10 @@ const CoreProbe = struct {
             copy.host_tools = &tools;
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
-        if (active.changed_schema) {
+        if (active.image_schema) |text| {
             std.debug.assert(copy.host_tool_count == current_host_tools);
             var tools = copy.host_tools.?[0..current_host_tools].*;
-            const tool = &tools[0];
-            tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":1000}},\"required\":[\"prompt\"],\"additionalProperties\":false}");
+            tools[0].input_schema_json = sdk.bytesView(text);
             copy.host_tools = &tools;
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
@@ -561,12 +562,38 @@ const RestoreBytes = struct {
     }
 };
 
-fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, changed_image_schema, added_video, added_audio }) !void {
+/// `added_images`: the checkpoint's Runtime declared GenerateImage without
+/// `images`.
+const RestoreTarget = enum { current, changed_image_schema, added_images, added_video, added_audio };
+
+fn checkpointTools(old_host_count: usize, grant: bool, target: RestoreTarget) !void {
+    return checkpointToolsUnder(old_host_count, grant, target, .{});
+}
+
+/// The write rules the checkpoint's Runtime had, and those the restoring one
+/// has.
+const WriteRules = struct {
+    before: []const []const u8 = &.{},
+    after: []const []const u8 = &.{},
+};
+
+fn checkpointToolsUnder(old_host_count: usize, grant: bool, target: RestoreTarget, write_rules: WriteRules) !void {
     var h: Harness = undefined;
     try h.init("restore", .{});
     defer h.deinit();
+    if (write_rules.before.len != 0) {
+        try h.runtime.shutdown();
+        h.runtime.deinit();
+        h.runtime = try agent.Runtime.initImageGenerationForTesting(std.testing.io, std.testing.allocator, .{ .max_sessions = 2, .protected_write_patterns = write_rules.before }, .{ .transport = h.network.transport() });
+    }
     var legacy_probe: CoreProbe = undefined;
-    if (old_host_count < current_host_tools) {
+    if (target == .added_images) {
+        try h.runtime.shutdown();
+        h.runtime.deinit();
+        try legacy_probe.init(false);
+        legacy_probe.image_schema = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"aspect_ratio\":{\"type\":\"string\"}},\"required\":[\"prompt\"],\"additionalProperties\":false}";
+        h.runtime = try agent.Runtime.initWithApi(std.testing.io, std.testing.allocator, &legacy_probe.api, .{ .max_sessions = 2 });
+    } else if (old_host_count < current_host_tools) {
         try h.runtime.shutdown();
         h.runtime.deinit();
         try legacy_probe.init(false);
@@ -601,7 +628,10 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     h.runtime.deinit();
     var probe: CoreProbe = undefined;
     try probe.init(target == .changed_image_schema);
-    h.runtime = try agent.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &probe.api, .{ .max_sessions = 2 }, .{ .transport = h.network.transport() });
+    h.runtime = try agent.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &probe.api, .{ .max_sessions = 2, .protected_write_patterns = write_rules.after }, .{
+        .transport = h.network.transport(),
+        .limits = if (target == .added_images) agent.image_generation_limits else .{},
+    });
     const restored = try h.runtime.restoreSessionRoute(.{
         .session = .{
             .task_id = test_task_id,
@@ -623,7 +653,9 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     defer described.deinit();
     // Changing only GenerateImage's schema does not invalidate an unrelated
     // built-in Write grant. Host tools cannot have persisted Session grants.
-    const changed = old_host_count < current_host_tools and grant;
+    // Other write rules are another policy, which invalidates every grant.
+    const same_rules = write_rules.before.len == write_rules.after.len;
+    const changed = (old_host_count < current_host_tools or !same_rules) and grant;
     try std.testing.expectEqual(if (changed) agent.CheckpointRestoreHealth.degraded else .complete, restored.report.health);
     try std.testing.expectEqual(@as(u32, if (changed) 1 else 0), restored.report.invalidated_permission_rules);
     try std.testing.expectEqual(@as(u32, if (grant and !changed) 1 else 0), restored.report.restored_permission_rules);
@@ -649,6 +681,14 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
         .added_video => video_prompt,
         .added_audio => audio_prompt,
         .current, .changed_image_schema => "Generate the fixture image.",
+        .added_images => {
+            var gateway: PictureGateway = .{ .harness = &h };
+            var files: NamedPictures = .{};
+            const id = try restored.session.prepareRunWithTools(.{ .text = "Generate the fixture image. images=[\"first.png\"]" }, gateway.input(files.reader()), null, null, null);
+            try std.testing.expectEqual(@as(usize, 1), try permissionRunPrepared(h.runtime, restored.session, id, .allow_once, true));
+            try h.evidence(1, 1, "\"images\":[\"data:image/png;base64,Zmlyc3Q=\"]");
+            return;
+        },
     };
     try std.testing.expectEqual(@as(usize, 1), try permissionRunText(h.runtime, restored.session, prompt, .allow_once, true));
     try h.evidence(0, 0, "unavailable");
@@ -657,6 +697,19 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
         defer std.testing.allocator.free(trace);
         try std.testing.expect(std.mem.indexOf(u8, trace, "\"maxLength\":1000") != null);
     }
+}
+
+test "a checkpoint's Session grant survives the same write rules and lapses once when the shared sessions join them" {
+    // The rules of a data directory, and with a shared sessions directory
+    // named both ways (src/app/shared_sessions.zig).
+    const data = [_][]const u8{ "/fixture-data/*", "/fixture-data/agentcore/**", "/fixture-data/workbench/**" };
+    const shared = data ++ [_][]const u8{ "/fixture-home/.metask/sessions/**", "/fixture-moved/sessions/**" };
+    // Not shared: the policy is the one the checkpoint was made under.
+    try checkpointToolsUnder(current_host_tools, true, .current, .{ .before = &data, .after = &data });
+    // Shared from now on: the grant is asked for again.
+    try checkpointToolsUnder(current_host_tools, true, .current, .{ .before = &data, .after = &shared });
+    // And kept from then on.
+    try checkpointToolsUnder(current_host_tools, true, .current, .{ .before = &shared, .after = &shared });
 }
 
 test "a checkpoint whose Session called InstallMcpServer restores and its next Run is offered ManageMcp" {
@@ -836,6 +889,10 @@ test "GenerateImage canonical checkpoint invalidates changed tool authority and 
     try checkpointTools(0, true, .current);
     try checkpointTools(current_host_tools, true, .current);
     try checkpointTools(current_host_tools, true, .changed_image_schema);
+}
+
+test "GenerateImage sends pictures once in a Session restored from before it took any" {
+    try checkpointTools(current_host_tools, true, .added_images);
 }
 
 test "GenerateImage legacy checkpoint without grants restores complete and requires fresh approval" {
@@ -2904,6 +2961,12 @@ fn expectProductGeneratedImagePreview(control: *image_product.control_api.Runtim
         }
     };
     var capture: Capture = .{};
+    const Support = image_product.control_api.TestSupport;
+    var copies: Support.PreviewCopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
+    Support.setPreviewCopies(control, copies.copies());
+    defer Support.setPreviewCopies(control, null);
     switch (control.beginFilePreview(77, .{ .output = .{ .task_id = task_id, .run_id = run_id, .id = outputs[0].id } })) {
         .queued => {},
         .immediate => return error.TestUnexpectedResult,
@@ -2916,8 +2979,9 @@ fn expectProductGeneratedImagePreview(control: *image_product.control_api.Runtim
     try std.testing.expectEqual(@as(usize, 1), capture.calls);
     try std.testing.expectEqual(image_product.control_api.FilePreviewState.ready, capture.state);
     try std.testing.expect(capture.image_len > 0);
-    const chunk = try control.readFilePreviewMedia(capture.image_id, 0);
-    try std.testing.expect(chunk.len > 0);
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const shown = try control.filePreviewCopy(capture.image_id, &path);
+    try std.testing.expectEqual(@as(u64, capture.image_len), (try std.Io.Dir.cwd().statFile(std.testing.io, shown.path, .{})).size);
     try std.testing.expect(control.releaseFilePreview(capture.image_id));
     // The Renderer gets one output by its kind and place; nothing says how
     // it became one.
@@ -3133,6 +3197,14 @@ const PictureGateway = struct {
         return .{ .context = self, .perform_fn = send, .signal_cancellation_fn = signal };
     }
 
+    fn input(self: *PictureGateway, images: ?agent.view_image.Reader) agent.ImageGenerationRunInput {
+        return .{
+            .binding = .{ .endpoint = endpoint, .source = "fixture", .model = "fixture-image", .credential = "synthetic-image-key", .output = self.harness.sink.output() },
+            .transport = self.transport(),
+            .images = images,
+        };
+    }
+
     fn send(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, output: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
         const self: *PictureGateway = @ptrCast(@alignCast(context.?));
         const fixture = self.harness.fixture.endpoint;
@@ -3154,11 +3226,172 @@ const PictureGateway = struct {
     }
 };
 
+/// The Host's side of the pictures a test names: `first.png` and
+/// `second.jpg`, one as large as a picture may be, and nothing else.
+const NamedPictures = struct {
+    reads: std.atomic.Value(usize) = .init(0),
+    /// The Host does not know where the shared sessions are.
+    unlocated: std.atomic.Value(bool) = .init(false),
+
+    fn reader(self: *NamedPictures) agent.view_image.Reader {
+        return .{ .context = self, .read_fn = read };
+    }
+
+    fn read(context: *anyopaque, allocator: std.mem.Allocator, path: []const u8, _: *const agent.CompletionCancellation) agent.view_image.Read {
+        const self: *NamedPictures = @ptrCast(@alignCast(context));
+        _ = self.reads.fetchAdd(1, .monotonic);
+        if (self.unlocated.load(.acquire)) return .{ .failed = .shared_sessions_unlocated };
+        if (std.mem.eql(u8, path, "largest.png")) {
+            const bytes = allocator.alloc(u8, 4 * 1024 * 1024) catch return .{ .failed = .{ .size_limit = .resource } };
+            @memset(bytes, 'x');
+            return .{ .image = .{ .format = .png, .bytes = bytes } };
+        }
+        const first = std.mem.eql(u8, path, "first.png");
+        if (!first and !std.mem.eql(u8, path, "second.jpg")) return .{ .failed = .path_denied };
+        return .{ .image = .{
+            .format = if (first) .png else .jpeg,
+            .bytes = allocator.dupe(u8, if (first) "first" else "second") catch return .{ .failed = .{ .size_limit = .resource } },
+        } };
+    }
+};
+
+test "GenerateImage sends the pictures a call names, in order, through the execution process, and says which one it cannot" {
+    const io = std.testing.io;
+    var h: Harness = undefined;
+    try h.init("success", .{});
+    defer h.deinit();
+    var wake: std.Io.Event = .unset;
+    var execution: @import("app_execution_client").Owner = undefined;
+    try execution.init(io, std.testing.allocator, .{
+        .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+        .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
+        .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
+        .logging = .{ .directory = h.root, .session = @splat(1) },
+    });
+    defer execution.deinit();
+    const port = execution.runtimePort();
+    const route = try port.createSessionRoute(openOptions(h.root, &h.fixture, .full_access));
+    const pid = execution.current.?.host.pid;
+    var gateway: PictureGateway = .{ .harness = &h };
+    var files: NamedPictures = .{};
+    for ([_]struct { names: ?[]const u8, images: ?agent.view_image.Reader, requests: usize, shown: []const u8, unlocated: bool = false }{
+        .{ .names = "[\"first.png\",\"second.jpg\",\"first.png\"]", .images = files.reader(), .requests = 1, .shown = "\"images\":[\"data:image/png;base64,Zmlyc3Q=\",\"data:image/jpeg;base64,c2Vjb25k\",\"data:image/png;base64,Zmlyc3Q=\"]" },
+        // One that cannot be sent: nothing is, and nothing after it is read.
+        .{ .names = "[\"first.png\",\"../secret.png\",\"first.png\"]", .images = files.reader(), .requests = 1, .shown = "{\\\\\\\"status\\\\\\\":\\\\\\\"not_sent\\\\\\\",\\\\\\\"reason\\\\\\\":\\\\\\\"path_denied\\\\\\\",\\\\\\\"image\\\\\\\":2}" },
+        .{ .names = "[\"1\",\"2\",\"3\",\"4\"]", .images = files.reader(), .requests = 1, .shown = "invalid_arguments" },
+        .{ .names = "[\"first.png\"]", .images = null, .requests = 1, .shown = "unavailable" },
+        // The Host does not know where the shared sessions are: the model is told
+        // why, a call without pictures is as ever, and so is the next one once
+        // that is known.
+        .{ .names = "[\"second.jpg\"]", .images = files.reader(), .requests = 1, .shown = "{\\\\\\\"status\\\\\\\":\\\\\\\"not_sent\\\\\\\",\\\\\\\"reason\\\\\\\":\\\\\\\"shared_sessions_unlocated\\\\\\\",\\\\\\\"image\\\\\\\":1,\\\\\\\"hint\\\\\\\":\\\\\\\"MetaWork could not find out where", .unlocated = true },
+        .{ .names = null, .images = files.reader(), .requests = 2, .shown = "\"kind\":\"image\"", .unlocated = true },
+        .{ .names = "[\"second.jpg\"]", .images = files.reader(), .requests = 3, .shown = "\"images\":[\"data:image/jpeg;base64,c2Vjb25k\"]" },
+    }) |case| {
+        errdefer std.debug.print("pictures {s}\n", .{case.names orelse "none"});
+        files.unlocated.store(case.unlocated, .release);
+        const before = h.trace() catch |err| if (err == error.FileNotFound) try std.testing.allocator.alloc(u8, 0) else return err;
+        defer std.testing.allocator.free(before);
+        var text: [128]u8 = undefined;
+        const id = try route.session.prepareRunWithTools(.{ .text = if (case.names) |names| try std.fmt.bufPrint(&text, "Generate the fixture image. images={s}", .{names}) else "Generate the fixture image." }, gateway.input(case.images), null, null, null);
+        {
+            var run = switch (route.session.beginRunOutcome(id)) {
+                .run => |run| run,
+                .failure => return error.BeginRunFailed,
+            };
+            defer run.deinit();
+            var terminal = run.execute();
+            defer terminal.deinit();
+            try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+        }
+        const trace = try h.trace();
+        defer std.testing.allocator.free(trace);
+        try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+        try std.testing.expectEqual(case.requests, count(trace, "\"kind\":\"image\""));
+        try std.testing.expect(std.mem.indexOf(u8, trace[before.len..], case.shown) != null);
+    }
+    try std.testing.expectEqual(@as(usize, 7), files.reads.load(.acquire));
+    try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+    try port.releaseClosedSession(route.session);
+    execution.shutdown();
+    var filename: [32]u8 = undefined;
+    const log = try h.tmp.dir.readFileAlloc(io, try std.fmt.bufPrint(&filename, "execution.{d}.log", .{pid}), std.testing.allocator, .limited(64 * 1024));
+    defer std.testing.allocator.free(log);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"reason\":\"path_denied\",\"origin\":\"user\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"reason\":\"shared_sessions_unlocated\",\"origin\":\"environment\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "secret.png") == null);
+}
+
+test "GenerateImage waits for memory to read its pictures, and Stop ends either wait at once with nothing sent" {
+    const io = std.testing.io;
+    var h: Harness = undefined;
+    try h.init("success", agent.image_generation_limits);
+    defer h.deinit();
+    const session = try h.session(.full_access, false);
+    var gateway: PictureGateway = .{ .harness = &h };
+    var files: NamedPictures = .{};
+    const viewing = agent.view_image.read_bytes + agent.view_image.call_bytes;
+    for ([_]struct { budget: *agent.view_image.Budget, held: usize, stop: bool }{
+        .{ .budget = &h.runtime.image_budget, .held = h.runtime.image_budget.limit, .stop = true },
+        // No ViewImage call of this Session is there to be stopped with it.
+        .{ .budget = &h.runtime.vision_budget, .held = 2 * viewing, .stop = true },
+        // ViewImage calls hold the memory: its turn comes when one is done.
+        .{ .budget = &h.runtime.vision_budget, .held = 2 * viewing, .stop = false },
+    }) |case| {
+        try std.testing.expect(case.budget.tryAcquire(io, case.held));
+        var held = case.held;
+        defer case.budget.release(io, held);
+        const reads = files.reads.load(.acquire);
+        var work: Work = .{ .session = session, .id = try session.prepareRunWithTools(.{ .text = "Generate the fixture image. images=[\"first.png\"]" }, gateway.input(files.reader()), null, null, null) };
+        const thread = try std.Thread.spawn(.{}, Work.run, .{&work});
+        defer if (work.result) |*result| result.deinit();
+        while (!work.done.load(.acquire)) {
+            case.budget.mutex.lockUncancelable(io);
+            const waits = case.budget.queue.first != null;
+            case.budget.mutex.unlock(io);
+            if (waits) break;
+            io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        try std.testing.expectEqual(reads, files.reads.load(.acquire));
+        if (case.stop) {
+            try session.requestTermination(work.id, .{ .interrupted = .user_cancel });
+        } else {
+            held -= viewing;
+            case.budget.release(io, viewing);
+        }
+        thread.join();
+        try std.testing.expectEqual(case.stop, work.result.?.termination_signal != null);
+        try std.testing.expectEqual(@as(usize, if (case.stop) 0 else 1), h.sink.saved);
+        try std.testing.expectEqual(held, case.budget.used.load(.acquire));
+    }
+    try h.evidence(1, 1, "saved");
+    try std.testing.expectEqual(@as(usize, 0), h.runtime.vision_budget.used.load(.acquire));
+}
+
+test "GenerateImage gives back all its memory after calls that send three of the largest pictures side by side" {
+    var h: Harness = undefined;
+    try h.init("concurrent", agent.image_generation_limits);
+    defer h.deinit();
+    const session = try h.session(.full_access, false);
+    var gateway: PictureGateway = .{ .harness = &h };
+    var files: NamedPictures = .{};
+    var work: Work = .{ .session = session, .id = try session.prepareRunWithTools(.{ .text = "Generate the fixture image. images=[\"largest.png\",\"largest.png\",\"largest.png\"]" }, gateway.input(files.reader()), null, null, null) };
+    const thread = try std.Thread.spawn(.{}, Work.run, .{&work});
+    thread.join();
+    defer work.result.?.deinit();
+    try std.testing.expectEqual(@as(?agent.TerminalFailure, null), work.result.?.failure);
+    try h.evidence(2, 2, "\"active\":2");
+    try std.testing.expectEqual(@as(usize, 6), files.reads.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), h.runtime.vision_budget.used.load(.acquire));
+}
+
 test "GenerateImage downloads the picture an answer names through the execution process, and its log says how" {
     const io = std.testing.io;
     const Case = struct {
         mode: []const u8,
         status: []const u8,
+        sent: []const u8 = "",
         saved: usize = 0,
         downloads: usize = 0,
         answered_with: []const u8,
@@ -3167,6 +3400,7 @@ test "GenerateImage downloads the picture an answer names through the execution 
     };
     for ([_]Case{
         .{ .mode = "success", .status = "saved", .saved = 1, .answered_with = "b64_json" },
+        .{ .mode = "ratio", .status = "\\\"model\\\":\\\"fixture-image\\\",\\\"width\\\":1,\\\"height\\\":1,", .sent = "\"size\":\"2720x1536\"", .saved = 1, .answered_with = "b64_json" },
         .{ .mode = "picture-data", .status = "saved", .saved = 1, .answered_with = "data_url" },
         // The first transfer breaks off half way; only it is repeated.
         .{ .mode = "picture-broken", .status = "saved", .saved = 1, .downloads = 2, .answered_with = "https_url" },
@@ -3195,10 +3429,7 @@ test "GenerateImage downloads the picture an answer names through the execution 
         const route = try port.createSessionRoute(openOptions(h.root, &h.fixture, .full_access));
         const pid = execution.current.?.host.pid;
         var gateway: PictureGateway = .{ .harness = &h };
-        const id = try route.session.prepareRunWithTools(.{ .text = "Generate the fixture image." }, .{
-            .binding = .{ .endpoint = PictureGateway.endpoint, .source = "fixture", .model = "fixture-image", .credential = "synthetic-image-key", .output = h.sink.output() },
-            .transport = gateway.transport(),
-        }, null, null, null);
+        const id = try route.session.prepareRunWithTools(.{ .text = "Generate the fixture image." }, gateway.input(null), null, null, null);
         {
             var run = switch (route.session.beginRunOutcome(id)) {
                 .run => |run| run,
@@ -3251,6 +3482,7 @@ test "GenerateImage downloads the picture an answer names through the execution 
         }
         // What the model was told; a stopped Run asks it nothing more.
         try std.testing.expectEqual(!stopped, std.mem.indexOf(u8, trace, case.status) != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace, case.sent) != null);
 
         var filename: [32]u8 = undefined;
         const contents = try h.tmp.dir.readFileAlloc(io, try std.fmt.bufPrint(&filename, "execution.{d}.log", .{pid}), std.testing.allocator, .limited(64 * 1024));
@@ -4035,6 +4267,117 @@ test "GenerateAudio reports a filesystem output failure when its destination dir
     try std.testing.expectEqual(.environment, failure.origin());
 }
 
+/// `std.testing.io` as a task has it that is stopped just before the `at`-th
+/// thing it asks: that, or the first after it a stop may end, is not done.
+const StoppedIo = struct {
+    var at: usize = 0;
+    var asked: usize = 0;
+    var told = false;
+    var protection: std.Io.CancelProtection = .unblocked;
+    var cancellation: *agent.CompletionCancellation = undefined;
+    var table: std.Io.VTable = undefined;
+
+    fn start(stop_at: usize, stop: *agent.CompletionCancellation) std.Io {
+        at = stop_at;
+        asked = 0;
+        told = false;
+        protection = .unblocked;
+        cancellation = stop;
+        table = std.testing.io.vtable.*;
+        table.swapCancelProtection = swap;
+        table.checkCancel = check;
+        inline for (.{ "dirOpenDir", "dirCreateDir", "dirStat", "dirStatFile", "dirCreateFile", "dirDeleteFile", "dirRenamePreserve", "fileStat", "fileSync", "operate" }) |name|
+            @field(table, name) = Asked(name).ask;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    }
+
+    fn check(_: ?*anyopaque) std.Io.Cancelable!void {
+        defer asked += 1;
+        if (asked == at) cancellation.request();
+        if (asked < at or told or protection == .blocked) return;
+        told = true;
+        return error.Canceled;
+    }
+
+    fn swap(_: ?*anyopaque, new: std.Io.CancelProtection) std.Io.CancelProtection {
+        defer protection = new;
+        return protection;
+    }
+
+    fn Asked(comptime name: []const u8) type {
+        const function = @typeInfo(@typeInfo(@FieldType(std.Io.VTable, name)).pointer.child).@"fn";
+        const Parameter = struct {
+            fn at(comptime index: usize) type {
+                return function.params[index].type.?;
+            }
+        }.at;
+        const Answer = function.return_type.?;
+        return struct {
+            const ask = switch (function.params.len) {
+                2 => two,
+                3 => three,
+                4 => four,
+                5 => five,
+                else => unreachable,
+            };
+            fn real(arguments: anytype) Answer {
+                try check(null);
+                return @call(.auto, @field(std.testing.io.vtable, name), arguments);
+            }
+            fn two(a: ?*anyopaque, b: Parameter(1)) Answer {
+                return real(.{ a, b });
+            }
+            fn three(a: ?*anyopaque, b: Parameter(1), c: Parameter(2)) Answer {
+                return real(.{ a, b, c });
+            }
+            fn four(a: ?*anyopaque, b: Parameter(1), c: Parameter(2), d: Parameter(3)) Answer {
+                return real(.{ a, b, c, d });
+            }
+            fn five(a: ?*anyopaque, b: Parameter(1), c: Parameter(2), d: Parameter(3), e: Parameter(4)) Answer {
+                return real(.{ a, b, c, d, e });
+            }
+        };
+    }
+};
+
+test "GenerateAudio and GenerateVideo leave nothing behind and say so, whenever a stop comes as the file is saved" {
+    const io = std.testing.io;
+    var failed: usize = 0;
+    for ([_]media_job_output.Place{ media_job_output.audio, media_job_output.videos }) |place| {
+        for (0..200) |at| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            var output = try mediaJobOutput(0, root, place);
+            defer output.deinit();
+            var cancel: agent.CompletionCancellation = .{};
+            output.io = StoppedIo.start(at, &cancel);
+            var bytes = std.Io.Reader.fixed("ID3 and the rest of it");
+            const port = output.port();
+            const outcome = port.commit_fn(port.context, &bytes, null, &cancel);
+            var left: usize = 0;
+            var partial = false;
+            if (tmp.dir.openDir(io, place.directory, .{ .iterate = true })) |opened| {
+                var directory = opened;
+                defer directory.close(io);
+                var entries = directory.iterate();
+                while (try entries.next(io)) |entry| : (left += 1) {
+                    if (std.mem.endsWith(u8, entry.name, ".partial")) partial = true;
+                }
+            } else |err| if (err != error.FileNotFound) return err;
+            // It was saved before anything could stop it.
+            const right = if (outcome == .saved) left == 1 and !partial else outcome.failed == .cancelled and left == 0;
+            if (!right) {
+                failed += 1;
+                std.debug.print("{s}, stopped before {d}: {any}, {d} left\n", .{ place.directory, at, outcome, left });
+            }
+            if (StoppedIo.asked <= at) break;
+        } else return error.SavedWithoutEnd;
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
 /// A clock that stands still: a second with as many files in it as wanted.
 const StoppedClock = struct {
     /// 2026-12-24 03:52:30 UTC.
@@ -4412,7 +4755,7 @@ test "PresentFiles canonical Core approval gates file reads and refuses Session 
     }
 }
 
-const output_store = image_product.task_api.output_store;
+const output_file = @import("app_output_file");
 
 const ProductDeliveryEffect = struct {
     reader: DeliveryReader,
@@ -4420,16 +4763,24 @@ const ProductDeliveryEffect = struct {
     fn prepare(context: *anyopaque, authority: image_product.fixture_api.product_workspace.TaskAuthority) ?image_product.task_api.OwnedFileDelivery {
         const self: *@This() = @ptrCast(@alignCast(context));
         if (!std.mem.eql(u8, self.reader.root, authority.canonical_root)) return null;
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .copy_fn = copy };
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
+    }
+    fn request(self: *const @This(), path: []const u8) output_file.Request {
+        return .{ .workspace_root = self.reader.root, .relative_path = path, .main_thread_id = self.reader.main_thread_id };
+    }
+    fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) image_product.task_api.OwnedFileDelivery.OutputStamp {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        const proof = output_file.locate(std.testing.io, self.request(path), cancelled) catch |err|
+            return if (output_file.isGone(std.testing.io, self.reader.root, err)) .gone else .unknown;
+        return .{ .file = .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds } };
+    }
+    fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ?[]const []const u8 {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return output_file.filesOfSize(std.testing.io, arena, self.request(folder), sizes, cancelled) catch null;
     }
     fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
         const self: *@This() = @ptrCast(@alignCast(context));
         return DeliveryReader.inspect(&self.reader, path, cancelled);
-    }
-    fn copy(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool), file: std.Io.File) anyerror!output_store.Content {
-        const self: *@This() = @ptrCast(@alignCast(context));
-        const value = try @import("app_output_file").copyInto(std.testing.io, .{ .workspace_root = self.reader.root, .relative_path = path, .main_thread_id = self.reader.main_thread_id }, cancelled, file);
-        return .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 };
     }
     fn release(context: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(context));
@@ -4477,6 +4828,14 @@ test "GenerateImage canonical Product lists an image generated through the execu
     configuration.task_persistence = typed_history.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
     configuration.directories.canonical_user_home = h.root;
+    // The dialogue model sees no pictures and no vision model is set.
+    configuration.file_readers = .{ .transport = h.network.transport(), .decoder = .{ .decode_fn = image_product.control_api.TestSupport.attachment_images.decode }, .open_file = @import("app_output_file").openImageSource, .office_reader = @import("office_reader").read };
+    const keys = try std.fs.path.join(std.testing.allocator, &.{ h.root, "keys" });
+    defer std.testing.allocator.free(keys);
+    configuration.directories.sensitive_places = &.{.{ .id = .ssh, .path = keys }};
+    try h.tmp.dir.createDir(std.testing.io, "keys", .default_dir);
+    for ([_][]const u8{ "photo.png", "keys/photo.png" }) |path|
+        try h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = image_product.control_api.TestSupport.attachment_images.png });
     // The Run executes in the real execution process, over the link.
     var wake: std.Io.Event = .unset;
     var execution: @import("app_execution_client").Owner = undefined;
@@ -4526,20 +4885,36 @@ test "GenerateImage canonical Product lists an image generated through the execu
     control.setImageRunPreparation(coordinator.imageRunPreparation());
     const task_id = try control.createTask(.{ .workspace_root = h.root, .trust = .{ .explicitly_trusted = {} }, .approval_mode = .manual }, try image_product.control_api.TestSupport.fixtureModelSelection(&control));
 
-    // The first Run generates the image and delivers nothing; the second only answers.
-    const first_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Generate the fixture image." });
+    // The first Run generates the image from one in the Workspace and
+    // delivers nothing; the second may not send the one it names.
+    const first_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Generate the fixture image. images=[\"photo.png\"]" });
     // No card: GenerateImage is routine, in manual approval too.
     try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, first_id, null));
     try std.testing.expectEqual(@as(usize, 1), effects.image_calls.load(.acquire));
-    const second_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Thanks." });
+    // Between the turns the user gives the picture a name of their own.
+    const saved = control.testTask(task_id).?.durable.runs[0].?.outputs.items[0];
+    try h.tmp.dir.rename(saved.locator, h.tmp.dir, "generated-images/menu.png", std.testing.io);
+    const second_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Generate the fixture image. images=[\"keys/photo.png\"]" });
+    // It lies in a sensitive place: refused, and nobody is asked.
     try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, second_id, null));
     try std.testing.expectEqual(@as(usize, 1), effects.image_calls.load(.acquire));
+    {
+        const trace = try h.trace();
+        defer std.testing.allocator.free(trace);
+        try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+        try std.testing.expect(std.mem.indexOf(u8, trace, "\"images\":[\"data:image/png;base64,iVBORw0KGgo") != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace, "\\\\\\\"reason\\\\\\\":\\\\\\\"path_denied\\\\\\\",\\\\\\\"image\\\\\\\":1") != null);
+    }
     // The image is an output of the first Run without being presented: one
     // record, with its size and digest, so it can be checked.
     const task = control.testTask(task_id).?;
     try std.testing.expectEqual(@as(usize, 1), task.durable.runs[0].?.outputs.items.len);
     try std.testing.expectEqual(@as(usize, 0), task.durable.runs[1].?.outputs.items.len);
     try std.testing.expect(task.durable.runs[0].?.outputs.items[0].digest != null);
+    // The turn that ended followed the file: the same output, under its new
+    // name, is what opens below, also after a restart.
+    try std.testing.expectEqualStrings("generated-images/menu.png", task.durable.runs[0].?.outputs.items[0].locator);
+    try std.testing.expectEqual(saved.id, task.durable.runs[0].?.outputs.items[0].id);
 
     const Listed = struct {
         fn output(runtime: *image_product.control_api.Runtime, task_page: u64, generated_by: u64, shown: u64) ![16]u8 {
@@ -4583,6 +4958,12 @@ test "GenerateImage canonical Product lists an image generated through the execu
                 }
             };
             var capture: Capture = .{};
+            const Support = image_product.control_api.TestSupport;
+            var copies: Support.PreviewCopyDirectory = undefined;
+            try copies.init();
+            defer copies.deinit();
+            Support.setPreviewCopies(runtime, copies.copies());
+            defer Support.setPreviewCopies(runtime, null);
             switch (runtime.beginFilePreview(91, .{ .output = .{ .task_id = task_page, .run_id = run_id, .id = id } })) {
                 .queued => {},
                 .immediate => return error.TestUnexpectedResult,
@@ -4901,13 +5282,6 @@ fn canonicalProductDelivery(content: []const u8, checked: ?CheckedXlsxReport, st
     configuration.task_persistence = typed_history.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
     configuration.directories.canonical_user_home = h.root;
-    var engine: @import("metawork_fs_engine").Engine = undefined;
-    engine.init(std.testing.io);
-    defer engine.deinit();
-    try h.tmp.dir.createDirPath(std.testing.io, "outputs");
-    var outputs: output_store.Store = .init(std.testing.io, engine.files(0), "outputs", try h.tmp.dir.openDir(std.testing.io, "outputs", .{ .iterate = true }));
-    defer outputs.deinit();
-    configuration.output_store = &outputs;
     const limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 4 };
     var control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), limits, configuration);
     var control_live = true;
@@ -4957,7 +5331,6 @@ fn canonicalProductDelivery(content: []const u8, checked: ?CheckedXlsxReport, st
     try std.testing.expect(run.file_delivery == null);
     try std.testing.expectEqual(@as(usize, 1), delivery.released);
     try std.testing.expect(task.durable.checkpoint != null);
-    try std.testing.expectEqual(.kept, outputs.find(task_id, run.outputs.items[0].digest.?));
     control.setFileDeliveryPreparation(null);
     control.stopCustomProviders();
     control.shutdownExecutor();
@@ -4977,8 +5350,6 @@ fn canonicalProductDelivery(content: []const u8, checked: ?CheckedXlsxReport, st
     try std.testing.expectEqualStrings(locator, recovered.outputs.items[0].locator);
     try std.testing.expectEqualSlices(u8, &receipt_id, &recovered.outputs.items[0].id);
     try std.testing.expectEqualSlices(u8, &digest, &recovered.outputs.items[0].digest.?.sha256);
-    // Restored history names it, so the start-up cleanup left it.
-    try std.testing.expectEqual(.kept, outputs.find(task_id, recovered.outputs.items[0].digest.?));
     try std.testing.expectEqual(@as(usize, 0), h.runtime.delivery_results_outstanding.load(.acquire));
 }
 

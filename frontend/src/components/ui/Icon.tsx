@@ -1,5 +1,6 @@
 import {
   Activity,
+  AudioLines,
   Archive,
   ArchiveRestore,
   ArrowLeft,
@@ -16,6 +17,9 @@ import {
   ClipboardList,
   Copy,
   Folder,
+  Globe,
+  Image,
+  Video,
   FolderOpen,
   FolderMinus,
   FolderUp,
@@ -25,6 +29,7 @@ import {
   Pin,
   PinOff,
   FileDiff,
+  FoldVertical,
   Layers3,
   LayoutGrid,
   History,
@@ -57,6 +62,7 @@ import {
   ShieldCheck,
   Info,
   Square,
+  SquareArrowUp,
   SquarePen,
   Sunrise,
   Terminal,
@@ -87,6 +93,7 @@ type IconName =
   | "chevron-right"
   | "stop"
   | "send"
+  | "stop-and-send"
   | "workspace"
   | "folder-minus"
   | "folder-open"
@@ -119,12 +126,17 @@ type IconName =
   | "skill-file"
   | "instructions"
   | "file-diff"
+  | "compact"
   | "upload"
   | "folder-up"
   | "package"
   | "paperclip"
   | "download"
   | "external-link"
+  | "globe"
+  | "image"
+  | "video"
+  | "audio"
   | "trash"
   | "test"
   | "edit"
@@ -163,6 +175,7 @@ const icons: Record<IconName, LucideIcon> = {
   "chevron-right": ChevronRight,
   stop: Square,
   send: ArrowUp,
+  "stop-and-send": SquareArrowUp,
   workspace: Folder,
   "folder-minus": FolderMinus,
   search: Search,
@@ -193,12 +206,17 @@ const icons: Record<IconName, LucideIcon> = {
   "skill-file": FileText,
   instructions: FileText,
   "file-diff": FileDiff,
+  compact: FoldVertical,
   upload: FolderUp,
   "folder-up": FolderUp,
   package: Package,
   paperclip: Paperclip,
   download: Download,
   "external-link": ExternalLink,
+  globe: Globe,
+  image: Image,
+  video: Video,
+  audio: AudioLines,
   trash: Trash2,
   test: Plug,
   edit: Pencil,

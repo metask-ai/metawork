@@ -165,6 +165,11 @@ pub const Store = struct {
     relocation: ?product.HistoryRelocation = null,
     relocation_outcome: RelocationOutcome = .none,
     relocation_fault: bool = false,
+    /// Transition T9: what `load` gives the Tasks without an effort of their
+    /// own, and why it could not.
+    earlier_efforts: ?product.EarlierReasoningEfforts = null,
+    efforts_failure: ?anyerror = null,
+    efforts_fault: enum { none, failed, unknown } = .none,
 
     pub const RelocationOutcome = enum {
         none,
@@ -277,6 +282,7 @@ pub const Store = struct {
             }
         }
         if (self.database == null) try self.open();
+        if (self.earlier_efforts) |efforts| try self.fillEfforts(efforts);
         const arena = try allocator.create(std.heap.ArenaAllocator);
         arena.* = .init(allocator);
         errdefer {
@@ -303,6 +309,23 @@ pub const Store = struct {
         try self.syncPublished();
         self.taken();
         return .{ .arena = arena, .value = loaded.value, .preserved = loaded.preserved, .degraded = self.import_degraded, .relocations = relocations };
+    }
+
+    /// Tasks it could not fill are taken as they are, and the next start
+    /// tries again.
+    fn fillEfforts(self: *Store, efforts: product.EarlierReasoningEfforts) !void {
+        if (builtin.is_test) switch (self.efforts_fault) {
+            .none => {},
+            .failed => self.database.?.test_hooks.commit_failure = error.IoFailed,
+            .unknown => self.database.?.test_hooks.lose_ack_after_commit = true,
+        };
+        const outcome = efforts.fillTasks(self.database.?.capability(), &self.efforts_failure);
+        if (outcome == .committed) return;
+        if (self.efforts_failure == null) self.efforts_failure = error.PersistenceOutcomeUnknown;
+        // A connection takes nothing more after a commit it cannot tell.
+        if (outcome != .outcome_unknown) return;
+        self.close();
+        try self.open();
     }
 
     fn relocate(

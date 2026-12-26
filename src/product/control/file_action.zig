@@ -16,8 +16,6 @@ pub const Action = enum {
     check,
 
     pub fn accepts(self: Action, target: file_target.Target) bool {
-        // A kept copy is Product's own file: it is shown, and saved elsewhere.
-        if (target == .output_version) return self == .save;
         return switch (self) {
             // Only a delivery recorded the content there is to compare with.
             .check => target == .output,
@@ -28,6 +26,9 @@ pub const Action = enum {
 
 pub const Subject = union(enum) {
     file: struct { target: file_target.Target, action: Action },
+    /// A file shown in a web page of the Task panel. It names the page too,
+    /// so it is a request of its own and no `Action`.
+    page: struct { target: file_target.Target, page: ports.FilePage },
     registration: Registration,
 
     pub const Registration = struct { task_id: u64, run_id: u64, change_id: []const u8 };
@@ -35,6 +36,7 @@ pub const Subject = union(enum) {
     fn clone(self: Subject, allocator: std.mem.Allocator) std.mem.Allocator.Error!Subject {
         switch (self) {
             .file => |value| return .{ .file = .{ .target = try value.target.clone(allocator), .action = value.action } },
+            .page => |value| return .{ .page = .{ .target = try value.target.clone(allocator), .page = value.page } },
             .registration => |value| {
                 var copy = value;
                 copy.change_id = try allocator.dupe(u8, value.change_id);
@@ -46,6 +48,7 @@ pub const Subject = union(enum) {
     fn free(self: Subject, allocator: std.mem.Allocator) void {
         switch (self) {
             .file => |value| value.target.free(allocator),
+            .page => |value| value.target.free(allocator),
             .registration => |value| allocator.free(value.change_id),
         }
     }
@@ -129,7 +132,6 @@ const Job = struct {
     completion_id: u64,
     notifier: Notifier,
     created_at: std.Io.Timestamp,
-    outputs: ?*task.output_store.Store,
     cancelled: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
     awaiting_publication: std.atomic.Value(bool) = .init(false),
@@ -161,8 +163,6 @@ const Job = struct {
         return switch (delivery.input.inspect_fn(delivery.input.context, self.input.location.relative, &self.cancelled)) {
             .verified => |value| verified: {
                 self.inspected = .{ .bytes = .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 }, .kind = value.kind, .modified_ns = value.modified_ns };
-                if (self.input.subject == .registration) if (self.outputs) |store|
-                    delivery.keepCopy(store, self.input.subject.registration.task_id, self.input.location.relative, .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 });
                 const delivered = self.input.location.delivered orelse break :verified .ready;
                 break :verified if (std.meta.eql(delivered, self.inspected.?.bytes)) .ready else .changed;
             },
@@ -323,8 +323,6 @@ pub const Lane = struct {
     executor: ?*executor_impl.Executor = null,
     jobs: [max_in_flight]?*Job = @splat(null),
     stopping: bool = false,
-    /// Where a file the user adds as an output is copied.
-    outputs: ?*task.output_store.Store = null,
 
     /// Takes both owned values only on success. Admission/release are main-loop
     /// operations; the worker sees only the job's immutable input and atomics.
@@ -340,7 +338,7 @@ pub const Lane = struct {
         if (self.executor == null) self.executor = try executor_impl.Executor.create(io, allocator, .{ .worker_count = 1, .queue_capacity = max_in_flight });
         const job = try allocator.create(Job);
         errdefer allocator.destroy(job);
-        job.* = .{ .io = io, .allocator = allocator, .input = input, .work = work, .completion_id = completion_id, .notifier = notifier, .created_at = .now(io, .awake), .outputs = self.outputs };
+        job.* = .{ .io = io, .allocator = allocator, .input = input, .work = work, .completion_id = completion_id, .notifier = notifier, .created_at = .now(io, .awake) };
         slot.* = job;
         errdefer slot.* = null;
         try self.executor.?.enqueue(.{ .identity = job, .context = job, .execute_fn = Job.execute, .cancel_fn = Job.cancelQueued });

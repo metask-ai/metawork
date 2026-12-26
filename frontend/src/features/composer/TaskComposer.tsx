@@ -60,6 +60,7 @@ export function TaskComposer({
   reasoningEffort,
   conversationFiles,
   earlierFiles,
+  sharedInputPlaceholder,
   onRetrySessionClose,
   onRetryModelsCatalog,
   onOpenAttachment,
@@ -87,12 +88,16 @@ export function TaskComposer({
     select(
       option: Composer["composerModelOption"],
       effort: ReasoningEffort,
+      /** The Task it is chosen in; null for the new Tasks to come. */
+      taskId: string | null,
     ): void;
   };
   /** The files of the conversation and its workspace (app layer). */
   conversationFiles: () => ConversationFile[];
   /** The Run's earlier history, for the files it holds. */
   earlierFiles: { load?: () => void; loading: boolean };
+  /** What the input says while another application has the conversation. */
+  sharedInputPlaceholder?: (task: TaskView | null) => string | undefined;
   onRetrySessionClose(taskId: string, bindingEpoch: string): void;
   onRetryModelsCatalog(): void;
   onOpenAttachment(
@@ -275,8 +280,9 @@ export function TaskComposer({
         modelsCatalogFeedback,
         membershipFeedback,
       ].map((entry) =>
-        entry && entry.tone === "attention" && !entry.dismissed ? (
+        entry && entry.tone !== "quiet" && !entry.dismissed ? (
           <FeedbackNotice
+            tone={entry.tone}
             key={`${statuses.epoch}:${entry.key}:${entry.cycle}`}
             title={t(entry.id, entry.values)}
             detailsLabel={t("feedback.details")}
@@ -369,7 +375,19 @@ export function TaskComposer({
         sendDisabledReason={inputDisabledReason}
         approvalModeControl={approvalModeControl}
         contextUsage={
-          activeTask && <ContextUsage context={activeTask.context} />
+          activeTask && (
+            <ContextUsage
+              key={activeTask.id}
+              context={activeTask.context}
+              compact={slashCommands.find(
+                (command) => command.name === "compact",
+              )!}
+              onCompact={() => runSlashCommand("compact")}
+            />
+          )
+        }
+        placeholder={
+          newTaskDraftActive ? undefined : sharedInputPlaceholder?.(activeTask)
         }
         archived={Boolean(activeTask?.archived)}
         closing={activeTask?.lifecycle === "closing"}
@@ -515,8 +533,13 @@ export function TaskComposer({
               draft={currentComposerDraft}
               draftOf={queuedMessageDraft}
               shortcutEnabled={queueShortcutEnabled}
+              historyUnconfirmed={
+                !taskOperationInFlight &&
+                snapshot.capabilities.taskHistoryPersistenceHealth ===
+                  "outcome_unknown"
+              }
               onAction={(message, action) =>
-                void queueAction(activeTask.id, message, action)
+                void queueAction(activeTask, message, action)
               }
             />
           ) : null
@@ -556,8 +579,7 @@ export function TaskComposer({
         onSubmit={(delivery) => void submitRun(delivery)}
         onInsertQueued={
           activeTask && nextInsertableQueued
-            ? () =>
-                void queueAction(activeTask.id, nextInsertableQueued, "insert")
+            ? () => void queueAction(activeTask, nextInsertableQueued, "insert")
             : undefined
         }
         onStop={() => void submission.cancelRun()}
@@ -581,7 +603,11 @@ export function TaskComposer({
         }}
         reasoningEffortPending={reasoningEffort.pending}
         onSelectReasoningEffort={(effort) =>
-          void reasoningEffort.select(composerModelOption, effort)
+          void reasoningEffort.select(
+            composerModelOption,
+            effort,
+            newTaskDraftActive ? null : (activeTask?.id ?? null),
+          )
         }
       />
     </>

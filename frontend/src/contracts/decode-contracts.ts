@@ -1,7 +1,5 @@
 import type {
   ConversationOutputView,
-  FileVersion,
-  OutputVersionView,
   ProjectPinResult,
   SearchCursor,
   TaskPinnedResult,
@@ -14,7 +12,6 @@ import {
   fileActionStates,
   fileOpenKinds,
   outputKinds,
-  versionGaps,
   audioMediaTypes,
   maxPreviewPlaybackBytes,
   maxPreviewImageBytes,
@@ -31,6 +28,7 @@ import {
   runProviderReasons,
   executionLosses,
   executionAvailabilities,
+  executionRefusals,
   recoveryBlockers,
   type ExecutionStatus,
   type RunRecovery,
@@ -39,6 +37,19 @@ import {
   accountAttemptActions,
   accountAttemptOutcomes,
   taskActionBlockers,
+  sharedBusyReasons,
+  sharedNotices,
+  sharedProducts,
+  sharedSegmentKinds,
+  sharedSegmentStates,
+  sharedRefusals,
+  newTasksNotSharedReasons,
+  sharedFolderStates,
+  sharedRootProblems,
+  sharedStates,
+  sharedTakeovers,
+  sharedChangeRefusals,
+  sharedChanges,
   taskNavigationSignals,
   type RunModelError,
 } from "./contracts.ts";
@@ -98,6 +109,7 @@ import {
   type WaitingInputView,
   type WaitingInputQueue,
   type InsertInputResult,
+  type InterruptInputResult,
   type WithdrawInputResult,
   type StopInputResult,
   type AdditionalInputView,
@@ -144,6 +156,8 @@ import {
   type RunView,
   type RunToolLog,
   type RunProcess,
+  type ProcessStep,
+  type ProcessToolKind,
   type ThinkingView,
   processToolKinds,
   type RunFileReferences,
@@ -153,6 +167,14 @@ import {
   type GlobalInstructionsView,
   type GlobalInstructionsSaveResult,
   type RunManifest,
+  type SharedMessage,
+  type SharedMessagePart,
+  type SharedMessagesPage,
+  type SharedSegment,
+  type SharedSegments,
+  type TaskSharing,
+  type TaskSharingRow,
+  type SharedCopyView,
   type TaskSummary,
   type ViewScope,
   type AttachmentChooseResult,
@@ -223,11 +245,14 @@ import {
   type TaskRestoreResult,
   type TaskRunResult,
   type TaskModelSelectionResult,
+  type TaskReasoningEffortResult,
   type ToolView,
   type FileReferenceView,
   type FileDescriptionResult,
   type FilePreviewResponse,
   type FileChangeDiffResult,
+  type FileChangesPage,
+  type FileChangeView,
   type UiRecord,
   type AppSnapshot,
   type AutomaticWorkspaceRootMutationResult,
@@ -320,6 +345,7 @@ const uiRecordStates = [
   "denied_session",
   "cancelled",
   "unanswered",
+  "skipped_for_input",
 ] as const;
 const permissionDecisionSources = [
   "core_safety",
@@ -1893,12 +1919,12 @@ function decodeReasoningEffortChoice(
   );
   if (efforts.length < 2 || new Set(efforts).size !== efforts.length)
     fail(`${path}.efforts`, "expected two distinct efforts or more");
-  const selected = nullableEnum(
+  const selected = enumValue(
     choice.selected,
     `${path}.selected`,
     reasoningEfforts,
-  ) as ReasoningEffort | null;
-  if (selected !== null && !efforts.includes(selected))
+  ) as ReasoningEffort;
+  if (!efforts.includes(selected))
     fail(`${path}.selected`, "expected one of the offered efforts");
   return { efforts, selected };
 }
@@ -2217,15 +2243,7 @@ export function decodeWorkspaceDirectory(
 export function decodeFileDescription(
   value: unknown,
 ): FileDescriptionResult | { state: "busy"; file: null } {
-  const versioned = Object.hasOwn(record(value, "$"), "version");
-  const item = object(
-    value,
-    "$",
-    versioned ? ["state", "file", "version"] : ["state", "file"],
-  );
-  const version = versioned
-    ? { version: decodeFileVersion(item.version, "$.version") }
-    : undefined;
+  const item = object(value, "$", ["state", "file"]);
   const state = enumValue(item.state, "$.state", [
     "ready",
     "busy",
@@ -2236,7 +2254,7 @@ export function decodeFileDescription(
   ] as const);
   if (state !== "ready") {
     if (item.file !== null) fail("$.file", "only a ready answer has a file");
-    return { state, file: null, ...version };
+    return { state, file: null };
   }
   const kind = enumValue(record(item.file, "$.file").kind, "$.file.kind", [
     "image",
@@ -2253,7 +2271,6 @@ export function decodeFileDescription(
   const sizeBytes = u64WireInteger(file.sizeBytes, "$.file.sizeBytes");
   if (kind === "image")
     return {
-      ...version,
       state,
       file: {
         kind,
@@ -2263,9 +2280,8 @@ export function decodeFileDescription(
       },
     };
   if (kind === "video" || kind === "audio")
-    return { ...version, state, file: { kind, sizeBytes } };
+    return { state, file: { kind, sizeBytes } };
   return {
-    ...version,
     state,
     file: {
       kind,
@@ -2274,36 +2290,47 @@ export function decodeFileDescription(
     },
   };
 }
-function decodeFileVersion(value: unknown, path: string): FileVersion {
-  const item = object(value, path, ["number", "unavailable"]);
-  if (!Number.isSafeInteger(item.number) || Number(item.number) < 1)
-    fail(`${path}.number`, "expected a version number");
-  return {
-    number: Number(item.number),
-    unavailable:
-      item.unavailable === null
-        ? null
-        : enumValue(item.unavailable, `${path}.unavailable`, versionGaps),
-  };
-}
-/// Every version of an output, the first one first; none when the output is
-/// gone or out of reach.
-export function decodeOutputVersions(value: unknown): OutputVersionView[] {
-  const item = object(value, "$", ["versions"]);
-  const versions = arrayValue(item.versions, "$.versions", (raw, path) => {
-    const entry = object(raw, path, ["runId", "sizeBytes", "version"]);
-    return {
-      runId: positiveWireId(entry.runId, `${path}.runId`),
-      sizeBytes:
-        entry.sizeBytes === null
-          ? null
-          : u64WireInteger(entry.sizeBytes, `${path}.sizeBytes`),
-      version: decodeFileVersion(entry.version, `${path}.version`),
-    };
+/// A page of what a Task's Runs changed. A Run that goes on from the page
+/// before is named again, so each page is in order by itself.
+export function decodeFileChangesPage(value: unknown): FileChangesPage {
+  const item = object(value, "$", ["runs", "next"]);
+  const runs = arrayValue(item.runs, "$.runs", (raw, path) => {
+    const run = object(raw, path, ["runId", "changes"]);
+    const changes = arrayValue(
+      run.changes,
+      `${path}.changes`,
+      decodeFileChange,
+    );
+    if (
+      changes.length === 0 ||
+      changes.some(
+        ({ order }, index) =>
+          index > 0 && BigInt(order) <= BigInt(changes[index - 1]!.order),
+      )
+    )
+      fail(`${path}.changes`, "a listed Run has changes, in order");
+    return { runId: positiveWireId(run.runId, `${path}.runId`), changes };
   });
-  if (versions.some(({ version }, index) => version.number !== index + 1))
-    fail("$.versions", "versions are numbered in order");
-  return versions;
+  if (
+    runs.some(
+      ({ runId }, index) =>
+        index > 0 && BigInt(runId) <= BigInt(runs[index - 1]!.runId),
+    )
+  )
+    fail("$.runs", "Runs are listed in order");
+  if (item.next === null) return { runs, next: null };
+  const next = object(item.next, "$.next", ["runId", "order"]);
+  const last = runs.at(-1);
+  if (
+    !last ||
+    next.runId !== last.runId ||
+    next.order !== last.changes.at(-1)!.order
+  )
+    fail("$.next", "a page goes on from its last record");
+  return {
+    runs,
+    next: { runId: last!.runId, order: last!.changes.at(-1)!.order },
+  };
 }
 /// One side of an image the Host derives from: past this it is a file.
 function sourceSide(value: unknown, path: string): number {
@@ -2316,6 +2343,19 @@ function sourceSide(value: unknown, path: string): number {
     fail(path, "invalid image dimension");
   return value as number;
 }
+/** Where the Host serves what a preview hands over: under the origin its
+ * WebView gives the interface's own assets, on either platform. */
+const previewAddress =
+  /^(?:https:\/\/native-sdk-app\.localhost|zero:\/\/app)\/preview\/[a-f0-9]{48}$/;
+
+function handedOver(entry: Record<string, unknown>, path: string) {
+  const address = stringValue(entry.address, `${path}.address`);
+  const version = stringValue(entry.version, `${path}.version`);
+  if (!previewAddress.test(address) || !/^[a-f0-9]{16}$/.test(version))
+    fail(path, "invalid preview address");
+  return { address, version };
+}
+
 export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const raw = record(value, "$");
   const hasImage = Object.hasOwn(raw, "image");
@@ -2349,12 +2389,13 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   ] as const);
   const reason = hasReason
     ? enumValue(item.reason, "$.reason", [
+        "capacity",
         "image_limit",
         "animated_image",
       ] as const)
     : undefined;
-  if (reason && state !== "unsupported")
-    fail("$.reason", "reason requires unsupported preview");
+  if (reason && state !== (reason === "capacity" ? "error" : "unsupported"))
+    fail("$.reason", "reason does not go with this preview state");
   const content = stringValue(item.content, "$.content");
   const truncated = booleanValue(item.truncated, "$.truncated");
   const redacted = booleanValue(item.redacted, "$.redacted");
@@ -2364,13 +2405,12 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   ) {
     const path = `$.${kind}`;
     const entry = object(item[kind], path, [
-      "token",
+      "address",
+      "version",
       "mediaType",
       "sizeBytes",
-      "chunkBytes",
       "securityEpoch",
     ]);
-    const token = stringValue(entry.token, `${path}.token`);
     const mediaType = enumValue(
       entry.mediaType,
       `${path}.mediaType`,
@@ -2378,9 +2418,6 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     );
     const sizeBytes = Number(
       positiveU64WireId(entry.sizeBytes, `${path}.sizeBytes`),
-    );
-    const chunkBytes = Number(
-      positiveU64WireId(entry.chunkBytes, `${path}.chunkBytes`),
     );
     const securityEpoch = positiveU64WireId(
       entry.securityEpoch,
@@ -2390,13 +2427,16 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       content !== "" ||
       truncated ||
       redacted ||
-      !/^[a-f0-9]{48}$/.test(token) ||
       sizeBytes < (kind === "video" ? 16 : 12) ||
-      sizeBytes > maxPreviewPlaybackBytes ||
-      chunkBytes !== 262143
+      sizeBytes > maxPreviewPlaybackBytes
     )
       fail(path, `invalid ${kind} preview descriptor`);
-    return { token, mediaType, sizeBytes, chunkBytes, securityEpoch };
+    return {
+      ...handedOver(entry, path),
+      mediaType,
+      sizeBytes,
+      securityEpoch,
+    };
   }
   const video = hasVideo
     ? playback("video", ["video/mp4"] as const)
@@ -2405,16 +2445,15 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   let image: FilePreviewResponse["image"];
   if (hasImage) {
     const entry = object(item.image, "$.image", [
-      "token",
+      "address",
+      "version",
       "mediaType",
       "sizeBytes",
       "width",
       "height",
       "original",
-      "chunkBytes",
       "securityEpoch",
     ]);
-    const token = stringValue(entry.token, "$.image.token");
     const mediaType = enumValue(entry.mediaType, "$.image.mediaType", [
       "image/png",
       "image/jpeg",
@@ -2422,9 +2461,6 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     ] as const);
     const sizeBytes = Number(
       positiveU64WireId(entry.sizeBytes, "$.image.sizeBytes"),
-    );
-    const chunkBytes = Number(
-      positiveU64WireId(entry.chunkBytes, "$.image.chunkBytes"),
     );
     const width = positiveNumber(entry.width, "$.image.width");
     const height = positiveNumber(entry.height, "$.image.height");
@@ -2457,22 +2493,19 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       content !== "" ||
       truncated ||
       redacted ||
-      !/^[a-f0-9]{48}$/.test(token) ||
       sizeBytes > maxPreviewImageBytes ||
-      chunkBytes !== 262143 ||
       !Number.isInteger(width) ||
       !Number.isInteger(height) ||
       !bounded
     )
       fail("$.image", "invalid bounded original-image descriptor");
     image = {
-      token,
+      ...handedOver(entry, "$.image"),
       mediaType,
       sizeBytes,
       width,
       height,
       original,
-      chunkBytes,
       securityEpoch,
     };
   }
@@ -2582,40 +2615,6 @@ export function decodeMediaThumbnail(value: unknown): MediaThumbnailResponse {
     },
   };
 }
-export function decodePreviewChunk(value: unknown) {
-  const raw = record(value, "$");
-  const state = enumValue(raw.state, "$.state", [
-    "ready",
-    "stale_security",
-    "restricted",
-    "expired",
-    "error",
-  ] as const);
-  if (state !== "ready") {
-    object(value, "$", ["state"]);
-    return { state };
-  }
-  const item = object(value, "$", [
-    "state",
-    "token",
-    "offset",
-    "bytes",
-    "dataBase64",
-  ]);
-  const token = stringValue(item.token, "$.token");
-  const offset = Number(wireId(item.offset, "$.offset"));
-  const bytes = Number(positiveU64WireId(item.bytes, "$.bytes"));
-  const dataBase64 = stringValue(item.dataBase64, "$.dataBase64");
-  if (
-    !/^[a-f0-9]{48}$/.test(token) ||
-    !Number.isSafeInteger(offset) ||
-    bytes > 262143 ||
-    dataBase64.length !== Math.ceil(bytes / 3) * 4 ||
-    !/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64)
-  )
-    fail("$", "invalid preview image chunk");
-  return { state, token, offset, bytes, dataBase64 };
-}
 export function decodePreviewRelease(
   value: unknown,
   generation: string,
@@ -2690,6 +2689,7 @@ function decodeToolEntry(
     "name",
     "mcpToolName",
     "connectorNamespace",
+    "approvalRequestId",
     "input",
     "progress",
     "content",
@@ -2763,6 +2763,10 @@ function decodeToolEntry(
       item.connectorNamespace === null
         ? null
         : nonEmptyString(item.connectorNamespace, `${path}.connectorNamespace`),
+    approvalRequestId: nullableWireId(
+      item.approvalRequestId,
+      `${path}.approvalRequestId`,
+    ),
     input: stringValue(item.input, `${path}.input`),
     progress: stringValue(item.progress, `${path}.progress`),
     content: stringValue(item.content, `${path}.content`),
@@ -3024,6 +3028,36 @@ function decodeBashPresentation(
     },
   };
 }
+function decodeRefusedInput(
+  value: unknown,
+  path: string,
+): NonNullable<RunView["refusedInput"]> {
+  const item = object(value, path, [
+    "kind",
+    "returned",
+    "replacedTurnGone",
+    "goBackTo",
+  ]);
+  const kind = enumValue(item.kind, `${path}.kind`, [
+    "message_too_long",
+    "earlier_message_too_long",
+  ] as const);
+  const goBackTo =
+    item.goBackTo === null
+      ? null
+      : positiveU64WireId(item.goBackTo, `${path}.goBackTo`);
+  if (goBackTo !== null && kind !== "earlier_message_too_long")
+    fail(`${path}.goBackTo`, "no earlier message is in the way");
+  return {
+    kind,
+    returned: booleanValue(item.returned, `${path}.returned`),
+    replacedTurnGone: booleanValue(
+      item.replacedTurnGone,
+      `${path}.replacedTurnGone`,
+    ),
+    goBackTo,
+  };
+}
 function decodeModelError(value: unknown, path: string): RunModelError | null {
   if (value === null) return null;
   const item = object(value, path, [
@@ -3077,7 +3111,7 @@ function decodeModelError(value: unknown, path: string): RunModelError | null {
       item.retryAfterMs === null
         ? null
         : u64WireInteger(item.retryAfterMs, `${path}.retryAfterMs`),
-    attempts: positiveU64WireId(item.attempts, `${path}.attempts`),
+    attempts: u64WireInteger(item.attempts, `${path}.attempts`),
     truncated: booleanValue(item.truncated, `${path}.truncated`),
     hostRedacted: booleanValue(item.hostRedacted, `${path}.hostRedacted`),
     hostTruncated: booleanValue(item.hostTruncated, `${path}.hostTruncated`),
@@ -3088,6 +3122,8 @@ function decodeModelError(value: unknown, path: string): RunModelError | null {
   };
   if (BigInt(result.attempts) > 4294967295n)
     fail(`${path}.attempts`, "expected u32");
+  if (result.attempts === "0" && result.httpStatus !== null)
+    fail(`${path}.attempts`, "an answered request was attempted");
   if (!result.message && !result.hostRedacted && !result.hostTruncated)
     fail(`${path}.message`, "expected model failure message");
   return result;
@@ -3359,8 +3395,11 @@ function processAnchor(value: unknown, path: string) {
   return n;
 }
 
-/** The tool a process line names, and the connector it belongs to. */
-function decodeProcessTool(tool: Record<string, unknown>, path: string) {
+/** The step a process line names, and the connector its tool belongs to. */
+function decodeProcessStep(
+  tool: Record<string, unknown>,
+  path: string,
+): ProcessStep {
   const kind = enumValue(tool.kind, path, processToolKinds);
   const connectorNamespace =
     tool.connectorNamespace === null
@@ -3369,10 +3408,21 @@ function decodeProcessTool(tool: Record<string, unknown>, path: string) {
   if (connectorNamespace !== null && kind !== "mcp")
     fail(path, "only a connector's tool has a connector");
   return {
+    order: positiveU64WireId(tool.order, path),
     kind,
     target: tool.target === null ? null : stringValue(tool.target, path),
     connectorNamespace,
   };
+}
+
+function decodeToolCounts(value: unknown, path: string) {
+  const counts: Partial<Record<ProcessToolKind, number>> = {};
+  for (const [key, count] of Object.entries(record(value, path))) {
+    const kind = enumValue(key, path, processToolKinds);
+    counts[kind] = nonNegativeNumber(count, path);
+    if (counts[kind] === 0) fail(path, "expected a nonempty tool category");
+  }
+  return counts;
 }
 
 function decodeRunProcess(value: unknown, path: string): RunProcess {
@@ -3389,9 +3439,11 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       "firstOrder",
       "lastOrder",
       "tools",
+      "completed",
+      "changedFiles",
+      "lastTool",
       "failed",
       "thinking",
-      "firstTool",
       "thinkingElapsedMs",
       "unfinished",
       "runningCount",
@@ -3405,20 +3457,42 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
     )
       fail(p, "process segments must follow activity order");
     previous = BigInt(lastOrder);
-    const tools: RunProcess["segments"][number]["tools"] = {};
-    for (const [key, count] of Object.entries(record(s.tools, p))) {
-      const kind = enumValue(key, p, processToolKinds);
-      tools[kind] = nonNegativeNumber(count, p);
-      if (tools[kind] === 0) fail(p, "expected a nonempty tool category");
-    }
+    const tools = decodeToolCounts(s.tools, p);
     const toolCount = Object.values(tools).reduce((sum, n) => sum + n, 0);
-    const firstTool =
-      s.firstTool === null
+    const completed = decodeToolCounts(s.completed, p);
+    const changedFiles = arrayValue(s.changedFiles, p, (value, at) => {
+      const file = object(value, at, ["kind", "path"]);
+      return {
+        kind: enumValue(file.kind, at, ["write", "edit"] as const),
+        path: nonEmptyString(file.path, at),
+      };
+    });
+    const last =
+      s.lastTool === null
         ? null
-        : decodeProcessTool(
-            object(s.firstTool, p, ["kind", "target", "connectorNamespace"]),
-            p,
-          );
+        : object(s.lastTool, p, [
+            "order",
+            "kind",
+            "target",
+            "connectorNamespace",
+            "state",
+          ]);
+    const lastTool =
+      last === null
+        ? null
+        : {
+            ...decodeProcessStep(last, p),
+            state: enumValue(last.state, p, [
+              "running",
+              "completed",
+              "failed",
+            ] as const),
+          };
+    /** A step of this group: within its orders, of a kind it counts. */
+    const belongs = (step: ProcessStep) =>
+      BigInt(step.order) >= BigInt(firstOrder) &&
+      BigInt(step.order) <= BigInt(lastOrder) &&
+      Boolean(tools[step.kind]);
     const failed = nonNegativeNumber(s.failed, p);
     const unfinished = nonNegativeNumber(s.unfinished, p);
     const thinking = nonNegativeNumber(s.thinking, p);
@@ -3427,10 +3501,29 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       failed + unfinished > toolCount ||
       (!thinking && (thinkingElapsedMs !== "0" || !toolCount)) ||
       toolCount > 20 ||
-      (firstTool === null) !== (toolCount === 0) ||
-      (firstTool && !tools[firstTool.kind])
+      (lastTool === null) !== (toolCount === 0) ||
+      (lastTool &&
+        (!belongs(lastTool) || (lastTool.state === "failed" && !failed)))
     )
       fail(p, "invalid process group");
+    if (
+      processToolKinds.some(
+        (kind) => (completed[kind] ?? 0) > (tools[kind] ?? 0),
+      ) ||
+      Object.values(completed).reduce((sum, n) => sum + n, 0) >
+        toolCount - failed
+    )
+      fail(p, "more steps succeeded than the group holds");
+    if (
+      changedFiles.length > 2 ||
+      (changedFiles.length &&
+        (["write", "edit"] as const).some(
+          (kind) =>
+            changedFiles.filter((file) => file.kind === kind).length !==
+            (completed[kind] ?? 0),
+        ))
+    )
+      fail(p, "changed files must be named together or not at all");
     const r =
       s.running === null
         ? null
@@ -3445,18 +3538,14 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       r === null
         ? null
         : {
-            ...decodeProcessTool(r, p),
-            order: positiveU64WireId(r.order, p),
+            ...decodeProcessStep(r, p),
             startedAtMs: decodeSubmittedAtUnixMs(r.startedAtMs, p),
           };
     const runningCount = nonNegativeNumber(s.runningCount, p);
     if (
       runningCount > toolCount ||
       (running === null) !== (runningCount === 0) ||
-      (running &&
-        (BigInt(running.order) < BigInt(firstOrder) ||
-          BigInt(running.order) > BigInt(lastOrder) ||
-          !tools[running.kind]))
+      (running && !belongs(running))
     )
       fail(p, "invalid running tool");
     return {
@@ -3467,7 +3556,9 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       failed,
       unfinished,
       thinking,
-      firstTool,
+      completed,
+      changedFiles,
+      lastTool,
       thinkingElapsedMs,
       runningCount,
       running,
@@ -3547,6 +3638,106 @@ function decodeRunFileReferences(
   };
 }
 /** One page of `metawork.tasks.process`, in activity order after `afterOrder`. */
+function decodeSharedMessagePart(
+  value: unknown,
+  path: string,
+): SharedMessagePart {
+  const kind = enumValue(record(value, path).kind, `${path}.kind`, [
+    "text",
+    "tool_use",
+    "tool_result",
+    "image",
+    "unknown",
+  ] as const);
+  const text = (item: JsonObject, name: string) =>
+    stringValue(item[name], `${path}.${name}`);
+  switch (kind) {
+    case "text": {
+      const item = object(value, path, ["kind", "text"]);
+      return { kind, text: text(item, "text") };
+    }
+    case "tool_use": {
+      const item = object(value, path, ["kind", "id", "name", "input"]);
+      return {
+        kind,
+        id: text(item, "id"),
+        name: text(item, "name"),
+        input: text(item, "input"),
+      };
+    }
+    case "tool_result": {
+      const item = object(value, path, ["kind", "id", "content", "failed"]);
+      return {
+        kind,
+        id: text(item, "id"),
+        content: text(item, "content"),
+        failed: booleanValue(item.failed, `${path}.failed`),
+      };
+    }
+    default:
+      object(value, path, ["kind"]);
+      return { kind };
+  }
+}
+export function decodeSharedMessagesPage(
+  value: unknown,
+  from: number,
+): SharedMessagesPage {
+  const path = "$sharedMessages";
+  const item = object(value, path, [
+    "generation",
+    "requestId",
+    "state",
+    "securityEpoch",
+    "first",
+    "messages",
+    "next",
+  ]);
+  let previous = from - 1;
+  const messages = arrayValue(
+    item.messages,
+    `${path}.messages`,
+    (entry, entryPath): SharedMessage => {
+      const message = object(entry, entryPath, [
+        "index",
+        "role",
+        "truncated",
+        "parts",
+      ]);
+      const index = countValue(message.index, `${entryPath}.index`);
+      if (index <= previous) fail(entryPath, "messages out of order");
+      previous = index;
+      return {
+        index,
+        role: enumValue(message.role, `${entryPath}.role`, [
+          "user",
+          "assistant",
+          "other",
+        ] as const),
+        truncated: booleanValue(message.truncated, `${entryPath}.truncated`),
+        parts: arrayValue(
+          message.parts,
+          `${entryPath}.parts`,
+          decodeSharedMessagePart,
+        ),
+      };
+    },
+  );
+  const next =
+    item.next === null ? null : countValue(item.next, `${path}.next`);
+  // A page that names a next one has moved on, so reading always ends.
+  if (next !== null && next <= previous) fail(path, "page does not advance");
+  if (next !== null && messages.length === 0)
+    fail(path, "page does not advance");
+  return {
+    generation: positiveWireId(item.generation, `${path}.generation`),
+    requestId: positiveWireId(item.requestId, `${path}.requestId`),
+    state: enumValue(item.state, `${path}.state`, ["ready", "stale"] as const),
+    first: countValue(item.first, `${path}.first`),
+    messages,
+    next,
+  };
+}
 export function decodeRunProcessPage(
   value: unknown,
   afterOrder: string,
@@ -3727,8 +3918,16 @@ function decodeRunMemory(value: unknown, path: string): RunMemory | null {
 }
 
 function decodeExecutionStatus(value: unknown, path: string): ExecutionStatus {
-  const item = object(value, path, ["availability", "restartAvailable"]);
-  const result = {
+  const refused =
+    typeof value === "object" &&
+    value !== null &&
+    Object.hasOwn(value, "refusal");
+  const item = object(value, path, [
+    "availability",
+    "restartAvailable",
+    ...(refused ? ["refusal"] : []),
+  ]);
+  const result: ExecutionStatus = {
     availability: enumValue(
       item.availability,
       `${path}.availability`,
@@ -3738,7 +3937,18 @@ function decodeExecutionStatus(value: unknown, path: string): ExecutionStatus {
       item.restartAvailable,
       `${path}.restartAvailable`,
     ),
+    ...(refused
+      ? {
+          refusal: enumValue(
+            item.refusal,
+            `${path}.refusal`,
+            executionRefusals,
+          ),
+        }
+      : {}),
   };
+  if (refused && result.availability !== "paused")
+    fail(path, "a refusal pauses starts");
   if (result.availability === "available" && result.restartAvailable)
     fail(path, "nothing holds starts back, so there is nothing to restart");
   return result;
@@ -3761,7 +3971,14 @@ function decodeRunRecovery(value: unknown, path: string): RunRecovery | null {
 
 function decodeRun(value: unknown, path: string): RunView {
   const fileReferences = Object.hasOwn(record(value, path), "fileReferences");
+  const refusedInput = Object.hasOwn(record(value, path), "refusedInput");
+  const leftConversation = Object.hasOwn(
+    record(value, path),
+    "leftConversation",
+  );
   const item = object(value, path, [
+    ...(leftConversation ? ["leftConversation"] : []),
+    ...(refusedInput ? ["refusedInput"] : []),
     "elapsedMs",
     "submittedAtUnixMs",
     "finishedAtUnixMs",
@@ -3772,6 +3989,7 @@ function decodeRun(value: unknown, path: string): RunView {
     "editAdmitted",
     "recovery",
     "forgotten",
+    "contextCompacted",
     "phase",
     "permissionProfile",
     "permissionInteraction",
@@ -3892,6 +4110,27 @@ function decodeRun(value: unknown, path: string): RunView {
     editAdmitted: booleanValue(item.editAdmitted, `${path}.editAdmitted`),
     recovery,
     forgotten,
+    ...(refusedInput
+      ? {
+          refusedInput: decodeRefusedInput(
+            item.refusedInput,
+            `${path}.refusedInput`,
+          ),
+        }
+      : {}),
+    ...(leftConversation
+      ? {
+          leftConversation: enumValue(
+            item.leftConversation,
+            `${path}.leftConversation`,
+            ["rewound", "not_saved"] as const,
+          ),
+        }
+      : {}),
+    contextCompacted: booleanValue(
+      item.contextCompacted,
+      `${path}.contextCompacted`,
+    ),
     phase,
     permissionProfile: enumValue(
       item.permissionProfile,
@@ -4072,25 +4311,12 @@ function decodeConversationOutputs(
   const ids = new Set<string>();
   const paths = new Set<string>();
   return arrayValue(value, path, (raw, itemPath): ConversationOutputView => {
-    const versioned = Object.hasOwn(record(raw, itemPath), "versionCount");
     const item = object(raw, itemPath, [
       ...presentOutputFields(raw, itemPath),
       "runId",
-      ...(versioned ? ["versionCount"] : []),
     ]);
     const runId = positiveWireId(item.runId, `${itemPath}.runId`);
-    const output = {
-      ...decodeOutputFields(item, itemPath),
-      runId,
-      ...(versioned ? { versionCount: Number(item.versionCount) } : {}),
-    };
-    if (
-      versioned &&
-      (!Number.isSafeInteger(item.versionCount) ||
-        Number(item.versionCount) < 2 ||
-        output.redacted)
-    )
-      fail(itemPath, "invalid output version count");
+    const output = { ...decodeOutputFields(item, itemPath), runId };
     if (
       !runIds.has(runId) ||
       ids.has(output.id) ||
@@ -4101,6 +4327,63 @@ function decodeConversationOutputs(
     if (!output.redacted) paths.add(output.displayPath);
     return output;
   });
+}
+function decodeFileChange(value: unknown, path: string): FileChangeView {
+  const change = object(value, path, [
+    ...(Object.hasOwn(record(value, path), "outputRegistrationAdmitted")
+      ? ["outputRegistrationAdmitted"]
+      : []),
+    "id",
+    "order",
+    "kind",
+    "status",
+    "displayPath",
+    "fromDisplayPath",
+    "beforeBytes",
+    "afterBytes",
+    "diffAvailable",
+    "diffComplete",
+    "redacted",
+  ]);
+  const kind = enumValue(change.kind, `${path}.kind`, [
+    "created",
+    "modified",
+    "deleted",
+    "moved",
+  ] as const);
+  const fromDisplayPath =
+    change.fromDisplayPath === null
+      ? null
+      : stringValue(change.fromDisplayPath, `${path}.fromDisplayPath`);
+  if ((kind === "moved") !== (fromDisplayPath !== null))
+    fail(path, "moved changes alone require a source path");
+  if (
+    Object.hasOwn(change, "outputRegistrationAdmitted") &&
+    (change.outputRegistrationAdmitted !== true ||
+      change.redacted !== false ||
+      change.status !== "applied" ||
+      (kind !== "created" && kind !== "modified"))
+  )
+    fail(path, "invalid output registration eligibility");
+  return {
+    ...(change.outputRegistrationAdmitted === true
+      ? { outputRegistrationAdmitted: true as const }
+      : {}),
+    id: stringValue(change.id, `${path}.id`),
+    order: positiveWireId(change.order, `${path}.order`),
+    kind,
+    status: enumValue(change.status, `${path}.status`, [
+      "applied",
+      "partial",
+    ] as const),
+    displayPath: stringValue(change.displayPath, `${path}.displayPath`),
+    fromDisplayPath,
+    beforeBytes: wireId(change.beforeBytes, `${path}.beforeBytes`),
+    afterBytes: wireId(change.afterBytes, `${path}.afterBytes`),
+    diffAvailable: booleanValue(change.diffAvailable, `${path}.diffAvailable`),
+    diffComplete: booleanValue(change.diffComplete, `${path}.diffComplete`),
+    redacted: booleanValue(change.redacted, `${path}.redacted`),
+  };
 }
 function decodeRunFileChanges(
   value: unknown,
@@ -4113,73 +4396,7 @@ function decodeRunFileChanges(
     "complete",
     "incomplete",
   ] as const);
-  const changes = arrayValue(
-    item.changes,
-    `${path}.changes`,
-    (value, itemPath) => {
-      const change = object(value, itemPath, [
-        ...(Object.hasOwn(record(value, itemPath), "outputRegistrationAdmitted")
-          ? ["outputRegistrationAdmitted"]
-          : []),
-        "id",
-        "order",
-        "kind",
-        "status",
-        "displayPath",
-        "fromDisplayPath",
-        "beforeBytes",
-        "afterBytes",
-        "diffAvailable",
-        "diffComplete",
-        "redacted",
-      ]);
-      const kind = enumValue(change.kind, `${itemPath}.kind`, [
-        "created",
-        "modified",
-        "deleted",
-        "moved",
-      ] as const);
-      const fromDisplayPath =
-        change.fromDisplayPath === null
-          ? null
-          : stringValue(change.fromDisplayPath, `${itemPath}.fromDisplayPath`);
-      if ((kind === "moved") !== (fromDisplayPath !== null))
-        fail(itemPath, "moved changes alone require a source path");
-      if (
-        Object.hasOwn(change, "outputRegistrationAdmitted") &&
-        (change.outputRegistrationAdmitted !== true ||
-          change.redacted !== false ||
-          change.status !== "applied" ||
-          (kind !== "created" && kind !== "modified"))
-      )
-        fail(itemPath, "invalid output registration eligibility");
-      return {
-        ...(change.outputRegistrationAdmitted === true
-          ? { outputRegistrationAdmitted: true as const }
-          : {}),
-        id: stringValue(change.id, `${itemPath}.id`),
-        order: positiveWireId(change.order, `${itemPath}.order`),
-        kind,
-        status: enumValue(change.status, `${itemPath}.status`, [
-          "applied",
-          "partial",
-        ] as const),
-        displayPath: stringValue(change.displayPath, `${itemPath}.displayPath`),
-        fromDisplayPath,
-        beforeBytes: wireId(change.beforeBytes, `${itemPath}.beforeBytes`),
-        afterBytes: wireId(change.afterBytes, `${itemPath}.afterBytes`),
-        diffAvailable: booleanValue(
-          change.diffAvailable,
-          `${itemPath}.diffAvailable`,
-        ),
-        diffComplete: booleanValue(
-          change.diffComplete,
-          `${itemPath}.diffComplete`,
-        ),
-        redacted: booleanValue(change.redacted, `${itemPath}.redacted`),
-      };
-    },
-  );
+  const changes = arrayValue(item.changes, `${path}.changes`, decodeFileChange);
   return { observation, changes };
 }
 function decodeRunActivity(value: unknown, path: string): RunActivity | null {
@@ -4223,7 +4440,7 @@ function decodeRunActivity(value: unknown, path: string): RunActivity | null {
   return fail(`${path}.kind`, "unexpected Run activity");
 }
 function decodeConversationContext(value: unknown, path: string) {
-  const item = object(value, path, ["usage", "pressure", "lastAutoCompact"]);
+  const item = object(value, path, ["usage", "pressure"]);
   const usage =
     item.usage === null
       ? null
@@ -4299,47 +4516,7 @@ function decodeConversationContext(value: unknown, path: string) {
             );
           return result;
         })();
-  const lastAutoCompact =
-    item.lastAutoCompact === null
-      ? null
-      : (() => {
-          const compactItem = object(
-            item.lastAutoCompact,
-            `${path}.lastAutoCompact`,
-            ["sourceRunId", "dropped", "kept", "beforeTokens", "afterTokens"],
-          );
-          const result = {
-            sourceRunId: positiveWireId(
-              compactItem.sourceRunId,
-              `${path}.lastAutoCompact.sourceRunId`,
-            ),
-            dropped: wireId(
-              compactItem.dropped,
-              `${path}.lastAutoCompact.dropped`,
-            ),
-            kept: wireId(compactItem.kept, `${path}.lastAutoCompact.kept`),
-            beforeTokens: wireId(
-              compactItem.beforeTokens,
-              `${path}.lastAutoCompact.beforeTokens`,
-            ),
-            afterTokens: wireId(
-              compactItem.afterTokens,
-              `${path}.lastAutoCompact.afterTokens`,
-            ),
-          };
-          const before = BigInt(result.beforeTokens);
-          const after = BigInt(result.afterTokens);
-          if (!(
-            (before === 0n && after === 0n) ||
-            (before > 0n && after <= before)
-          ))
-            fail(
-              `${path}.lastAutoCompact`,
-              "compact token counts are inconsistent",
-            );
-          return result;
-        })();
-  return { usage, pressure, lastAutoCompact };
+  return { usage, pressure };
 }
 function decodeCompact(value: unknown, path: string): CompactView {
   const item = object(value, path, [
@@ -4640,8 +4817,11 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
       : nonEmptyString(item.reviewReason, `${path}.reviewReason`);
   if (
     // Nobody answers a cancelled request, nor one an unattended run's wait
-    // ended unanswered; every other record has its answerer.
-    (state === "cancelled" || state === "unanswered") !==
+    // ended unanswered, nor one an inserted message dropped; every other
+    // record has its answerer.
+    (state === "cancelled" ||
+      state === "unanswered" ||
+      state === "skipped_for_input") !==
       (answeredBy === null) ||
     (answeredBy === "reviewer") !== (reviewReason !== null) ||
     ((answeredBy === "reviewer" || answeredBy === "policy") &&
@@ -5061,6 +5241,188 @@ function inputOperationId(value: unknown, path: string): string {
     fail(path, "expected bounded printable operation identity");
   return id;
 }
+function countValue(value: unknown, path: string) {
+  const count = numberValue(value, path);
+  if (count < 0) fail(path, "expected non-negative safe integer");
+  return count;
+}
+function decodeTaskSharing(value: unknown, path: string): TaskSharing {
+  const item = object(value, path, [
+    "state",
+    "product",
+    "pid",
+    "reason",
+    "sinceMs",
+    "wakeups",
+    "previousExecution",
+    "checking",
+    "loading",
+    "loadFailed",
+    "newerFormat",
+    "root",
+    "takeover",
+    "refusal",
+    "notice",
+    "fromCopy",
+    "wakeupsEnded",
+    "messageReturned",
+    "editReturned",
+    "loaded",
+    "controls",
+    "content",
+    "folder",
+  ]);
+  const controls = object(item.controls, `${path}.controls`, [
+    "send",
+    "takeOver",
+    "rename",
+    "archive",
+    "delete",
+    "change",
+    "copy",
+  ]);
+  const flag = (name: string) =>
+    booleanValue(controls[name], `${path}.controls.${name}`);
+  const content =
+    item.content === null
+      ? null
+      : object(item.content, `${path}.content`, [
+          "version",
+          "total",
+          "begins",
+          "rewritten",
+          "compactBoundary",
+          "writer",
+          "afterRunId",
+        ]);
+  const takeover = enumValue(
+    item.takeover,
+    `${path}.takeover`,
+    sharedTakeovers,
+  );
+  const refusal = nullableEnum(item.refusal, `${path}.refusal`, sharedRefusals);
+  if ((takeover === "refused") !== (refusal !== null))
+    fail(path, "inconsistent takeover");
+  return {
+    state: enumValue(item.state, `${path}.state`, sharedStates),
+    product: enumValue(item.product, `${path}.product`, sharedProducts),
+    pid: item.pid === null ? null : countValue(item.pid, `${path}.pid`),
+    reason: nullableEnum(item.reason, `${path}.reason`, sharedBusyReasons),
+    sinceMs:
+      item.sinceMs === null
+        ? null
+        : countValue(item.sinceMs, `${path}.sinceMs`),
+    wakeups: countValue(item.wakeups, `${path}.wakeups`),
+    previousExecution: booleanValue(
+      item.previousExecution,
+      `${path}.previousExecution`,
+    ),
+    checking: booleanValue(item.checking, `${path}.checking`),
+    loading: booleanValue(item.loading, `${path}.loading`),
+    loadFailed: booleanValue(item.loadFailed, `${path}.loadFailed`),
+    newerFormat: booleanValue(item.newerFormat, `${path}.newerFormat`),
+    root: nullableEnum(item.root, `${path}.root`, sharedRootProblems),
+    takeover,
+    refusal,
+    notice: enumValue(item.notice, `${path}.notice`, sharedNotices),
+    fromCopy: booleanValue(item.fromCopy, `${path}.fromCopy`),
+    wakeupsEnded: countValue(item.wakeupsEnded, `${path}.wakeupsEnded`),
+    messageReturned: booleanValue(
+      item.messageReturned,
+      `${path}.messageReturned`,
+    ),
+    editReturned: booleanValue(item.editReturned, `${path}.editReturned`),
+    loaded: countValue(item.loaded, `${path}.loaded`),
+    controls: {
+      send: flag("send"),
+      takeOver: controls.takeOver === null ? null : flag("takeOver"),
+      rename: flag("rename"),
+      archive: flag("archive"),
+      delete: flag("delete"),
+      change: flag("change"),
+      copy: flag("copy"),
+    },
+    content:
+      content === null
+        ? null
+        : {
+            version: countValue(content.version, `${path}.content.version`),
+            total: countValue(content.total, `${path}.content.total`),
+            begins: countValue(content.begins, `${path}.content.begins`),
+            rewritten: booleanValue(
+              content.rewritten,
+              `${path}.content.rewritten`,
+            ),
+            compactBoundary: countValue(
+              content.compactBoundary,
+              `${path}.content.compactBoundary`,
+            ),
+            writer: enumValue(
+              content.writer,
+              `${path}.content.writer`,
+              sharedProducts,
+            ),
+            afterRunId:
+              content.afterRunId === null
+                ? null
+                : String(
+                    countValue(
+                      content.afterRunId,
+                      `${path}.content.afterRunId`,
+                    ),
+                  ),
+          },
+    folder:
+      item.folder === null ? null : stringValue(item.folder, `${path}.folder`),
+  };
+}
+function decodeSharedSegments(value: unknown, path: string): SharedSegments {
+  const item = object(value, path, ["state", "version", "omitted", "items"]);
+  let previous = -1;
+  const items = arrayValue(
+    item.items,
+    `${path}.items`,
+    (entry, entryPath): SharedSegment => {
+      const segment = object(entry, entryPath, [
+        "first",
+        "last",
+        "kind",
+        "afterRunId",
+      ]);
+      const first = countValue(segment.first, `${entryPath}.first`);
+      const last = countValue(segment.last, `${entryPath}.last`);
+      if (first <= previous || last < first)
+        fail(entryPath, "shared segments out of order");
+      previous = last;
+      return {
+        first,
+        last,
+        kind: enumValue(segment.kind, `${entryPath}.kind`, sharedSegmentKinds),
+        afterRunId:
+          segment.afterRunId === null
+            ? null
+            : positiveWireId(segment.afterRunId, `${entryPath}.afterRunId`),
+      };
+    },
+  );
+  if (items.length === 0) fail(path, "shared segments must not be empty");
+  return {
+    state: enumValue(item.state, `${path}.state`, sharedSegmentStates),
+    version:
+      item.version === null
+        ? null
+        : countValue(item.version, `${path}.version`),
+    omitted: countValue(item.omitted, `${path}.omitted`),
+    items,
+  };
+}
+function decodeTaskSharingRow(value: unknown, path: string): TaskSharingRow {
+  const item = object(value, path, ["state", "product"]);
+  return {
+    state: nullableEnum(item.state, `${path}.state`, sharedStates),
+    product: enumValue(item.product, `${path}.product`, sharedProducts),
+  };
+}
 function decodeTask(
   value: unknown,
   path: string,
@@ -5068,6 +5430,13 @@ function decodeTask(
   runs: RunView[],
 ): TaskView {
   const item = object(value, path, [
+    ...(Object.hasOwn(record(value, path), "sharing") ? ["sharing"] : []),
+    ...(Object.hasOwn(record(value, path), "sharingEnded")
+      ? ["sharingEnded"]
+      : []),
+    ...(Object.hasOwn(record(value, path), "sharedSegments")
+      ? ["sharedSegments"]
+      : []),
     ...(Object.hasOwn(record(value, path), "conversationOutputs")
       ? ["conversationOutputs"]
       : []),
@@ -5101,6 +5470,7 @@ function decodeTask(
     "permissionReviewStartedAtUnixMs",
     "binding",
     "modelIntent",
+    "reasoningEffort",
     "modelSelectionAvailability",
     "mcpAuthority",
     "skillCatalog",
@@ -5184,6 +5554,11 @@ function decodeTask(
             ] as const),
           };
         })();
+  const reasoningEffort = nullableEnum(
+    item.reasoningEffort,
+    `${path}.reasoningEffort`,
+    reasoningEfforts,
+  ) as ReasoningEffort | null;
   const modelSelectionAvailability = enumValue(
     item.modelSelectionAvailability,
     `${path}.modelSelectionAvailability`,
@@ -5554,16 +5929,9 @@ function decodeTask(
   );
   if (inputSubmissions.length > 64) fail(path, "too many input submissions");
   const runIds = new Set(manifest.map((run) => run.id));
-  if (
-    (context.pressure !== null && !runIds.has(context.pressure.sourceRunId)) ||
-    (context.lastAutoCompact !== null &&
-      !runIds.has(context.lastAutoCompact.sourceRunId))
-  )
+  if (context.pressure !== null && !runIds.has(context.pressure.sourceRunId))
     fail(path, "Conversation context must reference projected Run history");
-  if (
-    binding.availability !== "available" &&
-    (context.pressure !== null || context.lastAutoCompact !== null)
-  )
+  if (binding.availability !== "available" && context.pressure !== null)
     fail(path, "detached Task cannot expose Conversation context observations");
   const compactIds = new Set(compacts.map((compact) => compact.operationId));
   if (compactIds.size !== compacts.length)
@@ -5683,7 +6051,21 @@ function decodeTask(
     item.sessionCloseRetryAvailable !== true
   )
     fail(path, "invalid Session close retry availability");
+  if (Object.hasOwn(item, "sharingEnded") && item.sharingEnded !== true)
+    fail(`${path}.sharingEnded`, "expected true");
   return {
+    ...(Object.hasOwn(item, "sharingEnded") ? { sharingEnded: true } : {}),
+    ...(Object.hasOwn(item, "sharing")
+      ? { sharing: decodeTaskSharing(item.sharing, `${path}.sharing`) }
+      : {}),
+    ...(Object.hasOwn(item, "sharedSegments")
+      ? {
+          sharedSegments: decodeSharedSegments(
+            item.sharedSegments,
+            `${path}.sharedSegments`,
+          ),
+        }
+      : {}),
     inputReady: booleanValue(item.inputReady, `${path}.inputReady`),
     ...(item.sessionCloseRetryAvailable === true
       ? { sessionCloseRetryAvailable: true as const }
@@ -5735,6 +6117,7 @@ function decodeTask(
     permissionReviewStartedAtUnixMs,
     binding,
     modelIntent,
+    reasoningEffort,
     modelSelectionAvailability,
     mcpAuthority,
     skillCatalog: decodeSkillCatalog(item.skillCatalog, `${path}.skillCatalog`),
@@ -5877,6 +6260,7 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
     "modelRef",
     "sourceGeneration",
     "protocol",
+    "reasoningEffort",
   ]);
   const bindingStatus = enumValue(
     bindingRoot.status,
@@ -5898,6 +6282,11 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
       `${path}.binding.protocol`,
       protocols,
     ),
+    reasoningEffort: nullableEnum(
+      bindingRoot.reasoningEffort,
+      `${path}.binding.reasoningEffort`,
+      reasoningEfforts,
+    ) as ReasoningEffort | null,
   };
   if (
     typeof item.input !== "object" ||
@@ -6970,9 +7359,35 @@ function decodeRunManifest({
     ),
   };
 }
+function decodeSharedCopy(value: unknown, path: string): SharedCopyView {
+  const item = object(value, path, [
+    "published",
+    "archiving",
+    "deletionHeld",
+    "refused",
+  ]);
+  const refused =
+    item.refused === null
+      ? null
+      : object(item.refused, `${path}.refused`, ["change", "why"]);
+  return {
+    published: booleanValue(item.published, `${path}.published`),
+    archiving: booleanValue(item.archiving, `${path}.archiving`),
+    deletionHeld: booleanValue(item.deletionHeld, `${path}.deletionHeld`),
+    refused: refused && {
+      change: enumValue(
+        refused.change,
+        `${path}.refused.change`,
+        sharedChanges,
+      ),
+      why: enumValue(refused.why, `${path}.refused.why`, sharedChangeRefusals),
+    },
+  };
+}
 function decodeTaskSummary(value: unknown, path: string): TaskSummary {
   const item = record(value, path);
   const hasReplyTime = Object.hasOwn(item, "lastReplyAtUnixMs");
+  const isShared = Object.hasOwn(item, "sharedCopy");
   exactKeys(item, path, [
     "id",
     "signal",
@@ -6995,6 +7410,8 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
     "latestTerminal",
     "unreadCompletionRunId",
     ...(hasReplyTime ? ["lastReplyAtUnixMs"] : []),
+    ...(Object.hasOwn(item, "sharing") ? ["sharing"] : []),
+    ...(isShared ? ["sharedCopy"] : []),
   ]);
   const operation =
     item.activeOperation === null
@@ -7093,6 +7510,8 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
             `${path}.unreadCompletionRunId`,
           ),
   };
+  if (Object.hasOwn(item, "sharing"))
+    summary.sharing = decodeTaskSharingRow(item.sharing, `${path}.sharing`);
   if (hasReplyTime) {
     const timestampPath = `${path}.lastReplyAtUnixMs`;
     const timestamp = positiveWireId(item.lastReplyAtUnixMs, timestampPath);
@@ -7100,6 +7519,11 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
       fail(timestampPath, "invalid archived reply timestamp");
     summary.lastReplyAtUnixMs = timestamp;
   }
+  if (isShared)
+    summary.sharedCopy = decodeSharedCopy(
+      item.sharedCopy,
+      `${path}.sharedCopy`,
+    );
   if (summary.deletionStatus === "deleting" && summary.lifecycle !== "closing")
     fail(path, "invalid deletion facts");
   if (
@@ -7345,6 +7769,27 @@ function bindHistoryPage(
   return () => ({ beforeRunId, nextBeforeRunId, runs: decodeRuns() });
 }
 
+function decodeNewTasksShared(
+  value: unknown,
+  path: string,
+): NonNullable<AppSnapshot["newTasksShared"]> {
+  const item = object(value, path, ["path"]);
+  return {
+    path: item.path === null ? null : nonEmptyString(item.path, `${path}.path`),
+  };
+}
+
+function decodeNewTasksNotShared(
+  value: unknown,
+  path: string,
+): NonNullable<AppSnapshot["newTasksNotShared"]> {
+  const item = object(value, path, ["reason", "path"]);
+  return {
+    reason: enumValue(item.reason, `${path}.reason`, newTasksNotSharedReasons),
+    path: item.path === null ? null : nonEmptyString(item.path, `${path}.path`),
+  };
+}
+
 export function decodeAppSnapshot(
   value: unknown,
   requested?: ViewScope,
@@ -7379,7 +7824,16 @@ export function decodeAppSnapshot(
     "$.securityEpoch",
   );
   const historyEpoch = positiveU64WireId(view.historyEpoch, "$.historyEpoch");
+  const told = record(view.context, "$.context");
+  const tellsShared = Object.hasOwn(told, "newTasksShared");
+  const tellsNotShared = Object.hasOwn(told, "newTasksNotShared");
+  if (tellsShared && tellsNotShared)
+    fail("$.context", "new Tasks are either shared or not");
+  const tellsFolder = Object.hasOwn(told, "sharedFolder");
   const root = object(view.context, "$.context", [
+    ...(tellsShared ? ["newTasksShared"] : []),
+    ...(tellsNotShared ? ["newTasksNotShared"] : []),
+    ...(tellsFolder ? ["sharedFolder"] : []),
     "execution",
     "capabilities",
     "permissions",
@@ -8145,6 +8599,31 @@ export function decodeAppSnapshot(
     taskPage,
     historyPage,
     automaticWorkspaceRoot,
+    ...(tellsShared
+      ? {
+          newTasksShared: decodeNewTasksShared(
+            root.newTasksShared,
+            "$.context.newTasksShared",
+          ),
+        }
+      : {}),
+    ...(tellsNotShared
+      ? {
+          newTasksNotShared: decodeNewTasksNotShared(
+            root.newTasksNotShared,
+            "$.context.newTasksNotShared",
+          ),
+        }
+      : {}),
+    ...(tellsFolder
+      ? {
+          sharedFolder: enumValue(
+            root.sharedFolder,
+            "$.context.sharedFolder",
+            sharedFolderStates,
+          ),
+        }
+      : {}),
     capabilities,
     permissions,
     ...context,
@@ -9196,7 +9675,10 @@ export function decodeTaskCreateResult(value: unknown): TaskCreateResult {
           : positiveWireId(item.projectId, "$.projectId"),
       taskId: positiveWireId(item.taskId, "$.taskId"),
       bindingEpoch: positiveWireId(item.bindingEpoch, "$.bindingEpoch"),
-      mcpAuthority: decodeTaskMcpAuthority(item.mcpAuthority, "$.mcpAuthority"),
+      mcpAuthority:
+        item.mcpAuthority === null
+          ? null
+          : decodeTaskMcpAuthority(item.mcpAuthority, "$.mcpAuthority"),
       reason: null,
     };
   }
@@ -9259,6 +9741,15 @@ export function decodeTaskCompletionSeenResult(
     marked: booleanValue(item.marked, "$.marked"),
   };
 }
+export function decodeSharedTaskActionResult(
+  value: unknown,
+  expectedTaskId: string,
+) {
+  const item = object(value, "$", ["taskId", "accepted"]);
+  if (positiveWireId(item.taskId, "$.taskId") !== expectedTaskId)
+    fail("$", "shared Task response identity mismatch");
+  return booleanValue(item.accepted, "$.accepted");
+}
 export function decodeTaskApprovalModeResult(
   value: unknown,
   expectedTaskId: string,
@@ -9290,6 +9781,23 @@ export function decodeTaskApprovalModeResult(
     taskId,
     approvalRevision: null,
     reason: enumValue(item.reason, "$.reason", taskApprovalModeReasons),
+  };
+}
+export function decodeTaskReasoningEffortResult(
+  value: unknown,
+  expectedTaskId: string,
+): TaskReasoningEffortResult {
+  const item = object(value, "$", ["accepted", "taskId", "reason"]);
+  const taskId = positiveWireId(item.taskId, "$.taskId");
+  if (taskId !== expectedTaskId) fail("$.taskId", "response identity mismatch");
+  if (booleanValue(item.accepted, "$.accepted")) {
+    if (item.reason !== null) fail("$.reason", "expected null");
+    return { accepted: true, taskId, reason: null };
+  }
+  return {
+    accepted: false,
+    taskId,
+    reason: enumValue(item.reason, "$.reason", taskModelSelectionReasons),
   };
 }
 export function decodeTaskModelSelectionResult(
@@ -9599,7 +10107,7 @@ export function assertUiResponseAccepted(
 export function assertTaskFlag(
   value: unknown,
   taskId: string,
-  flag: "renamed" | "deleting",
+  flag: "renamed" | "deleting" | "retried" | "kept",
 ) {
   const item = object(value, "$", ["taskId", flag]);
   if (
@@ -10120,6 +10628,38 @@ export function decodeInsertInputResult(
     accepted: false,
     reason: enumValue(item.reason, "$.reason", [
       ...insertBlockers,
+      "task_unavailable",
+    ] as const),
+  };
+}
+
+/** `{ taskId, operationId, accepted, reason }` of `tasks.interruptWithInput`. */
+export function decodeInterruptInputResult(
+  value: unknown,
+  expectedTaskId: string,
+  expectedOperationId: string,
+): InterruptInputResult {
+  const item = object(value, "$", [
+    "taskId",
+    "operationId",
+    "accepted",
+    "reason",
+  ]);
+  const identity = queuedInputIdentity(
+    item,
+    expectedTaskId,
+    expectedOperationId,
+  );
+  if (booleanValue(item.accepted, "$.accepted")) {
+    if (item.reason !== null) fail("$", "an accepted request has no reason");
+    return { ...identity, accepted: true, reason: null };
+  }
+  return {
+    ...identity,
+    accepted: false,
+    reason: enumValue(item.reason, "$.reason", [
+      ...insertBlockers,
+      "run_changed",
       "task_unavailable",
     ] as const),
   };

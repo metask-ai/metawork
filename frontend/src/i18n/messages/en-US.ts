@@ -52,6 +52,8 @@ export const enUS = {
     "This reasoning effort can't be set right now.",
   "model_picker.effort_not_saved":
     "The reasoning effort wasn't saved; the previous one still applies.",
+  "model_picker.effort_unconfirmed":
+    "It isn't confirmed that the reasoning effort was saved. Recover the task history before you send.",
   "model_picker.effort_read_failed":
     "Your saved reasoning effort cannot be read right now, so it cannot be changed. The original file was not changed. Restart MetaWork to try again.",
   "task.project_change_body":
@@ -125,7 +127,7 @@ export const enUS = {
   "run.model_error.category.invalid_request":
     "The model service did not accept this request.",
   "run.model_error.category.context_window":
-    "This conversation exceeds the model's context limit.",
+    "The conversation exceeds the model's context limit.",
   "run.model_error.category.rate_limited":
     "The model service is limiting request frequency.",
   "run.model_error.category.overloaded": "The model service is busy.",
@@ -154,8 +156,20 @@ export const enUS = {
     "This model needs a higher VIP level.",
   "run.model_error.reason.metask_concurrency_limited":
     "Your account has reached its limit of requests at the same time. Wait for other tasks to finish, then try again.",
+  "run.refused_input.message_too_long":
+    "This message is too long and was not sent.",
+  "run.refused_input.message_too_long_help":
+    "Shorten it and send it again. The conversation is unchanged.",
+  "run.refused_input.earlier_message_too_long":
+    "An earlier message is too long, so this one was not sent.",
+  "run.refused_input.earlier_message_too_long_help":
+    "Go back to before that message: edit it, shorten it and send it. Shortening only this one does not help.",
+  "run.refused_input.shorten": "Shorten it and send it again.",
+  "run.refused_input.replaced_turn_gone":
+    "The turn you edited and everything after it are gone from the shared conversation, in other apps too.",
+  "run.refused_input.edit_earlier": "Edit that message",
   "run.guidance.review_context":
-    "Shorten your next message or compact the conversation when available.",
+    "Switch to a model with a larger context, or start a new task.",
   "run.guidance.revise_instruction":
     "Revise the instruction or narrow the request before continuing.",
   "run.guidance.wait": "Please try again later.",
@@ -989,6 +1003,8 @@ export const enUS = {
   "office.request.repair": "Repair",
   "office.request.decline": "Don't download now",
   "office.request.continue": "Continue",
+  "office.request.conversation_held":
+    "This conversation takes no messages right now. Continue once it does.",
   "office.request.continue_text":
     "I approved the Office component download. Continue the Office task.",
   "office.request.action_failed": "The action could not be completed.",
@@ -1356,18 +1372,11 @@ export const enUS = {
   "run.activity.queued": "Queued",
   "run.elapsed": "Turn elapsed {duration}",
   "run.activity.starting": "Getting started",
-  "run.activity.executing_tools": "Processing tool calls",
   "run.activity.retrying_provider": "Retrying the model request",
-  "run.activity.compacting_context": "Organizing context",
+  "run.activity.compacting_context": "Compacting context",
   "run.activity.finishing": "Finishing",
+  "run.activity.waiting_user": "Waiting for you",
   "run.activity.waiting_model": "Working",
-  "run.activity.thinking": "Thinking",
-  "run.activity.writing_response": "Generating content",
-  "run.activity.inspecting_workspace": "Inspecting the workspace",
-  "run.activity.updating_content": "Updating content",
-  "run.activity.running_operation": "Running an operation",
-  "run.activity.tool_running_one": "Processing 1 tool call",
-  "run.activity.tool_running_many": "Processing {count} tool calls",
   "run.activity.retry_detail":
     "Attempt {attempt} of {max} · retrying in {delay} ms",
   "run.activity.retry_detail_now": "Attempt {attempt} of {max} · retrying now",
@@ -1394,28 +1403,46 @@ export const enUS = {
   "task.delete_confirm_title": "Delete task “{title}”?",
   "task.delete_confirm_body":
     "This permanently deletes the task and its conversation and execution history. Files in the working folder will be kept. Any running operation will be stopped first.",
+  "task.shared_delete.in_use":
+    "It is in use elsewhere, so nothing was deleted. Try again when it is free.",
+  "task.shared_delete.handing_over":
+    "This conversation is being handed over to another app, so nothing was deleted.",
+  "task.shared_delete.content_changed":
+    "This conversation has new content from elsewhere and was not deleted. Delete it again to remove the new content too.",
+  "task.shared_delete.copies_differ":
+    "Another copy of this conversation has different content. Resolve it in MetaCodes. The task was not deleted.",
+  "task.shared_delete.newer_format":
+    "A newer version wrote this conversation. Update MetaWork to delete it.",
+  "task.shared_delete.busy":
+    "This conversation is busy, so nothing was deleted. Try again later.",
+  "task.shared_delete.root_unavailable":
+    "The shared conversations folder is unavailable, so nothing was deleted.",
+  "task.shared_delete.root_moved":
+    "The shared conversations folder has moved, so nothing was deleted.",
+  "task.shared_delete.root_emptied":
+    "The contents of the shared conversations folder are gone, so nothing was deleted.",
+  "task.shared_delete.deleted":
+    "This conversation was already deleted elsewhere.",
+  "task.shared_delete.workspace_missing":
+    "The task’s working folder is gone, so nothing was deleted. Put the folder back, then delete the task.",
+  "task.shared_delete.no_answer":
+    "It is not known yet whether the shared conversation was deleted. Try again.",
+  "task.shared_delete.failed":
+    "The shared conversation could not be deleted. The task is still here.",
+  "task.delete_confirm_shared":
+    "The conversation in the shared folder will be deleted too, and MetaCodes will no longer show it.",
   "task.stop": "Stop task",
   "task.stop_confirm": "Press Esc again to stop",
   "compact.stop": "Stop compacting",
   "compact.started": "Context compaction started.",
   "compact.start_failed": "Context compaction could not be started.",
+  "compact.no_change": "Nothing to compact right now.",
+  "compact.line.compacting": "Compacting context…",
+  "compact.line.compacted": "Context compacted",
+  "compact.line.failed": "Context compaction failed",
   "compact.stop_requested": "Stopping context compaction…",
   "compact.stop_failed":
     "The stop request could not be confirmed. Refresh and try again.",
-  "compact.timeline.queued": "Context compaction queued",
-  "compact.timeline.compacting": "Compacting context…",
-  "compact.timeline.stopping": "Stopping context compaction…",
-  "compact.timeline.compacted":
-    "Context compacted · about {before} → {after} tokens",
-  "compact.timeline.no_change": "Context was already compact",
-  "compact.timeline.degraded":
-    "Context compacted with reduced fidelity · about {before} → {after} tokens",
-  "compact.timeline.aborted": "Context compaction stopped",
-  "compact.timeline.interrupted": "Context compaction was interrupted",
-  "compact.timeline.failed": "Context compaction failed",
-  "compact.phase.queued": "Compaction queued",
-  "compact.phase.compacting": "Compacting context",
-  "compact.phase.stopping": "Stopping compaction",
   "recovery.start_failed":
     "This conversation cannot continue yet. Your message is saved; send it again to retry.",
   "task.create_failed":
@@ -1453,9 +1480,13 @@ export const enUS = {
     "This run is not accepting input. Your draft is preserved.",
   "input.submitting": "Submitting…",
   "input.waiting": "Waiting",
+  "input.waiting_for_history":
+    "Checking whether the last change was saved. This is sent by itself after that.",
   "queue.label": "Queued messages",
   "queue.insert_now": "Insert now",
   "queue.insert_now_shortcut": "Insert now ({shortcut})",
+  "queue.interrupt": "Stop and send",
+  "queue.interrupt_run_changed": "The run you wanted to stop has ended",
   "queue.inserting": "Inserting…",
   "queue.starting": "Starting…",
   "queue.sending": "Sending…",
@@ -1519,11 +1550,17 @@ export const enUS = {
   "mutation.reason.rewind_position_rejected":
     "MetaWork could not place that message in the conversation, so nothing was changed. Please report this.",
   "mutation.reason.rewind_failed":
-    "The conversation could not be rewound. Nothing was changed.",
+    "MetaWork could not confirm whether the conversation was rewound, so some earlier turns may be gone. Check the conversation before you resend.",
   "mutation.reason.checkpoint_failed":
     "Run cleanup failed; messages were not continued.",
   "mutation.reason.schedule_failed":
     "The scheduled result could not be confirmed; messages were not continued.",
+  "mutation.reason.conversation_moved_on":
+    "This conversation has just changed, and what is there now is loaded. Your message was not sent; read it, then send.",
+  "mutation.reason.edit_continued_elsewhere":
+    "This message cannot be replaced: something written elsewhere is in its place or after it, or it is no longer in the conversation. The conversation was not changed.",
+  "mutation.reason.shared_conversation_unavailable":
+    "The message was not sent; you can resend it.",
   "mutation.reason.previous_run_ended":
     "The previous run did not finish normally, so this message was not sent.",
   "mutation.reason.run_changed":
@@ -1651,86 +1688,59 @@ export const enUS = {
   "run.terminal.partial_interrupted":
     "Work was interrupted before the response was complete",
   "run.terminal.partial_failed": "Work failed before the response was complete",
-  "process.kinds": "{n} kinds of actions",
-  "process.failed": "{n} failed",
+  "process.failed": "{n} didn't work",
   "process.unfinished": "{n} unfinished",
   "process.incomplete": "Unfinished",
-  "process.calls": "{n} calls",
-  "process.one_call": "1 call",
-  "process.parallel": "{n} running",
+  "process.still_running": "{n} still running",
+  "process.others": ", {n} more at once",
+  "process.step_failed": "didn't work",
+  "process.stopped_on_failure": "{step}: didn't work",
+  "process.file_separator": ", ",
   "process.less_second": "less than 1 second",
   "process.one_second": "1 second",
   "process.seconds": "{n} seconds",
   "process.exit": "exit {code}",
   "process.deliverables": "Deliverables",
-  "process.read.running": "Reading",
-  "process.read.completed": "Read",
-  "process.read.failed": "Read failed",
+  "process.read.step": "Read",
   "process.read.count": "{n} files read",
   "process.read.one": "{n} file read",
-  "process.write.running": "Writing",
-  "process.write.completed": "Wrote",
-  "process.write.failed": "Write failed",
+  "process.write.step": "Write",
   "process.write.count": "{n} files written",
   "process.write.one": "{n} file written",
-  "process.edit.running": "Editing",
-  "process.edit.completed": "Edited",
-  "process.edit.failed": "Edit failed",
+  "process.edit.step": "Edit",
   "process.edit.count": "{n} files edited",
   "process.edit.one": "{n} file edited",
-  "process.glob.running": "Finding files",
-  "process.glob.completed": "Found files",
-  "process.glob.failed": "File search failed",
+  "process.glob.step": "Find files",
   "process.glob.count": "{n} file searches",
   "process.glob.one": "{n} file search",
-  "process.grep.running": "Searching",
-  "process.grep.completed": "Searched",
-  "process.grep.failed": "Search failed",
+  "process.grep.step": "Search",
   "process.grep.count": "{n} searches",
   "process.grep.one": "{n} search",
-  "process.bash.running": "Running",
-  "process.bash.completed": "Ran",
-  "process.bash.failed": "Command failed",
+  "process.bash.step": "Run a command",
   "process.bash.count": "{n} commands run",
   "process.bash.one": "{n} command run",
-  "process.bash_output.running": "Reading output",
-  "process.bash_output.completed": "Read output",
-  "process.bash_output.failed": "Output read failed",
+  "process.bash_output.step": "Check command output",
   "process.bash_output.count": "{n} outputs read",
   "process.bash_output.one": "{n} output read",
-  "process.kill_shell.running": "Stopping",
-  "process.kill_shell.completed": "Stopped",
-  "process.kill_shell.failed": "Stop failed",
+  "process.kill_shell.step": "Stop a command",
   "process.kill_shell.count": "{n} shells stopped",
   "process.kill_shell.one": "{n} shell stopped",
-  "process.web_search.running": "Searching the web",
-  "process.web_search.completed": "Searched the web",
-  "process.web_search.failed": "Web search failed",
+  "process.web_search.step": "Search the web",
   "process.web_search.count": "{n} web searches",
   "process.web_search.one": "{n} web search",
-  "process.web_fetch.running": "Opening",
-  "process.web_fetch.completed": "Opened",
-  "process.web_fetch.failed": "Page open failed",
+  "process.web_fetch.step": "Open",
   "process.web_fetch.count": "{n} pages opened",
   "process.web_fetch.one": "{n} page opened",
-  "process.view_image.running": "Viewing",
-  "process.view_image.completed": "Viewed",
-  "process.view_image.failed": "Image view failed",
+  "process.view_image.step": "View",
   "process.view_image.count": "{n} images viewed",
   "process.view_image.one": "{n} image viewed",
-  "process.generate_image.running": "Generating an image",
-  "process.generate_image.completed": "Generated an image",
-  "process.generate_image.failed": "Image generation failed",
+  "process.generate_image.step": "Generate an image",
   "process.generate_image.count": "{n} images generated",
   "process.generate_image.one": "{n} image generated",
-  "process.generate_video.running": "Generating a video",
-  "process.generate_video.completed": "Generated a video",
-  "process.generate_video.failed": "Video generation failed",
+  "process.generate_video.step": "Generate a video",
   "process.generate_video.count": "{n} videos generated",
   "process.generate_video.one": "{n} video generated",
-  "process.generate_audio.running": "Generating audio",
-  "process.generate_audio.completed": "Generated audio",
-  "process.generate_audio.failed": "Audio generation failed",
+  "process.generate_audio.step": "Generate audio",
   "process.generate_audio.count": "{n} audio files generated",
   "process.generate_audio.one": "{n} audio file generated",
   "process.failure.failed": "Failed",
@@ -1758,30 +1768,22 @@ export const enUS = {
     "Not sent: the previous video's outcome is unknown",
   "media.reason.previous_audio_unknown":
     "Not sent: the previous audio's outcome is unknown",
-  "process.deliver_file.running": "Delivering",
-  "process.deliver_file.completed": "Delivered",
-  "process.deliver_file.failed": "Delivery failed",
+  "media.reason.shared_sessions_unlocated":
+    "Not sent: couldn't find out where the shared folder is",
+  "process.deliver_file.step": "Hand over",
   "process.deliver_file.count": "{n} files delivered",
   "process.deliver_file.one": "{n} file delivered",
-  "process.skill.running": "Using skill",
-  "process.skill.completed": "Used skill",
-  "process.skill.failed": "Skill failed",
+  "process.skill.step": "Use skill",
   "process.skill.count": "{n} skill calls",
   "process.skill.one": "{n} skill call",
-  "process.manage_mcp.running": "Managing MCP server",
-  "process.manage_mcp.completed": "Managed MCP server",
-  "process.manage_mcp.failed": "MCP server management failed",
+  "process.manage_mcp.step": "Manage MCP server",
   "process.manage_mcp.count": "{n} MCP management calls",
   "process.manage_mcp.one": "{n} MCP management call",
-  "process.mcp.running": "Calling",
-  "process.mcp.completed": "Called",
-  "process.mcp.failed": "Call failed",
+  "process.mcp.step": "Use",
   "process.mcp.count": "{n} MCP calls",
   "process.mcp.one": "{n} MCP call",
   "process.connector_tool": "Connector tool",
-  "process.other.running": "Calling",
-  "process.other.completed": "Called",
-  "process.other.failed": "Call failed",
+  "process.other.step": "Use",
   "process.other.count": "{n} tool calls",
   "process.other.one": "{n} tool call",
   "run.process.title": "Execution details",
@@ -1800,6 +1802,13 @@ export const enUS = {
   "run.restart_execution": "Restart",
   "run.restart_execution_help":
     "Lets the execution process start again. The next message starts it; nothing continues on its own.",
+  "run.execution_refused.shared_folder_moved":
+    "The shared conversation folder is no longer where it was when MetaWork started. No task can run for now.",
+  "run.execution_refused.shared_folder_moved_help":
+    "Reopen MetaWork, or move the folder back first and then choose Restart.",
+  "run.execution_refused.shared_folder_unusable":
+    "MetaWork could not protect the shared conversation folder, so it did not use it. No task can run for now.",
+  "run.execution_refused.shared_folder_unusable_help": "Reopen MetaWork.",
   "run.execution_loss.resource_exhaustion":
     "The system ran out of memory, and the execution process exited",
   "run.execution_loss.unexpected": "The execution process exited unexpectedly",
@@ -1815,6 +1824,10 @@ export const enUS = {
     "Choose Continue to pick this up with your request and the progress so far.",
   "run.lost_turn.forgotten":
     "The model does not remember this turn. If it still matters, describe it again.",
+  "run.lost_turn.rewound":
+    "This turn was rewound in the shared conversation. The model does not remember it. If it still matters, describe it again.",
+  "run.lost_turn.not_saved":
+    "This turn was never saved to the shared conversation. The model does not remember it. If it still matters, describe it again.",
   "input.resend": "Resend",
   "input.delete": "Delete",
   "queue.edit_kept_stopped":
@@ -1876,7 +1889,7 @@ export const enUS = {
   "privacy.sensitive_hidden": "Sensitive values were hidden",
   "file_preview.title": "File preview",
   "file_preview.state.capacity":
-    "Image preview limit reached. Close other images and retry.",
+    "Too many previews are open. Close some and retry.",
   "file_preview.state.image_limit":
     "This image is too large to preview in the app.",
   "file_preview.state.animated_image": "Only static images can be previewed.",
@@ -1919,6 +1932,7 @@ export const enUS = {
   "outputs.copy_image": "Copy image",
   "outputs.copy_image_too_large":
     "The original is too large to copy. Save it or open it in its default app.",
+  "outputs.copy_image_loading": "Available once the original has loaded",
   "outputs.register": "Add to outputs",
   "outputs.state.registered": "Added to outputs",
   "outputs.state.outputs_full": "This turn's outputs are full",
@@ -1981,14 +1995,6 @@ export const enUS = {
   "outputs.state.opened": "Sent to the default application",
   "outputs.updated": "File changed during this turn",
   "outputs.updated_short": "Updated",
-  "outputs.version": "Version {number}",
-  "outputs.version.latest": "View latest",
-  "outputs.version.current": "Latest",
-  "outputs.versions": "{count} versions",
-  "outputs.version.too_large": "Too large to keep",
-  "outputs.version.cleared": "Cleared",
-  "outputs.version.not_kept": "Not kept at the time",
-  "outputs.version.no_preview": "This version cannot be previewed here",
   "outputs.hidden_path": "File path hidden",
   "file_menu.label": "File actions",
   "file_card.separator": ", ",
@@ -2002,31 +2008,53 @@ export const enUS = {
   "file_changes.file_count.other": "{fileCount} files",
   "file_changes.review": "Review changes",
   "file_changes.review_file": "Review changes to {path}",
-  "file_changes.load_diff": "Load recorded diff",
-  "file_changes.kind.created": "Added",
+  "file_changes.scope": "Choose which turn's changes to review",
+  "file_changes.scope.all": "All turns",
+  "file_changes.scope.turn": "Choose a turn",
+  "file_changes.scope.loading": "Loading earlier turns…",
+  "file_changes.scope.failed": "Earlier turns couldn't be loaded",
+  "file_changes.collapse_all": "Collapse all",
+  "file_changes.expand_all": "Expand all",
+  "file_changes.open": "Open file",
+  "file_changes.open_file": "Open {path}",
+  "file_changes.moved_from": "Moved from {path}",
+  "file_changes.show_rest.one": "Show {count} more line",
+  "file_changes.show_rest.other": "Show {count} more lines",
+  "file_changes.kind.created": "New",
   "file_changes.kind.modified": "Modified",
   "file_changes.kind.deleted": "Deleted",
   "file_changes.kind.moved": "Moved",
+  "file_changes.kind.created_and_deleted": "Deleted",
   "file_changes.status.partial_warning":
-    "The change may not have been fully applied",
-  "file_changes.loading": "Loading recorded diff…",
+    "This change may not have been completed",
+  "file_changes.loading": "Loading changes…",
   "file_changes.retry": "Retry",
-  "file_changes.diff.incomplete": "Recorded diff is incomplete",
-  "file_changes.diff.redacted": "Known sensitive content was hidden",
-  "file_changes.diff.not_recorded": "No recorded diff is available",
-  "file_changes.diff.capacity": "The diff reader is temporarily unavailable",
-  "file_changes.diff.missing": "The recorded diff is no longer available",
-  "file_changes.diff.corrupt":
-    "The recorded diff did not pass integrity checks",
-  "file_changes.diff.error": "The recorded diff could not be loaded",
-  "file_changes.diff.group_unavailable":
-    "Part of the recorded diff is unavailable",
-  "file_changes.diff.content": "Recorded unified diff",
-  "file_changes.diff.old_line": "Old line {line}",
-  "file_changes.diff.new_line": "New line {line}",
-  "file_changes.diff.stats":
-    "{additions} added lines, {deletions} deleted lines",
-  "file_changes.diff.unchanged_lines": "{count} unmodified lines",
+  "file_changes.empty": "No files were changed.",
+  "file_changes.after.other_change": "Something else changed the file here",
+  "file_changes.after.next_change": "Next change",
+  "file_changes.note.unchanged": "The content is the same as before.",
+  "file_changes.note.moved": "Only the location changed, not the content.",
+  "file_changes.note.empty": "This file is empty.",
+  "file_changes.note.gone": "Created, then deleted again.",
+  "file_changes.note.incomplete": "Only part of this change was recorded.",
+  "file_changes.note.redacted": "Sensitive information in it is hidden.",
+  "file_changes.note.not_recorded":
+    "What changed in this file wasn't recorded.",
+  "file_changes.note.no_lines":
+    "This kind of file can't be compared line by line.",
+  "file_changes.note.no_lines_open":
+    "This kind of file can't be compared line by line. Open it to see what it holds now.",
+  "file_changes.note.deleted":
+    "The file was deleted, and its content wasn't recorded.",
+  "file_changes.note.capacity": "This change can't be loaded right now.",
+  "file_changes.note.failed": "This change couldn't be loaded.",
+  "file_changes.note.missing": "The record of this change can't be found.",
+  "file_changes.note.corrupt":
+    "The record of this change is damaged and can't be shown.",
+  "file_changes.diff.stats": "{additions} lines added, {deletions} removed",
+  "file_changes.diff.no_newline": "No line break at the end",
+  "file_changes.diff.unchanged_lines.one": "{count} unchanged line",
+  "file_changes.diff.unchanged_lines.other": "{count} unchanged lines",
   "task.jump_latest": "Jump to latest",
   "task.rail.label": "Conversation navigation",
   "task.rail.turn": "Turn {turn}",
@@ -2087,9 +2115,7 @@ export const enUS = {
   "task.memory.unavailable.store": "Memory could not be read; none brought in",
   "task.memory.unavailable.not_installed":
     "Memory could not be added; none brought in",
-  "process.memory.running": "Using memory",
-  "process.memory.completed": "Used memory",
-  "process.memory.failed": "Memory request not done",
+  "process.memory.step": "Use memory",
   "process.memory.count": "Used memory {n} times",
   "process.memory.one": "Used memory {n} time",
   "memory.tool.saved": "Remembered: {description} ({scope})",
@@ -2159,6 +2185,34 @@ export const enUS = {
     "Connector information reflects tool selection at task creation, not current connection status. Approval mode shows the current conversation setting.",
   "conversation.context_usage": "Context usage",
   "conversation.context_usage_summary": "{percent} used · {used} / {total}",
+  "web_page.open": "Open a web page",
+  "web_page.title": "Web page",
+  "web_page.new_tab": "New page",
+  "web_page.back": "Back",
+  "web_page.forward": "Forward",
+  "web_page.reload": "Reload",
+  "web_page.stop": "Stop loading",
+  "web_page.address": "Web address",
+  "web_page.file": "File shown",
+  "web_page.address_placeholder": "Enter a web address",
+  "web_page.open_in_browser": "Open in browser",
+  "web_page.not_address":
+    "That isn’t a web address. Enter one, such as example.com.",
+  "web_page.download_refused":
+    "Files can’t be downloaded here. Open the page in your browser to download.",
+  "web_page.incomplete":
+    "This page also uses files next to it, so it’s incomplete here. Open it in your browser.",
+  "web_page.problem.network":
+    "Couldn’t connect to this site. Check your network and try again.",
+  "web_page.problem.host_not_found":
+    "Couldn’t find this site. Check that the address is right.",
+  "web_page.problem.timeout": "The site took too long to respond.",
+  "web_page.problem.certificate":
+    "This site’s security certificate has a problem, so it wasn’t opened.",
+  "web_page.problem.other": "Couldn’t open this page.",
+  "web_page.problem.ended": "This page closed unexpectedly.",
+  "web_page.retry": "Retry",
+  "web_page.load_again": "Reload",
   "task_panel.tabs": "Open items",
   "task_panel.resize_file_tree": "Resize file tree",
   "task_panel.show_file_tree": "Show file tree",
@@ -2196,6 +2250,10 @@ export const enUS = {
     "The operation did not run because you denied permission.",
   "approval.tool_unanswered": "Nobody answered, so {tool} was skipped.",
   "approval.operation_unanswered": "Nobody answered, so this step was skipped.",
+  "approval.tool_skipped_for_input":
+    "{tool} did not run because you inserted a message.",
+  "approval.operation_skipped_for_input":
+    "This step did not run because you inserted a message.",
   "approval.review.denied":
     "Automatic review denied {tool}, so it did not run.",
   "approval.review.denied_operation":
@@ -2479,6 +2537,68 @@ export const enUS = {
     "The location could not be saved. New automatic workspaces are paused until you choose a folder or restore the system default.",
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork cannot confirm whether the location was saved. New automatic workspaces are paused; choose a folder or restore the system default.",
+  "settings.share_new_tasks.title": "Share new tasks with MetaCodes",
+  "settings.share_new_tasks.not_saved":
+    "The change could not be saved. Try again.",
+  "settings.shared_folder.summary":
+    "The conversations of new tasks are kept here too. With MetaCodes installed, you can open, continue and change them there:",
+  "settings.shared_folder.keys":
+    "A key you paste into a conversation stays there as it is, too.",
+  "settings.shared_folder.help":
+    "Sessions you start in MetaCodes do not show in MetaWork yet. Uninstalling MetaWork does not delete this folder.",
+  "settings.shared_folder.unusable": "The shared folder cannot be used now",
+  "settings.new_tasks_not_shared.title":
+    "New tasks are not shared with MetaCodes",
+  "settings.new_tasks_not_shared.turned_off":
+    "Off. New tasks are kept in MetaWork alone. Tasks that are shared already stay shared, and their conversations are still here:",
+  "settings.new_tasks_not_shared.turned_off_unplaced":
+    "Off. New tasks are kept in MetaWork alone. Tasks that are shared already stay shared.",
+  "settings.new_tasks_not_shared.turned_off_help":
+    "After you turn it on, new tasks are shared only while the shared folder can be used. Those created while it was off are not.",
+  "settings.new_tasks_not_shared.metacodes_elsewhere":
+    "As far as MetaWork can see, MetaCodes is set to keep its sessions in another folder:",
+  "settings.new_tasks_not_shared.metacodes_elsewhere_help":
+    "Remove that setting (METACODES_SESSIONS_DIR or METACODES_HOME) and reopen MetaWork, and the tasks you create from then on are shared. Those created before that are not. Tasks that are already shared stay shared.",
+  "settings.new_tasks_not_shared.metacodes_fell_back":
+    "As far as MetaWork can see, MetaCodes cannot write to the shared folder and went back to its earlier one.",
+  "settings.new_tasks_not_shared.metacodes_fell_back_help":
+    "Once MetaCodes can write to the shared folder and you reopen MetaWork, the tasks you create from then on are shared. Those created before that are not. Tasks that are already shared stay shared.",
+  "settings.new_tasks_not_shared.confirming":
+    "MetaWork is still checking whether the shared folder can be used:",
+  "settings.new_tasks_not_shared.confirming_help":
+    "Once it can, the tasks you create from then on are shared. Those created before that are not. Tasks that are already shared can go on from then too.",
+  "settings.new_tasks_not_shared.unconfirmed":
+    "The shared folder could not be checked in time. MetaWork is not using it for now:",
+  "settings.new_tasks_not_shared.unconfirmed_help":
+    "Reopen MetaWork. Once the shared folder can be used, the tasks you create from then on are shared. Those created before that are not.",
+  "settings.new_tasks_not_shared.network_path":
+    "The shared folder is on a network location. MetaWork does not use it:",
+  "settings.new_tasks_not_shared.network_path_help":
+    "Move the shared folder to this computer's own disk and reopen MetaWork, and the tasks you create from then on are shared. Those created before that are not.",
+  "settings.new_tasks_not_shared.directory_missing":
+    "The shared folder is not there now, or cannot be read:",
+  "settings.new_tasks_not_shared.directory_missing_help":
+    "Tasks whose first message you send now are kept in MetaWork alone. If the folder is on a drive, connect it; if it was deleted, create it again. The tasks you create after that are shared. Those kept in MetaWork alone stay so.",
+  "settings.new_tasks_not_shared.cannot_open":
+    "The shared folder cannot be opened. It may lead to a place that is not there, or you may not have permission:",
+  "settings.new_tasks_not_shared.cannot_open_help":
+    "New tasks work as usual and are kept in MetaWork alone. Put the folder right and reopen MetaWork, and the tasks you create from then on are shared.",
+  "settings.new_tasks_not_shared.not_absolute":
+    "The place of the shared folder is not a full path. Usually the METASK_HOME setting is wrong:",
+  "settings.new_tasks_not_shared.not_absolute_help":
+    "New tasks work as usual and are kept in MetaWork alone. Make METASK_HOME a full path or remove it, and reopen MetaWork, and the tasks you create from then on are shared.",
+  "settings.new_tasks_not_shared.overlaps_metawork":
+    "The shared folder overlaps MetaWork's own folders. MetaWork does not use it:",
+  "settings.new_tasks_not_shared.overlaps_metawork_help":
+    "New tasks work as usual and are kept in MetaWork alone. Point METASK_HOME to another place or remove it, and reopen MetaWork, and the tasks you create from then on are shared.",
+  "settings.new_tasks_not_shared.path_unusable":
+    "The path of the shared folder is too long, or has characters MetaWork cannot handle.",
+  "settings.new_tasks_not_shared.path_unusable_help":
+    "New tasks work as usual and are kept in MetaWork alone. Choose another place with METASK_HOME and reopen MetaWork, and the tasks you create from then on are shared.",
+  "settings.new_tasks_not_shared.no_home":
+    "Your home folder was not found, so there is no place for the shared folder.",
+  "settings.new_tasks_not_shared.no_home_help":
+    "New tasks work as usual and are kept in MetaWork alone.",
   "account.avatar.edit": "Change avatar on the Metask website",
   "settings.account_profile": "Account information",
   "settings.account_usage": "Account usage",
@@ -2649,7 +2769,7 @@ export const enUS = {
   "settings.catalog_count": "Models {models}",
   "settings.language_help": "Changes apply immediately on this device.",
   "settings.read_failed":
-    "Your saved settings cannot be read right now. Changes will not be saved, and automatic diagnostic reports stay off. The original file was not changed. Restart MetaWork to try again.",
+    "Your saved settings cannot be read right now. Changes will not be saved, and automatic diagnostic reports and “Share new tasks with MetaCodes” stay off. The original file was not changed. Restart MetaWork to try again.",
   "settings.new_task_model_invalid":
     "The previously selected model is no longer available. Choose another model before sending.",
   "settings.custom_model_add": "Add model",
@@ -2777,7 +2897,7 @@ export const enUS = {
   "task.model.updated": "Task model updated.",
   "mutation.reason.task_unavailable": "This task is no longer available.",
   "mutation.reason.recovery_unavailable":
-    "This conversation can no longer be restored from the current saved state.",
+    "This conversation can't be opened right now. If it is new or still being saved, try again in a moment.",
   "mutation.reason.persistence_unavailable":
     "Model selection cannot be saved. Recover task history first.",
   "mutation.reason.persistence_failed":
@@ -2919,9 +3039,9 @@ export const enUS = {
   "task.persistence.corrupt":
     "Saved task history is invalid. The original file was kept. You can keep working, but until you recover, new work is not saved and scheduled tasks do not run.",
   "task.persistence.write_failed":
-    "The latest task change could not be saved. You can keep working while MetaWork retries later changes.",
+    "The latest task change could not be saved. You can keep working while MetaWork retries later changes. Some earlier tasks can only go on once saving works again.",
   "task.persistence.outcome_unknown":
-    "MetaWork could not confirm whether the latest task change was saved. You can keep working while later changes retry the save.",
+    "MetaWork is checking whether the latest task change was saved. Until that is known new messages wait, and are then sent by themselves. Work already running goes on.",
   "config_recovery.title":
     "Some configuration files were damaged. What they held has been reset, and the original files were kept as copies.",
   "config_recovery.acknowledge": "Got it",
@@ -2935,12 +3055,22 @@ export const enUS = {
   "config_recovery.skill_installations":
     "Skill installation records: cleared. The skill files were not changed.",
   "config_recovery.settings":
-    "Display language and other settings: back to the default. Automatic diagnostic reports are off.",
+    "Display language and other settings: back to the default. Automatic diagnostic reports and “Share new tasks with MetaCodes” are off.",
   "config_recovery.automatic_workspaces":
     "Automatic workspace location: now {path}.",
   "config_recovery.web_sites":
     "Local web pages: their addresses will change. What the pages stored in the browser before may no longer be visible.",
   "config_recovery.memory": "Memory switch: on again.",
+  "persistence.recheck.action": "Check again now",
+  "persistence.recheck.title": "Check again now?",
+  "persistence.recheck.body":
+    "MetaWork reads the task history again at once to see whether the latest change was saved. The history is not replaced.",
+  "persistence.recheck.confirm": "Check again",
+  "persistence.recheck.running": "Checking…",
+  "persistence.recheck.begun":
+    "Checking again. Work goes on by itself once that is known.",
+  "persistence.recheck.failed":
+    "MetaWork could not check again. Try again in a moment.",
   "persistence.recovery.action": "Start with a clean store",
   "persistence.recovery.original_retained":
     "The current file will be retained as a recovery copy.",
@@ -3127,9 +3257,7 @@ export const enUS = {
   "approval.action.scheduled_tasks.resume": "Resume a scheduled task",
   "approval.action.scheduled_tasks.delete": "Delete a scheduled task",
   "approval.action.scheduled_tasks.refused": "Manage scheduled tasks",
-  "process.scheduled_tasks.running": "Managing scheduled tasks",
-  "process.scheduled_tasks.completed": "Managed scheduled tasks",
-  "process.scheduled_tasks.failed": "Scheduled task request not done",
+  "process.scheduled_tasks.step": "Manage scheduled tasks",
   "process.scheduled_tasks.count": "Managed scheduled tasks {n} times",
   "process.scheduled_tasks.one": "Managed scheduled tasks {n} time",
   "scheduled.tool.every_hours": "every {n} h",
@@ -3194,5 +3322,134 @@ export const enUS = {
     "Scheduled tasks can't be managed right now",
   "scheduled.tool.refusal.invalid": "The request's details aren't valid",
   "notification.run.needs_approval": "Task is waiting for your approval",
+  "shared.product.metacodes": "MetaCodes",
+  "shared.product.metawork": "another MetaWork window",
+  "shared.product.other": "another app",
+  "shared.held":
+    "This conversation is in use in {product}. It is read-only here.",
+  "shared.continue_here": "Continue here",
+  "shared.continue_here_note": "It becomes read-only in {product}",
+  "shared.busy.run":
+    "This conversation is running in {product} ({elapsed}). You can continue here when it finishes.",
+  "shared.elapsed_now": "just started",
+  "shared.elapsed_seconds": "{count}s",
+  "shared.elapsed_minutes": "{count} min",
+  "shared.busy.compact": "This conversation is being compacted in {product}.",
+  "shared.busy.migrating":
+    "This conversation is being migrated. Try again in a few seconds.",
+  "shared.busy.syncing": "This conversation is loading in {product}.",
+  "shared.busy.awaiting_user":
+    "This conversation is waiting for your answer in {product}. Answer it there first.",
+  "shared.busy.background_job":
+    "This conversation still has background tasks in {product}. Stop them there first.",
+  "shared.refused.host_queue":
+    "This conversation still has queued messages in {product}.",
+  "shared.refused.host_busy":
+    "This conversation is being saved in {product}. Try again in a moment.",
+  "shared.refused.no_response":
+    "No response from {product} (process {pid}). Close the conversation there.",
+  "shared.refused.failed": "Could not ask {product} to release it. Try again.",
+  "shared.requesting": "Asking {product} to release it…",
+  "shared.unsupported":
+    "This conversation is in use in {product}. That version cannot hand over; close the conversation there first.",
+  "shared.previous_execution":
+    "The previous MetaWork background process has not exited yet.",
+  "shared.handing_over": "This conversation is being handed to another app.",
+  "shared.now_free": "Released by {product}. You can continue here.",
+  "shared.now_free_loaded":
+    "Released by {product}. New messages loaded: {count}.",
+  "shared.lost_race":
+    "This conversation was just opened in {product}. Your message was not sent.",
+  "shared.checking": "Checking…",
+  "shared.deleted": "This conversation was deleted in {product}.",
+  "shared.newer_format":
+    "A newer version saved this conversation. Update MetaWork to continue it here.",
+  "shared.root.unavailable":
+    "The shared conversation folder is unavailable ({folder}). This task is read-only for now.",
+  "shared.root.unavailable_detail":
+    "It reconnects on its own when the folder is back.",
+  "shared.root.confirming":
+    "Checking the shared conversation folder ({folder}). This task is read-only for now.",
+  "shared.root.confirming_detail":
+    "It reconnects on its own once that is done.",
+  "shared.root.not_this_run":
+    "MetaWork is not using the shared conversation folder this time ({folder}). This task is read-only for now.",
+  "shared.root.not_this_run_detail": "Reopen MetaWork.",
+  "shared.root.moved":
+    "The shared conversation folder has moved. This task was saved in {folder}.",
+  "shared.root.moved_detail": "Move it back to where it was.",
+  "shared.root.emptied":
+    "The contents of the shared conversation folder are gone.",
+  "shared.retry": "Try again",
+  "shared.syncing": "Loading the latest content…",
+  "shared.loading": "Loading new content…",
+  "shared.load_failed":
+    "Could not load the latest content. This task is read-only for now.",
+  "shared.copy_unwritable":
+    "The shared conversation folder cannot be written. The message was not sent; you can resend it.",
+  "shared.message_returned":
+    "New content was just written in {product} and it is loaded. Your message was not sent; read it, then send.",
+  "shared.message_returned_changed":
+    "This conversation has just changed, and what is there now is loaded. Your message was not sent; read it, then send.",
+  "shared.edit_returned":
+    "That message cannot be replaced: something written elsewhere is in its place or after it, or it is no longer in the conversation. Your edited text is not lost: it is in the input or in the conversation. The conversation was not changed.",
+  "shared.not_taken_over":
+    "Not taken over by {product}. You can continue here.",
+  "shared.already_free": "Already released by {product}; you can send here.",
+  "shared.checkpoint_unusable":
+    "This task's conversation could not be restored.",
+  "shared.open_from_copy": "Open from the shared conversation",
+  "shared.open_from_copy_title": "Open from the shared conversation?",
+  "shared.open_from_copy_body":
+    "Turns that were not saved to the shared conversation will not be part of what you continue, but you can still see them in MetaWork.",
+  "shared.open_from_copy_confirm": "Open",
+  "shared.wakeups_title": "Continue here?",
+  "shared.wakeups_body":
+    "Timed loops running for this conversation in {product}: {count}. Continuing here stops them, and they do not come back when {product} takes it back.",
+  "shared.wakeups_confirm": "Stop the loop and continue",
+  "shared.placeholder.held": "In use in {product}; read-only here",
+  "shared.placeholder.deleted": "This conversation was deleted in {product}",
+  "shared.placeholder.root":
+    "Shared conversation folder unavailable; read-only for now",
+  "shared.placeholder.syncing": "Loading the latest content; sending is paused",
+  "shared.placeholder.closing": "Finishing up. You can send in a moment.",
+  "shared.placeholder.load_failed":
+    "Could not load the latest content; retry before sending",
+  "shared.row.running": "Running in {product}",
+  "shared.row.open": "Open in {product}",
+  "shared.row.deleted": "Deleted in {product}",
+  "shared.row.folder": "Shared folder unavailable",
+  "shared.wakeups_ended": "The timed loop has stopped.",
+  "shared.blocked": "In use in {product}. Continue here first.",
+  "shared.keep_unshared": "Keep as a MetaWork-only task",
+  "shared.delete_too": "Also delete from MetaWork",
+  "shared.ended":
+    "The shared conversation could not be created. This task is kept in MetaWork alone and works as usual.",
+  "shared.from_copy": "Restored from the shared conversation.",
+  "shared.archive_refused.in_use":
+    "Not archived: this conversation is in use in {product}. Try again once it is released there.",
+  "shared.archive_refused.handing_over":
+    "Not archived: this conversation is being handed to another app. Try again in a moment.",
+  "shared.archive_refused.newer_format":
+    "Not archived: a newer version saved this conversation. Update MetaWork first.",
+  "shared.archive_refused.busy":
+    "Not archived: this conversation is busy. Try again in a moment.",
+  "shared.archive_refused.folder":
+    "Not archived: the shared conversation folder is unavailable. Try again when it is back.",
+  "shared.archive_refused.failed":
+    "Not archived: the shared conversation folder could not be written. Try again.",
+  "shared.messages.metacodes": "Continued in MetaCodes",
+  "shared.messages.metawork":
+    "Content that was not fully saved before the last exit",
+  "shared.messages.other": "Continued in another app",
+  "shared.messages.rewritten":
+    "Someone went back in this conversation elsewhere. This is what it holds now.",
+  "shared.messages.earlier": "Earlier content is not loaded.",
+  "shared.messages.unavailable": "This part cannot be shown right now.",
+  "shared.messages.gone":
+    "This part is from a shared conversation that was deleted. It cannot be shown.",
+  "shared.messages.image": "[Image]",
+  "shared.messages.unknown": "[This part cannot be shown]",
+  "shared.messages.truncated": "Long content, cut short",
 } as const;
 export type MessageId = keyof typeof enUS;

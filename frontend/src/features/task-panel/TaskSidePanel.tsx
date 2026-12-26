@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import type { MarkdownWebLink } from "../../components/ai/Markdown.tsx";
-import { VersionNote } from "../../components/VersionNote.tsx";
+import { Tabs } from "../../components/ui/tabs.tsx";
 import { useI18n } from "../../i18n/context.ts";
+import { useStore } from "../../stores/react/use-store.ts";
 import { FileChangesView } from "./FileChangesView.tsx";
 import {
   FilePreviewRefreshAction,
@@ -9,7 +10,9 @@ import {
   type FilePreviewViewState,
 } from "./FilePreviewView.tsx";
 import { taskPanelFile, type TaskPanelControl } from "./hooks.ts";
+import { htmlFileTab } from "./task-panel-state.ts";
 import { TaskPanel } from "./TaskPanel.tsx";
+import { WebPageView } from "./WebPageView.tsx";
 import { WorkspaceFileTree } from "./WorkspaceFileTree.tsx";
 
 /**
@@ -21,11 +24,14 @@ import { WorkspaceFileTree } from "./WorkspaceFileTree.tsx";
 export function TaskSidePanel({
   panel,
   webLink,
+  onOpenInBrowser,
   outputs,
   listSearch,
 }: {
   panel: TaskPanelControl;
   webLink: MarkdownWebLink;
+  /** Hands an address to the system browser; false when it could not. */
+  onOpenInBrowser: (address: string) => Promise<boolean>;
   /** Every output of the Task, one kind of row whatever made it. */
   outputs: ReactNode;
   listSearch: ReactNode;
@@ -33,6 +39,7 @@ export function TaskSidePanel({
   const { t } = useI18n();
   const { target, previews, views, fileChanges } = panel;
   const panelTarget = target.target;
+  const webPages = useStore(panel.webPages);
   const activePreview =
     target.activeTab && target.activeTab.kind !== "review"
       ? previews.resources[target.activeTab.tabId]
@@ -61,9 +68,8 @@ export function TaskSidePanel({
       previewTarget.kind === "reference" &&
       panelTarget.runId === previewTarget.runId &&
       panelTarget.referenceId === previewTarget.fileReferenceId) ||
-      ((panelTarget.kind === "output" ||
-        panelTarget.kind === "outputVersion") &&
-        previewTarget.kind === panelTarget.kind &&
+      (panelTarget.kind === "output" &&
+        previewTarget.kind === "output" &&
         panelTarget.runId === previewTarget.runId &&
         panelTarget.outputId === previewTarget.outputId) ||
       (panelTarget.kind === "workspace" &&
@@ -71,25 +77,10 @@ export function TaskSidePanel({
         panelTarget.workspaceId === previewTarget.workspaceId &&
         panelTarget.workspaceEpoch === previewTarget.workspaceEpoch &&
         panelTarget.path === previewTarget.path));
-  const versionTab =
-    target.activeTab?.kind === "outputVersion" ? target.activeTab : null;
-  const versionPreview =
-    versionTab && previewMatchesTarget ? filePreviewViewState?.preview : null;
-  // A copy that was there when the tab opened and is not now was cleared.
-  // One of a kind that has no preview is there all the same, and says so.
-  const versionGap =
-    versionTab &&
-    (versionTab.version.unavailable ??
-      (versionPreview?.state === "missing"
-        ? "cleared"
-        : versionPreview?.state === "unsupported" && !versionPreview.reason
-          ? "no_preview"
-          : null));
-  const reviewMatchesTarget =
-    panelTarget.kind === "review" &&
-    fileChanges.kind !== "closed" &&
-    panelTarget.taskId === fileChanges.taskId &&
-    panelTarget.runId === fileChanges.runId;
+  const reviewTab =
+    target.activeTab?.kind === "review" ? target.activeTab : null;
+  const htmlTab = htmlFileTab(target.activeTab);
+  const shownPage = target.activeTab && panel.webPageShown(target.activeTab);
   const title =
     panelTarget.kind === "empty"
       ? t("task_panel.title")
@@ -97,9 +88,48 @@ export function TaskSidePanel({
         ? t("file_changes.review")
         : panelTarget.kind === "outputs"
           ? t("outputs.title")
-          : previewMatchesTarget && filePreviewViewState
-            ? filePreviewViewState.selected.displayPath
-            : t("file_preview.title");
+          : panelTarget.kind === "web"
+            ? t("web_page.title")
+            : htmlTab
+              ? htmlTab.displayPath
+              : previewMatchesTarget && filePreviewViewState
+                ? filePreviewViewState.selected.displayPath
+                : t("file_preview.title");
+  const page = shownPage && (
+    <WebPageView
+      key={shownPage}
+      pages={panel.webPages}
+      pageId={shownPage}
+      onOpenInBrowser={onOpenInBrowser}
+      fileAt={(path) =>
+        htmlTab?.displayPath === path
+          ? taskPanelFile(htmlTab)
+          : panel.treeFile(path)
+      }
+    />
+  );
+  const filePreview = previewMatchesTarget && filePreviewViewState && (
+    <FilePreviewView
+      key={activePreview?.tabId}
+      state={filePreviewViewState}
+      file={target.activeTab ? taskPanelFile(target.activeTab) : null}
+      webLink={webLink}
+      mode={activePanelView?.previewMode ?? "preview"}
+      scrollTop={activePanelView?.scrollTop ?? 0}
+      onModeChange={(mode) => {
+        if (target.activeTab)
+          views.setPreviewMode(target.activeTab.tabId, mode);
+      }}
+      onScrollTopChange={(scrollTop) => {
+        if (target.activeTab)
+          views.setScrollTop(target.activeTab.tabId, scrollTop);
+      }}
+      onRetry={panel.refreshPreview}
+      onNextSettled={(next) => {
+        if (activePreview) previews.showNext(activePreview.tabId, next);
+      }}
+    />
+  );
   return (
     <TaskPanel
       title={title}
@@ -121,14 +151,19 @@ export function TaskSidePanel({
         />
       }
       fileOf={taskPanelFile}
+      webPageOf={(tab) => webPages[panel.webPageShown(tab) ?? ""]}
+      onOpenWebPage={
+        panel.webPagesAvailable
+          ? (opener) => panel.openWebPage(null, opener)
+          : undefined
+      }
       tabs={target.session.tabs}
       activeTabId={target.session.activeTabId}
       actions={
         !target.waitingForRun &&
+        !shownPage &&
         previewMatchesTarget &&
-        filePreviewViewState &&
-        // A kept copy never changes: there is nothing to read again.
-        !versionTab ? (
+        filePreviewViewState ? (
           <FilePreviewRefreshAction
             state={filePreviewViewState}
             onRefresh={panel.refreshPreview}
@@ -138,17 +173,6 @@ export function TaskSidePanel({
       onSelectTab={target.selectTab}
       onCloseTab={panel.closeTab}
     >
-      {versionTab && (
-        <VersionNote
-          version={versionTab.version}
-          copy={
-            versionGap === null || versionGap === "no_preview"
-              ? taskPanelFile(versionTab)
-              : null
-          }
-          onLatest={panel.openLatestOfVersion}
-        />
-      )}
       {target.waitingForRun ? (
         <p role="status" aria-busy="true">
           {t("common.loading")}
@@ -157,61 +181,58 @@ export function TaskSidePanel({
         outputs
       ) : panelTarget.kind === "empty" ? (
         <p className="task-panel-empty">{t("task_panel.empty")}</p>
-      ) : versionGap ? (
-        <div className="task-panel-resource-state">
-          <p>{t(`outputs.version.${versionGap}`)}</p>
-        </div>
-      ) : previewMatchesTarget && filePreviewViewState ? (
-        <FilePreviewView
-          key={activePreview?.tabId}
-          state={filePreviewViewState}
-          file={target.activeTab ? taskPanelFile(target.activeTab) : null}
-          webLink={webLink}
-          mode={activePanelView?.previewMode ?? "preview"}
-          scrollTop={activePanelView?.scrollTop ?? 0}
-          onModeChange={(mode) => {
-            if (target.activeTab)
-              views.setPreviewMode(target.activeTab.tabId, mode);
-          }}
-          onScrollTopChange={(scrollTop) => {
-            if (target.activeTab)
-              views.setScrollTop(target.activeTab.tabId, scrollTop);
-          }}
-          onRetry={panel.refreshPreview}
-          onNextSettled={(next) => {
-            if (activePreview) previews.showNext(activePreview.tabId, next);
-          }}
-        />
-      ) : panelTarget.kind === "review" && reviewMatchesTarget ? (
+      ) : htmlTab && (page || filePreview) ? (
+        <Tabs.Root
+          key={htmlTab.tabId}
+          render={<section />}
+          className="task-panel-resource-view"
+          value={page ? "page" : "source"}
+          onValueChange={(value) =>
+            value === "page"
+              ? panel.showWebPage(htmlTab)
+              : panel.showSource(htmlTab)
+          }
+        >
+          <Tabs.List
+            className="task-panel-preview-modes"
+            aria-label={t("file_preview.mode")}
+          >
+            <Tabs.Tab value="page">{t("web_page.title")}</Tabs.Tab>
+            <Tabs.Tab value="source">{t("file_preview.source")}</Tabs.Tab>
+          </Tabs.List>
+          {/* One panel, whatever it shows: a second one still leaving would
+              take half of the page's room. */}
+          <Tabs.Panel
+            value={page ? "page" : "source"}
+            className="min-h-0 flex-1 pt-0"
+          >
+            {page || filePreview}
+          </Tabs.Panel>
+        </Tabs.Root>
+      ) : page ? (
+        page
+      ) : filePreview ? (
+        filePreview
+      ) : reviewTab ? (
         <FileChangesView
-          key={`${fileChanges.taskId}:${fileChanges.runId}`}
-          changes={fileChanges.changes}
-          diffs={fileChanges.diffs}
+          key={JSON.stringify([
+            reviewTab.taskId,
+            fileChanges.opening,
+            fileChanges.scope,
+          ])}
+          review={fileChanges}
+          manifest={panel.runManifest}
+          filesAvailable={panel.workspaceFilesAvailable}
+          menuFile={panel.changedFile}
+          onOpenFile={panel.openTreeFile}
+          onScopeChange={panel.reviewTurn}
           expandedFiles={activePanelView?.expandedFiles ?? {}}
-          focus={fileChanges.focus}
+          onFilesExpandedChange={(keys, expanded) =>
+            views.setFilesExpanded(reviewTab.tabId, keys, expanded)
+          }
           scrollTop={activePanelView?.scrollTop ?? 0}
-          onFileExpandedChange={(displayPath, expanded) => {
-            if (target.activeTab)
-              views.setFileExpanded(
-                target.activeTab.tabId,
-                displayPath,
-                expanded,
-              );
-          }}
-          onFocusHandled={panel.fileChangeFocusHandled}
-          onScrollTopChange={(scrollTop) => {
-            if (target.activeTab)
-              views.setScrollTop(target.activeTab.tabId, scrollTop);
-          }}
-          onLoad={panel.loadFileChangeDiff}
-          registerDisabled={!panel.outputRegistrationAvailable}
-          onRegister={(changeId, signal) =>
-            panel.registerOutput(
-              fileChanges.taskId,
-              fileChanges.runId,
-              changeId,
-              signal,
-            )
+          onScrollTopChange={(scrollTop) =>
+            views.setScrollTop(reviewTab.tabId, scrollTop)
           }
         />
       ) : null}

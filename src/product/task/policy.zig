@@ -615,6 +615,7 @@ pub const AdmissionError = error{
     MissingInstruction,
     RewindCompacted,
     RewindPositionRejected,
+    ContinuedElsewhere,
     RewindFailed,
     RunCapacity,
     RunGenerationExhausted,
@@ -671,6 +672,7 @@ pub fn refusalReason(err: AdmissionError) SendInputReason {
         error.MissingInstruction => .missing_instruction,
         error.RewindCompacted => .rewind_compacted,
         error.RewindPositionRejected => .rewind_position_rejected,
+        error.ContinuedElsewhere => .edit_continued_elsewhere,
         error.RewindFailed => .rewind_failed,
         error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory => .capacity_reached,
         error.ExecutorShuttingDown => .shutting_down,
@@ -730,7 +732,7 @@ pub fn dispose(unit: InputUnit, err: AdmissionError) InputDisposition {
             // D3 (§7 Q1): MCP applying its configuration holds the restore
             // back for a moment; its apply ends with a wake.
             error.McpRestoreBusy => .{ .wait = .session_recovering },
-            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
+            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.ContinuedElsewhere, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
         },
         // The restore entry already reported the refusal as the user would
         // see it; every refusal it reports fails the message
@@ -738,12 +740,12 @@ pub fn dispose(unit: InputUnit, err: AdmissionError) InputDisposition {
         // before the entry is called, and the message waits for it (D3).
         .queued_restore => switch (err) {
             error.McpRestoreBusy => .{ .wait = .session_recovering },
-            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.TaskBusy, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogLoading, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
+            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.TaskBusy, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogLoading, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.ContinuedElsewhere, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
         },
         .continuation_binding, .continuation_run, .command_run => fail,
         .continuation_preparation => switch (err) {
             error.CatalogLoading, error.TaskBusy => .{ .wait = null },
-            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.McpRestoreBusy, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
+            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.ContinuedElsewhere, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.McpRestoreBusy, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
         },
     };
 }
@@ -1248,20 +1250,22 @@ pub fn hasActiveOperation(task: *const task_state.Task) bool {
 /// Why this waiting message cannot be inserted into the Run in flight, or
 /// null when it can (docs/product-architecture.md §2.2). The insert command,
 /// the queue and the view all ask here, so they never disagree. A Run that
-/// is not ready yet is no blocker: the insert waits for it.
+/// is not ready yet is no blocker: the insert waits for it. What the Run is
+/// comes before what the message is: a queued message can go next in place of
+/// a Run it cannot join, unless that Run is ending (`interruptWithInput`).
 pub fn insertBlocker(task: *const task_state.Task, record: *const task_state.InputSubmission) ?task_state.InsertBlocker {
     if (record.state != .waiting) return .not_waiting;
     const payload = record.payload orelse return .not_waiting;
     if (record.edited_run_id != null) return .rewind;
-    if (payload.input != .text and payload.input != .quoted) return .unsupported_input;
     const run_id = switch (task.runtime.active_operation) {
         .run => |id| id,
         .none, .compact, .restore => return .no_run,
     };
     const run = task_state.findRunConst(task.durable.runs, run_id) orelse return .no_run;
-    if (run.input == .skill) return .skill_run;
     if (task.runtime.cancel_requested or run.pending_termination.load(.acquire) != .none) return .run_stopping;
     if (task_state.terminalPayload(run) != null or run.agent_handoff.load(.acquire) == .finishing) return .run_finishing;
+    if (payload.input != .text and payload.input != .quoted) return .unsupported_input;
+    if (run.input == .skill) return .skill_run;
     for (run.additional_inputs) |entry| if (entry == null) return null;
     return .capacity_reached;
 }
@@ -1287,6 +1291,13 @@ pub fn runHistoryHighWater(task: *const task_state.Task) u64 {
         latest = @max(latest, run.id);
     }
     return latest;
+}
+
+/// Whether anything was said in the Task: a message AgentCore did not take in
+/// was not.
+pub fn anythingSaid(task: *const task_state.Task) bool {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.refusedInput() == null) return true;
+    return false;
 }
 
 /// The highest Conversation position recorded by a Run up to `last_run_id`.
@@ -1358,7 +1369,84 @@ pub fn hasPendingConversationCoverage(task: *const task_state.Task) bool {
 pub fn runSuperseded(task: *const task_state.Task, run: *const task_state.RunRecord) bool {
     const by = run.superseded_by_run_id orelse return false;
     const performer = task_state.findRunConst(task.durable.runs, by) orelse return true;
+    // Somebody else went on from the shared copy before the edit was in it: the
+    // turn it named is still there, and the edited one never will be.
+    if (performer.shared_copy == .left_out and run.shared_copy == .saved and task.durable.shared.bindingConst() != null) return false;
     return performer.coverage != .excluded;
+}
+
+/// Whether an edited message has taken this Run's turn out of the shared copy:
+/// with the rewind, or, where that could not be written, once the edited turn
+/// was saved in its place (`leaveCopy`).
+pub fn replacedInCopy(task: *const task_state.Task, run: *const task_state.RunRecord) bool {
+    const by = run.superseded_by_run_id orelse return false;
+    switch (run.shared_copy) {
+        .left_out, .rewound => return true,
+        .unknown, .saved, .unsaved => {},
+    }
+    const performer = task_state.findRunConst(task.durable.runs, by) orelse return true;
+    return performer.shared_copy == .saved or performer.shared_copy == .rewound;
+}
+
+/// The shared copy has `run`, so nothing it was sent in place of is there.
+pub fn retireReplaced(task: *task_state.Task, run: *const task_state.RunRecord) void {
+    const position = run.conversation_position orelse return;
+    for (task.durable.runs) |*entry| if (entry.*) |*other| {
+        if (other.id >= run.id or other.superseded_by_run_id == null or (other.conversation_position orelse continue) < position) continue;
+        const gone: task_state.shared_session.RunCopy = switch (other.shared_copy) {
+            .saved => .rewound,
+            .unknown, .unsaved => .left_out,
+            .left_out, .rewound => continue,
+        };
+        other.shared_copy = gone;
+        other.noteProjectionChange();
+    };
+}
+
+/// The Run that rewound the Conversation is gone without a trace, and nothing
+/// replaces the turns it was to: they are on screen again. The Session has not
+/// got them any more. A checkpoint gives them back; what was taken out of the
+/// shared copy stays marked, and says so of each.
+pub fn forgetReplacement(task: *task_state.Task, run_id: u64) void {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.superseded_by_run_id == run_id) {
+        run.superseded_by_run_id = null;
+        run.noteProjectionChange();
+    };
+    if (task.runtime.attached()) |attached| attached.health = .session_poisoned;
+}
+
+/// Takes down that nothing from the place of `run` on is in the shared copy but
+/// `run` and what follows it. Of what was confirmed there no more is known than
+/// what comes before.
+pub fn leaveCopy(task: *task_state.Task, binding: *task_state.shared_session.Binding, run: *const task_state.RunRecord) void {
+    // As in `supersedeFrom`: what is still read there may be of before.
+    task.shared_tail = null;
+    retireReplaced(task, run);
+    const position = run.conversation_position orelse return;
+    if (binding.own) |*own| if (own.count > position -| 1) {
+        own.count = position -| 1;
+        own.tail_digest = null;
+    };
+}
+
+fn putInCopy(task: *task_state.Task, binding: *task_state.shared_session.Binding, run: *task_state.RunRecord) void {
+    run.shared_copy = .saved;
+    run.noteProjectionChange();
+    leaveCopy(task, binding, run);
+}
+
+/// A save writes the whole Conversation, so what an earlier one missed is there
+/// now as well. The latest first: it says which of the others were replaced.
+/// Whether there was any.
+pub fn putUnsavedInCopy(task: *task_state.Task, binding: *task_state.shared_session.Binding) bool {
+    var any = false;
+    while (true) : (any = true) {
+        var last: ?*task_state.RunRecord = null;
+        for (task.durable.runs) |*entry| if (entry.*) |*run| {
+            if (run.shared_copy == .unsaved and (last == null or run.id > last.?.id)) last = run;
+        };
+        putInCopy(task, binding, last orelse return any);
+    }
 }
 
 /// Whether the Renderer sees this Run at all. An edited message stands in the
@@ -1370,6 +1458,15 @@ pub fn runSuperseded(task: *const task_state.Task, run: *const task_state.RunRec
 /// asks the same question.
 pub fn runProjected(task: *const task_state.Task, run: *const task_state.RunRecord) bool {
     return !runSuperseded(task, run);
+}
+
+/// A compaction stands after the Run it followed, so it is projected only
+/// where that Run is: an edited message replaces the turns after it together
+/// with what was compacted between them. A compaction under way follows the
+/// newest Run of the Conversation, which is always projected.
+pub fn compactProjected(task: *const task_state.Task, compact: *const task_state.CompactRecord) bool {
+    const run = task_state.findRunConst(task.durable.runs, compact.after_run_id) orelse return false;
+    return runProjected(task, run);
 }
 
 /// Runs retain the evidence for a delivery. The first visible registration
@@ -1461,94 +1558,6 @@ pub fn latestOutputContent(task: *const task_state.Task, output: *const task_sta
     return output.digest;
 }
 
-pub const OutputVersion = struct {
-    /// From 1, over the visible Runs. A Run that left the file as the one
-    /// before it did adds no version.
-    number: u32,
-    /// Null when what the Run left was not recorded.
-    content: ?task_state.OutputRecord.Digest,
-};
-
-/// A version under the Run that made it.
-pub const MadeOutputVersion = struct { run_id: u64, version: OutputVersion };
-
-/// What the visible Runs left at a conversation's output, in Run order.
-pub const OutputVersions = struct {
-    task: *const task_state.Task,
-    output: *const task_state.OutputRecord,
-    index: usize = 0,
-    version: OutputVersion = .{ .number = 0, .content = null },
-
-    pub const Left = struct {
-        run_id: u64,
-        version: OutputVersion,
-        /// False for a Run that left the version of the one before it.
-        new: bool,
-    };
-
-    pub fn next(self: *OutputVersions) ?Left {
-        while (self.index < self.task.durable.runs.len) {
-            defer self.index += 1;
-            const run = &(self.task.durable.runs[self.index] orelse continue);
-            if (!runProjected(self.task, run)) continue;
-            const left = leftContent(run, self.output) orelse continue;
-            const unknown_update = left.updated and left.digest == null;
-            const new = self.version.number == 0 or unknown_update or !std.meta.eql(self.version.content, left.digest);
-            self.version = .{ .number = self.version.number + @intFromBool(new), .content = left.digest };
-            return .{ .run_id = run.id, .version = self.version, .new = new };
-        }
-        return null;
-    }
-
-    /// How many versions there are. Ends the iteration.
-    pub fn count(self: *OutputVersions) u32 {
-        while (self.next()) |_| {}
-        return self.version.number;
-    }
-};
-
-/// Every version of a conversation's output, from the first.
-pub fn madeOutputVersions(allocator: std.mem.Allocator, task: *const task_state.Task, output: *const task_state.OutputRecord) std.mem.Allocator.Error![]MadeOutputVersion {
-    var made: std.ArrayList(MadeOutputVersion) = .empty;
-    errdefer made.deinit(allocator);
-    var versions: OutputVersions = .{ .task = task, .output = output };
-    while (versions.next()) |left| if (left.new) try made.append(allocator, .{ .run_id = left.run_id, .version = left.version });
-    return made.toOwnedSlice(allocator);
-}
-
-/// Which version of a conversation's output a visible Run left. Null when the
-/// Run left none.
-pub fn outputVersion(task: *const task_state.Task, output: *const task_state.OutputRecord, run_id: u64) ?OutputVersion {
-    var versions: OutputVersions = .{ .task = task, .output = output };
-    while (versions.next()) |left| if (left.run_id == run_id) return left.version;
-    return null;
-}
-
-/// The contents that are no file's latest any more, oldest first by the last
-/// Run that left them: what may go when a Task's copies hold too much.
-pub fn earlierOutputContents(allocator: std.mem.Allocator, task: *const task_state.Task) std.mem.Allocator.Error![][32]u8 {
-    var seen: std.AutoArrayHashMapUnmanaged([32]u8, void) = .empty;
-    defer seen.deinit(allocator);
-    for (task.durable.runs) |*entry| if (entry.*) |*run| {
-        if (!runProjected(task, run)) continue;
-        for (run.outputs.items) |*output| {
-            if (conversationOutput(task, output) != output) continue;
-            if (latestOutputContent(task, output, null)) |content| try seen.put(allocator, content.sha256, {});
-        }
-    };
-    const latest_count = seen.count();
-    var index = task.durable.runs.len;
-    while (index > 0) {
-        index -= 1;
-        const run = &(task.durable.runs[index] orelse continue);
-        for (run.outputs.items) |*output| if (output.digest) |content| try seen.put(allocator, content.sha256, {});
-        for (run.updated_outputs) |*updated| if (updated.digest()) |content| try seen.put(allocator, content.sha256, {});
-    }
-    const oldest = try allocator.dupe([32]u8, seen.keys()[latest_count..]);
-    std.mem.reverse([32]u8, oldest);
-    return oldest;
-}
-
 pub fn outputRegistrationCandidate(task: *const task_state.Task, run: *const task_state.RunRecord, change: *const task_state.FileChangeView) bool {
     return task.deletion == .idle and task.read_only_history == null and runProjected(task, run) and
         task_state.productTerminalPayload(run) != null and !change.redacted and
@@ -1566,12 +1575,24 @@ pub const EditUnavailable = enum {
     superseded,
     /// A retry: there is no message of its own to edit.
     no_message,
+    /// Another product continued the shared conversation after this turn. A
+    /// rewind would take what it wrote out as well.
+    continued_elsewhere,
+    /// The turn is not in the shared conversation.
+    not_in_conversation,
 };
 
 pub const EditablePosition = union(enum) {
     position: u64,
     unavailable: EditUnavailable,
 };
+
+/// Why the Run's message goes back into the input, when it does: AgentCore took
+/// nothing of it in, and the Conversation is shared. In MetaWork alone it stays
+/// where it is, and is edited there.
+pub fn returnedInput(task: *const task_state.Task, run: *const task_state.RunRecord) ?task_state.RefusedInput {
+    return if (task.durable.shared.bindingConst() == null) null else run.refusedInput();
+}
 
 /// The Conversation position an edit-and-rerun would name for this Run, or
 /// why there is none. Both the acceptance path and the projection that offers
@@ -1584,9 +1605,36 @@ pub fn editablePosition(
 ) EditablePosition {
     if (runSuperseded(task, run)) return .{ .unavailable = .superseded };
     if (run.input == .retry) return .{ .unavailable = .no_message };
+    if (returnedInput(task, run) != null) return .{ .unavailable = .not_in_conversation };
+    if (task_state.sharing.adoption.editBlock(run.id, run.shared_copy, task.durable.foreign_segments.items)) |block| return .{ .unavailable = switch (block) {
+        .continued_elsewhere => .continued_elsewhere,
+        .not_in_conversation => .not_in_conversation,
+    } };
     const position = run.conversation_position orelse return .{ .unavailable = .no_position };
     if (position <= task.durable.compact_boundary) return .{ .unavailable = .compacted };
+    if (takesOthers(task, run, position)) return .{ .unavailable = .continued_elsewhere };
     return .{ .position = position };
+}
+
+/// Whether a rewind to `position` would take out something others wrote. Asked
+/// by the place alone: a message that never got into the Conversation, because
+/// its turn was cut short or was not taken in, stands behind none of theirs and
+/// yet has the place of the first of them.
+///
+/// Nor is a segment passed over for its kind. One said to be of MetaWork's own
+/// (`interrupted_run`) may be somebody else's: whose it is, where nothing else
+/// tells, is who the shared copy names as its last writer, and AgentCore can
+/// save a conversation without that name.
+///
+/// Segments count in the shared copy, and a Session of it is open and sorted by
+/// the time this decides (`prepareRun`). A Task that shares nothing any more
+/// keeps them, and may have gone on from a checkpoint without what they stand
+/// for. A turn of its own that is in the Conversation has nothing of theirs
+/// behind it that `editBlock` does not know, so only the others are asked here.
+fn takesOthers(task: *const task_state.Task, run: *const task_state.RunRecord, position: u64) bool {
+    if (task.durable.shared.bindingConst() == null and run.coverage == .covered and run.refusedInput() == null) return false;
+    for (task.durable.foreign_segments.items) |segment| if (segment.last_message >= position -| 1) return true;
+    return false;
 }
 
 // ---------------------------------------------------------------- recovery
@@ -1681,7 +1729,14 @@ pub fn recoveryTarget(task: *const task_state.Task, run: *const task_state.RunRe
 /// busy right now, is not forgotten: it may still be taken up. A continuation
 /// an edit replaced took the turn out of the Conversation with it.
 pub fn turnForgotten(task: *const task_state.Task, run: *const task_state.RunRecord) bool {
+    if (run.refusedInput() != null) return false;
+    // An edit that came to nothing had taken it out of the shared copy.
+    if (task.durable.shared.bindingConst() != null and replacedInCopy(task, run)) return true;
     if (run.coverage != .excluded) return false;
+    // No checkpoint had it, and the shared conversation does.
+    if (run.shared_copy == .saved) return false;
+    // It was interrupted, and what it had saved by then is shown under it.
+    for (task.durable.foreign_segments.items) |segment| if (segment.kind == .interrupted_run and segment.after_run_id == run.id) return false;
     const turn = recoveryTarget(task, run) orelse return true;
     for (task.input_submissions.items) |record| if (record.recovery) |recovery| {
         if (record.state == .waiting and recovery.source_run_id == turn.id) return false;
@@ -1695,14 +1750,86 @@ pub fn turnForgotten(task: *const task_state.Task, run: *const task_state.RunRec
     return recoveryTarget(task, latest) != turn or turnRecovery(task, turn) == .none;
 }
 
+/// Why a turn that ended is not in the shared conversation, and so the model
+/// does not know it.
+pub const OutsideShared = enum {
+    /// It was there until another product rewound the conversation past it.
+    rewound,
+    /// It was never saved there, and another product went on without it.
+    not_saved,
+};
+
+/// Null for a turn that is there or may still get there, and for one the
+/// Conversation left out that a later turn took up, or still can.
+pub fn turnOutsideShared(task: *const task_state.Task, run: *const task_state.RunRecord) ?OutsideShared {
+    // No other product did that, and it had been saved: it is only forgotten,
+    // for as long as the Task is shared.
+    if (task.durable.shared.bindingConst() != null and replacedInCopy(task, run)) return null;
+    const why: OutsideShared = switch (run.shared_copy) {
+        .unknown, .saved, .unsaved => return null,
+        .rewound => .rewound,
+        .left_out => .not_saved,
+    };
+    if (run.coverage == .excluded and !turnForgotten(task, run)) return null;
+    if (task.durable.shared.bindingConst() != null) return why;
+    // Kept in MetaWork alone, the Task goes on from its checkpoint. That is
+    // without the turn only when it was made after the shared copy was taken
+    // over: by a later turn that was saved there.
+    for (task.durable.runs) |*entry| if (entry.*) |*other| {
+        if (other.id > run.id and other.shared_copy == .saved) return why;
+    };
+    return null;
+}
+
+/// Behind a message that is too long, the first message no answer followed:
+/// taken back before that one, the Conversation takes messages again. Null when
+/// it cannot be told, or cannot be edited: a turn that broke off may have left
+/// some of its answer there, and nothing is guessed.
+pub fn unansweredMessage(task: *const task_state.Task, refused: *const task_state.RunRecord) ?u64 {
+    if (refused.refusedInput() != .earlier_message_too_long) return null;
+    var first: ?*const task_state.RunRecord = null;
+    var before = refused.id;
+    while (true) {
+        var latest: ?*const task_state.RunRecord = null;
+        for (task.durable.runs) |*entry| if (entry.*) |*run| {
+            if (run.id < before and (latest == null or run.id > latest.?.id)) latest = run;
+        };
+        const run = latest orelse break;
+        before = run.id;
+        if (run.refusedInput() != null or runSuperseded(task, run)) continue;
+        const terminal = task_state.productTerminalPayload(run) orelse return null;
+        if (terminal.outcome == .completed) break;
+        if (!turnTakenIn(run)) continue;
+        if (!endedUnanswered(run, terminal)) return null;
+        // A retry adds no message of its own.
+        if (run.input != .retry) first = run;
+    }
+    const found = first orelse return null;
+    return if (editablePosition(task, found) == .position) found.id else null;
+}
+
+/// The model's side refused the turn's only request, so nothing of an answer
+/// can be in the Conversation.
+fn endedUnanswered(run: *const task_state.RunRecord, terminal: *const task_state.TerminalPayload) bool {
+    const failure = terminal.model_error orelse return false;
+    if (failure.detail.category != .context_window and failure.detail.http_status == null) return false;
+    if (run.assistant.list.items.len != 0) return false;
+    for (run.tools) |tool| if (tool != null) return false;
+    for (run.additional_inputs) |input| if (input != null) return false;
+    return true;
+}
+
 /// Whether Core took this ended turn's input in: it was handed the input
 /// and did not refuse it at admission. A turn it never took in (stopped
 /// before the Run began, a begin that failed, an executor that could not
 /// take it, history too old to say, or Core's own refusal) left nothing to
-/// continue: a resend is its recovery, if any.
+/// continue: a resend is its recovery, if any. Nor did it take in a message
+/// that does not fit the model, which it leaves out before the Run's first
+/// step; only such a Run has a model error without an attempt.
 pub fn turnTakenIn(run: *const task_state.RunRecord) bool {
     const payload = task_state.terminalPayload(run) orelse return false;
-    if (run.core_handoff.load(.acquire) != .handed or payload.exclude_on_product_terminal or run.retryableBudgetRefusal()) return false;
+    if (run.core_handoff.load(.acquire) != .handed or payload.exclude_on_product_terminal or run.retryableBudgetRefusal() or run.refusedInput() != null) return false;
+    if (payload.model_error) |failure| if (failure.detail.attempts == 0) return false;
     if (payload.cause) |cause| switch (cause) {
         .stale_catalog, .skill_not_found, .invalid_skill_arguments, .skill_policy_violation, .skill_unavailable, .image_input_unsupported, .admission_budget_unknown, .resource_limit => return false,
         .conversation_too_large, .checkpoint_item_too_large, .edit_and_rerun, .user_cancel, .approval_mode_change, .account_logout, .timeout, .session_close, .app_shutdown, .event_pipeline_failure, .event_payload_too_large, .queue_capacity_failure, .ui_pipeline_failure, .permission_required, .agent_failure, .provider_failure, .tool_failure, .environment_unavailable, .max_turns, .dependency_contract_failure => {},
@@ -3367,6 +3494,12 @@ test "a lost turn is forgotten only once nothing took it up and the latest turn 
     task.durable.runs = &edited;
     try std.testing.expect(turnForgotten(&task, &edited[0].?));
     try std.testing.expect(turnForgotten(&task, &edited[1].?));
+    // The shared conversation has what it saved before it was interrupted.
+    defer task.durable.foreign_segments.deinit(std.testing.allocator);
+    try task.durable.foreign_segments.append(std.testing.allocator, .{ .after_run_id = edited[0].?.id, .first_message = 2, .last_message = 3, .kind = .interrupted_run });
+    try std.testing.expect(!turnForgotten(&task, &edited[0].?));
+    try std.testing.expect(turnForgotten(&task, &edited[1].?));
+    task.durable.foreign_segments.clearRetainingCapacity();
     // The edit was lost itself, so that message is back.
     edited[3].?.coverage = .excluded;
     try std.testing.expect(!turnForgotten(&task, &edited[0].?));
@@ -3377,6 +3510,76 @@ test "a lost turn is forgotten only once nothing took it up and the latest turn 
     try std.testing.expect(turnForgotten(&task, &second.*.?));
     second.* = null;
     try std.testing.expect(turnForgotten(&task, lost));
+}
+
+test "a turn the shared copy does not have says why, unless a later turn took it up or can" {
+    const Copy = task_state.shared_session.RunCopy;
+    var runs = [_]?task_state.RunRecord{
+        endedRun(4, .covered, .completed, null, "release version 2"),
+        endedRun(5, .covered, .completed, null, "something else"),
+    };
+    var task = recoveryTask(&runs);
+    var binding = try task_state.shared_session.Binding.init(std.testing.allocator, "0123456789abcdef01234501".*, .metawork, "/shared/sessions");
+    defer binding.deinit(std.testing.allocator);
+    task.durable.shared = .{ .shared = binding };
+    const turn = &task.durable.runs[0].?;
+    const later = &task.durable.runs[1].?;
+    const Case = struct { Copy, ?OutsideShared };
+    const cases = [_]Case{
+        // Nothing to tell of these: it is there, or may still get there, or
+        // nothing says so.
+        .{ .unknown, null },
+        .{ .saved, null },
+        .{ .unsaved, null },
+        .{ .rewound, .rewound },
+        .{ .left_out, .not_saved },
+    };
+    for (cases) |case| {
+        turn.shared_copy = case[0];
+        try std.testing.expectEqual(case[1], turnOutsideShared(&task, turn));
+        try std.testing.expectEqual(null, turnOutsideShared(&task, later));
+    }
+    // Interrupted, and a later turn took it up: the model was told of it.
+    turn.* = endedRun(4, .excluded, .interrupted, .session_close, "release version 2");
+    turn.shared_copy = .left_out;
+    try std.testing.expectEqual(OutsideShared.not_saved, turnOutsideShared(&task, turn).?);
+    later.recovery_source_run_id = 4;
+    try std.testing.expectEqual(null, turnOutsideShared(&task, turn));
+    later.recovery_source_run_id = null;
+
+    // Kept in MetaWork alone, it goes on from its checkpoint: that has the
+    // turn, unless a later one was saved without it.
+    turn.* = endedRun(4, .covered, .completed, null, "release version 2");
+    turn.shared_copy = .rewound;
+    task.durable.shared = .detached_copy;
+    try std.testing.expectEqual(null, turnOutsideShared(&task, turn));
+    later.shared_copy = .saved;
+    try std.testing.expectEqual(OutsideShared.rewound, turnOutsideShared(&task, turn).?);
+}
+
+test "a turn that an edit in vain took out of the shared copy is said to be lost, also once nothing is shared any more" {
+    var runs = [_]?task_state.RunRecord{
+        endedRun(4, .covered, .completed, null, "release version 2"),
+        endedRun(5, .excluded, .interrupted, .app_shutdown, "release version 3"),
+        endedRun(6, .covered, .completed, null, "something else"),
+    };
+    var task = recoveryTask(&runs);
+    var binding = try task_state.shared_session.Binding.init(std.testing.allocator, "0123456789abcdef01234501".*, .metawork, "/shared/sessions");
+    defer binding.deinit(std.testing.allocator);
+    const turn = &task.durable.runs[0].?;
+    turn.superseded_by_run_id = 5;
+    turn.shared_copy = .rewound;
+    for ([_]bool{ true, false }) |went_on| {
+        errdefer std.debug.print("went on: {}\n", .{went_on});
+        task.durable.runs[2].?.shared_copy = if (went_on) .saved else .unknown;
+        task.durable.shared = .{ .shared = binding };
+        try std.testing.expect(turnForgotten(&task, turn));
+        try std.testing.expectEqual(null, turnOutsideShared(&task, turn));
+        // Its checkpoint has the turn, unless a later one was saved without it.
+        task.durable.shared = .detached_copy;
+        try std.testing.expect(!turnForgotten(&task, turn));
+        try std.testing.expectEqual(@as(?OutsideShared, if (went_on) .rewound else null), turnOutsideShared(&task, turn));
+    }
 }
 
 test "a lost turn that no continue is ever offered for is forgotten at once" {
@@ -3696,6 +3899,23 @@ test "a rewind leaves its turns in history and out of the Conversation" {
         editablePosition(&task, &task.durable.runs[0].?).unavailable,
     );
     task.durable.compact_boundary = 0;
+    // What another product wrote after a turn would go with it, and a turn
+    // that is not in the shared conversation has no place in it.
+    var segments = [_]task_state.shared_session.Segment{.{ .after_run_id = task.durable.runs[0].?.id, .first_message = 2, .last_message = 3, .kind = .metacodes }};
+    task.durable.foreign_segments = .fromOwnedSlice(&segments);
+    try std.testing.expectEqual(
+        EditUnavailable.continued_elsewhere,
+        editablePosition(&task, &task.durable.runs[0].?).unavailable,
+    );
+    task.durable.foreign_segments = .empty;
+    for ([_]task_state.shared_session.RunCopy{ .left_out, .rewound }) |copy| {
+        task.durable.runs[0].?.shared_copy = copy;
+        try std.testing.expectEqual(
+            EditUnavailable.not_in_conversation,
+            editablePosition(&task, &task.durable.runs[0].?).unavailable,
+        );
+    }
+    task.durable.runs[0].?.shared_copy = .unknown;
     // History written before positions were recorded. Product will not derive
     // one from its own Run list, because ABI numbering counts replies, tool
     // results and runtime text that have no records here.
@@ -3728,7 +3948,7 @@ test "conversation output identity survives different bytes, follows Run visibil
     try std.testing.expectEqual(@as(u64, 11), latestOutput(&task, &first[0]).digest.?.size_bytes);
 }
 
-test "a version is what a Run left in a delivered file, shown again or not, and the same content is no new one" {
+test "an output's latest content is what the last visible Run left in the file, shown again or not" {
     const id = std.fmt.bytesToHex(@as([16]u8, @splat(1)), .lower);
     const content = struct {
         fn of(byte: u8) task_state.OutputRecord.Digest {
@@ -3760,31 +3980,16 @@ test "a version is what a Run left in a delivered file, shown again or not, and 
     task.durable.runs = &runs;
     const output = &delivered[0];
 
-    try std.testing.expectEqual(OutputVersion{ .number = 1, .content = content(1) }, outputVersion(&task, output, 1).?);
-    try std.testing.expectEqual(OutputVersion{ .number = 1, .content = content(1) }, outputVersion(&task, output, 2).?);
-    try std.testing.expectEqual(OutputVersion{ .number = 2, .content = content(3) }, outputVersion(&task, output, 3).?);
-    try std.testing.expectEqual(OutputVersion{ .number = 3, .content = null }, outputVersion(&task, output, 4).?);
-    // An edited message took this turn's place, and this one left no such file.
-    try std.testing.expect(outputVersion(&task, output, 5) == null);
-    try std.testing.expect(outputVersion(&task, output, 7) == null);
-    try std.testing.expectEqual(OutputVersion{ .number = 4, .content = content(6) }, outputVersion(&task, output, 6).?);
+    // Up to each Run: what is not recorded, was replaced or is of another file
+    // leaves what came before it.
+    for ([_]u8{ 1, 1, 3, 3, 3, 6, 6 }, 1..) |expected, run_id|
+        try std.testing.expectEqual(content(expected), latestOutputContent(&task, output, run_id).?);
     try std.testing.expectEqual(content(6), latestOutputContent(&task, output, null).?);
-    // Listed once each, under the Run that made it.
-    const made = try madeOutputVersions(std.testing.allocator, &task, output);
-    defer std.testing.allocator.free(made);
-    try std.testing.expectEqualSlices(MadeOutputVersion, &.{
-        .{ .run_id = 1, .version = .{ .number = 1, .content = content(1) } },
-        .{ .run_id = 3, .version = .{ .number = 2, .content = content(3) } },
-        .{ .run_id = 4, .version = .{ .number = 3, .content = null } },
-        .{ .run_id = 6, .version = .{ .number = 4, .content = content(6) } },
-    }, made);
-    var versions: OutputVersions = .{ .task = &task, .output = output };
-    try std.testing.expectEqual(made.len, versions.count());
+    // Of the Run itself, whatever became of it.
+    try std.testing.expectEqual(content(3), leftContent(&runs[2].?, output).?.digest.?);
+    try std.testing.expect(leftContent(&runs[3].?, output).?.digest == null);
+    try std.testing.expect(leftContent(&runs[6].?, output) == null);
 
-    // What may go: neither file's latest, by when a Run last left it.
-    const earlier = try earlierOutputContents(std.testing.allocator, &task);
-    defer std.testing.allocator.free(earlier);
-    try std.testing.expectEqualDeep(@as([]const [32]u8, &.{ @splat(1), @splat(3), @splat(5) }), earlier);
     runs[5].?.superseded_by_run_id = 7;
     // The update without a content is passed over for the one before it.
     try std.testing.expectEqual(content(3), latestOutputContent(&task, output, null).?);
@@ -3876,4 +4081,116 @@ test "UI request history high-water follows the bounded ring contents" {
     };
 
     try std.testing.expectEqual(@as(u64, 11), uiRequestHistoryHighWater(&task));
+}
+
+/// The way `sharing` opens the Task's shared conversation now. Null when it
+/// is not opening one: then no restore may start either.
+pub fn sharedWay(task: *const task_state.Task) ?task_state.sharing.opening.Way {
+    if (task.sharing != .viewer) return null;
+    const current = task.sharing.viewer.opening orelse return null;
+    return (current.attempt orelse return null).way;
+}
+
+/// What a restore opens for this Task, `none` for one that shares nothing.
+/// Null while the shared conversation is not to be opened, and whoever asks for
+/// the restore, before the history is known to hold the id of its session.
+pub fn savedSessionToOpen(task: *const task_state.Task) ?agent.SavedSession {
+    const binding = task.durable.shared.bindingConst() orelse return .none;
+    if (task.shared_id_unrecorded) return null;
+    return switch (sharedWay(task) orelse return null) {
+        .fresh => .{ .create = binding.session_id },
+        .transcript => .{ .open = binding.session_id },
+        .checkpoint => .{ .resume_checkpoint = if (binding.published) .saved_before else .never_saved },
+    };
+}
+
+/// Whether the Task begins now with what a Task made without sharing has from
+/// the start: a Session, which it got without asking the history.
+pub fn beginsAlone(task: *const task_state.Task) bool {
+    return task.gave_up_sharing and task.durable.shared == .none and task.durable.checkpoint == null and !anythingSaid(task);
+}
+
+/// The restore starts from what is saved, not from the Task's checkpoint.
+pub fn opensWithoutCheckpoint(task: *const task_state.Task) bool {
+    return if (sharedWay(task)) |way| way != .checkpoint else false;
+}
+
+/// Whether the message at the head of a shared Task's queue may go on. It
+/// waits while the conversation is looked at, opened, confirmed or let go.
+pub fn sharedInputWaits(task: *const task_state.Task) bool {
+    if (task.durable.shared.bindingConst() == null) return false;
+    return switch (task.sharing) {
+        .closed, .viewer => true,
+        .writer => |writer| switch (writer) {
+            .idle, .busy => false,
+            .syncing, .yielding => true,
+        },
+    };
+}
+
+/// Takes down what AgentCore said of the shared copy when an operation ended:
+/// `run`, or a compaction without one. Whether anything changed.
+pub fn noteSavedCopy(task: *task_state.Task, run: ?*task_state.RunRecord, saved: agent.control.SavedCopy) bool {
+    const binding = task.durable.shared.binding() orelse return false;
+    switch (saved) {
+        .none => return false,
+        // What nothing says of a Run stays unsaid.
+        .written => {
+            binding.published = true;
+            // Of a message AgentCore did not take in only the rewind before it
+            // is there.
+            if (run) |ended| if (ended.refusedInput() == null) putInCopy(task, binding, ended) else leaveCopy(task, binding, ended);
+            _ = putUnsavedInCopy(task, binding);
+            return true;
+        },
+        .failed => {
+            const ended = run orelse return false;
+            if (ended.refusedInput() != null) return false;
+            ended.shared_copy = .unsaved;
+            return true;
+        },
+    }
+}
+
+/// Takes down which version of the shared copy a checkpoint goes with. Not
+/// while a Run is missing from it: the copy is then older than the checkpoint.
+/// How much of it is known does not grow before its last message was read
+/// (`confirmSharedCopy`). False when there is nothing to read.
+pub fn noteSharedCopy(allocator: std.mem.Allocator, task: *task_state.Task, reading: *const task_state.SharedCopyReading) bool {
+    const binding = task.durable.shared.binding() orelse return false;
+    if (!binding.published) return false;
+    for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return false;
+    // Shorter than what was confirmed, it is not told by that.
+    if (binding.own) |own| if (own.count <= reading.count)
+        binding.setOwn(allocator, reading.content_id, own.count, own.tail_digest) catch {};
+    return true;
+}
+
+/// Whether the shared conversation is being opened: what is there has not been
+/// sorted into what is MetaWork's and what is not.
+pub fn opensShared(task: *const task_state.Task) bool {
+    return switch (task.sharing) {
+        .writer => |writer| writer == .syncing,
+        .viewer => |viewer| viewer.opening != null,
+        .closed => false,
+    };
+}
+
+/// Takes down how much of the shared copy is MetaWork's own, now that the last
+/// message of the version it wrote was read. That may be long after, so only
+/// while the binding is what it was, but for the name of that very version: too
+/// little may be known, and never too much. False when nothing was taken down.
+pub fn confirmSharedCopy(allocator: std.mem.Allocator, task: *task_state.Task, tail: *const task_state.SharedTail, digest: [32]u8) bool {
+    const binding = task.durable.shared.binding() orelse return false;
+    if (!binding.published or binding.deleting or !std.mem.eql(u8, &binding.session_id, &tail.session_id)) return false;
+    // What is there is about to be sorted, from what was confirmed until now.
+    if (opensShared(task)) return false;
+    for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return false;
+    if (binding.own) |own| {
+        const before = if (tail.before) |*known| known else return false;
+        if (own.count != before.count or !std.meta.eql(own.tail_digest, before.tail_digest)) return false;
+        if (!std.mem.eql(u8, own.content_id, tail.content_id.slice()) and !std.mem.eql(u8, own.content_id, before.content_id.slice())) return false;
+    } else if (tail.before != null) return false;
+    binding.setOwn(allocator, tail.content_id.slice(), tail.count, digest) catch return false;
+    return true;
 }

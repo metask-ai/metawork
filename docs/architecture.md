@@ -114,6 +114,7 @@ Native SDK Bridge API 是独立的正式 transport surface，不属于系统 eff
 | WebView UI/input API                | Renderer、browser-side Bridge                                         | 只消费 `app.zon` 已开放的呈现与用户输入能力，不授予 Product authority 或通用系统 effect                 |
 | 标准 WebView Clipboard API          | Renderer                                                              | 只允许上述 secure origin、用户手势限定的 canonical response/code 与已交付图片的 PNG 写入；禁止 clipboard read 与未登记内容 |
 | 标准 WebView paste 事件             | Renderer                                                              | 只允许普通 Composer 的显式图片粘贴输入，按文件附件合同消费本次 File；不开放主动 clipboard read          |
+| Runtime 子 WebView：`createView`、`updateView`、`closeView`、`webViewAction`，以及网页的导航、新窗口、下载与进程退出事件 | Application 的网页管理（`src/app/web_pages.zig`） | 只用于右侧栏的网页，固定 6 个标签名，不给 Bridge；见下文「右侧栏的网页」 |
 | Bridge API / data-only DTO          | Bridge、Application                                                   | transport、source/window authority 与无执行权数据                                                       |
 | `single_instance` 与 Effects 通道源 `native-sdk.app.launches` | Application 的启动交接 | 只以 canonical data root 认领单实例 ownership、接收后来的启动；Effects 只开这一个通道源，不发起任何 Effects 请求或文件、进程、网络 effect |
 | 内置 bridge 的 `native-sdk.updates.{status,check,download,cancel,restart}` 与 `updates:status` 窗口事件 | Renderer，经 services 层 | 由 SDK 应答，不属于 `metawork.renderer-bridge` 合同；内置策略只列这 5 条，runner 的 `security.permissions` 恰好是 `filesystem`（只供 `openPath`）与 `updates`，JavaScript window API 保持关闭 |
@@ -136,7 +137,9 @@ Application 只通过以下受限路径消费系统 effect、主循环唤醒、�
 
 主循环唤醒是 Application 对 SDK 公开跨线程 enqueue 原语的正常消费。Application 在 Native 服务就绪且 wake 可用后才发布回调，以生产者启动或 owner 内同步建立可见性；关闭时先停止入口并 join 在途生产者，再清理平台引用。SDK 调用成功只代表 enqueue 合同，不代表窗口已激活或 Product effect 已完成；最终 effect 仍由主线程处理。这项许可不开放其他低层系统 effect。
 
-Application 把公开的 `PlatformServices.decodeImage` 包成解码能力交给 Product。SDK 合同允许任意线程并发调用，所以附件 lane、ViewImage 与 File Preview 的 worker 在各自线程上解码，像素写入 worker 提供的有界缓冲区；Product Control 在 Application 停止平台服务之前关闭这些 worker。交给 Product 的像素按原件的 Exif 方向转正，转正由 SDK 的解码完成，Application 不再转动；Windows 的 WIC 不报告 PNG eXIf 的方向，这类 PNG 按存储方向交出，是登记在[验证规范](validation.md#native-sdk-能力证据)的已知缺口。添加附件时同批图片逐张解码，解码和转换都在附件 worker 上，不占主循环。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 或 JPEG 并派生 PNG 缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
+Application 把公开的 `PlatformServices.decodeImage` 包成解码能力交给 Product。SDK 合同允许任意线程并发调用，所以附件 lane、ViewImage、GenerateImage 与 File Preview 的 worker 在各自线程上解码，像素写入 worker 提供的有界缓冲区；Product Control 在 Application 停止平台服务之前关闭这些 worker。交给 Product 的像素按原件的 Exif 方向转正，转正由 SDK 的解码完成，Application 不再转动；Windows 的 WIC 不报告 PNG eXIf 的方向，这类 PNG 按存储方向交出，是登记在[验证规范](validation.md#native-sdk-能力证据)的已知缺口。添加附件时同批图片逐张解码，解码和转换都在附件 worker 上，不占主循环。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 或 JPEG 并派生 PNG 缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
+
+预览图片、视频和音频经 SDK 公开的 `RunOptions.web_resource` 交给界面：`src/app/preview_resource.zig` 登记 `/preview/` 前缀，在主线程上回答每次请求，SDK 负责读文件和按范围传输。这个能力会收到所有 WebView 发往界面来源的请求，包括右侧栏的网页，所以先按窗口和 view 身份确认是主界面，再由 Bridge 与 Product 复核授权。它只交出 Product 写好的[预览副本](product-architecture.md#3-并发与生命周期)，不按路径找文件；精确行为见 [Renderer Bridge 合同](renderer-bridge-contract.md#预览地址)。
 
 系统 effect 与 SDK-owned runtime state 在 Runtime API 已提供语义等价能力时，必须通过 Runtime 消费；等价性包含参数约束、policy、状态与生命周期，不能仅凭方法同名判断。公开 PlatformServices 只在本节定义的正常路径内使用。MetaWork 不访问 `PlatformServices.context`、SDK 私有实现类型或未登记的 system handle，也不建立第二份窗口、WebView、托盘、实例、credential 或应用生命周期状态，不让 OS 状态与 Runtime 状态静默分裂。
 
@@ -146,14 +149,29 @@ Windows System WebView 的最大化、还原和用户关闭通过 SDK Runtime AP
 
 Windows System WebView 的顶部与两上角缩放由 Native SDK 原生宿主拥有，包括系统边框命中、光标、原生边缘双击、输入层绘制与窗口生命周期。Application 不捕获 startup HWND、不创建缩放输入子窗口或安装宿主 hook/subclass；窗口尺寸限制与系统 resize loop 继续由 SDK/OS 执行。真实鼠标缩放、无损绘制、reload、最大化/还原、hide/reopen 和 shutdown 须按[验证规范](validation.md#native-sdk-能力证据)验收。
 
-HTML 成果交给默认浏览器，按它在 Workspace 里的位置走两条路。用户从文件菜单或成果列表显式打开 `.html` 或 `.htm` 文件，Product 与 Bridge 复核当前授权、Application 在主线程复核原路径身份后：
+HTML 文件可以在右侧栏里显示，也可以交给默认浏览器。交给默认浏览器时按它在 Workspace 里的位置走两条路。用户从文件菜单或网页的工具栏显式打开 `.html` 或 `.htm` 文件，Product 与 Bridge 复核当前授权、Application 在主线程复核原路径身份后：
 
-- 文件直接在 Workspace 根目录：走 Runtime 正常路径，经 `Runtime.defaultApp("https")` 取系统打开 https 的应用，再用 `Runtime.openPath` 把原路径交给它；`.html` 的文件关联不参与，也不被修改。
-- 文件在 Workspace 的子文件夹里：由 Application 的本机网页服务（`src/app/web_site.zig`）把这个文件夹作为一个站点提供。worker 上解析站点、检查入口名、必要时经 Foundation 的独占回环监听（`src/foundation/loopback_listen.zig`）只在 `127.0.0.1` 上绑定这个文件夹自己的端口并登记，这时站点对任何请求都答 503；主线程激活站点后，经公开 `PlatformServices.openExternalUrl` 交出站点 owner 构造的 `http://127.0.0.1:<端口>/<文件名>`。服务起不来、端口登记读不了或写不进、入口名不合请求规则，都按打开失败返回，不改用文件路径。发布范围、端口与威胁模型见 [Product 架构](product-architecture.md#43-workbench-历史存储)。站点服务在 UI 进程里用自己的 `std.Io.Threaded`（栈 512 KiB，并发任务上限 40 = 16 个监听 + 8 个连接 × 3），同时监听的站点最多 16 个、处理中的连接最多 8 个（单站点 4 个），每个连接只答一个请求；请求头 10 秒内收不完、响应的每一块 10 秒内写不出去，就取消这次 I/O 并关闭连接。Workspace 撤权（Product Control 的叶子 effect）和应用退出时，先停掉相关站点、等它的任务全部结束，再继续；应用退出时这一步在平台唤醒服务释放之前完成。
+- 文件直接在用户自选工作目录的根目录：走 Runtime 正常路径，经 `Runtime.defaultApp("https")` 取系统打开 https 的应用，再用 `Runtime.openPath` 把原路径交给它；`.html` 的文件关联不参与，也不被修改。
+- 文件在子文件夹里，或在 MetaWork 为一个任务自动建的工作目录的根目录：交出它的本机站点地址，见下段。右侧栏显示同一个文件时用的也是这个站点。
 
-architecture guard 锁定两条路：根目录分支只走 `defaultApp` 加 `openPath`；子文件夹分支只用站点 owner 构造的地址调用 `openExternalUrl`，站点只绑定回环地址、不发 CORS 头，Bridge 与 Renderer 不接触站点、端口或地址。`Runtime.openPath` 要求运行时 `filesystem` 权限，Application 只为此授予；另一项运行时权限 `updates` 只供内置 bridge 的 5 条更新请求。`filesystem` 同时会放开更多 SDK 内置 bridge 命令、JavaScript window API 和 Effects 的 `file_access`，所以由 architecture guard 锁定：运行时权限恰好是这两项，内置 bridge 的策略只列 5 条 `native-sdk.updates.*`，JavaScript window API 保持关闭，SDK Effects 只用于下述启动交接的那一个通道源，不绑定 `file_access`，也不发起任何文件 effect。找不到这样的应用或交接失败时显式返回失败，保留源码与定位入口；成功只表示系统已接收，不表示页面已显示。
+在右侧栏里显示时，文件不论在哪都从本机站点打开，因为网页打不开 `file:`。Renderer 提交文件目标、网页编号和位置（`metawork.host.webPages.openFile`），不提交也得不到地址；它走与其他文件操作同一条有界 worker：Product 解析授权，worker 核对文件并备好站点，主线程以同一身份再解析、复核原路径身份后，由 Application 激活站点并在网页里打开。
 
-外部打开由 Application 在 Native 主线程经公开 `PlatformServices.openExternalUrl` 把 intent 交给系统 handler，不放宽 WebView navigation policy，只消费下述受领域约束的 intent。Renderer 显式点击的有界 `http`、`https` 或 `mailto` 链接，经 Bridge 校验 connection/window、协议、绝对地址、无 userinfo 与控制字符；Account 登录只使用其 OAuth owner 构造的授权 URL，充值只使用 Account 固定目标；MCP 授权只使用当前 server、operation 与 consent 绑定的 AuthorizationAttempt 所生成的 HTTPS URL，打开前仍须满足既有时效、取消与授权检查。MetaTeam 收件箱打开文件只使用 Host 当次从 MetaTeam 重新读取的文件详情中的下载地址：限 `http` 或 `https` 的有界绝对地址，不含 userinfo、fragment、控制字符和设备 key；地址不经过 Renderer，请求与结果见 [Renderer Bridge 合同](renderer-bridge-contract.md)。HTML 成果的本机站点地址只使用站点 owner 由回环地址、它的端口和通过请求规则的文件名构造的 `http://127.0.0.1:<端口>/<文件名>`（见上文 HTML 成果）。项目目录交接仅消费 Product Control 验证的 Manual Workspace canonical root，由 Application 在主线程转义为 file URL 后经同一公开原语同步执行；不得开放 Renderer 任意路径、文件或协议，具体请求与校验以[Renderer Bridge 合同](renderer-bridge-contract.md)为准。工作区文件只在扩展名属于 Host 的打开名单、通过[Product 架构](product-architecture.md#43-workbench-历史存储)的文件校验（DOCX、XLSX、PPTX 另核 OOXML）后，以同一原语交给系统默认应用；名单只收打开即阅读、播放或编辑的类型，不放开任意路径或类型；该交接只在 Windows 开放，macOS 的应用选择不只看扩展名，未验证前不开放。网络 URL 保持原字节，不经 Renderer 转交 Host OAuth 材料，不进入 Snapshot、日志或持久化；OAuth 参数的 ownership 与清零仍归各领域 owner。成功只表示 handler 接收，不表示页面加载或 OAuth 完成；失败沿既有闭合结果和 attempt 清理路径返回，不重试、不重放，也不先尝试 Runtime 再 fallback 到低层原语。WebView 外部导航始终保持拒绝。
+本机站点：由 Application 的本机网页服务（`src/app/web_site.zig`）把 HTML 所在的文件夹、或这一个文件，作为一个站点提供。worker 上解析站点、检查入口名、必要时经 Foundation 的独占回环监听（`src/foundation/loopback_listen.zig`）只在 `127.0.0.1` 上绑定这个站点自己的端口并登记，这时站点对任何请求都答 503；主线程激活站点后，才把站点 owner 构造的 `http://127.0.0.1:<端口>/<文件名>` 经公开 `PlatformServices.openExternalUrl` 交给系统，或交给 Application 自己的网页管理。服务起不来、端口登记读不了或写不进、入口名不合请求规则，都按打开失败返回，不改用文件路径。发布范围、端口与威胁模型见 [Product 架构](product-architecture.md#43-workbench-历史存储)。站点服务在 UI 进程里用自己的 `std.Io.Threaded`（栈 512 KiB，并发任务上限 40 = 16 个监听 + 8 个连接 × 3），同时监听的站点最多 16 个，超出时停掉最久没有请求的那个，正在打开的和右侧栏网页正用着的不停；同时处理的连接最多 8 个（单站点 4 个），多出来的排队等空位，不断开，因为浏览器不会为断开的连接重新请求；每个连接只答一个请求；请求头 10 秒内收不完、响应的每一块 10 秒内写不出去，就取消这次 I/O 并关闭连接。Workspace 撤权、删除有自动工作目录的任务（同一个 Product Control 叶子 effect）和应用退出时，先停掉相关站点、等它的任务全部结束，再继续；应用退出时这一步在平台唤醒服务释放之前完成。
+
+architecture guard 锁定这些路：交给默认浏览器时，只有自选工作目录根目录的文件走 `defaultApp` 加 `openPath`，其余只用站点 owner 构造的地址调用 `openExternalUrl`；在右侧栏显示时，复核原路径身份后只把站点交给网页管理，不经系统；站点只绑定回环地址、不发 CORS 头，根目录属于哪一种、因此怎么打开和发布多大范围，由 Product 按 Workspace 的种类决定，Bridge 与 Renderer 不接触站点、端口或地址。`Runtime.openPath` 要求运行时 `filesystem` 权限，Application 只为此授予；另一项运行时权限 `updates` 只供内置 bridge 的 5 条更新请求。`filesystem` 同时会放开更多 SDK 内置 bridge 命令、JavaScript window API 和 Effects 的 `file_access`，所以由 architecture guard 锁定：运行时权限恰好是这两项，内置 bridge 的策略只列 5 条 `native-sdk.updates.*`，JavaScript window API 保持关闭，SDK Effects 只用于下述启动交接的那一个通道源，不绑定 `file_access`，也不发起任何文件 effect。找不到这样的应用或交接失败时显式返回失败，保留源码与定位入口；成功只表示系统已接收，不表示页面已显示。
+
+外部打开由 Application 在 Native 主线程经公开 `PlatformServices.openExternalUrl` 把 intent 交给系统 handler，不放宽 WebView navigation policy，只消费下述受领域约束的 intent。Renderer 显式点击的有界 `http`、`https` 或 `mailto` 链接，经 Bridge 校验 connection/window、协议、绝对地址、无 userinfo 与控制字符；Account 登录只使用其 OAuth owner 构造的授权 URL，充值只使用 Account 固定目标；MCP 授权只使用当前 server、operation 与 consent 绑定的 AuthorizationAttempt 所生成的 HTTPS URL，打开前仍须满足既有时效、取消与授权检查。MetaTeam 收件箱打开文件只使用 Host 当次从 MetaTeam 重新读取的文件详情中的下载地址：限 `http` 或 `https` 的有界绝对地址，不含 userinfo、fragment、控制字符和设备 key；地址不经过 Renderer，请求与结果见 [Renderer Bridge 合同](renderer-bridge-contract.md)。HTML 成果的本机站点地址只使用站点 owner 由回环地址、它的端口和通过请求规则的文件名构造的 `http://127.0.0.1:<端口>/<文件名>`（见上文 HTML 成果）。项目目录交接仅消费 Product Control 验证的 Manual Workspace canonical root，由 Application 在主线程转义为 file URL 后经同一公开原语同步执行；不得开放 Renderer 任意路径、文件或协议，具体请求与校验以[Renderer Bridge 合同](renderer-bridge-contract.md)为准。工作区文件只在扩展名属于 Host 的打开名单、通过[Product 架构](product-architecture.md#43-workbench-历史存储)的文件校验（DOCX、XLSX、PPTX 另核 OOXML）后，以同一原语交给系统默认应用；名单只收打开即阅读、播放或编辑的类型，不放开任意路径或类型；该交接只在 Windows 开放，macOS 的应用选择不只看扩展名，未验证前不开放。网络 URL 保持原字节，不经 Renderer 转交 Host OAuth 材料，不进入 Snapshot、日志或持久化；OAuth 参数的 ownership 与清零仍归各领域 owner。成功只表示 handler 接收，不表示页面加载或 OAuth 完成；失败沿既有闭合结果和 attempt 清理路径返回，不重试、不重放，也不先尝试 Runtime 再 fallback 到低层原语。除下述右侧栏的网页外，WebView 始终拒绝外部导航。
+
+右侧栏的网页是主窗口的子 WebView，由 Application 独占管理：
+
+- **位置**：固定 6 个标签名，创建、换网址、摆放、隐藏和关闭都只在 Application 的一处发生。Renderer 只用自己给标签的网页编号提请求，不知道也不能指定原生视图，所以没有请求能碰到 `main`。位置换给另一个网页时先关闭再新建，不沿用上一个网页的历史。
+- **能打开什么**：运行时传给 runner 的 `security.webviews` 只给这 6 个标签名放开 `http` 与 `https`，摄像头、麦克风、位置、通知和读剪贴板都写明拒绝；macOS 上后三项由系统的 WebKit 处理，SDK 管不到。`main` 的导航规则和 `external_links = deny` 不变，网页打不开 `file:`、`zero:` 和自定义协议。每个网址由 Bridge 按外部链接的规则重新检查，只收 `http` 与 `https`。
+- **显示文件**：文件从它的本机站点打开（见上文），网页开着期间站点不会被别的站点挤掉。Application 比对网页的真实网址和这个站点：在站点内时只向 Renderer 报告文件在 Workspace 里的路径，不报告地址，也不报告标题（没有标题的网页，系统网页组件会拿地址当标题）；离开站点后报告真实网址，不再报告文件。网页要为同一站点的另一个文件开新窗口时，报告的也是文件路径，由 Renderer 当作打开那个文件重新请求授权。站点停掉时关闭从它打开的网页，已经跳去外网的也关，因为后退会回到那里。
+- **接口**：子 WebView 一律不开 Bridge，SDK 自带的网页命令和 JavaScript window API 保持关闭。SDK 会把网页的原始事件同时发给 `main`，Renderer 不监听它们，只认 Application 带网页编号转发的事件。
+- **生命周期**：连接断开、被替换，新的界面文档启动，或重新加载界面之前，Application 先关闭全部网页；SDK 的重新加载只作用于 `main`。只有 `main` 的进程退出触发界面恢复并计入它的 30 秒间隔；网页自己的进程退出或没能启动只影响它的标签。
+- **留痕**：网址与标题只作为事件交给 Renderer，不进日志、错误报告、Snapshot 和历史。登录状态与网站数据由系统网页组件保存，6 个网页共用，MetaWork 不读取。
+
+architecture guard 锁定：视图调用只出现在这一处，只用固定标签名，不开 Bridge；runner 用的就是这份规则；Renderer 不订阅 SDK 的网页事件。
 
 单实例走 SDK 的 `single_instance`，必须同时满足：
 
@@ -251,7 +269,7 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
 - AgentCore 只负责提问。是否放行由 Product 在主线程接住请求的那一点判断：判断函数是纯函数（`src/product/permission/decision.zig`），在登记、排序、通知、投影之前完成；能答的直接回答，答不了的交给审核或卡片。回答 AgentCore 时只用 `allow_once`/`deny_once`，不用 Core 的 Session grant，因为 Core 改规则或运行中切换模式时会把它们清掉。用户在卡片上选择「记住」时，记录的是 Product 自己的授权，存在历史库里，归 Task 所有。判断顺序如下，前面的先生效：
   1. 硬限制：built-in Write/Edit 写进 MetaWork 数据目录（不含其中的自动 Workspace 根目录），所有模式下都拒绝；按字面路径和 OS 解析出的最终路径各查一次；
   2. 记住的拒绝；
-  3. MetaWork 自己的常规工具（只认 Host 命名空间，同名的 MCP 或内置工具不算）：PresentFiles、LoadPythonRuntime、GenerateImage、GenerateAudio、ManageMemory，所有模式下都放行，不出卡片，不送审核，不写审计记录，只记调试日志。GenerateVideo 和 ManageMcp 的添加、删除不在其中；
+  3. MetaWork 自己的常规工具（只认 Host 命名空间，同名的 MCP 或内置工具不算）：PresentFiles、LoadPythonRuntime、GenerateImage、GenerateAudio、ManageMemory，所有模式下都放行，不出卡片，不送审核，不写审计记录，只记调试日志。GenerateVideo 和 ManageMcp 的添加、删除不在其中。GenerateImage 会把用到的图片发给生图模型，读取时由 Product 拒绝敏感位置和共用的会话目录里的工作区文件，与审批模式无关；
   4. 读取（Read、Grep、Glob，以及 MetaWork 自己的 ViewImage、ReadOffice）：
      - 完全访问模式下直接放行，不写审计记录（记住的拒绝在步骤 2 仍先生效）；
      - 人工审批与自动审批模式下，目标无法核对（UNC 或网络盘、设备前缀、`::$DATA` 以外的数据流、OS 拒绝解析的路径、解析出的最终路径无法规范化），交给人，不提供「记住」。本地路径经链接解析到网络共享（最终路径是 `\\?\UNC\…`）的同样算网络路径，除非 Workspace 本身就在那个共享上；
@@ -276,7 +294,7 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
   授权目前只有 Task 范围：精确调用、同一文件、敏感位置里的同一路径和同一种访问方式（读这个文件；列出文件名的搜索，即 Glob；读内容的搜索，即 Grep）、同一主机（只限 WebFetch，不支持通配）。项目范围和全局范围要等撤销入口的 Gate 完成后才开放；
   卡片只在能说清一条「直接允许」会放行什么时才提供它，判断归 Product（`judgeRememberAllow`），卡片和回答校验用同一个判断，用的是卡片绘制时的同一个投影（Control 已知的全部凭据）：卡片要遮住任何部分的请求（工具名、原样参数、参数解码后的任何字符串、候选目标），参数解码不了的请求，以及会执行文件或命令自身文字里代码的 Bash 命令（Product 的程序表 `src/product/permission/command_programs.zig`），都只能允许一次，卡片说明原因（参数解码不了的不说明）。程序表只认命令的字面词，不是保护边界；
 - 把调用送进回调的路由规则由 Agent Runtime 在 Session 打开时下发，运行中不变，所有 Session 同一套：
-  - 对 Read、Grep、Glob、WebFetch、ViewImage、ReadOffice 设整工具的 ask 规则；对写到敏感位置的命令设字面的 Bash ask 规则（`Bash(*<词>*)`）。
+  - 对 Read、Grep、Glob、WebFetch、ViewImage、ReadOffice 设整工具的 ask 规则；对写到敏感位置的命令设字面的 Bash ask 规则（`Bash(*<词>*)`）。有共享会话目录时，再加上写到它或整个上一级的命令；没有时，整套规则和没有这项能力时逐字相同。
   - 定时任务的 Session 也是这一套：Agent 不再区分交互方式，哪个 Run 没人看着是 Product 记在 Run 上的事实（见下一条）。
   - Core 规则的顺序是 deny → ask → allow；数据目录的 deny 只针对 Write/Edit，和这些 ask 规则不重叠。
 - 无人值守的等待由 Product 定界，Agent 只提供「无人应答」这个出口：
@@ -296,6 +314,7 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
   - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及目录登记表（`src/app/data_directories.zig`）里除自动 Workspace 根目录外的每个目录。AgentCore 的规则里 `*` 只能是通配符、没有转义，路径里自带的 `*` 照原样下发：规则仍覆盖数据目录，也会拦下通配符能匹配到的其他路径的 Write/Edit。数据目录在网络路径上时，AgentCore 的规则表达不了：Agent 照常启动，日志记一条 `agent.write_rules_not_carried`；
   - **Product**：在回调里复核整个数据目录，去掉自动 Workspace 根目录，字面路径和最终路径都查。
   AgentCore 的规则只按字面比对路径，Windows 上不解析 8.3 短名、junction 和符号链接，这些写法可以绕过规则。非完全访问模式下，回调里的最终路径复核能补上；完全访问模式下 Write/Edit 不会回调，这一类写法和表达不了规则的数据目录都没有第二道复核。Bash 和其他工具也不在这条限制之内；
+- 和 MetaCodes [共用的会话目录](agentcore-integration.md#与-metacodes-共用的会话目录)对 built-in Write/Edit 关闭：Agent Runtime 的 deny 规则覆盖整个目录，按给出的路径和真实路径下发；规则按路径的写法比对，指向同一位置的其他写法不在规则之内；路径里自带的 `*` 也会多拦下它能匹配到的其他路径。这里没有 Product 的第二道复核，所以规则盖不住它时就不共享。读取和 MetaWork 数据目录用同一条规则：它按给出的路径和真实路径算作 `metawork_data`，别的任务的对话都在里面，所以没有例外；命令按路径的最后两级名字识别（例如 `/.metask/sessions`），`~`、变量和绝对路径开头的写法都认得出；上一级名叫 `.metask` 时，对整个上一级的命令也算（路径到 `.metask` 为止，后面没有别的名字），`.metask` 里别的目录不算。目录晚确认时从确认起生效；到时限还没确认的，读取工具先按给出的路径算。目录不能共享、但知道完整路径时（在网络盘上、规则盖不住它、和安装目录重叠等），这些读取规则照样按它的路径和当时查到的真实路径算，因为 MetaCodes 可能仍在用；没有完整路径的不算；它就是或包含 MetaWork 数据目录的也不算，数据目录有自己的规则，里面自动建的 Workspace 仍归 Task 使用。AgentCore 自己打开会话、MetaWork 自己读取别处写的内容，不经过这套规则；
 - 外部依赖只从 canonical、已验证输入消费；source copy、可变版本、静默 fallback 和绕过 verifier 的替代路径均不构成有效能力；
 - Workspace、process tree、network、environment、审计、撤销或其他危险能力在各自安全 Gate 完成前，Product 与 UI 都不得声称它们可用或开放扩大 authority 的持久选择。
 

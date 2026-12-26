@@ -224,6 +224,7 @@ pub const Plan = enum {
     invalid_result_flags,
     mismatched_checkpoint_outcome,
     unknown_status,
+    notification_callback,
     stale_compact_status,
     image_input_unsupported_status,
     image_input_capability_unknown_status,
@@ -242,6 +243,14 @@ pub const Plan = enum {
     model_error_counts_failed,
     model_error_callback_outlives_run,
     model_error_controlled,
+    /// The new message alone is over the model's context window: Core takes
+    /// nothing in and sends nothing.
+    message_too_long,
+    /// So is one the Conversation already ends with, which no answer followed:
+    /// whatever is sent behind it is refused the same way.
+    pending_message_too_long,
+    /// The whole Conversation is over it. The message is in the Conversation.
+    context_window_error,
 };
 
 pub const FakeRuntime = struct {};
@@ -404,6 +413,8 @@ pub const max_conversation_messages = 64;
 pub const FakeSession = struct {
     input_accepted: u32 = 0,
     input_adopted: u32 = 0,
+    /// The last input the Run took.
+    input_id: u64 = 0,
     prompt_profile: FakePromptProfile = .{},
     in_use: bool = false,
     running: bool = false,
@@ -526,6 +537,14 @@ pub const FakeCore = struct {
     input_enabled: bool = false,
     adopt_input_before_receipt: bool = false,
     omit_input_adopted_event: bool = false,
+    /// Before raising this request of `ui_wait_repeated`, counted from zero,
+    /// the Run waits until it has taken an input.
+    input_before_request: ?usize = null,
+    /// Before raising this one it also adopts that input, as Core does at a
+    /// turn boundary: what it asks from here on was planned knowing it.
+    adopt_before_request: ?usize = null,
+    /// `ui_wait_repeated` has called back with a request.
+    request_raised: std.atomic.Value(bool) = .init(false),
     forced_input_status: ?u32 = null,
     forced_update_credential_status: ?u32 = null,
     credential_updates: usize = 0,
@@ -554,6 +573,9 @@ pub const FakeCore = struct {
     refused_usage: u64 = 4096,
     refused_required: u64 = 8192,
     expected_state_dir: ?[]const u8 = null,
+    /// Checked with `expected_state_dir`: null is a Runtime told of no
+    /// shared sessions.
+    expected_shared_sessions: ?lifecycle.SharedSessions = null,
     runtime_created: usize = 0,
     runtime_destroyed: usize = 0,
     runtime_destroy_busy_attempts: usize = 0,
@@ -648,6 +670,21 @@ pub const FakeCore = struct {
     forced_skill_update_status: ?u32 = null,
     forced_set_model_status: ?u32 = null,
     forced_reasoning_effort_status: ?u32 = null,
+    /// What `handoff` answers, by action. Without one the call is a mistake:
+    /// a Session nobody shares is never asked.
+    handoff_poll: ?[]const u8 = null,
+    handoff_yield: ?[]const u8 = null,
+    handoff_status: u32 = wire.STATUS_OK,
+    handoff_calls: usize = 0,
+    /// What AgentCore says of a saved Session before it is opened.
+    saved_session: enum { missing, deleted, there, unanswered } = .missing,
+    occupancy_calls: usize = 0,
+    occupancy_answer: [256]u8 = undefined,
+    /// What the next Runs and compactions say of the saved copy. Null: nothing
+    /// is saved.
+    transcript: ?struct { outcome: u32, failure: u32 = wire.TRANSCRIPT_ERROR_NONE } = null,
+    last_handoff: [128]u8 = @splat(0),
+    last_handoff_len: usize = 0,
     /// Accepted `set_reasoning_effort` calls, whatever their value.
     reasoning_effort_updates: usize = 0,
     forced_run_policy_status: ?u32 = null,
@@ -695,6 +732,8 @@ pub const FakeCore = struct {
     checkpoint_generation: u64 = 0,
     /// What `describe` says the Conversation takes up.
     described_context: struct { used_tokens: u64, window_tokens: u64 } = .{ .used_tokens = 40, .window_tokens = 128 },
+    /// What `describe` says of the saved Conversation.
+    described_transcript: []const u8 = "{\"persisting\":false,\"last_outcome\":\"none\",\"last_error\":null,\"content_id\":null}",
     persist_synthetic_session_rule: bool = false,
     reject_restore_rule_refresh: bool = false,
     checkpoint_payload: []const u8 = "fixture-checkpoint",
@@ -727,6 +766,8 @@ pub const FakeCore = struct {
     allow_restore: bool = false,
     checkpoint_export_controlled: bool = false,
     checkpoint_export_entered: bool = false,
+    handoff_held: bool = false,
+    handoff_entered: bool = false,
     allow_checkpoint_export: bool = false,
     ui_answered_callbacks: usize = 0,
     permission_callback_count: usize = 0,
@@ -1148,6 +1189,33 @@ pub const FakeCore = struct {
         self.checkpoint_condition.broadcast(fixtureIo());
     }
 
+    /// The next `handoff` stays in Core until it is let out.
+    pub fn holdNextHandoff(self: *FakeCore) void {
+        self.lock();
+        defer self.unlock();
+        self.handoff_held = true;
+        self.handoff_entered = false;
+    }
+
+    pub fn waitHandoffEntered(self: *FakeCore) void {
+        self.lock();
+        defer self.unlock();
+        while (!self.handoff_entered) self.checkpoint_condition.waitUncancelable(fixtureIo(), &self.mutex);
+    }
+
+    pub fn letHandoffOut(self: *FakeCore) void {
+        self.lock();
+        defer self.unlock();
+        self.handoff_held = false;
+        self.checkpoint_condition.broadcast(fixtureIo());
+    }
+
+    pub fn handoffCalls(self: *FakeCore) usize {
+        self.lock();
+        defer self.unlock();
+        return self.handoff_calls;
+    }
+
     pub fn controlNextCheckpointExport(self: *FakeCore) void {
         self.lock();
         self.checkpoint_export_controlled = true;
@@ -1314,6 +1382,11 @@ pub fn runtimeCreate(
         const path = sdk.borrowedBytes(settings.state_dir) catch return wire.STATUS_INVALID_ARGUMENT;
         if (settings.struct_size != @sizeOf(wire.RuntimeSettingsV1) or !std.mem.eql(u8, expected, path))
             return wire.STATUS_INVALID_ARGUMENT;
+        const shared: lifecycle.SharedSessions = fake_core.expected_shared_sessions orelse .{ .directory = "", .writer_product = "", .write_patterns = &.{} };
+        const directory = sdk.borrowedBytes(settings.sessions_dir) catch return wire.STATUS_INVALID_ARGUMENT;
+        const writer = sdk.borrowedBytes(settings.writer_product) catch return wire.STATUS_INVALID_ARGUMENT;
+        if (!std.mem.eql(u8, shared.directory, directory) or !std.mem.eql(u8, shared.writer_product, writer))
+            return wire.STATUS_INVALID_ARGUMENT;
     } else std.debug.assert(config.?.settings == null);
     fake_core.runtime_created += 1;
     fake_core.image_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[0] else null;
@@ -1355,7 +1428,8 @@ fn validHostBudget(optional: ?*const wire.DurableBudgetProfileV1) bool {
 /// and allows LoadPythonRuntime, which only reports a state.
 fn validHostRules(optional: ?*const wire.PermissionRuleSetV1) bool {
     const rules = optional orelse return false;
-    if (rules.deny_count != 0) return false;
+    // The shared sessions directory is closed to tools where there is one.
+    if ((rules.deny_count != 0) != expects_saved_session) return false;
     if (rules.allow_count != 1 or rules.allow == null or
         !std.mem.eql(u8, sdk.borrowedBytes(rules.allow.?[0]) catch "", "LoadPythonRuntime")) return false;
     const routed = [_][]const u8{ "Read", "Grep", "Glob", "WebFetch", "ViewImage", "ReadOffice" };
@@ -1399,6 +1473,9 @@ pub fn runtimeDestroy(
     return wire.STATUS_OK;
 }
 
+/// Whether the next Session a test creates is to be saved.
+pub var expects_saved_session: bool = false;
+
 pub fn sessionCreate(
     _: ?*wire.RuntimeHandle,
     config: ?*const wire.SessionCreateConfigV1,
@@ -1411,8 +1488,12 @@ pub fn sessionCreate(
         diagnostic(out_error);
         return wire.STATUS_INVALID_ARGUMENT;
     }
-    std.debug.assert(config.?.persist_transcript == 0);
+    // Saved only by a test that says so, and then under the id it was given.
+    std.debug.assert(config.?.persist_transcript == @intFromBool(expects_saved_session));
+    std.debug.assert((config.?.new_session_id.len == 24) == expects_saved_session);
     std.debug.assert(config.?.saved_session_id.len == 0);
+    std.debug.assert(config.?.auto_title_code == wire.AUTO_TITLE_OFF);
+    std.debug.assert(config.?.sync_gate_code == wire.SYNC_GATE_OFF);
     const profile = FakePromptProfile.copy(config.?.prompt_profile) orelse return wire.STATUS_INVALID_ARGUMENT;
     const host = config.?.host orelse {
         diagnostic(out_error);
@@ -1709,6 +1790,58 @@ pub fn sessionDestroy(
     fake_core.lock();
     fake_core.session_destroyed += 1;
     fake_core.unlock();
+    return wire.STATUS_OK;
+}
+
+pub fn sessionHandoff(
+    handle: ?*wire.SessionHandle,
+    request: wire.BytesViewV1,
+    out_result: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_error) |out| out.* = .{ .ptr = null, .len = 0 };
+    const bytes = sdk.borrowedBytes(request) catch return wire.STATUS_INVALID_ARGUMENT;
+    const session: *FakeSession = @ptrCast(@alignCast(handle orelse return wire.STATUS_INVALID_ARGUMENT));
+    std.debug.assert(session.in_use and !session.destroyed);
+    fake_core.lock();
+    defer fake_core.unlock();
+    const reply: []const u8 = if (std.mem.indexOf(u8, bytes, "\"poll\"") != null)
+        fake_core.handoff_poll orelse @panic("MetaWork asked about a Session it does not share")
+    else if (std.mem.indexOf(u8, bytes, "\"prepare_yield\"") != null)
+        fake_core.handoff_yield orelse @panic("MetaWork let go of a Session it does not share")
+    else
+        "{}";
+    fake_core.handoff_calls += 1;
+    @memcpy(fake_core.last_handoff[0..bytes.len], bytes);
+    fake_core.last_handoff_len = bytes.len;
+    if (fake_core.handoff_held and !fake_core.handoff_entered) {
+        fake_core.handoff_entered = true;
+        fake_core.checkpoint_condition.broadcast(fixtureIo());
+        while (fake_core.handoff_held) fake_core.checkpoint_condition.waitUncancelable(fixtureIo(), &fake_core.mutex);
+        std.debug.assert(session.in_use and !session.destroyed);
+    }
+    const answer: []const u8 = if (fake_core.handoff_status == wire.STATUS_OK) reply else "{\"error\":\"handoff_in_progress\"}";
+    out_result.?.* = .{ .ptr = @constCast(answer.ptr), .len = answer.len };
+    return fake_core.handoff_status;
+}
+
+fn sessionOccupancy(_: ?*wire.RuntimeHandle, request: wire.BytesViewV1, out_result: ?*wire.OwnedBytesV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    if (out_error) |out| out.* = .{ .ptr = null, .len = 0 };
+    fake_core.lock();
+    defer fake_core.unlock();
+    fake_core.occupancy_calls += 1;
+    if (fake_core.saved_session == .unanswered) return wire.STATUS_CORE_ERROR;
+    const bytes = sdk.borrowedBytes(request) catch return wire.STATUS_INVALID_ARGUMENT;
+    const before = "\"session_ids\":[\"";
+    const at = std.mem.indexOf(u8, bytes, before) orelse @panic("MetaWork asked about no saved Session");
+    const id = std.mem.sliceTo(bytes[at + before.len ..], '"');
+    const answer = std.fmt.bufPrint(&fake_core.occupancy_answer, "{{\"sessions\":[{{\"session_id\":\"{s}\",{s}}}]}}", .{ id, switch (fake_core.saved_session) {
+        .missing => "\"exists\":false,\"deleted\":false",
+        .deleted => "\"exists\":false,\"deleted\":true",
+        .there => "\"exists\":true,\"deleted\":false,\"occupancy\":{\"state\":\"free\"}",
+        .unanswered => unreachable,
+    } }) catch return wire.STATUS_CORE_ERROR;
+    out_result.?.* = .{ .ptr = answer.ptr, .len = answer.len };
     return wire.STATUS_OK;
 }
 
@@ -2225,6 +2358,7 @@ pub fn sessionDescribe(
     fake_core.checkpoint_description_session_id_mismatch = false;
     const generation = fake_core.checkpoint_generation;
     const context = fake_core.described_context;
+    const transcript = fake_core.described_transcript;
     const lifecycle_name: []const u8 = if (fake_core.description_poisoned) "poisoned" else "idle";
     fake_core.checkpoint_descriptions += 1;
     fake_core.unlock();
@@ -2264,7 +2398,7 @@ pub fn sessionDescribe(
         (if (session.restore_degraded)
             std.fmt.bufPrint(
                 &session.description_buffer,
-                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"context\":{{\"estimated_tokens\":{d},\"window_tokens\":{d},\"manual_compact_threshold\":64}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"restore\":{{\"health\":\"degraded\",\"invalidated_skill_authority\":1,\"invalidated_permission_rules\":1,\"invalidated_mcp_bindings\":1,\"issues\":[{{\"issue_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"subsystem\":\"mcp\",\"reason\":\"unavailable\",\"skill_id\":null,\"permission_rule_id\":null,\"server_binding_identity\":null,\"authority_binding\":null,\"canonical_name\":null}}]}}}}",
+                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"context\":{{\"estimated_tokens\":{d},\"window_tokens\":{d},\"manual_compact_threshold\":64}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"transcript\":{s},\"restore\":{{\"health\":\"degraded\",\"invalidated_skill_authority\":1,\"invalidated_permission_rules\":1,\"invalidated_mcp_bindings\":1,\"issues\":[{{\"issue_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"subsystem\":\"mcp\",\"reason\":\"unavailable\",\"skill_id\":null,\"permission_rule_id\":null,\"server_binding_identity\":null,\"authority_binding\":null,\"canonical_name\":null}}]}}}}",
                 .{
                     described_session_id,
                     if (session.restored) "restored" else "fresh",
@@ -2280,12 +2414,13 @@ pub fn sessionDescribe(
                     session.message_count,
                     session.compact_boundary,
                     profile_json,
+                    transcript,
                 },
             )
         else
             std.fmt.bufPrint(
                 &session.description_buffer,
-                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"context\":{{\"estimated_tokens\":{d},\"window_tokens\":{d},\"manual_compact_threshold\":64}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"restore\":{{\"health\":\"complete\",\"invalidated_skill_authority\":0,\"invalidated_permission_rules\":0,\"invalidated_mcp_bindings\":0,\"issues\":[]}}}}",
+                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"context\":{{\"estimated_tokens\":{d},\"window_tokens\":{d},\"manual_compact_threshold\":64}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"transcript\":{s},\"restore\":{{\"health\":\"complete\",\"invalidated_skill_authority\":0,\"invalidated_permission_rules\":0,\"invalidated_mcp_bindings\":0,\"issues\":[]}}}}",
                 .{
                     described_session_id,
                     if (session.restored) "restored" else "fresh",
@@ -2301,6 +2436,7 @@ pub fn sessionDescribe(
                     session.message_count,
                     session.compact_boundary,
                     profile_json,
+                    transcript,
                 },
             )) catch {
             diagnostic(out_error);
@@ -2532,6 +2668,10 @@ pub fn sessionCompact(
         forced_outcome orelse wire.COMPACT_COMPACTED;
     result.window_tokens = 128;
     result.manual_compact_threshold = 64;
+    if (fake_core.transcript) |saved| {
+        result.transcript_outcome_code = saved.outcome;
+        result.transcript_error_code = saved.failure;
+    }
     if (malformed) |field| switch (field) {
         .size => result.struct_size = 0,
         .threshold => result.manual_compact_threshold += 1,
@@ -2765,7 +2905,7 @@ pub fn sessionRunInput(
     session.run_id = run_id;
     const abort_refused = session.refused_abort_run_id == run_id;
     session.refused_abort_run_id = null;
-    session.recordTurnLocked(continues_history);
+    if (session.plan != .message_too_long and session.plan != .pending_message_too_long) session.recordTurnLocked(continues_history);
     session.input_accepted = 0;
     session.input_adopted = 0;
     const plan = session.plan;
@@ -2858,7 +2998,7 @@ pub fn sessionRunInput(
     }
 
     if (plan == .event_callback or plan == .file_changes_callback or
-        plan == .unknown_event_callback or
+        plan == .unknown_event_callback or plan == .notification_callback or
         plan == .malformed_event_callback or plan == .invalid_utf8_event_callback or
         plan == .wrong_event_session_handle or
         plan == .wrong_event_run_id or plan == .same_run_session_id_mismatch or
@@ -2883,6 +3023,7 @@ pub fn sessionRunInput(
                 &event_buffer,
             .file_changes_callback => file_changes_event,
             .unknown_event_callback => "{\"future_observation\":{\"answer\":42}}",
+            .notification_callback => "{\"notification\":{\"message\":\"Dropped without a summary: /home/me/secret\"}}",
             .malformed_event_callback => "{}",
             .invalid_utf8_event_callback => invalid_utf8_event,
             else => &event_buffer,
@@ -2925,7 +3066,20 @@ pub fn sessionRunInput(
     }
 
     const ui_request_count: usize = if (plan == .ui_wait_repeated) fake_core.repeated_permission_count else 1;
-    for (0..ui_request_count) |_| {
+    for (0..ui_request_count) |index| {
+        if (plan == .ui_wait_repeated) {
+            const adopts = fake_core.adopt_before_request == index;
+            if ((adopts or fake_core.input_before_request == index) and !takeInput(session, handle, run_id, adopts))
+                return wire.STATUS_CALLBACK_FAILED;
+            // A stopped Run with these holds asks for nothing more, so a
+            // failing test ends instead of waiting on a request nobody takes.
+            if ((fake_core.adopt_before_request orelse fake_core.input_before_request) != null) {
+                session.lock();
+                defer session.unlock();
+                if (session.abort_requested) break;
+            }
+            fake_core.request_raised.store(true, .release);
+        }
         if ((plan == .ui_wait or plan == .ui_then_complete or plan == .ui_wait_twice or plan == .ui_wait_repeated) and
             !(plan == .ui_wait_twice and session.permission_session_granted) or
             plan == .malformed_ui_callback or
@@ -3188,6 +3342,10 @@ pub fn sessionRunInput(
             .mismatched_checkpoint_outcome => wire.RUN_CHECKPOINT_RESOURCE_LIMIT,
             else => wire.RUN_CHECKPOINT_NONE,
         };
+        if (fake_core.transcript) |saved| {
+            result.transcript_outcome_code = saved.outcome;
+            result.transcript_error_code = saved.failure;
+        }
         if (plan == .unexpected_transcript_write) result.transcript_outcome_code = wire.TRANSCRIPT_OUTCOME_WRITTEN;
         if (plan == .invalid_result_flags) result.result_flags = 1 << 31;
         result.input_accepted_count = session.input_accepted;
@@ -3229,6 +3387,9 @@ fn modelErrorPlan(plan: Plan) bool {
         .model_error_counts_failed,
         .model_error_callback_outlives_run,
         .model_error_controlled,
+        .message_too_long,
+        .pending_message_too_long,
+        .context_window_error,
         => true,
         else => false,
     };
@@ -3242,6 +3403,16 @@ fn emitModelRunState(session: *FakeSession, handle: ?*wire.SessionHandle, run_id
 
 fn emitModelError(session: *FakeSession, handle: ?*wire.SessionHandle, run_id: u64, plan: Plan) bool {
     var buffer: [2048]u8 = undefined;
+    const over_window: ?struct { []const u8, []const u8, []const u8 } = switch (plan) {
+        .message_too_long => .{ "message_exceeds_context_window", "The message is about 402K tokens. The model takes at most 197K tokens.", "null,\"request_id\":null,\"retry\":\"not_retryable\",\"attempts\":0" },
+        .pending_message_too_long => .{ "pending_message_exceeds_context_window", "An unanswered message is about 402K tokens. The model takes at most 197K tokens.", "null,\"request_id\":null,\"retry\":\"not_retryable\",\"attempts\":0" },
+        .context_window_error => .{ "context_length_exceeded", "prompt is too long", "400,\"request_id\":\"fixture_request\",\"retry\":\"not_retryable\",\"attempts\":1" },
+        else => null,
+    };
+    if (over_window) |error_| {
+        const json = std.fmt.bufPrint(&buffer, "{{\"model_error\":{{\"run_id\":{d},\"category\":\"context_window\",\"code\":\"{s}\",\"type\":null,\"message\":\"{s}\",\"http_status\":{s},\"truncated\":false}}}}", .{ run_id, error_[0], error_[1], error_[2] }) catch unreachable;
+        return emitInputEvent(session, handle, run_id, json);
+    }
     const oversized = [_]u8{'x'} ** (lifecycle.ModelError.limits.message_bytes + 1);
     const message = if (plan == .model_error_oversized) &oversized else "fixture provider rejected credential";
     const json = std.fmt.bufPrint(&buffer, "{{\"model_error\":{{\"run_id\":{d},\"category\":\"authentication\",\"code\":\"fixture_auth_code\",\"type\":\"authentication_error\",\"message\":\"{s}\",\"http_status\":401,\"request_id\":\"fixture_request\",\"retry\":\"not_retryable\",\"attempts\":1,\"truncated\":false}}}}", .{ if (plan == .model_error_wrong_id) run_id + 1 else run_id, message }) catch unreachable;
@@ -3431,6 +3602,7 @@ const fake_runtime_api = wire.RuntimeApiV1{
     .destroy = runtimeDestroy,
     .lock_process_spawn = unopenedProcessSpawnLock,
     .unlock_process_spawn = unopenedProcessSpawnLock,
+    .describe_directories = unopenedJsonRequest,
 };
 
 const fake_session_api = wire.SessionApiV1{
@@ -3479,6 +3651,8 @@ fn sessionSubmitInput(handle: ?*wire.SessionHandle, run_id: u64, input: ?*const 
     if (fake_core.expected_input_text) |expected|
         fake_core.input_text_matches = std.mem.eql(u8, expected, sdk.borrowedBytes(input.?.text) catch "");
     session.input_accepted += 1;
+    session.input_id = input.?.input_id;
+    session.broadcast();
     const sequence = session.input_accepted;
     const adopt = fake_core.adopt_input_before_receipt;
     if (adopt) session.input_adopted = sequence;
@@ -3494,6 +3668,24 @@ fn sessionSubmitInput(handle: ?*wire.SessionHandle, run_id: u64, input: ?*const 
     }
     receipt.?.* = .{ .struct_size = @sizeOf(wire.InputReceiptV1), .sequence = sequence, .reserved = @splat(0) };
     return wire.STATUS_OK;
+}
+
+/// Waits until the Run has taken an input it has not adopted, or is stopped,
+/// and with `adopts` adopts it.
+fn takeInput(session: *FakeSession, handle: ?*wire.SessionHandle, run_id: u64, adopts: bool) bool {
+    session.lock();
+    while (session.input_accepted == session.input_adopted and !session.abort_requested) session.wait();
+    const sequence = session.input_accepted;
+    const id = session.input_id;
+    if (!adopts or session.abort_requested) {
+        session.unlock();
+        return true;
+    }
+    session.input_adopted = sequence;
+    session.unlock();
+    var buffer: [192]u8 = undefined;
+    const json = std.fmt.bufPrint(&buffer, "{{\"input_adopted\":{{\"input_id\":{d},\"sequence\":{d},\"turn\":2}}}}", .{ id, sequence }) catch unreachable;
+    return emitInputEvent(session, handle, run_id, json);
 }
 
 pub fn emitInputEvent(session: *FakeSession, handle: ?*wire.SessionHandle, run_id: u64, json: []const u8) bool {
@@ -3700,6 +3892,7 @@ const fake_session_control_api = wire.SessionControlApiV1{
     .compact = sessionCompact,
     .abort_compact = sessionAbortCompact,
     .export_checkpoint = sessionExportCheckpoint,
+    .export_state = sessionExportCheckpoint,
     .set_prompt_profile = sessionSetPromptProfile,
     .update_permission_mode = sessionUpdatePermissionMode,
     .rewind_to_user_message = sessionRewindToUserMessage,
@@ -3710,6 +3903,8 @@ const fake_session_control_api = wire.SessionControlApiV1{
     .set_additional_directories = unopenedSessionJsonRequest,
     .poll_events = unopenedSessionOperation,
     .append_input = unopenedAppendInput,
+    .rename_session = unopenedSessionJsonRequest,
+    .handoff = sessionHandoff,
 };
 
 const fake_skill_api = wire.SkillApiV1{
@@ -3788,6 +3983,12 @@ const fake_transcript_api = wire.TranscriptApiV1{
     .import_session = unopenedJsonRequest,
     .delete_session = unopenedJsonRequest,
     .export_session = unopenedJsonRequest,
+    .rename_session = unopenedJsonRequest,
+    .set_archived = unopenedJsonRequest,
+    .migrate_sessions = unopenedJsonRequest,
+    .session_occupancy = sessionOccupancy,
+    .request_handoff = unopenedJsonRequest,
+    .import_progress = unopenedJsonRequest,
 };
 
 const fake_jobs_api = wire.JobsApiV1{
@@ -4078,9 +4279,26 @@ fn invokeConcurrentIdentityCallbacks(
 }
 
 pub fn openSession(runtime: *lifecycle.Runtime) !*lifecycle.Session {
+    return openSessionAs(runtime, .none);
+}
+
+/// A Session whose Conversation is saved under this id.
+pub fn openSavedSession(runtime: *lifecycle.Runtime, id: [24]u8) !*lifecycle.Session {
+    expects_saved_session = true;
+    defer expects_saved_session = false;
+    return openSessionAs(runtime, .{ .create = id });
+}
+
+fn openSessionAs(runtime: *lifecycle.Runtime, saved: lifecycle.SavedSession) !*lifecycle.Session {
+    return runtime.createSession(savedSessionOptions(saved));
+}
+
+pub fn savedSessionOptions(saved: lifecycle.SavedSession) lifecycle.SessionOpenOptions {
     const workspace_root = if (std.fs.path.sep == '\\') "C:\\tmp\\metawork-gate2" else "/tmp/metawork-gate2";
     const temporary_root = if (std.fs.path.sep == '\\') "C:\\tmp" else "/tmp";
-    return runtime.createSession(.{
+    return .{
+        .saved_session = saved,
+        .shared_directory_used = false,
         .task_id = test_task_id,
         .binding_epoch = test_binding_epoch,
         .model_binding = .{
@@ -4098,7 +4316,7 @@ pub fn openSession(runtime: *lifecycle.Runtime) !*lifecycle.Session {
             .canonical_root = workspace_root,
             .trust = .{ .temporary = temporary_root },
         },
-    });
+    };
 }
 
 pub const TestCompositionLimits = struct {

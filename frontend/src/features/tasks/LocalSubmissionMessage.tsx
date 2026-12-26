@@ -46,6 +46,7 @@ export function LocalSubmissionMessage({
   entry,
   tasks,
   onResend,
+  resendDisabled,
   onDelete,
 }: {
   entry: LocalSubmissionEntry;
@@ -53,6 +54,8 @@ export function LocalSubmissionMessage({
   tasks: readonly TaskSummary[];
   /** Sends it again; absent while the Host's answer is not definite. */
   onResend?: () => void;
+  /** The conversation takes no message now. */
+  resendDisabled: boolean;
   onDelete(): void;
 }) {
   const { t } = useI18n();
@@ -98,6 +101,7 @@ export function LocalSubmissionMessage({
                   type="button"
                   variant="secondary"
                   size="sm"
+                  disabled={resendDisabled}
                   onClick={onResend}
                 >
                   {t("input.resend")}

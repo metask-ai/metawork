@@ -4,10 +4,14 @@ import { commands } from "../../contracts/commands.ts";
 import type {
   FileAction,
   FileActionState,
+  FileChangeCursor,
   FilePreviewLoadOptions,
   FileTarget,
 } from "../../contracts/contracts.ts";
-import { decodeFileChangeDiff } from "../../contracts/decode-contracts.ts";
+import {
+  decodeFileChangeDiff,
+  decodeFileChangesPage,
+} from "../../contracts/decode-contracts.ts";
 import type { FilePreviewLoader } from "../file-preview.ts";
 
 /** Sends one Host command through the client's transport and timeout. */
@@ -89,6 +93,15 @@ export class FileRequests {
       workspaceEpoch,
       path,
       options,
+    );
+  }
+  /**
+   * One page of what a Task's Runs changed, whether or not their history is
+   * loaded: which files, how and how large, not what is in them.
+   */
+  async changes(taskId: string, after: FileChangeCursor | null) {
+    return decodeFileChangesPage(
+      await this.#invoke(commands.fileChanges, { taskId, after }),
     );
   }
   async diff(taskId: string, runId: string, fileChangeId: string) {

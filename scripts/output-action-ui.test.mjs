@@ -405,7 +405,8 @@ test("switching task, redaction and disconnection discard stale file references"
 test("references use the current-file check first; the menu respects composition and Host open capabilities", async () => {
   const checks = [],
     references = [],
-    previews = [];
+    previews = [],
+    sources = [];
   let finish;
   const props = {
     onAction: (...args) => {
@@ -415,6 +416,7 @@ test("references use the current-file check first; the menu respects composition
       });
     },
     onPreview: (...args) => previews.push(args),
+    onViewSource: (...args) => sources.push(args),
     describe: described(true),
   };
   const mounted = render(view(props));
@@ -442,8 +444,16 @@ test("references use the current-file check first; the menu respects composition
   await waitFor(() => assert.equal(trigger().tagName, "BUTTON"));
   fireEvent.click(screen.getByRole("button", { name: "More file actions" }));
   assert.ok(await screen.findByRole("menuitem", { name: "Open in browser" }));
+  // Its source is another request than the file itself, and asks for no page.
   fireEvent.click(screen.getByRole("menuitem", { name: "View source" }));
-  assert.deepEqual(previews, [["3", "results/index.html", trigger()]]);
+  assert.equal(sources.length, 1);
+  assert.deepEqual(sources[0].slice(0, 2), ["3", "results/index.html"]);
+  assert.ok(sources[0][2] === trigger());
+  assert.equal(previews.length, 0);
+  fireEvent.click(trigger());
+  assert.equal(previews.length, 1);
+  assert.deepEqual(previews[0].slice(0, 2), ["3", "results/index.html"]);
+  assert.equal(sources.length, 1);
   await chooseFileAction("Reference in conversation");
   assert.equal(checks[0][1], "check_current");
   assert.deepEqual(references, []);
@@ -722,227 +732,6 @@ test("the output list asks again about the files whose content changed, and abou
   mounted.rerender(view({ ...props, outputs, disabled: true }));
   mounted.rerender(view({ ...props, outputs }));
   await waitFor(() => assert.deepEqual(asked, all));
-});
-
-// The second turn is a retry: it has no message, and reads under the first.
-const manifest = [
-  { id: "7", excerpt: "Write it", submittedAtUnixMs: "1790000000000" },
-  { id: "8", excerpt: "", submittedAtUnixMs: "1790003600000" },
-  { id: "9", excerpt: "Shorten it", submittedAtUnixMs: "1790090000000" },
-];
-const madeVersions = (...gaps) =>
-  gaps.map((unavailable, index) => ({
-    runId: manifest[index].id,
-    sizeBytes: String(1024 * (index + 1)),
-    version: { number: index + 1, unavailable },
-  }));
-const versionTarget = (runId, outputId = output.id) => ({
-  kind: "outputVersion",
-  taskId: "3",
-  runId,
-  outputId,
-});
-const rowTexts = (rows) =>
-  [...rows].map((node) =>
-    [".run-output-name", ".run-output-meta"].map(
-      (part) => node.querySelector(part)?.textContent.trim() ?? "",
-    ),
-  );
-
-test("a file's versions are asked for when they are opened, and each opens or saves as it was", async () => {
-  const asked = [];
-  const opened = [];
-  const latest = [];
-  const actions = [];
-  let answer;
-  render(
-    view({
-      outputs: [{ ...output, versionCount: 3 }],
-      manifest,
-      describe: described(false),
-      loadVersions: (...args) => {
-        asked.push(args);
-        return new Promise((resolve) => (answer = resolve));
-      },
-      onPreview: (...args) => latest.push(args),
-      onPreviewVersion: (...args) => opened.push(args),
-      onAction: async (...args) => {
-        actions.push(args.slice(0, 2));
-        return actions.length === 1 ? "saved" : "missing";
-      },
-    }),
-  );
-  const toggle = screen.getByRole("button", {
-    name: "年度报告.docx, 3 versions",
-  });
-  assert.equal(toggle.getAttribute("aria-expanded"), "false");
-  assert.deepEqual(asked, []);
-  fireEvent.click(toggle);
-  assert.deepEqual(asked, [["3", "7", output.id]]);
-  const rows = () => document.querySelectorAll(".output-versions > li");
-  // Every row has its place before the Host answered.
-  assert.deepEqual(rowTexts(rows()), [
-    ["Version 3 · Latest", ""],
-    ["Version 2", ""],
-    ["Version 1", ""],
-  ]);
-  // The latest is the file itself: no copy of it says nothing about it.
-  await act(async () => answer(madeVersions(null, "cleared", "not_kept")));
-  const texts = rowTexts(rows());
-  assert.match(texts[0][1], /^Turn 2 · .+ · 3\.0 KB$/);
-  assert.match(texts[1][1], /^Turn 1 · .+ · Cleared$/);
-  assert.match(texts[2][1], /^Turn 1 · .+ · 1\.0 KB$/);
-  const files = [...rows()].map((node) =>
-    node.querySelector(".run-output-file"),
-  );
-  assert.deepEqual(
-    files.map((node) => node.tagName),
-    ["BUTTON", "SPAN", "BUTTON"],
-  );
-  fireEvent.click(files[0]);
-  assert.deepEqual(latest[0].slice(0, 2), ["3", output.displayPath]);
-  fireEvent.click(files[2]);
-  assert.deepEqual(opened[0].slice(0, 2), [
-    versionTarget("7"),
-    { number: 1, unavailable: null },
-  ]);
-  assert.equal(latest.length, 1);
-
-  // Only a kept copy can be saved, and saving is all there is to do with it.
-  const save = screen.getByRole("button", { name: "Save as…, Version 1" });
-  await act(async () => fireEvent.click(save));
-  assert.deepEqual(actions, [[versionTarget("7"), "save"]]);
-  assert.ok(!document.querySelector(".file-menu-status"));
-  fireEvent.contextMenu(files[2]);
-  const menu = await screen.findByRole("menu");
-  assert.deepEqual(
-    [...menu.querySelectorAll('[role="menuitem"]')].map((item) =>
-      item.textContent.trim(),
-    ),
-    ["Save as…"],
-  );
-  // Cleared since it was listed.
-  await act(async () =>
-    fireEvent.click(screen.getByRole("menuitem", { name: "Save as…" })),
-  );
-  assert.equal(
-    document.querySelector(".file-menu-status").textContent,
-    "Cleared",
-  );
-  fireEvent.click(toggle);
-  assert.equal(rows().length, 0);
-});
-
-test("versions that cannot be told say so, and a new one is asked about where they are open", async () => {
-  const answers = [
-    () => Promise.reject(new Error("offline")),
-    // The Task or the output went meanwhile.
-    async () => [],
-    async () => madeVersions(null, null, null),
-  ];
-  let asked = 0;
-  const props = {
-    outputs: [{ ...output, versionCount: 2 }],
-    manifest,
-    loadVersions: () => answers[asked++](),
-  };
-  const mounted = render(view(props));
-  const toggle = screen.getByRole("button", { name: /2 versions$/ });
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    await act(async () => fireEvent.click(toggle));
-    assert.equal(asked, attempt);
-    assert.equal(
-      document.querySelector(".output-versions").textContent,
-      "This file cannot be read right now",
-    );
-    if (attempt === 1) fireEvent.click(toggle);
-  }
-  await act(async () =>
-    mounted.rerender(
-      view({
-        ...props,
-        outputs: [
-          { ...output, versionCount: 3, contentVersion: "0000000000000003" },
-        ],
-      }),
-    ),
-  );
-  assert.equal(asked, 3);
-  assert.equal(document.querySelectorAll(".output-versions > li").length, 3);
-  // Nothing is asked for without a connection.
-  await act(async () => mounted.rerender(view({ ...props, disabled: true })));
-  assert.equal(asked, 3);
-  assert.ok(screen.getByRole("button", { name: /2 versions$/ }).disabled);
-});
-
-test("a picture written over by later turns is a row for each, told apart by its turn", async () => {
-  const picture = {
-    ...output,
-    id: "05".repeat(16),
-    displayPath: "pictures/chart.png",
-    kind: "image",
-    versionCount: 3,
-  };
-  const reads = [];
-  const opened = [];
-  const latest = [];
-  render(
-    view({
-      outputs: [picture, output],
-      manifest,
-      describe: described(false),
-      loadVersions: async () => madeVersions(null, "not_kept", null),
-      loadPreview: (target) => {
-        reads.push(target);
-        return new Promise(() => {});
-      },
-      onPreview: (...args) => latest.push(args),
-      onPreviewVersion: (...args) => opened.push(args),
-      onAction: async () => "saved",
-    }),
-  );
-  await waitFor(() => assert.equal(reads.length, 2));
-  assert.equal(
-    document.querySelector(".output-list-title h3 span").textContent,
-    "4",
-  );
-  assert.ok(!document.querySelector(".output-versions-toggle"));
-  const rows = [...document.querySelectorAll(".run-output")];
-  const texts = rowTexts(rows);
-  assert.deepEqual(
-    texts.map(([name]) => name),
-    ["chart.png", "chart.png", "chart.png", "年度报告.docx"],
-  );
-  assert.match(texts[0][1], /^Turn 1 · /);
-  assert.match(texts[1][1], /^Turn 1 · .+ · Not kept at the time$/);
-  assert.match(texts[2][1], /^Turn 2 · /);
-  // Each kept picture is read as its turn left it, the latest from the file.
-  assert.deepEqual(reads.map((read) => [read.kind, read.runId]).sort(), [
-    ["output", "7"],
-    ["outputVersion", "7"],
-  ]);
-  const file = (index) => rows[index].querySelector(".run-output-file");
-  fireEvent.click(file(0));
-  assert.deepEqual(opened[0].slice(0, 2), [
-    versionTarget("7", picture.id),
-    { number: 1, unavailable: null },
-  ]);
-  assert.equal(file(1).tagName, "SPAN");
-  fireEvent.click(file(2));
-  assert.deepEqual(latest[0].slice(0, 2), ["3", picture.displayPath]);
-  assert.equal(screen.getAllByRole("button", { name: /^Save as…/ }).length, 1);
-  // A search takes all of them or none.
-  fireEvent.change(screen.getByRole("searchbox"), {
-    target: { value: "chart" },
-  });
-  assert.equal(
-    document.querySelector(".output-list-title h3 span").textContent,
-    "3",
-  );
-  assert.deepEqual(
-    rows.map((node) => node.hidden),
-    [false, false, false, true],
-  );
 });
 
 test("the output list keeps documents, images and videos in delivery order and releases media on disconnect", async (ctx) => {

@@ -151,6 +151,12 @@ pub const WindowChromeControl = struct {
 };
 pub const WindowChromeDisconnect = struct { generation: []const u8 };
 pub const ExternalLinkOpen = struct { url: []const u8 };
+pub const WebPageBounds = struct { x: f64, y: f64, width: f64, height: f64, scale: f64 };
+pub const WebPageOpen = struct { generation: []const u8, pageId: []const u8, url: []const u8, bounds: WebPageBounds };
+pub const WebPageOpenFile = struct { generation: WireId, operationId: WireId, pageId: WireId, target: FileTarget, bounds: WebPageBounds };
+pub const WebPagePlace = struct { generation: []const u8, pageId: []const u8, bounds: ?WebPageBounds };
+pub const WebPageAct = struct { generation: []const u8, pageId: []const u8, action: []const u8 };
+pub const WebPageClose = struct { generation: []const u8, pageId: []const u8 };
 
 pub const ModelCapabilities = struct {
     textInput: ?bool = null,
@@ -340,6 +346,7 @@ pub const SettingsChange = struct {
     displayLanguage: ?[]const u8 = null,
     automaticErrorReports: ?bool = null,
     modelSetupIntroduced: ?bool = null,
+    shareNewTasks: ?bool = null,
 };
 
 /// The damaged configurations whose notice the user saw, by name.
@@ -636,6 +643,8 @@ pub const InputDelivery = enum { next_run, current_run };
 pub const TaskSendInput = struct { operationId: []const u8, taskId: []const u8, input: std.json.Value, delivery: InputDelivery };
 /// A queued message, by identity only: insert it, or take it back.
 pub const TaskQueuedInput = struct { taskId: []const u8, operationId: []const u8 };
+/// A queued message to go next in place of `runId`, the Run the user saw.
+pub const TaskInterruptInput = struct { taskId: []const u8, runId: []const u8, operationId: []const u8 };
 /// A stopped or queued message `stopInput` and `deleteInput` name (#701).
 pub const TaskInputRef = struct { taskId: WireText, operationId: WireText };
 pub const TaskRetryInput = struct { operationId: []const u8, originalOperationId: []const u8, taskId: []const u8 };
@@ -664,6 +673,15 @@ pub const TaskModelSelection = struct {
     },
     expectedSourceGeneration: []const u8,
     expectedCatalogGeneration: []const u8,
+};
+/// The effort chosen in a Task for `modelRef`, the model of its next Run.
+pub const TaskReasoningEffort = struct {
+    taskId: WireId,
+    modelRef: struct {
+        sourceId: WireText,
+        modelId: WireText,
+    },
+    reasoningEffort: models_contract.ReasoningEffort,
 };
 pub const TaskRestore = struct {
     taskId: []const u8,
@@ -718,6 +736,14 @@ pub const TaskCatalogRefresh = struct {
     taskId: []const u8,
     expectedBindingEpoch: []const u8,
 };
+/// AgentCore looks at this many at once.
+pub const max_shared_rows = 200;
+pub const SharedAttention = struct { taskId: ?[]const u8, rows: []const []const u8 };
+pub const SharedTaskAction = struct {
+    taskId: []const u8,
+    action: enum { take_over, confirm, cancel, retry, open_from_copy, dismiss },
+};
+
 pub const TaskIdentity = struct { taskId: []const u8, runId: []const u8 };
 pub const FilePreviewKey = struct { generation: []const u8, previewId: []const u8 };
 pub const ListDirectoryRequest = struct {
@@ -754,14 +780,13 @@ pub const FileTarget = struct {
                 .id = id,
             } } };
         }
-        if (std.mem.eql(u8, kind, "output") or std.mem.eql(u8, kind, "outputVersion")) {
+        if (std.mem.eql(u8, kind, "output")) {
             if (object.count() != 4) return error.UnexpectedToken;
-            const output: product_control.FileTarget.Output = .{
+            return .{ .value = .{ .output = .{
                 .task_id = try fileTargetId(object, "taskId"),
                 .run_id = try fileTargetId(object, "runId"),
                 .id = parseOutputId(try targetText(object, "outputId")) catch return error.UnexpectedToken,
-            };
-            return .{ .value = if (std.mem.eql(u8, kind, "output")) .{ .output = output } else .{ .output_version = output } };
+            } } };
         }
         if (std.mem.eql(u8, kind, "workspace")) {
             if (object.count() != 5) return error.UnexpectedToken;
@@ -890,7 +915,7 @@ pub const ThumbnailTarget = union(enum) {
             else => return error.UnexpectedToken,
         };
         const kind = try targetText(object, "kind");
-        for ([_][]const u8{ "reference", "output", "outputVersion", "workspace" }) |file_kind| {
+        for ([_][]const u8{ "reference", "output", "workspace" }) |file_kind| {
             if (std.mem.eql(u8, kind, file_kind)) return .{ .file = (try FileTarget.fromValue(value)).value };
         }
         return .{ .media = try MediaTarget.fromValue(value) };
@@ -898,7 +923,14 @@ pub const ThumbnailTarget = union(enum) {
 };
 pub const MediaThumbnailRequest = struct { generation: []const u8, previewId: []const u8, target: ThumbnailTarget };
 pub const MediaPreviewRequest = struct { generation: []const u8, previewId: []const u8, target: MediaTarget };
-pub const FilePreviewChunkRequest = struct { generation: []const u8, previewId: []const u8, token: []const u8, offset: []const u8, securityEpoch: []const u8 };
+pub const SharedMessagesRequest = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    taskId: []const u8,
+    /// The content version the Task's view names, and the first message.
+    version: u64,
+    from: u64,
+};
 pub const RunProcessRequest = struct {
     generation: []const u8,
     requestId: []const u8,
@@ -908,12 +940,16 @@ pub const RunProcessRequest = struct {
     /// Optional end of the requested range, after `afterOrder`.
     throughOrder: ?[]const u8 = null,
 };
-pub const OutputVersionsRequest = struct { taskId: []const u8, runId: []const u8, outputId: []const u8 };
 pub const FilePreviewRequest = struct { generation: []const u8, previewId: []const u8, target: FileTarget };
 pub const FileChangeDiffRequest = struct {
     taskId: []const u8,
     runId: []const u8,
     fileChangeId: []const u8,
+};
+pub const FileChangesRequest = struct {
+    taskId: []const u8,
+    /// The last record the caller has; null reads from the first.
+    after: ?struct { runId: []const u8, order: []const u8 },
 };
 pub const AttachmentRelease = struct { token: []const u8 };
 pub const AttachmentPaths = struct { paths: []const []const u8 };
@@ -969,6 +1005,8 @@ pub const PersistenceRecovery = struct { expectedRevision: []const u8 };
 pub const ScheduledTaskMutation = struct {
     title: []const u8,
     modelSelection: NewTaskModelSelection,
+    /// Null when the person picked none in the form.
+    reasoningEffort: ?models_contract.ReasoningEffort,
     approvalMode: []const u8,
     input: std.json.Value,
     recurrence: std.json.Value,
@@ -978,6 +1016,7 @@ pub const ScheduledTaskUpdate = struct {
     expectedEpoch: []const u8,
     title: []const u8,
     modelSelection: ?NewTaskModelSelection,
+    reasoningEffort: ?models_contract.ReasoningEffort,
     approvalMode: []const u8,
     input: std.json.Value,
     recurrence: std.json.Value,
@@ -1619,16 +1658,6 @@ test "file preview targets decode exactly the fields their kind declares" {
         );
     }
     {
-        var parsed = try parsePayload(FileTarget,
-            \\{"kind":"outputVersion","taskId":"1","runId":"2","outputId":"03030303030303030303030303030303"}
-        );
-        defer parsed.deinit();
-        try std.testing.expectEqualDeep(
-            product_control.FileTarget{ .output_version = .{ .task_id = 1, .run_id = 2, .id = @splat(3) } },
-            parsed.value.value,
-        );
-    }
-    {
         var parsed = try parsePayload(FileTarget, workspace);
         defer parsed.deinit();
         try std.testing.expectEqualDeep(
@@ -1657,8 +1686,6 @@ test "file preview targets decode exactly the fields their kind declares" {
         \\{"kind":"output","taskId":"1","runId":"2"}
         ,
         \\{"kind":"output","taskId":"1","runId":"2","outputId":"0303"}
-        ,
-        \\{"kind":"outputVersion","taskId":"1","runId":"2"}
         ,
         \\{"kind":"output","taskId":"1","runId":"2","fileReferenceId":"03030303030303030303030303030303"}
         ,
@@ -1898,9 +1925,10 @@ test "Scheduled Task recurrence is exact and uses wire integers" {
 
 test "Scheduled Task payload rejects Workspace and Skill configuration" {
     var current = try parsePayload(ScheduledTaskMutation,
-        \\{"title":"Current","modelSelection":{"targetModelRef":{"sourceId":"metask","modelId":"model-1"},"expectedSourceGeneration":"7","expectedCatalogGeneration":"9"},"approvalMode":"manual","input":{"kind":"text","text":"inspect"},"recurrence":{"kind":"once","atUnixSeconds":"2"}}
+        \\{"title":"Current","modelSelection":{"targetModelRef":{"sourceId":"metask","modelId":"model-1"},"expectedSourceGeneration":"7","expectedCatalogGeneration":"9"},"reasoningEffort":"low","approvalMode":"manual","input":{"kind":"text","text":"inspect"},"recurrence":{"kind":"once","atUnixSeconds":"2"}}
     );
     defer current.deinit();
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), current.value.reasoningEffort);
     try std.testing.expectEqualStrings(
         "metask",
         current.value.modelSelection.targetModelRef.sourceId,
@@ -1996,6 +2024,18 @@ test "queued message payloads name a delivery, an identity or a place for the qu
         \\{"taskId":"3","operationId":"op-1","text":"edited"},
     };
     for (invalid_queued) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskQueuedInput, payload));
+    // Stopping a Run for a message names the Run too.
+    var interrupt = try parsePayload(TaskInterruptInput,
+        \\{"taskId":"3","runId":"4","operationId":"op-1"}
+    );
+    defer interrupt.deinit();
+    try std.testing.expectEqualStrings("4", interrupt.value.runId);
+    const invalid_interrupts = [_][]const u8{
+        \\{"taskId":"3","operationId":"op-1"},
+        \\{"taskId":"3","runId":null,"operationId":"op-1"},
+        \\{"taskId":"3","runId":"4","operationId":"op-1","text":"edited"},
+    };
+    for (invalid_interrupts) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskInterruptInput, payload));
     // Nothing goes back to a draft any more (#701): a stop names the Task.
     const invalid_stops = [_][]const u8{
         \\{"taskId":"3","returnToDraft":[]},

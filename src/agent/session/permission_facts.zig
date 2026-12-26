@@ -20,6 +20,81 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// What parts the names of a path in a command. On POSIX a backslash belongs to
+/// a name.
+pub const name_separators = if (builtin.os.tag == .windows) "/\\" else "/";
+
+pub fn isNameSeparator(byte: u8) bool {
+    return std.mem.indexOfScalar(u8, name_separators, byte) != null;
+}
+
+/// What a command that names the shared sessions directory holds: the last two
+/// names of its path, each with what parts it from the one before. The absolute
+/// path ends in it, and so does one from `~` or from a variable. The rule that
+/// has AgentCore ask cannot write a `*` of the path's own, so what is behind
+/// the last one is taken. Null when that leaves nothing to look for.
+pub fn sharedSessionsTail(directory: []const u8) ?[]const u8 {
+    var end = directory.len;
+    while (end > 0 and isNameSeparator(directory[end - 1])) end -= 1;
+    var start = end;
+    var names: usize = 0;
+    var at = end;
+    while (at > 0 and names < 2) {
+        at -= 1;
+        if (!isNameSeparator(directory[at])) continue;
+        start = at;
+        names += 1;
+    }
+    var tail = directory[start..end];
+    if (std.mem.lastIndexOfScalar(u8, tail, '*')) |star| tail = tail[star + 1 ..];
+    for (tail) |byte| if (byte < 0x20) return null;
+    return if (tail.len == 0) null else tail;
+}
+
+/// The directory right above the shared sessions, as `sharedSessionsTail` has
+/// it. Only `.metask`, which is made to hold them: a command on the whole of it
+/// reaches them, as a search in it does. A directory of another name may be
+/// anything, and most commands on it are about something else. Null then.
+pub fn sharedSessionsAbove(directory: []const u8) ?[]const u8 {
+    const tail = sharedSessionsTail(directory) orelse return null;
+    const last = std.mem.lastIndexOfAny(u8, tail, name_separators) orelse return null;
+    if (last == 0 or !isNameSeparator(tail[0]) or !std.mem.eql(u8, tail[1..last], ".metask")) return null;
+    return tail[0..last];
+}
+
+/// What is behind the directory above where a command means all of it, for the
+/// rules that have AgentCore ask. With another name behind it, such as
+/// `.metask/skills`, the command is about that.
+pub const above_ends = [_][]const u8{ "", " ", "\"", "'" };
+
+/// Whether a command names the shared sessions `directory` in its text, or the
+/// whole of the one above, by what made AgentCore ask. Like the sensitive words,
+/// it reads text only: another spelling is not seen.
+pub fn namesSharedSessions(command: []const u8, directory: []const u8) bool {
+    const tail = sharedSessionsTail(directory) orelse return false;
+    const above = sharedSessionsAbove(directory);
+    for (name_separators) |separator| for (0..command.len) |start| {
+        if (spelledAt(command[start..], tail, separator)) return true;
+        const word = above orelse continue;
+        if (spelledAt(command[start..], word, separator) and endsThere(command[start + word.len ..])) return true;
+    };
+    return false;
+}
+
+fn spelledAt(text: []const u8, word: []const u8, separator: u8) bool {
+    if (text.len < word.len) return false;
+    for (word, text[0..word.len]) |wanted, byte|
+        if (byte != if (isNameSeparator(wanted)) separator else wanted) return false;
+    return true;
+}
+
+/// Whether no other name follows. AgentCore takes a command apart before it
+/// compares, so what parts two commands ends a path here as well.
+fn endsThere(rest: []const u8) bool {
+    const behind = if (rest.len > 0 and isNameSeparator(rest[0])) rest[1..] else rest;
+    return behind.len == 0 or std.mem.indexOfScalar(u8, " \t\r\n\"'`;&|()<>", behind[0]) != null;
+}
+
 pub const PathState = enum {
     /// The final path names an existing file.
     file,
@@ -405,6 +480,15 @@ fn underWorkspace(path: []const u8, workspace_root: []const u8) bool {
     return path.len == root.len or path[root.len] == '/';
 }
 
+/// The OS's name for what `file` has open, `/`-separated; null when the OS
+/// would not say.
+pub fn openedName(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File) std.mem.Allocator.Error!?[]u8 {
+    if (builtin.os.tag == .windows) return windows_platform.nameOf(allocator, file.handle);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const length = file.realPath(io, &buffer) catch return null;
+    return try allocator.dupe(u8, buffer[0..length]);
+}
+
 /// The OS's name for an existing `path`, `/`-separated; null when nothing
 /// exists there or the OS would not say.
 pub fn finalName(allocator: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!?[]u8 {
@@ -519,9 +603,14 @@ const windows_platform = struct {
         defer _ = CloseHandle(file);
         var information: FileInformation = undefined;
         if (GetFileInformationByHandle(file, &information) == 0) return .refused;
+        const name = try nameOf(allocator, file) orelse return .refused;
+        return .{ .found = .{ .path = name, .directory = information.attributes & attribute_directory != 0 } };
+    }
+
+    fn nameOf(allocator: std.mem.Allocator, file: HANDLE) std.mem.Allocator.Error!?[]u8 {
         var buffer: [32768]u16 = undefined;
         const length = GetFinalPathNameByHandleW(file, &buffer, buffer.len, 0);
-        if (length == 0 or length >= buffer.len) return .refused;
+        if (length == 0 or length >= buffer.len) return null;
         var name: []const u16 = buffer[0..length];
         const unc_prefix = [_]u16{ '\\', '\\', '?', '\\', 'U', 'N', 'C', '\\' };
         const long_prefix = [_]u16{ '\\', '\\', '?', '\\' };
@@ -536,7 +625,7 @@ const windows_platform = struct {
         for (out) |*byte| if (byte.* == '\\') {
             byte.* = '/';
         };
-        return .{ .found = .{ .path = out, .directory = information.attributes & attribute_directory != 0 } };
+        return out;
     }
 
     fn remote(path: []const u8) bool {
@@ -816,6 +905,18 @@ test "the OS resolves case, missing tails and directories to the file they reach
     const root_len = try tmp.dir.realPath(testing.io, &root_buffer);
     const root = root_buffer[0..root_len];
     const context: Context = .{ .workspace_root = root, .home = root };
+
+    // An open file has the name its path resolves to.
+    const opened = try tmp.dir.openFile(testing.io, "Keys/Inner/id_rsa", .{});
+    defer opened.close(testing.io);
+    const opened_name = (try openedName(allocator, testing.io, opened)).?;
+    defer allocator.free(opened_name);
+    const path = try std.fs.path.join(allocator, &.{ root, "Keys/Inner/id_rsa" });
+    defer allocator.free(path);
+    if (try finalName(allocator, path)) |final| {
+        defer allocator.free(final);
+        try testing.expectEqualStrings(final, opened_name);
+    }
 
     var file = try establish(allocator, .builtin, "Read", "{\"file_path\":\"keys/inner/ID_RSA\"}", context);
     defer file.deinit(allocator);

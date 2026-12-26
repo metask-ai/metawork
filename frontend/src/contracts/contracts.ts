@@ -293,10 +293,10 @@ export const reasoningEfforts = [
   "max",
 ] as const;
 export type ReasoningEffort = (typeof reasoningEfforts)[number];
-/** The efforts a Metask model offers, in catalog order, and the one Host shows chosen. */
+/** The efforts a Metask model offers, in catalog order, and the one its next Run uses. */
 export type ReasoningEffortChoice = {
   efforts: ReasoningEffort[];
-  selected: ReasoningEffort | null;
+  selected: ReasoningEffort;
 };
 export type ReasoningEffortResult = {
   accepted: boolean;
@@ -397,6 +397,10 @@ export type FilePreviewImage = {
   /// the original's own size. Null when it is the original.
   readonly original: PreviewSourceSize | null;
   readonly src: string;
+  /** What `src` is of, where that is a blob URL its release revokes. */
+  readonly bytes?: Blob | null;
+  /** Of the content: the same content has the same one. */
+  readonly version?: string;
   readonly securityEpoch: string;
   valid: () => boolean;
   /** Whether what it was checked under still holds, released or not. */
@@ -404,15 +408,16 @@ export type FilePreviewImage = {
   subscribe: (changed: () => void) => () => void;
   beginDecode: (signal: AbortSignal) => Promise<() => void>;
 };
-/// A video or an audio file read whole, to be played from this window.
+/// A video or an audio file to be played from this window, at the address the
+/// Host serves it from until its release.
 export type FilePreviewPlayback = {
   readonly src: string;
-  /** What was read, until its release. */
-  readonly bytes: Blob | null;
+  /** Of the content: the same content has the same one. */
+  readonly version: string;
   valid: () => boolean;
   subscribe: (changed: () => void) => () => void;
 };
-/// Both a file's limit and that of all a window holds at once.
+/// The largest video or audio file the Host hands over.
 export const maxPreviewPlaybackBytes = 64 * 1024 * 1024;
 export const audioMediaTypes = [
   "audio/mpeg",
@@ -450,27 +455,25 @@ export type FilePreviewResponse = Omit<
   "image" | "video" | "audio" | "state" | "reason" | "release"
 > & {
   state: FilePreview["state"] | "busy" | "stale_security";
-  reason?: "image_limit" | "animated_image";
-  image?: {
-    token: string;
+  reason?: "capacity" | "image_limit" | "animated_image";
+  image?: HandedOver & {
     mediaType: PreviewMediaType;
     sizeBytes: number;
     width: number;
     height: number;
     original: PreviewSourceSize | null;
-    chunkBytes: number;
     securityEpoch: string;
   };
   video?: PlaybackDescriptor<"video/mp4">;
   audio?: PlaybackDescriptor<(typeof audioMediaTypes)[number]>;
 };
-type PlaybackDescriptor<MediaType extends string> = {
-  token: string;
+type PlaybackDescriptor<MediaType extends string> = HandedOver & {
   mediaType: MediaType;
   sizeBytes: number;
-  chunkBytes: number;
   securityEpoch: string;
 };
+/// Where the content is loaded from. The same content has the same version.
+type HandedOver = { address: string; version: string };
 /// One Workspace file, in the shape its kind declares: a file a Run already
 /// refers to, a delivered output, or a path in the Task's Workspace. The Host
 /// alone decides which file that is; no kind carries an absolute path.
@@ -482,8 +485,6 @@ export type FileTarget =
       fileReferenceId: string;
     }
   | { kind: "output"; taskId: string; runId: string; outputId: string }
-  /// What that output held when the Run ended, from the copy the Host kept.
-  | { kind: "outputVersion"; taskId: string; runId: string; outputId: string }
   | {
       kind: "workspace";
       taskId: string;
@@ -491,13 +492,6 @@ export type FileTarget =
       workspaceEpoch: string;
       path: string;
     };
-export const versionGaps = ["too_large", "cleared", "not_kept"] as const;
-/// Which version of an output a Run left, from 1, and why the Host has no copy
-/// of it when it has none.
-export type FileVersion = {
-  number: number;
-  unavailable: (typeof versionGaps)[number] | null;
-};
 /// What one file is right now, by its content. `previewable` is whether the
 /// Workspace preview of it shows anything; an image and audio always do, and a
 /// video is played where it is.
@@ -505,14 +499,12 @@ export type FileDescription =
   | { kind: "image"; sizeBytes: string; width: number; height: number }
   | { kind: "video" | "audio"; sizeBytes: string }
   | { kind: "file"; sizeBytes: string; previewable: boolean };
-/// Only an answer about an `outputVersion` names its version.
-export type FileDescriptionResult = { version?: FileVersion } & (
+export type FileDescriptionResult =
   | { state: "ready"; file: FileDescription }
   | {
       state: "missing" | "restricted" | "changing" | "error";
       file: null;
-    }
-);
+    };
 /// The one identity a sent message has from acceptance through its Run: the
 /// submission it was accepted with, or its Run when it had none.
 export type MessageIdentity =
@@ -587,6 +579,14 @@ export type FileChangeView = {
 export type RunFileChanges = {
   observation: "collecting" | "complete" | "incomplete";
   changes: FileChangeView[];
+};
+/** What one Run changed, in a Task's list of them. Never empty. */
+export type ListedFileChanges = { runId: string; changes: FileChangeView[] };
+export type FileChangeCursor = { runId: string; order: string };
+/** A page of a Task's file changes; `next` is where the next one goes on. */
+export type FileChangesPage = {
+  runs: ListedFileChanges[];
+  next: FileChangeCursor | null;
 };
 export type FileChangeDiffResult =
   | {
@@ -681,6 +681,8 @@ export type ToolView = {
   mcpToolName: string | null;
   /** The MCP namespace of the connector the call went to. */
   connectorNamespace: string | null;
+  /** The answered request that let this call run, as `uiHistory` keeps it. */
+  approvalRequestId: string | null;
   input: string;
   progress: string;
   content: string;
@@ -724,6 +726,14 @@ export const processToolKinds = [
   "other",
 ] as const;
 export type ProcessToolKind = (typeof processToolKinds)[number];
+/** A step as a process line names it. For `mcp` the target is the
+ * connector's own name for the tool. */
+export type ProcessStep = {
+  order: string;
+  kind: ProcessToolKind;
+  target: string | null;
+  connectorNamespace: string | null;
+};
 export type RunProcess = {
   revision: string;
   segments: {
@@ -731,24 +741,20 @@ export type RunProcess = {
     firstOrder: string;
     lastOrder: string;
     tools: Partial<Record<ProcessToolKind, number>>;
+    /** What succeeded: files for `read`, `write` and `edit`, each counted
+     * once, and calls for every other kind. */
+    completed: Partial<Record<ProcessToolKind, number>>;
+    /** The files the group changed, by the paths `fileChanges` shows; empty
+     * when they are too many or cannot all be named. */
+    changedFiles: { kind: "write" | "edit"; path: string }[];
+    /** Its last call and how that ended; null when the group only thought. */
+    lastTool: (ProcessStep & { state: ToolView["state"] }) | null;
     failed: number;
     unfinished: number;
     thinking: number;
-    /** For `mcp` the target is the connector's own name for the tool. */
-    firstTool: {
-      kind: ProcessToolKind;
-      target: string | null;
-      connectorNamespace: string | null;
-    } | null;
     thinkingElapsedMs: string | null;
     runningCount: number;
-    running: {
-      order: string;
-      kind: ProcessToolKind;
-      target: string | null;
-      connectorNamespace: string | null;
-      startedAtMs: string | null;
-    } | null;
+    running: (ProcessStep & { startedAtMs: string | null }) | null;
   }[];
   thinkingLive?: {
     order: string;
@@ -931,6 +937,8 @@ export type ScheduledTaskBinding = {
   modelRef: ModelRef;
   sourceGeneration: string;
   protocol: Protocol;
+  /** The effort the plan's next run uses; null when the model offers none. */
+  reasoningEffort: ReasoningEffort | null;
 };
 export type ScheduledTaskStoredBinding = {
   status: "bound";
@@ -1000,6 +1008,8 @@ export type ScheduledTaskView = {
 export type ScheduledTaskMutation = {
   title: string;
   modelSelection: NewTaskModelSelectionIntent | null;
+  /** The effort picked in the form; null when none was. */
+  reasoningEffort: ReasoningEffort | null;
   approvalMode: ApprovalMode;
   input: { kind: "text"; text: string };
   recurrence: ScheduledTaskRecurrence | ScheduledTaskLocalRecurrence;
@@ -1170,9 +1180,16 @@ export const executionAvailabilities = [
   "deferred",
   "paused",
 ] as const;
+export const executionRefusals = [
+  "shared_folder_moved",
+  "shared_folder_unusable",
+] as const;
 export type ExecutionStatus = {
   availability: (typeof executionAvailabilities)[number];
   restartAvailable: boolean;
+  /** Only while starts are paused because the process will not run as this
+   * window starts it. */
+  refusal?: (typeof executionRefusals)[number];
 };
 export type RunModelError = {
   agentRunId: string;
@@ -1318,19 +1335,7 @@ export type OutputView = {
   contentVersion: string | null;
   redacted: boolean;
 };
-/// `versionCount` is there when the output has several versions; which they are
-/// is asked for when they are to be shown.
-export type ConversationOutputView = OutputView & {
-  runId: string;
-  versionCount?: number;
-};
-/// One version of an output, under the Run that made it. `sizeBytes` is null
-/// when its content was not recorded.
-export type OutputVersionView = {
-  runId: string;
-  sizeBytes: string | null;
-  version: FileVersion;
-};
+export type ConversationOutputView = OutputView & { runId: string };
 export type InstructionUseState =
   | "applied"
   | "absent"
@@ -1383,6 +1388,25 @@ export type RunView = {
    * later turn took it up, and none can from the latest one.
    */
   forgotten: boolean;
+  /**
+   * Why the shared conversation does not have this turn, so that the model
+   * does not remember it. Absent for every other turn.
+   */
+  leftConversation?: "rewound" | "not_saved";
+  /** Only of a message AgentCore did not take in, because it or one before it
+   * is over the model's context window by itself. */
+  refusedInput?: {
+    kind: "message_too_long" | "earlier_message_too_long";
+    /** Its text is still to go back into the input. */
+    returned: boolean;
+    /** It was an edit in a shared conversation, which has lost the turn it was
+     * to replace. */
+    replacedTurnGone: boolean;
+    /** The Run whose message to edit when an earlier one is in the way. */
+    goBackTo: string | null;
+  };
+  /** Core compacted the Conversation by itself while this Run worked. */
+  contextCompacted: boolean;
   phase: RunPhase;
   permissionProfile: PermissionProfile;
   permissionInteraction: PermissionInteraction;
@@ -1422,13 +1446,6 @@ export type ConversationContext = {
     autoCompactThreshold: string;
     blockingLimit: string;
     severity: "warning" | "critical";
-  } | null;
-  lastAutoCompact: {
-    sourceRunId: string;
-    dropped: string;
-    kept: string;
-    beforeTokens: string;
-    afterTokens: string;
   } | null;
 };
 export const compactPhases = [
@@ -1623,7 +1640,9 @@ export type UiRecord = {
     | "denied_session"
     | "cancelled"
     /** Nobody answered a scheduled run's request in time: the step was skipped. */
-    | "unanswered";
+    | "unanswered"
+    /** The user inserted a message the model had not seen: the step was dropped. */
+    | "skipped_for_input";
   agentRequestId: string;
   permission: PermissionHistory | null;
   detail: string;
@@ -1732,6 +1751,9 @@ export const sendInputReasons = [
   "schedule_failed",
   "previous_run_ended",
   "continue_unavailable",
+  "conversation_moved_on",
+  "edit_continued_elsewhere",
+  "shared_conversation_unavailable",
 ] as const;
 export type SendInputReason = (typeof sendInputReasons)[number];
 /** What the user chose for a message sent while a Run is running. */
@@ -1764,6 +1786,14 @@ export type WaitingInputQueue = {
 export type InsertInputResult = { taskId: string; operationId: string } & (
   | { accepted: true; reason: null }
   | { accepted: false; reason: InsertBlocker | "task_unavailable" }
+);
+/** Of a queued message asked for in place of the Run in flight. */
+export type InterruptInputResult = { taskId: string; operationId: string } & (
+  | { accepted: true; reason: null }
+  | {
+      accepted: false;
+      reason: InsertBlocker | "run_changed" | "task_unavailable";
+    }
 );
 export const withdrawInputReasons = [
   "not_waiting",
@@ -1871,7 +1901,205 @@ export const modelInputBlockers = [
   "metask_connection_unavailable",
 ] as const;
 
+export const sharedStates = [
+  "closed",
+  "free",
+  "held_idle",
+  "held_busy",
+  "held_unsupported",
+  "handing_over",
+  "requesting",
+  "deleted",
+  "unavailable",
+  "syncing",
+  "idle",
+  "busy",
+  "yielding",
+] as const;
+export const sharedProducts = ["metacodes", "metawork", "other"] as const;
+export const sharedBusyReasons = [
+  "run",
+  "compact",
+  "awaiting_user",
+  "background_job",
+  "migrating",
+] as const;
+export const newTasksNotSharedReasons = [
+  "turned_off",
+  "metacodes_elsewhere",
+  "metacodes_fell_back",
+  "network_path",
+  "confirming",
+  "unconfirmed",
+  "directory_missing",
+  "cannot_open",
+  "not_absolute",
+  "overlaps_metawork",
+  "path_unusable",
+  "no_home",
+] as const;
+export const sharedFolderStates = ["confirming", "not_this_run"] as const;
+export const sharedRootProblems = ["unavailable", "moved", "emptied"] as const;
+export const sharedTakeovers = [
+  "none",
+  "confirming",
+  "asking",
+  "requesting",
+  "refused",
+] as const;
+export const sharedRefusals = [
+  "run",
+  "compact",
+  "awaiting_user",
+  "background_job",
+  "migrating",
+  "host_queue",
+  "host_busy",
+  "share_copy_unsaved",
+  "no_response",
+  "unsupported",
+  "request_pending",
+  "syncing",
+  "failed",
+] as const;
+export const sharedNotices = [
+  "none",
+  "now_free",
+  "not_taken_over",
+  "already_free",
+  "lost_race",
+  "message_returned",
+  "load_failed",
+  "copy_unwritable",
+  "checkpoint_unusable",
+] as const;
+export const sharedTaskActions = [
+  "take_over",
+  "confirm",
+  "cancel",
+  "retry",
+  "open_from_copy",
+  "dismiss",
+] as const;
+export type SharedTaskAction = (typeof sharedTaskActions)[number];
+/** A Task's row about the conversation it shares. */
+export type TaskSharingRow = {
+  /** Null until it was looked at. */
+  state: (typeof sharedStates)[number] | null;
+  product: (typeof sharedProducts)[number];
+};
+/** One part of a message somebody wrote elsewhere, as far as it is shown. */
+export type SharedMessagePart =
+  | { kind: "text"; text: string }
+  | { kind: "tool_use"; id: string; name: string; input: string }
+  | { kind: "tool_result"; id: string; content: string; failed: boolean }
+  | { kind: "image" }
+  | { kind: "unknown" };
+export type SharedMessage = {
+  index: number;
+  role: "user" | "assistant" | "other";
+  /** Something of it was left out for its length. */
+  truncated: boolean;
+  parts: SharedMessagePart[];
+};
+export type SharedMessagesPage = {
+  generation: string;
+  requestId: string;
+  /** Stale: the view names another version by now. */
+  state: "ready" | "stale";
+  /** The first message the Host holds: what is before it was let go. */
+  first: number;
+  messages: SharedMessage[];
+  next: number | null;
+};
+export const sharedSegmentKinds = [
+  "interrupted_run",
+  "metacodes",
+  "other",
+] as const;
+/** Messages of the shared conversation, both ends included, that the Task's
+ * history has taken in without having written them. */
+export type SharedSegment = {
+  first: number;
+  last: number;
+  kind: (typeof sharedSegmentKinds)[number];
+  /** The Run they follow; null before the first one. */
+  afterRunId: string | null;
+};
+export const sharedSegmentStates = [
+  "loading",
+  "ready",
+  "failed",
+  "gone",
+] as const;
+export type SharedSegments = {
+  /** Gone: the Task shares nothing any more. */
+  state: (typeof sharedSegmentStates)[number];
+  /** What can be read now, page by page. */
+  version: number | null;
+  /** Earlier ones that are not listed. */
+  omitted: number;
+  items: SharedSegment[];
+};
+/** What the open Task tells of the conversation it shares. */
+export type TaskSharing = {
+  state: (typeof sharedStates)[number];
+  product: (typeof sharedProducts)[number];
+  pid: number | null;
+  reason: (typeof sharedBusyReasons)[number] | null;
+  sinceMs: number | null;
+  wakeups: number;
+  previousExecution: boolean;
+  checking: boolean;
+  loading: boolean;
+  loadFailed: boolean;
+  newerFormat: boolean;
+  root: (typeof sharedRootProblems)[number] | null;
+  takeover: (typeof sharedTakeovers)[number];
+  refusal: (typeof sharedRefusals)[number] | null;
+  notice: (typeof sharedNotices)[number];
+  /** It went on from the shared copy: grants of the session are gone. */
+  fromCopy: boolean;
+  /** Timed loops that ended when MetaWork let go of it. */
+  wakeupsEnded: number;
+  /** A message was not sent: somebody had just written there. */
+  messageReturned: boolean;
+  /** An edit was not sent: it can no longer replace its message. */
+  editReturned: boolean;
+  loaded: number;
+  controls: {
+    send: boolean;
+    /** Null: the button is not shown. */
+    takeOver: boolean | null;
+    rename: boolean;
+    archive: boolean;
+    delete: boolean;
+    change: boolean;
+    copy: boolean;
+  };
+  content: {
+    version: number;
+    total: number;
+    begins: number;
+    rewritten: boolean;
+    compactBoundary: number;
+    writer: (typeof sharedProducts)[number];
+    /** The Run it follows; null before the first one. */
+    afterRunId: string | null;
+  } | null;
+  /** The shared folder, when it is the trouble. */
+  folder: string | null;
+};
 export type TaskView = {
+  /** Only a Task that shares a conversation has it. */
+  sharing?: TaskSharing;
+  /**
+   * The Task is not shared any more, and nobody asked for that: its shared
+   * conversation could not be made. There until it is dismissed.
+   */
+  sharingEnded?: true;
+  /** Only a Task others wrote in has it, also once it shares nothing. */
+  sharedSegments?: SharedSegments;
   conversationOutputs?: ConversationOutputView[];
   modelInputBlocker?: (typeof modelInputBlockers)[number];
   sessionCloseRetryAvailable?: true;
@@ -1915,6 +2143,8 @@ export type TaskView = {
     selectionRevision: string;
     state: "committed" | "outcome_unknown";
   } | null;
+  /** The effort of the Task's next Run; null when its model offers none. */
+  reasoningEffort: ReasoningEffort | null;
   modelSelectionAvailability: TaskModelSelectionAvailability;
   /** Null until this process creates the Session or a Run replaces its MCP selection. */
   mcpAuthority: TaskMcpAuthority | null;
@@ -2045,6 +2275,36 @@ export type RunManifest = Pick<
    */
   excerpt: string | null;
 };
+export const sharedChanges = ["rename", "archive", "delete"] as const;
+/** Why a change of a shared Task did not happen (`sharing.manage.Why`). */
+export const sharedChangeRefusals = [
+  "in_use",
+  "handing_over",
+  "content_changed",
+  "copies_differ",
+  "newer_format",
+  "busy",
+  "root_unavailable",
+  "root_moved",
+  "root_emptied",
+  "deleted",
+  "workspace_missing",
+  "no_answer",
+  "failed",
+] as const;
+export type SharedChangeRefusal = (typeof sharedChangeRefusals)[number];
+/** The copy a Task shares with other products. */
+export type SharedCopyView = {
+  /** Another product can see the conversation. */
+  published: boolean;
+  archiving: boolean;
+  /** A deletion waits until something can be said about the copy. */
+  deletionHeld: boolean;
+  refused: {
+    change: (typeof sharedChanges)[number];
+    why: SharedChangeRefusal;
+  } | null;
+};
 export type TaskSummary = Pick<
   TaskView,
   | "id"
@@ -2061,7 +2321,10 @@ export type TaskSummary = Pick<
   | "activeOperation"
   | "unreadCompletionRunId"
 > & {
+  sharing?: TaskSharingRow;
   lastReplyAtUnixMs?: string;
+  /** Left out of a Task that shares nothing. */
+  sharedCopy?: SharedCopyView;
   archiveBlocker: TaskActionBlocker | null;
   deleteBlocker: TaskActionBlocker | null;
   pinned: boolean;
@@ -2120,6 +2383,17 @@ export type AppSnapshot = {
     nextBeforeRunId: string | null;
     runs: RunView[];
   } | null;
+  /** Only while new Tasks are shared: the folder they are shared in, null when
+   * the Host cannot show it. Never beside `newTasksNotShared`. */
+  newTasksShared?: { path: string | null };
+  /** Only while new Tasks are not shared and the Host can show why. */
+  newTasksNotShared?: {
+    reason: (typeof newTasksNotSharedReasons)[number];
+    /** The folder MetaCodes uses, or else the shared one. */
+    path: string | null;
+  };
+  /** Only while the shared folder is not in use: whether it may still be. */
+  sharedFolder?: (typeof sharedFolderStates)[number];
   automaticWorkspaceRoot: {
     generation: string;
     mode: "system_default" | "custom" | null;
@@ -2895,7 +3169,8 @@ export type TaskCreateResult =
       projectId: string | null;
       taskId: string;
       bindingEpoch: string;
-      mcpAuthority: TaskMcpAuthority;
+      /** Null while the Task has no Session, so nothing is known of it yet. */
+      mcpAuthority: TaskMcpAuthority | null;
       reason: null;
     }
   | {
@@ -3008,6 +3283,9 @@ export type TaskModelSelectionResult =
       selectionRevision: null;
       reason: TaskModelSelectionReason;
     };
+export type TaskReasoningEffortResult =
+  | { accepted: true; taskId: string; reason: null }
+  | { accepted: false; taskId: string; reason: TaskModelSelectionReason };
 export type TaskCompactReason =
   | "binding_changed"
   | "binding_unavailable"

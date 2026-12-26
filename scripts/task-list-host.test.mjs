@@ -714,6 +714,93 @@ test("a deletion whose answer is lost reads the view, does not resend, and says 
   assert.equal(app.named(command.delete).length, 1);
 });
 
+const sharedCopy = (refused = null) => ({
+  published: true,
+  archiving: false,
+  deletionHeld: false,
+  refused,
+});
+
+test("a deletion another application is in the way of says that, not that it should be tried again", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (snapshot) =>
+      Object.assign(snapshot.tasks[0], { sharedCopy: sharedCopy() }),
+  });
+  await confirmDeletion(app.user, "3");
+  await waitFor(() => assert.equal(app.named(command.delete).length, 1));
+  await app.fail(command.delete, new Error("TaskBusy"));
+  await app.refreshed(1);
+  app.snapshot.tasks[0].sharedCopy = sharedCopy({
+    change: "delete",
+    why: "in_use",
+  });
+  await app.publish();
+  await app.viewRead(0);
+  await waitFor(() =>
+    assert.deepEqual(
+      within(deleteDialog())
+        .getAllByRole("alert")
+        .map((alert) => alert.textContent),
+      [t("task.shared_delete.in_use")],
+    ),
+  );
+});
+
+test("a deletion that was taken on and came to nothing is asked about again, with the reason", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (snapshot) =>
+      Object.assign(snapshot.tasks[0], {
+        sharedCopy: sharedCopy({ change: "delete", why: "busy" }),
+      }),
+  });
+  await confirmDeletion(app.user, "3");
+  await waitFor(() => assert.equal(app.named(command.delete).length, 1));
+  await app.answer(command.delete, { taskId: "3", deleting: true });
+  await app.refreshed(1);
+  // The view on screen is the one from before.
+  await waitFor(() => assertNotShown(deleteDialog(), "the confirmation"));
+  const task = app.snapshot.tasks[0];
+  Object.assign(task, {
+    deletionStatus: "deleting",
+    sharedCopy: sharedCopy(),
+  });
+  await app.publish();
+  await app.viewRead(0);
+  assertNotShown(deleteDialog(), "the confirmation");
+  Object.assign(task, {
+    deletionStatus: "idle",
+    sharedCopy: sharedCopy({ change: "delete", why: "content_changed" }),
+  });
+  await app.publish();
+  await waitFor(() =>
+    assert.equal(
+      within(deleteDialog()).getByRole("alert").textContent,
+      t("task.shared_delete.content_changed"),
+    ),
+  );
+  // Once: closed, it stays closed.
+  fireEvent.click(
+    within(deleteDialog()).getByRole("button", { name: t("common.cancel") }),
+  );
+  await app.publish();
+  await waitFor(() => assertNotShown(deleteDialog(), "the confirmation"));
+});
+
+test("a Task another application has offers no deletion, as no rename and no archive", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (snapshot) =>
+      Object.assign(snapshot.tasks[0], {
+        sharedCopy: sharedCopy(),
+        rowSharing: { state: "held_idle", product: "metacodes" },
+      }),
+  });
+  const entries = await heldEntries(app.user, "3");
+  assert.deepEqual(
+    [entries.rename, entries.archive, entries.delete],
+    [true, true, true],
+  );
+});
+
 // A held Task's rename, archive and deletion are unavailable while they
 // would do nothing, in its menu and its quick archive alike; another
 // Task's are not, nor the Task's pin, which is not held.
@@ -1045,6 +1132,50 @@ test("a Task history that could not be read asks for a restart first, and offers
   await app.publish();
   await says("task.persistence.write_failed");
   await dialogSays("persistence.recovery.task.body");
+});
+
+test("while nobody can tell whether the last change was saved the notice says that messages wait, and offers to check again, not to replace", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(snapshot) {
+      snapshot.capabilities.taskHistoryPersistenceHealth = "outcome_unknown";
+      snapshot.capabilities.taskHistoryRecoveryAvailable = true;
+    },
+  });
+  const notice = document.querySelector(".task-persistence-error");
+  assert.equal(
+    notice?.querySelector("span")?.textContent,
+    t("task.persistence.outcome_unknown"),
+  );
+  assertNotShown(
+    within(notice).queryByText(t("persistence.recovery.original_retained")),
+    "that a file is kept",
+  );
+  fireEvent.click(
+    within(notice).getByRole("button", {
+      name: t("persistence.recheck.action"),
+    }),
+  );
+  await waitFor(() =>
+    assertShown(
+      screen.queryByText(t("persistence.recheck.body")),
+      "what checking again does",
+    ),
+  );
+  fireEvent.click(
+    within(deleteDialog()).getByRole("button", {
+      name: t("persistence.recheck.confirm"),
+    }),
+  );
+  await waitFor(() =>
+    assert.equal(app.named(command.recoverHistory).length, 1),
+  );
+  await app.answer(command.recoverHistory, { outcome: "outcome_unknown" });
+  await waitFor(() =>
+    assertShown(
+      screen.queryByText(t("persistence.recheck.begun")),
+      "that it is checked again",
+    ),
+  );
 });
 
 // Archive's own generation checks (main's rules): an answer that arrives

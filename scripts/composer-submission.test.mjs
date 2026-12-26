@@ -257,10 +257,14 @@ async function renderSubmissionApp(
     operationIds = [],
     cancellations = [];
   let creations = 0;
+  let shortcut = () => {};
   for (const [name, fn] of Object.entries({
     ...fakeDraftHost(drafts),
     available: () => true,
-    onShortcut: () => () => {},
+    onShortcut: (consume) => {
+      shortcut = consume;
+      return () => {};
+    },
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
     onAppRevision: (callback, reject) => {
@@ -363,6 +367,8 @@ async function renderSubmissionApp(
   const textarea = document.querySelector(".composer-bar textarea");
   return {
     textarea,
+    /** The Host sends a native shortcut (`app.zon`). */
+    shortcut: (id) => act(async () => shortcut({ id })),
     drafts,
     snapshot,
     task,
@@ -1856,6 +1862,11 @@ test("App shared creation rejection preserves later edits and resends each refus
   // written and the focus stay as they are.
   const resend = screen.getAllByRole("button", { name: "Resend" });
   assert.equal(resend.length, 2);
+  // Their Task is not made yet, so nobody else can have its conversation.
+  assert.deepEqual(
+    resend.map((button) => button.disabled),
+    [false, false],
+  );
   fireEvent.click(resend[0]);
   assert.equal(fixture.textarea.value, "Newer unsent draft");
   assert.ok(document.activeElement === fixture.textarea);
@@ -1864,6 +1875,30 @@ test("App shared creation rejection preserves later edits and resends each refus
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
   assert.equal(fixture.inputs[0][2].text, "First rejected instruction");
   await fixture.settle();
+});
+
+test("App sends the first message of a Task of whose MCP servers the Host knows nothing yet", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const { decodeTaskCreateResult } = await vite.ssrLoadModule(
+    "/src/contracts/decode-contracts.ts",
+  );
+  ctx.mock.method(TaskRequests.prototype, "create", async () =>
+    decodeTaskCreateResult({
+      accepted: true,
+      taskId: fixture.task.id,
+      projectId: null,
+      bindingEpoch: fixture.task.binding.epoch,
+      mcpAuthority: null,
+      reason: null,
+    }),
+  );
+  fireEvent.change(fixture.textarea, { target: { value: "first message" } });
+  fireEvent.keyDown(fixture.textarea, { key: "Enter" });
+  await waitFor(() => assert.equal(fixture.inputs.length, 1));
+  assert.deepEqual(fixture.targets, [{ taskId: fixture.task.id }]);
+  assert.equal(fixture.inputs[0][2].text, "first message");
+  await fixture.settle();
+  assert.equal(screen.queryByText(translate("en-US", "input.unknown")), null);
 });
 
 test("App creation retry captures another source and the newly selected Workspace", async (ctx) => {
@@ -2558,7 +2593,7 @@ test("the collapsed sidebar shortcut disappears while the new task page is visib
     if (previous === null) window.localStorage.removeItem(sidebarPreference);
     else window.localStorage.setItem(sidebarPreference, previous);
   });
-  await renderSubmissionApp(ctx);
+  const fixture = await renderSubmissionApp(ctx);
   const user = userEvent.setup({ document });
   const titlebar = within(document.querySelector(".titlebar-leading-actions"));
   const sidebar = within(document.getElementById("workspace-sidebar"));
@@ -2582,7 +2617,7 @@ test("the collapsed sidebar shortcut disappears while the new task page is visib
     true,
   );
   assert.equal(titlebar.queryByRole("button", shortcut), null);
-  fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+  await fixture.shortcut("task.new");
   await screen.findByRole("heading", draftHeading);
   assert.equal(titlebar.queryByRole("button", shortcut), null);
 });
@@ -2675,6 +2710,90 @@ test("App sets a model's reasoning effort through Models and keeps Host's value 
   );
   await screen.findByRole("complementary", { name: "Model details" });
   assert.equal(screen.queryByRole("radiogroup"), null);
+});
+
+test("a reasoning effort chosen in a Task is that Task's, shows Host's value, and says why it was refused", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const provider = fixture.snapshot.models.providers[0];
+  const modelRef = { sourceId: "metask", modelId: "kimi-k3.1-pro" };
+  provider.models = [
+    {
+      ...provider.models[0],
+      id: modelRef.modelId,
+      displayName: "kimi-k3.1-pro",
+      reasoningEffort: { efforts: ["low", "high", "max"], selected: "max" },
+    },
+  ];
+  fixture.task.modelIntent = {
+    modelRef,
+    selectionRevision: "1",
+    state: "committed",
+  };
+  fixture.task.reasoningEffort = "high";
+  await fixture.publish();
+  const { ModelRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/models.ts",
+  );
+  const { TaskRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/tasks.ts",
+  );
+  const forNewTasks = ctx.mock.method(
+    ModelRequests.prototype,
+    "setReasoningEffort",
+    async () => assert.fail("a Task's choice is not for new Tasks"),
+  );
+  let answer = async () => {
+    fixture.task.reasoningEffort = "low";
+    return { accepted: true, taskId: fixture.task.id, reason: null };
+  };
+  const setEffort = ctx.mock.method(
+    TaskRequests.prototype,
+    "setReasoningEffort",
+    () => answer(),
+  );
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  await user.click(
+    await screen.findByRole("button", { name: "Model details" }),
+  );
+  const group = await screen.findByRole("radiogroup", {
+    name: "Reasoning effort",
+  });
+  const checked = () =>
+    within(group)
+      .getAllByRole("radio")
+      .filter((radio) => radio.getAttribute("aria-checked") === "true")
+      .map((radio) => radio.textContent)
+      .join();
+  // The Task's own, not the one last chosen for the model.
+  assert.equal(checked(), "High");
+  await user.click(within(group).getByRole("radio", { name: "Low" }));
+  assert.deepEqual(setEffort.mock.calls[0].arguments, [
+    fixture.task.id,
+    modelRef,
+    "low",
+  ]);
+  await waitFor(() => assert.equal(checked(), "Low"));
+
+  answer = async () => ({
+    accepted: false,
+    taskId: fixture.task.id,
+    reason: "persistence_failed",
+  });
+  await waitFor(() =>
+    assert.equal(
+      within(group).getByRole("radio", { name: "Max" }).disabled,
+      false,
+    ),
+  );
+  await user.click(within(group).getByRole("radio", { name: "Max" }));
+  // Shown once, beside what is read aloud.
+  await screen.findByText(
+    "The reasoning effort wasn't saved; the previous one still applies.",
+    { selector: "strong" },
+  );
+  assert.equal(checked(), "Low");
+  assert.equal(forNewTasks.mock.callCount(), 0);
 });
 
 test("the task model menu omits routine help but still explains a VIP lock", async (ctx) => {
@@ -5429,7 +5548,16 @@ async function renderReferenceApp(ctx) {
     activeOperation: null,
     currentRunPhase: null,
     inputReady: true,
-    conversationOutputs: [{ ...output, runId: run.id }],
+    // An earlier turn's is what the reply's link leads to.
+    conversationOutputs: [
+      {
+        ...output,
+        id: "0e".repeat(16),
+        runId: "1",
+        displayPath: "earlier.txt",
+      },
+      { ...output, runId: run.id },
+    ],
   });
   await fixture.publish();
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
@@ -5572,7 +5700,7 @@ test("App explains a file menu reference that cannot be added in one place, with
   const app = await renderReferenceApp(ctx);
   app.rejectAddsWith("file_too_large");
   fireEvent.click(
-    await screen.findByRole("button", { name: "View all outputs (1)" }),
+    await screen.findByRole("button", { name: "View all outputs (2)" }),
   );
   const row = await screen
     .findByRole("button", { name: "report.txt" })
@@ -5775,7 +5903,7 @@ test("App capability starter card applies its preset prompt after the morph anim
 test("the reply links to all outputs beneath its files while the header remains an icon", async (ctx) => {
   const app = await renderReferenceApp(ctx);
   const opener = await screen.findByRole("button", {
-    name: "View all outputs (1)",
+    name: "View all outputs (2)",
   });
   assert.ok(opener.classList.contains("run-outputs-link"));
   assert.ok(opener.closest(".ai-exchange"));
@@ -5789,7 +5917,7 @@ test("the reply links to all outputs beneath its files while the header remains 
   await waitFor(() =>
     assert.equal(
       document.querySelectorAll("#task-panel [data-output-id]").length,
-      1,
+      2,
     ),
   );
   fireEvent.click(toggle);
@@ -5797,7 +5925,7 @@ test("the reply links to all outputs beneath its files while the header remains 
   await waitFor(() =>
     assert.equal(
       document.querySelectorAll("#task-panel [data-output-id]").length,
-      1,
+      2,
     ),
   );
   fireEvent.click(toggle);
@@ -5810,14 +5938,14 @@ test("the reply links to all outputs beneath its files while the header remains 
   });
   await app.fixture.publish();
   const updated = await screen.findByRole("button", {
-    name: "View all outputs (2)",
+    name: "View all outputs (3)",
   });
   assert.equal(toggle.getAttribute("aria-expanded"), "false");
   fireEvent.click(updated);
   await waitFor(() =>
     assert.equal(
       document.querySelectorAll("#task-panel [data-output-id]").length,
-      2,
+      3,
     ),
   );
   app.fixture.task.conversationOutputs = [];

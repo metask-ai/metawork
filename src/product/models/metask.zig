@@ -517,9 +517,10 @@ pub const PublicCatalog = struct {
                 .id = storage.id.view(),
                 .display_name = storage.display_name.view(),
                 .metadata = storage.metadata,
-                .reasoning_effort = if (image_generation or storage.reasoning.len == 0) null else .{
-                    .efforts = storage.reasoning.slice(),
-                    .selected = storage.reasoning.selected(contract.rememberedReasoningEffort(remembered, storage.id.view())),
+                .reasoning_effort = reasoning: {
+                    if (image_generation) break :reasoning null;
+                    const selected = storage.reasoning.selected(contract.rememberedReasoningEffort(remembered, storage.id.view())) orelse break :reasoning null;
+                    break :reasoning .{ .efforts = storage.reasoning.slice(), .selected = selected };
                 },
                 .vip_lock = storage.vip_lock,
             };
@@ -1133,6 +1134,8 @@ test "a Metask dialogue model offers the efforts its reasoning declaration names
         \\{"id":"DeepSeek-V4.1-Flash-1017","object":"model","type":"model","capabilities":{"endpoints":{"chat_completions":{"supported":true}},"effort":{"supported":false},"thinking":{"supported":false},"reasoning":{"supported":true,"efforts":["low","high","max"],"default_effort":"high"}}},
         \\{"id":"kimi-k3.1-pro","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"efforts":["low","high","max"],"default_effort":"max"}}},
         \\{"id":"glm-5.3","object":"model","type":"model","capabilities":{"endpoints":{"responses":{"supported":true}},"reasoning":{"supported":true,"disable":{"supported":false},"efforts":["low","high","max"],"default_effort":"max"}}},
+        \\{"id":"no-default","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"disable":{"supported":false},"efforts":["low","high","max"]}}},
+        \\{"id":"off-by-default","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"efforts":["low","medium","high"],"default_effort":"none"}}},
         \\{"id":"one-effort","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"efforts":["none","high"],"default_effort":"high"}}},
         \\{"id":"undeclared","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"effort":{"supported":true,"low":{"supported":true},"high":{"supported":true}}}},
         \\{"id":"painter","object":"model","type":"model","capabilities":{"endpoints":{"images_generations":{"supported":true}},"reasoning":{"supported":true,"efforts":["low","high"]}}}]}
@@ -1145,6 +1148,8 @@ test "a Metask dialogue model offers the efforts its reasoning declaration names
         .{ .id = "DeepSeek-V4.1-Flash-1017", .efforts = &.{ .low, .high, .max }, .default = .high },
         .{ .id = "kimi-k3.1-pro", .efforts = &.{ .low, .high, .max }, .default = .max },
         .{ .id = "glm-5.3", .efforts = &.{ .low, .high, .max }, .default = .max },
+        .{ .id = "no-default", .efforts = &.{ .low, .high, .max }, .default = null },
+        .{ .id = "off-by-default", .efforts = &.{ .low, .medium, .high }, .default = null },
         .{ .id = "one-effort", .efforts = &.{}, .default = null },
         .{ .id = "undeclared", .efforts = &.{}, .default = null },
         .{ .id = "painter", .efforts = &.{}, .default = null },
@@ -1161,15 +1166,17 @@ test "a Metask dialogue model offers the efforts its reasoning declaration names
         .{ .model_id = "hy4", .effort = .max },
     };
     const views = public.modelViews(&remembered);
-    try std.testing.expectEqual(@as(usize, 6), views.len);
+    try std.testing.expectEqual(@as(usize, 8), views.len);
     for (views) |view| {
         if (std.mem.eql(u8, view.id, "kimi-k3.1-pro")) {
             try std.testing.expectEqualSlices(contract.ReasoningEffort, &.{ .low, .high, .max }, view.reasoning_effort.?.efforts);
-            try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), view.reasoning_effort.?.selected);
-        } else if (std.mem.eql(u8, view.id, "hy4")) {
-            try std.testing.expectEqual(@as(?contract.ReasoningEffort, .high), view.reasoning_effort.?.selected);
+            try std.testing.expectEqual(contract.ReasoningEffort.low, view.reasoning_effort.?.selected);
+        } else if (std.mem.eql(u8, view.id, "hy4") or std.mem.eql(u8, view.id, "no-default")) {
+            try std.testing.expectEqual(contract.ReasoningEffort.high, view.reasoning_effort.?.selected);
         } else if (std.mem.eql(u8, view.id, "glm-5.3")) {
-            try std.testing.expectEqual(@as(?contract.ReasoningEffort, .max), view.reasoning_effort.?.selected);
+            try std.testing.expectEqual(contract.ReasoningEffort.max, view.reasoning_effort.?.selected);
+        } else if (std.mem.eql(u8, view.id, "off-by-default")) {
+            try std.testing.expectEqual(contract.ReasoningEffort.medium, view.reasoning_effort.?.selected);
         } else if (std.mem.eql(u8, view.id, "one-effort") or std.mem.eql(u8, view.id, "undeclared")) {
             try std.testing.expect(view.reasoning_effort == null);
         }
@@ -1405,9 +1412,10 @@ test "a malformed or oversized load answer is refused whole" {
 
 test "the models' ratios keep each finite positive number exactly and skip every other one" {
     var ratios = try MenuAnswer(.ratio).parse(std.testing.allocator,
-        \\{"base_model":"glm-5.3","models":[
+        \\{"models":[
         \\{"id":"kimi-k3.1-pro","name":"kimi-k3.1-pro","ratio":1.19,"peak":null,"offpeak":null,"peak_hours":null},
-        \\{"id":"small","name":"small","ratio":0.059,"peak":0.118,"offpeak":0.059,"peak_hours":[{"from":"09:00"}]},
+        \\{"id":"small","name":"small","ratio":0.1,"peak":0.2,"offpeak":0.1,"peak_hours":[{"from":"09:00"}]},
+        \\{"id":"finer","ratio":0.059},
         \\{"id":"zero","ratio":0},
         \\{"id":"negative","ratio":-1.5},
         \\{"id":"huge","ratio":1e999},
@@ -1416,13 +1424,14 @@ test "the models' ratios keep each finite positive number exactly and skip every
         \\{"id":"none","ratio":null},
         \\{"id":"left-out"},
         \\{"id":"nested","ratio":{"now":2}},
-        \\{"id":"glm-5.3","ratio":1}]}
+        \\{"id":"glm-5.3","ratio":0.84}]}
     );
     defer ratios.deinit();
     const expected = [_]contract.ModelRatio{
         .{ .model_id = "kimi-k3.1-pro", .ratio = 1.19 },
-        .{ .model_id = "small", .ratio = 0.059 },
-        .{ .model_id = "glm-5.3", .ratio = 1 },
+        .{ .model_id = "small", .ratio = 0.1 },
+        .{ .model_id = "finer", .ratio = 0.059 },
+        .{ .model_id = "glm-5.3", .ratio = 0.84 },
     };
     try std.testing.expectEqual(expected.len, ratios.models.len);
     for (expected, ratios.models) |want, got| {

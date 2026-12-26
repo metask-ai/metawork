@@ -28,8 +28,8 @@ const product_attachment = @import("metawork_product_attachment");
 const product_task = @import("metawork_product_task");
 const task_runtime = product_task;
 const file_change_store = product_task.file_change_store;
-const output_store = product_task.output_store;
 const control_ports = @import("metawork_product_control_ports");
+const product_workspace = @import("metawork_product_workspace");
 const AttachmentStagingSink = runtime_module.AttachmentStagingSink;
 const DirectoryEntry = runtime_module.DirectoryEntry;
 const FileAction = runtime_module.FileAction;
@@ -49,7 +49,6 @@ const MediaThumbnailResult = runtime_module.MediaThumbnailResult;
 const MessageAttachment = runtime_module.MessageAttachment;
 const fileActionAuthorityState = runtime_module.fileActionAuthorityState;
 const filePreviewAuthorityState = runtime_module.filePreviewAuthorityState;
-const file_preview_chunk_bytes = runtime_module.file_preview_chunk_bytes;
 const file_preview_scan_bytes = runtime_module.file_preview_scan_bytes;
 const max_attachment_thumbnail_bytes = runtime_module.max_attachment_thumbnail_bytes;
 const projection_step_bytes = runtime_module.projection_step_bytes;
@@ -63,63 +62,11 @@ pub fn resolveFileTarget(self: *const Runtime, target: FileTarget, scratch: *[fi
     try requireFileAuthority(self);
     const location = switch (target) {
         .reference => |value| try referenceLocation(self, value, scratch),
-        .output, .output_version => |value| try outputLocation(self, value),
+        .output => |value| try outputLocation(self, value),
         .workspace => |value| try workspaceLocation(self, value, false),
     };
     try requireFileLocation(self, location);
-    return if (target == .output_version) outputVersionLocation(self, target.output_version, location, scratch) else location;
-}
-
-/// Who may see the file now may see what it held: its location has just been
-/// authorized, and the copy stands in for it.
-fn outputVersionLocation(self: *const Runtime, target: FileTarget.Output, file: file_target.Location, scratch: *[file_target.max_path_bytes]u8) file_target.Error!file_target.Location {
-    const store = self.output_store orelse return error.UnknownFile;
-    const version = self.task_runtime.outputVersion(target.task_id, target.run_id, target.id) orelse return error.UnknownFile;
-    if (store.find(target.task_id, version.content) != .kept) return error.UnknownFile;
-    return .{
-        .workspace_id = file.workspace_id,
-        .workspace_epoch = file.workspace_epoch,
-        .root = store.directory,
-        .relative = output_store.relativePath(scratch[0..output_store.max_relative_path_bytes], target.task_id, version.content.?),
-    };
-}
-
-pub const FileVersion = struct {
-    number: u32,
-    /// Why there is no copy to show, when there is none.
-    copy: output_store.Found,
-};
-
-/// One version of an output, under the Run that made it.
-pub const OutputVersion = struct { run_id: u64, size_bytes: ?u64, version: FileVersion };
-
-/// Every version of an output, from the first; none when the output is not
-/// there to be asked about. Reads the names of the copies and no content. The
-/// caller owns the list.
-pub fn outputVersions(self: *const Runtime, allocator: std.mem.Allocator, target: FileTarget.Output) std.mem.Allocator.Error![]OutputVersion {
-    var scratch: [file_target.max_path_bytes]u8 = undefined;
-    _ = resolveFileTarget(self, .{ .output = target }, &scratch) catch return &.{};
-    const made = try self.task_runtime.outputVersions(allocator, target.task_id, target.id);
-    defer allocator.free(made);
-    const versions = try allocator.alloc(OutputVersion, made.len);
-    const copies: ?output_store.Store.Copies = if (self.output_store) |store| store.open(target.task_id) else null;
-    defer if (copies) |value| value.close();
-    for (versions, made) |*version, *from| version.* = .{
-        .run_id = from.run_id,
-        .size_bytes = if (from.version.content) |content| content.size_bytes else null,
-        .version = .{ .number = from.version.number, .copy = if (copies) |value| value.find(from.version.content) else .not_kept },
-    };
-    return versions;
-}
-
-/// Which version a target names; null for a target that names a file as it is.
-pub fn fileVersion(self: *const Runtime, target: FileTarget) ?FileVersion {
-    const value = switch (target) {
-        .output_version => |value| value,
-        .reference, .output, .workspace => return null,
-    };
-    const version = self.task_runtime.outputVersion(value.task_id, value.run_id, value.id) orelse return null;
-    return .{ .number = version.number, .copy = if (self.output_store) |store| store.find(value.task_id, version.content) else .not_kept };
+    return location;
 }
 
 /// The directory listing's half of the same rule. The root itself is a
@@ -189,10 +136,23 @@ pub fn workspaceLocation(self: *const Runtime, target: FileTarget.Workspace, all
     };
 }
 
+/// What the root of a Workspace a file was resolved in is.
+fn rootKind(self: *const Runtime, workspace_id: u64) control_ports.RootKind {
+    return rootKindOf(self.workspace.facts(workspace_id).?.kind);
+}
+
+/// An automatic Workspace is made for one Task and holds only its files.
+pub fn rootKindOf(kind: product_workspace.Kind) control_ports.RootKind {
+    return switch (kind) {
+        .automatic => .own,
+        .manual => .chosen,
+    };
+}
+
 pub const FileActionAdmission = union(enum) { choosing, queued, immediate: FileActionState };
 
 /// A file operation the user asked for, as its one failure record names it.
-pub const FileOperation = enum { open, reveal, copy_path, check_current, save, check, register, preview, describe, thumbnail, list_directory, media_preview, diff };
+pub const FileOperation = enum { open, show_page, reveal, copy_path, check_current, save, check, register, preview, describe, thumbnail, list_directory, media_preview, diff };
 
 /// Numeric identities only: a reference or output id, a change id and every
 /// path are text and stay out of the record. The completion id is new for
@@ -207,7 +167,7 @@ const FileOperationIds = struct {
 fn targetIds(completion_id: u64, target: FileTarget) FileOperationIds {
     return switch (target) {
         .reference => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .run_id = value.run_id },
-        .output, .output_version => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .run_id = value.run_id },
+        .output => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .run_id = value.run_id },
         .workspace => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .workspace_id = value.workspace_id },
     };
 }
@@ -215,6 +175,7 @@ fn targetIds(completion_id: u64, target: FileTarget) FileOperationIds {
 fn actionIds(completion_id: u64, input: *const file_action.Input) FileOperationIds {
     var ids: FileOperationIds = switch (input.subject) {
         .file => |value| targetIds(completion_id, value.target),
+        .page => |value| targetIds(completion_id, value.target),
         .registration => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .run_id = value.run_id },
     };
     ids.workspace_id = input.location.workspace_id;
@@ -235,6 +196,7 @@ fn actionOperation(action: FileAction) FileOperation {
 fn inputOperation(input: *const file_action.Input) FileOperation {
     return switch (input.subject) {
         .file => |value| actionOperation(value.action),
+        .page => .show_page,
         .registration => .register,
     };
 }
@@ -259,11 +221,14 @@ fn fileActionFailureLevel(state: FileActionState, failure: ?file_action.Failure)
     };
 }
 
-/// Product's own rules refuse links, names it does not write, the source as
-/// its own target, and files that are not regular. Any other refusal comes
-/// from the system: permissions, a lock, the device.
+/// Product's own rules refuse a file its Workspace no longer allows, links,
+/// names it does not write, the source as its own target, and files that are
+/// not regular. Any other refusal comes from the system: permissions, a
+/// lock, the device.
 fn refusedBySystem(err: anyerror) bool {
     return switch (err) {
+        error.RestrictedFile,
+        error.UnsupportedFile,
         error.InvalidOutputPath,
         error.InvalidWorkspaceRoot,
         error.InvalidOutputDestination,
@@ -301,6 +266,7 @@ fn fileFailureOrigin(err: ?anyerror, unbound: bool) product_log.Origin {
         error.UnsupportedService,
         error.DialogFailed,
         error.OutputCleanupFailed,
+        error.NoCopyDirectory,
         => .environment,
         else => product_log.storageFailureOrigin(value),
     };
@@ -342,7 +308,7 @@ fn recordFileActionFailure(self: *const Runtime, operation: FileOperation, state
 fn filePreviewFailureLevel(state: FilePreviewState, failure: ?file_preview.Failure) ?product_log.Level {
     const value = failure orelse return null;
     return switch (state) {
-        .ready, .busy, .stale_security, .missing, .unsupported, .image_limit, .animated_image, .changing => null,
+        .ready, .busy, .stale_security, .missing, .unsupported, .image_limit, .animated_image, .changing, .capacity => null,
         .restricted => if (refusedBySystem(value.err)) .@"error" else null,
         .failed => if (shuttingDown(value.err)) null else .@"error",
     };
@@ -414,7 +380,7 @@ pub fn beginFileAction(self: *Runtime, completion_id: u64, target: FileTarget, a
     ids.workspace_id = location.workspace_id;
     if (action == .open) {
         const effects = self.file_effects orelse return refuseFileAction(self, operation, ids, location, .unavailable, .{ .stage = .admission });
-        if (effects.open_kind_fn(effects.context, location.relative) == null) return refuseFileAction(self, operation, ids, location, .open_unsupported, null);
+        if (effects.open_kind_fn(effects.context, rootKind(self, location.workspace_id), location.relative) == null) return refuseFileAction(self, operation, ids, location, .open_unsupported, null);
     }
     var input = file_action.Input.init(self.allocator, .{ .file = .{ .target = target, .action = action } }, location, self.projection_security_epoch) catch |err|
         return refuseFileAction(self, operation, ids, location, .failed, .{ .stage = .admission, .err = err });
@@ -440,6 +406,25 @@ pub fn beginFileAction(self: *Runtime, completion_id: u64, target: FileTarget, a
     }
     const result = queueFileAction(self, completion_id, input);
     if (result == .queued) input_owned = false;
+    return result;
+}
+
+/// Shows a Workspace file in a web page of the Task panel. The Renderer
+/// names the file and the page, and learns no address: Application serves
+/// the file and opens the page once this admits it, and again only if the
+/// same target still resolves to the same place.
+pub fn beginFilePage(self: *Runtime, completion_id: u64, target: FileTarget, page: control_ports.FilePage) FileActionAdmission {
+    var ids = targetIds(completion_id, target);
+    if (self.shutting_down or self.file_actions.stopping)
+        return refuseFileAction(self, .show_page, ids, null, .failed, .{ .stage = .admission, .err = error.ShuttingDown });
+    var scratch: [file_target.max_path_bytes]u8 = undefined;
+    const location = resolveFileTarget(self, target, &scratch) catch |err|
+        return refuseFileAction(self, .show_page, ids, null, fileActionAuthorityState(err), .{ .stage = .authority, .err = err });
+    ids.workspace_id = location.workspace_id;
+    var input = file_action.Input.init(self.allocator, .{ .page = .{ .target = target, .page = page } }, location, self.projection_security_epoch) catch |err|
+        return refuseFileAction(self, .show_page, ids, location, .failed, .{ .stage = .admission, .err = err });
+    const result = queueFileAction(self, completion_id, input);
+    if (result != .queued) input.deinit();
     return result;
 }
 
@@ -489,6 +474,7 @@ pub fn revalidateFileLocation(self: *const Runtime, input: *const file_action.In
     var scratch: [file_target.max_path_bytes]u8 = undefined;
     const current = switch (input.subject) {
         .file => |value| try resolveFileTarget(self, value.target, &scratch),
+        .page => |value| try resolveFileTarget(self, value.target, &scratch),
         .registration => |value| try registrationLocation(self, value),
     };
     if (!current.eql(input.location)) return error.RestrictedFile;
@@ -497,6 +483,7 @@ pub fn revalidateFileLocation(self: *const Runtime, input: *const file_action.In
 pub fn queueFileAction(self: *Runtime, completion_id: u64, input: file_action.Input) FileActionAdmission {
     const effect: ?control_ports.FileEffect = switch (input.subject) {
         .registration => null,
+        .page => |value| .{ .page = value.page },
         .file => |value| switch (value.action) {
             .check => null,
             .open => .open,
@@ -510,7 +497,7 @@ pub fn queueFileAction(self: *Runtime, completion_id: u64, input: file_action.In
     const ids = actionIds(completion_id, &input);
     var work: file_action.Work = if (effect) |kind| prepared: {
         const effects = self.file_effects orelse return refuseFileAction(self, operation, ids, input.location, .unavailable, .{ .stage = .prepare });
-        break :prepared .{ .effect = effects.prepare_fn(effects.context, input.location.root, input.location.relative, kind) catch |err|
+        break :prepared .{ .effect = effects.prepare_fn(effects.context, input.location.root, rootKind(self, input.location.workspace_id), input.location.relative, kind) catch |err|
             return refuseFileAction(self, operation, ids, input.location, file_action.effectFailure(err), .{ .stage = .prepare, .err = err }) };
     } else prepared: {
         const preparation = self.file_delivery_preparation orelse return refuseFileAction(self, operation, ids, input.location, .unavailable, .{ .stage = .prepare });
@@ -575,20 +562,9 @@ pub fn registerInspectedOutput(self: *Runtime, input: *const file_action.Input, 
 }
 
 pub fn requestFileSave(self: *Runtime, id: u64, parent: u64, completion: *const FileSavePort.Completion) !u64 {
-    const pending = try pendingFileSave(self, id);
+    const source = try borrowFileSaveSource(self, id);
     const port = self.file_save orelse return error.UnsupportedService;
-    var buffer: [file_target.max_path_bytes]u8 = undefined;
-    return port.begin_fn(port.context, id, parent, try suggestedSaveName(self, pending, &buffer), completion);
-}
-
-/// An earlier version has its number in its name: beside the file as it is
-/// now, the file's own name would offer to replace that.
-fn suggestedSaveName(self: *const Runtime, input: *const file_action.Input, buffer: *[file_target.max_path_bytes]u8) ![]const u8 {
-    const target = input.subject.file.target;
-    if (target != .output_version) return std.fs.path.basename(input.location.relative);
-    const version = fileVersion(self, target) orelse return error.UnknownFile;
-    const name = std.fs.path.basename((try outputLocation(self, target.output_version)).relative);
-    return std.fmt.bufPrint(buffer, "{s}-v{d}{s}", .{ std.fs.path.stem(name), version.number, std.fs.path.extension(name) });
+    return port.begin_fn(port.context, id, parent, std.fs.path.basename(source.relative_path), completion);
 }
 
 pub fn cancelFileSaveDialog(self: *Runtime, handle: u64) void {
@@ -596,23 +572,10 @@ pub fn cancelFileSaveDialog(self: *Runtime, handle: u64) void {
 }
 
 pub fn borrowFileSaveSource(self: *Runtime, id: u64) file_target.Error!control_ports.FileSaveInput {
-    const input = try pendingFileSave(self, id);
-    return .{
-        .io = self.io,
-        .workspace_root = input.location.root,
-        .relative_path = input.location.relative,
-        .expected = switch (input.subject.file.target) {
-            .output_version => |value| (self.task_runtime.outputVersion(value.task_id, value.run_id, value.id) orelse return error.UnknownFile).content,
-            .reference, .output, .workspace => null,
-        },
-    };
-}
-
-fn pendingFileSave(self: *Runtime, id: u64) file_target.Error!*const file_action.Input {
     for (&self.pending_file_saves) |*slot| if (slot.*) |*pending| {
         if (pending.id != id) continue;
         try revalidateFileAction(self, &pending.input);
-        return &pending.input;
+        return .{ .io = self.io, .workspace_root = pending.input.location.root, .relative_path = pending.input.location.relative };
     };
     return error.UnknownFile;
 }
@@ -686,7 +649,7 @@ pub fn drainFileActions(self: *Runtime, sink: FileActionSink) void {
         }
         if (state == .ready) state = switch (taken.input.subject) {
             .registration => registerInspectedOutput(self, taken.input, taken.job.inspected.?, &failure),
-            .file => |value| performed: {
+            .file, .page => performed: {
                 if (taken.job.work == .effect) {
                     const effect = taken.job.work.effect;
                     effect.perform_fn(effect.context) catch |err| {
@@ -694,12 +657,12 @@ pub fn drainFileActions(self: *Runtime, sink: FileActionSink) void {
                         break :performed file_action.effectFailure(err);
                     };
                 }
-                break :performed switch (value.action) {
-                    .open => .opened,
+                break :performed switch (inputOperation(taken.input)) {
+                    .open, .show_page => .opened,
                     .reveal => .revealed,
                     .copy_path => .path_copied,
                     .check, .check_current => .ready,
-                    .save => unreachable,
+                    else => unreachable,
                 };
             },
         };
@@ -833,8 +796,6 @@ pub fn beginAttachmentReference(self: *Runtime, completion: u64, id: u64, target
     input.* = .{ .control = self, .task_id = undefined, .source = undefined };
     switch (target) {
         .file => |file| {
-            // The model is pointed at the file itself, never at a kept copy.
-            if (file == .output_version) return error.RestrictedFile;
             const location = try resolveFileTarget(self, file, &scratch);
             input.task_id = switch (file) {
                 inline else => |v| v.task_id,
@@ -1000,8 +961,8 @@ pub fn attachmentReferenceCurrent(self: *const Runtime, attachment_id: u64) bool
 }
 
 /// The draft still has to own this exact staged original, at delivery and
-/// again at every chunk. A batch that was borrowed for a Task in the
-/// meantime stops resolving, so the grant is released instead of reading a
+/// again at every load. A batch that was borrowed for a Task in the
+/// meantime stops resolving, so the copy is released instead of showing a
 /// file that now belongs to Task ownership.
 pub fn attachmentOriginalAuthority(self: *Runtime, attachment_id: u64, location: file_target.Location) FilePreviewState {
     if (!attachmentReferenceCurrent(self, attachment_id)) return .restricted;
@@ -1027,7 +988,7 @@ pub fn attachmentOriginalAuthority(self: *Runtime, attachment_id: u64, location:
 /// still readable. The record that names it is immutable history. A scrub
 /// that rewrites what is shown, or an unknown credential learned since,
 /// advances the projection security epoch, which the existing delivery and
-/// chunk checks already refuse on. A file that is gone fails the read as
+/// load checks already refuse on. A file that is gone fails the read as
 /// `missing` without this having to predict it.
 pub fn taskAttachmentOriginalAuthority(self: *Runtime, task_id: u64) FilePreviewState {
     return if (self.task_runtime.mediaReadable(task_id)) .ready else .missing;
@@ -1174,6 +1135,16 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
     self.preview_lane.expireRequests();
     while (self.preview_lane.take()) |taken| {
         const raw = taken.completion;
+        if (raw.copied) {
+            // What was checked is written, or could not be: its slot goes on.
+            for (&self.preview_media) |*slot| if (slot.*) |*image| {
+                if (image.taken.job != taken.job) continue;
+                image.taken = taken;
+                image.copying = false;
+                break;
+            };
+            continue;
+        }
         var state = filePreviewAuthority(self, raw);
         // The worker's failure is the answer only while the file still
         // resolves as it did and the request still stands.
@@ -1247,7 +1218,7 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
                     if (slot.* == null) break slot;
                 } else unreachable;
                 const timestamp: std.Io.Timestamp = .now(self.io, .awake);
-                vacant.* = .{ .taken = taken, .security_epoch = self.projection_security_epoch, .overlap = overlap, .created_at = timestamp, .touched_at = timestamp };
+                vacant.* = .{ .taken = taken, .security_epoch = self.projection_security_epoch, .overlap = overlap, .created_at = timestamp };
                 continue;
             }
         }
@@ -1300,12 +1271,19 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
     }
     for (&self.preview_media) |*slot| {
         const image = if (slot.*) |*value| value else continue;
+        // Until its copy is written the job is a worker's.
+        if (image.copying) continue;
         const raw = image.taken.completion;
         var failure = filePreviewAuthority(self, raw);
         if (image.security_epoch != self.projection_security_epoch) failure = .stale_security;
         if (image.cancelled or self.shutting_down or self.preview_executor_shutdown or self.preview_lane.wasCancelled(image.taken)) failure = .failed;
         const timestamp: std.Io.Timestamp = .now(self.io, .awake);
-        if (image.created_at.durationTo(timestamp).nanoseconds >= 30 * std.time.ns_per_s or image.touched_at.durationTo(timestamp).nanoseconds >= 15 * std.time.ns_per_s) failure = .failed;
+        // A file handed over to be played has no deadline: it may be paused.
+        if (!image.settled and image.created_at.durationTo(timestamp).nanoseconds >= 30 * std.time.ns_per_s) failure = .failed;
+        if (failure == .ready and raw.state != .ready) {
+            failure = raw.state;
+            recordFilePreviewFailure(self, raw.mode, raw.subject, raw.location, raw.completion_id, raw.state, raw.failure);
+        }
         if (failure != .ready) {
             const announced = image.announced;
             self.preview_lane.release(image.taken);
@@ -1314,6 +1292,10 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
             continue;
         }
         if (image.announced) continue;
+        if (raw.copied) {
+            announcePreviewMedia(self, sink, image);
+            continue;
+        }
         // Bound each drain without paying one event-loop wake per 32 KiB.
         const end = @min(raw.content.len, image.scanned + file_preview_scan_bytes);
         const scan_end = end + @min(image.overlap, raw.content.len - end);
@@ -1328,25 +1310,48 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
             _ = self.change_notifier.notify();
             continue;
         }
-        image.announced = true;
-        var media: FilePreviewMedia = .{
-            .id = raw.completion_id,
-            .size_bytes = raw.content.len,
-            .media_type = if (raw.audio) |format| format.mediaType() else "video/mp4",
-            .security_epoch = image.security_epoch,
-        };
-        if (raw.derived) |derived| {
-            media.media_type = derived.format.mediaType();
-            media.width = derived.size.width;
-            media.height = derived.size.height;
-            media.original = derived.source;
-        } else if (raw.image_info) |info| {
-            media.media_type = info.format.mediaType();
-            media.width = info.size.width;
-            media.height = info.size.height;
+        // Only what passed the check reaches the disk.
+        if (self.preview_lane.copy(image.taken)) |_| {
+            image.copying = true;
+        } else |err| {
+            const id = raw.completion_id;
+            const refusal: FilePreviewState = if (err == error.Capacity) .capacity else .failed;
+            recordFilePreviewFailure(self, raw.mode, raw.subject, raw.location, id, refusal, .{ .stage = .copy, .err = err });
+            self.preview_lane.release(image.taken);
+            slot.* = null;
+            sink.complete_fn(sink.context, .{ .completion_id = id, .state = refusal, .content = "", .truncated = false, .redacted = false });
         }
-        sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .ready, .content = "", .truncated = false, .redacted = false, .media = media });
     }
+}
+
+/// Hands the copy of a checked image, video or audio file over.
+fn announcePreviewMedia(self: *Runtime, sink: FilePreviewSink, image: *runtime_module.PreviewMediaSlot) void {
+    const raw = image.taken.completion;
+    const copy = raw.copy.?;
+    var media: FilePreviewMedia = .{
+        .id = raw.completion_id,
+        .size_bytes = copy.size_bytes,
+        .media_type = if (raw.audio) |format| format.mediaType() else "video/mp4",
+        .security_epoch = image.security_epoch,
+        .version = copy.version,
+    };
+    if (raw.derived) |derived| {
+        media.media_type = derived.format.mediaType();
+        media.width = derived.size.width;
+        media.height = derived.size.height;
+        media.original = derived.source;
+    } else if (raw.image_info) |info| {
+        media.media_type = info.format.mediaType();
+        media.width = info.size.width;
+        media.height = info.size.height;
+    }
+    image.announced = true;
+    image.media_type = media.media_type;
+    if (raw.video or raw.audio != null) {
+        image.settled = true;
+        self.preview_lane.settle(image.taken);
+    }
+    sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .ready, .content = "", .truncated = false, .redacted = false, .media = media });
 }
 
 pub fn filePreviewCredentialOverlap(self: *Runtime) !usize {
@@ -1374,6 +1379,7 @@ pub fn releaseFilePreview(self: *Runtime, id: u64) bool {
             return true;
         }
         image.cancelled = true;
+        if (image.copying) _ = self.preview_lane.cancelRequest(id);
         _ = self.change_notifier.notify();
         return false;
     };
@@ -1382,29 +1388,26 @@ pub fn releaseFilePreview(self: *Runtime, id: u64) bool {
     return !pending;
 }
 
-pub fn readFilePreviewMedia(self: *Runtime, id: u64, offset: usize) error{ MissingPreview, StaleSecurityEpoch, RestrictedPreview, InvalidOffset }![]const u8 {
+/// The copy a preview handed over, for one load of it. Everything that let the
+/// preview happen is judged again for each: the copy is ended where it no
+/// longer holds.
+pub fn filePreviewCopy(self: *Runtime, id: u64, path_buffer: []u8) error{ MissingPreview, StaleSecurityEpoch, RestrictedPreview }!runtime_module.FilePreviewCopy {
+    const copies = self.preview_lane.copies orelse return error.MissingPreview;
     for (&self.preview_media) |*slot| if (slot.*) |*image| {
-        if (image.taken.completion.completion_id != id) continue;
+        const raw = image.taken.completion;
+        if (raw.completion_id != id) continue;
+        if (!image.announced or image.cancelled) return error.MissingPreview;
+        const copy = raw.copy orelse return error.MissingPreview;
         if (image.security_epoch != self.projection_security_epoch) {
             _ = releaseFilePreview(self, id);
             return error.StaleSecurityEpoch;
         }
-        const timestamp: std.Io.Timestamp = .now(self.io, .awake);
-        if (image.created_at.durationTo(timestamp).nanoseconds >= 30 * std.time.ns_per_s or
-            image.touched_at.durationTo(timestamp).nanoseconds >= 15 * std.time.ns_per_s)
-        {
-            _ = releaseFilePreview(self, id);
-            return error.MissingPreview;
-        }
-        if (self.shutting_down or filePreviewAuthority(self, image.taken.completion) != .ready) {
+        if (self.shutting_down or filePreviewAuthority(self, raw) != .ready) {
             _ = releaseFilePreview(self, id);
             return error.RestrictedPreview;
         }
-        if (!image.announced or image.cancelled or offset != image.next_offset or offset >= image.taken.completion.content.len) return error.InvalidOffset;
-        const end = offset + @min(file_preview_chunk_bytes, image.taken.completion.content.len - offset);
-        image.next_offset = end;
-        image.touched_at = .now(self.io, .awake);
-        return image.taken.completion.content[offset..end];
+        const path = std.fmt.bufPrint(path_buffer, "{s}" ++ std.fs.path.sep_str ++ "{s}", .{ copies.path, copy.name.slice() }) catch return error.MissingPreview;
+        return .{ .path = path, .media_type = image.media_type };
     };
     return error.MissingPreview;
 }

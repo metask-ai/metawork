@@ -67,7 +67,9 @@ pub fn decodeCoreEvent(
 /// Run. Diagnostic `diag_*` observations stay closed.
 pub const callback_flags: u64 = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
 
-/// What the Session does with an extended observation it opened.
+/// What the Session does with an extended observation it opened, or with a
+/// `notification`. That one is behind no flag: Core sends it, for one, when a
+/// compaction inside a Run could not write its summary.
 pub const ExtendedObservation = enum {
     /// Recorded on the Run, never queued for Product.
     environment_fault,
@@ -91,6 +93,12 @@ pub fn extendedObservation(event: sdk.DecodedCoreEvent) ?ExtendedObservation {
             .session_lifecycle,
             .agent_lifecycle,
             .tasks_changed,
+            // MetaWork reads a shared session's title from its saved copy.
+            .session_title_updated,
+            // Words for a person beside what other events already say: Core
+            // sends one when it compacts by itself without a summary, which
+            // `auto_compact` reports. No flag closes it.
+            .notification,
             => .dropped,
             else => null,
         },
@@ -137,7 +145,6 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
     return switch (event) {
         .unknown => |unknown| validUtf8(&.{ unknown.tag, unknown.payload_json }),
         .known => |known| switch (known) {
-            .notification,
             .diag_turn_begin,
             .diag_turn_end,
             .diag_model_request,
@@ -158,7 +165,7 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
             // never sets.
             .request_overrides_unsent,
             => false,
-            // Opened by `callback_flags` and discarded unread.
+            // Opened by `callback_flags`, or behind no flag, and discarded unread.
             .stream_begin,
             .set_current_tool,
             .clear_current_tool,
@@ -170,6 +177,8 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
             .session_lifecycle,
             .agent_lifecycle,
             .tasks_changed,
+            .session_title_updated,
+            .notification,
             => true,
             .environment_fault => |fault| validUtf8(&.{ fault.tool, fault.code, fault.detail }),
             .input_adopted => true,
@@ -430,6 +439,8 @@ test "opened extended observations decode and say how the Session treats them" {
         "{\"ui_request_pending\":{\"tool_use_id\":\"tu_3\",\"request_json\":\"{}\"}}",
         "{\"ui_request_resolved\":null}",
         "{\"policy_decision\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"id\":\"tool-1\",\"tool\":\"Bash\",\"decision\":\"allow\",\"source\":\"permission_chain\",\"allowed\":true}}",
+        "{\"notification\":{\"message\":\"Older messages were dropped from the model's context without a summary.\"}}",
+        "{\"session_title_updated\":{\"session_id\":\"0123456789abcdef01234567\",\"title\":\"Fix it\",\"display_label\":\"Fix it\",\"title_source\":\"auto\"}}",
     }) |encoded| {
         var parsed = try decodeCoreEvent(std.testing.allocator, encoded);
         defer parsed.deinit();

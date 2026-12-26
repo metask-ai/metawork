@@ -38,6 +38,9 @@ pub const Failure = union(enum) {
     cancelled,
     invalid_arguments,
     output_limit,
+    /// Only for a picture GenerateImage names: it is in a Workspace that may
+    /// hold the shared sessions, and the Host does not know where those are.
+    shared_sessions_unlocated,
 
     pub fn origin(self: Failure) @import("metawork_log_contract").Origin {
         return switch (self) {
@@ -52,10 +55,18 @@ pub const Failure = union(enum) {
             },
             .output_limit => .internal,
             .vision_unavailable => .unknown,
+            .shared_sessions_unlocated => .environment,
         };
     }
 };
 pub const Read = union(enum) { image: completion.Image, failed: Failure };
+/// Reads the pictures a GenerateImage call names, as the Host prepares them
+/// for an image model. A call holds `read_bytes` of the ViewImage memory for
+/// each read; the bytes belong to the supplied allocator.
+pub const Reader = struct {
+    context: *anyopaque,
+    read_fn: *const fn (*anyopaque, std.mem.Allocator, []const u8, *const completion.Cancellation) Read,
+};
 pub const Input = struct {
     target: Target,
     can_disable_reasoning: bool = false,

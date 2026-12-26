@@ -133,7 +133,7 @@ npm run package:macos -- arm64 --signing none
 
 ### 正式产物的验证与恢复
 
-打包前检查全部所选 target 的锁定 AgentCore 包，按架构逐字节暂存并核验 rg 和许可证。主程序按正式版 ReleaseSafe 构建，正式版本身就开启更新检查，打包器记录原始 Mach-O 的所有 file-backed section。macOS 最低系统由 `app.zon` 声明，开发版和正式版均要求 macOS 13.0。打包时核验 Info.plist 的 `LSMinimumSystemVersion` 和主程序的 Mach-O minos 均为 13.0。
+打包前检查全部所选 target 的锁定 AgentCore 包，按架构逐字节暂存并核验 rg 和许可证。主程序按正式版 ReleaseSafe 构建，正式版本身就开启更新检查，打包器记录原始 Mach-O 的所有 file-backed section。macOS 最低系统由 `app.zon` 声明，开发版和正式版均要求 macOS 13.0。打包时核验 Info.plist 的 `LSMinimumSystemVersion` 和主程序的 Mach-O minos 均为 13.0。`app.zon` 的 `info_plist.macos` 指向 `packaging/macos/Info.plist`，由 SDK 并入应用的 Info.plist；它只让网页内容可以加载 `http`（`NSAllowsArbitraryLoadsInWebContent`），供右侧栏的网页使用，打包时核验 `NSAppTransportSecurity` 恰好只有这一项。
 
 SDK 从 `app.zon` 读取 Icon Composer 源和仅供 macOS 打包的 rg、许可证与托盘 PNG。应用图标由 SDK 编译和确认，需要 Xcode 26 或更高版本。`app.zon` 声明了 `.updates`，SDK 据此编译并签署 `Contents/Helpers/native-update`（标识 `<Bundle ID>.native-update`），并把 `.updates` 信任的公钥写入 `Contents/Resources/native-update.keys`。每个架构只调用一次 SDK packager，以唯一 Developer ID Application 证书的 SHA-1 指纹签名。SDK 依次签署内嵌 rg 和 app，将 app 提交公证并 staple，再制作、签署、公证和 staple DMG，最后从同一份已 staple 的 app 生成更新 ZIP（`--update-archive`）。每架构一轮最多两次提交。签名后的应用内容只读。脚本立即将 SDK 的 DMG 和 ZIP 改为含架构的文件名。
 

@@ -35,6 +35,7 @@ import { navigationStore } from "../../../stores/navigation.ts";
 import { useStore } from "../../../stores/react/use-store.ts";
 import { snapshotStore } from "../../../stores/snapshot.ts";
 import type { ArchiveNoticeValue } from "../ArchiveNotice.tsx";
+import { sharedDeletionRefused } from "../shared-task.ts";
 import type { TaskMenuAction } from "../TaskList.tsx";
 
 /** The Host requests the Task list sends: `metawork.tasks`. */
@@ -106,9 +107,13 @@ export type TaskList = {
   /**
    * Asks the Host to replace the damaged Task history store. Answers null
    * when done, a message to show, or undefined for an answer of an older
-   * generation, which shows nothing (ConfirmationNotice's convention).
+   * generation, which shows nothing (ConfirmationNotice's convention). A
+   * recheck replaces nothing: that it has begun is all there is to say.
    */
-  recoverHistory(revision: string): Promise<string | null | undefined>;
+  recoverHistory(
+    revision: string,
+    purpose?: "replace" | "recheck",
+  ): Promise<string | null | undefined>;
 
   /** The rename being written, and whether it is in flight. */
   rename: {
@@ -203,6 +208,10 @@ export function useTaskList({
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<MessageId | null>(null);
   const deleteDialogRevision = useRef(0);
+  // Deletions the Host took on. One that came to nothing after all, because of
+  // the copy another application shares, is asked about again with the reason.
+  // By Task, the revision that was shown when it was taken on.
+  const deletionsUnderWay = useRef(new Map<string, string>());
 
   // The Host result is already committed. A failed follow-up refresh is
   // published by the connection owner, never reported as a failed operation.
@@ -221,6 +230,21 @@ export function useTaskList({
     if (snapshotLoaded && deleteTargetId && !deleteTarget)
       setDeleteTargetId(null);
   }, [snapshotLoaded, deleteTargetId, deleteTarget]);
+  useEffect(() => {
+    if (!snapshotLoaded) return;
+    for (const [id, revision] of deletionsUnderWay.current) {
+      if (snapshot.revision === revision) continue;
+      const task = snapshot.taskIndex.find((entry) => entry.id === id);
+      if (task?.deletionStatus === "deleting") continue;
+      if (task && !sharedDeletionRefused(task.sharedCopy)) continue;
+      deletionsUnderWay.current.delete(id);
+      if (!task || deleteTargetId !== null) continue;
+      deleteDialogRevision.current++;
+      setDeleteError(null);
+      deleteOpener.current = null;
+      setDeleteTargetId(id);
+    }
+  }, [snapshotLoaded, snapshot, deleteTargetId]);
   const noticeTask = snapshot.taskIndex.find(
     (task) => task.id === archiveNotice?.taskId,
   );
@@ -251,6 +275,7 @@ export function useTaskList({
     deleteDialogRevision.current++;
     setDeleteTargetId(null);
     setDeleteError(null);
+    deletionsUnderWay.current.clear();
   }, []);
 
   function closeDeleteConfirmation() {
@@ -569,6 +594,8 @@ export function useTaskList({
         setDeleteError(null);
         const outcome = await request.run(() => client.tasks.delete(taskId));
         if (outcome.kind === "settled") {
+          if (generation === generationNow.current && task.sharedCopy)
+            deletionsUnderWay.current.set(taskId, snapshot.revision);
           if (current()) setDeleteTargetId(null);
           feedback.settle(feedbackToken, null);
           await refreshCommittedView();
@@ -618,7 +645,10 @@ export function useTaskList({
     }
     requestTaskDeletion(task);
   }
-  async function recoverHistory(revision: string) {
+  async function recoverHistory(
+    revision: string,
+    purpose: "replace" | "recheck" = "replace",
+  ) {
     let result;
     try {
       result = await settledValue(
@@ -629,9 +659,10 @@ export function useTaskList({
       if (isStaleHostCommand(error)) return undefined;
       throw error;
     }
-    return result.outcome === "recovered"
-      ? null
-      : t(persistenceRecoveryErrorMessageId(result.outcome));
+    if (result.outcome === "recovered") return null;
+    if (purpose === "recheck" && result.outcome === "outcome_unknown")
+      return t("persistence.recheck.begun");
+    return t(persistenceRecoveryErrorMessageId(result.outcome));
   }
 
   return {

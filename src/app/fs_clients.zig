@@ -13,10 +13,11 @@ pub const Client = enum(fs_engine.Client) {
     // 3 published the archived Office Skills; retired with them, not reused.
     // 4 set MCP's damaged files aside; that is config_files's now.
     memory = 5,
-    outputs = 7,
+    // 7 kept 0.3.11's copies of delivered files; retired with them.
     config_files = 8,
     /// Makes the directory the message cache is in.
     message_cache = 9,
+    previews = 10,
 };
 
 comptime {

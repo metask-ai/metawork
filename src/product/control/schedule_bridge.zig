@@ -38,7 +38,14 @@ pub const ScheduleAuthority = struct {
             .automatic_workspace_available = self.control.automaticWorkspacesAvailable(),
             .context = self,
             .admit_fn = admit,
+            .effort_fn = effort,
         };
+    }
+
+    fn effort(context: ?*const anyopaque, binding_value: product_schedule.ModelBinding) ?models_contract.ReasoningEffort {
+        const self: *const ScheduleAuthority = @ptrCast(@alignCast(context.?));
+        const kept = binding_value.reasoning_effort orelse .unset;
+        return self.control.custom_providers.reasoningEffortToApply(binding_value.model_ref, kept.chosen());
     }
 
     fn admit(context: ?*const anyopaque, binding_value: product_schedule.ModelBinding) product_schedule.Admission {
@@ -277,11 +284,22 @@ pub fn scheduledTaskDefinition(
     retained: ?ScheduledTaskBindingInput,
     id: ?u64,
 ) Error!product_schedule.Definition {
-    const binding: ScheduledTaskBindingInput = if (input.model_selection) |selection| selected: {
+    var binding: ScheduledTaskBindingInput = if (input.model_selection) |selection| selected: {
         const found = self.exactSelection(selection) orelse return error.ModelSelectionChanged;
         try self.checkMetaskAuthorization(selection.target.source_id);
         break :selected .{ .model_ref = selection.target, .source_generation = selection.expected_source_generation, .protocol = found.target.protocol };
     } else retained orelse return error.InvalidScheduledTaskInput;
+    binding.reasoning_effort = switch (input.reasoning_effort) {
+        .run => |kept| kept,
+        .picked => |effort| picked: {
+            if (!self.custom_providers.offersReasoningEffort(binding.model_ref, effort)) return error.ModelSelectionChanged;
+            break :picked .of(effort);
+        },
+        .unsaid => if (retained != null and retained.?.model_ref.eql(binding.model_ref))
+            retained.?.reasoning_effort
+        else
+            self.custom_providers.lastReasoningEffort(binding.model_ref),
+    };
     // Schedule's rule and limits; called here, in this order, only so a
     // request with several faults reports the same one. The Store applies
     // the rule again on create and update.
@@ -310,7 +328,7 @@ pub fn prepareScheduledAdmission(
     // The catalog generation the due-time judgment admitted, under the
     // Task's own admission.
     const selection: NewTaskModelSelectionInput = .{ .target = input.model_ref, .expected_source_generation = input.source_generation, .expected_catalog_generation = input.catalog_generation };
-    var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskModeFromSchedule(input.permission_profile) }, true, .schedule);
+    var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, input.reasoning_effort, null, null, .{ .noninteractive = taskModeFromSchedule(input.permission_profile) }, true, .schedule, .by_default);
     var task_live = true;
     errdefer if (task_live) task.rollback(self);
     self.workspace.setAutomaticOwner(workspace.id, task.id());

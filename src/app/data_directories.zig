@@ -31,8 +31,13 @@ pub const Directory = enum {
     /// As `account`.
     mcp,
     memory,
-    /// What each Run left in the files it delivered.
+    /// The copies of delivered files 0.3.11 kept; deleted at start
+    /// (earlier_output_copies.zig).
     outputs,
+    /// The images, video and audio the interface is showing, each copied for as
+    /// long as it is (preview_resource.zig); what a crash left is deleted at
+    /// start.
+    previews,
     /// Every user configuration file (config_files.zig).
     settings,
     /// The installers Windows releases 0.3.3 to 0.3.8 downloaded; deleted at

@@ -7,7 +7,9 @@ const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const models_contract = @import("metawork_product_models_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
-const output_store = @import("product_task_output_store");
+pub const shared_session = @import("product_task_shared_session");
+pub const sharing = @import("product_task_sharing");
+pub const sharing_job = @import("product_task_sharing_job");
 const task_attachment = @import("product_task_attachment");
 const task_deletion = @import("product_task_deletion");
 const task_recovery = @import("product_task_recovery");
@@ -203,14 +205,6 @@ pub const ContextPressureObservation = struct {
     severity: ContextPressureSeverity,
 };
 
-pub const AutoCompactObservation = struct {
-    source_run_id: u64,
-    dropped: u32,
-    kept: u32,
-    before_tokens: u64,
-    after_tokens: u64,
-};
-
 /// How much of its model's window the Conversation takes up: read when an
 /// operation ends, moved by what Core reports in between.
 pub const ContextUsageObservation = struct {
@@ -235,7 +229,6 @@ pub const ContextReading = struct {
 pub const ConversationObservation = struct {
     usage: ?ContextUsageObservation = null,
     pressure: ?ContextPressureObservation = null,
-    last_auto_compact: ?AutoCompactObservation = null,
 
     /// A reading Core took of the idle Session. Core warns of pressure and
     /// never says it has passed: a reading below the size it warns from does.
@@ -599,6 +592,8 @@ pub const RunModelError = struct {
     host_redacted: bool = false,
     host_truncated: bool = false,
 };
+
+pub const RefusedInput = agent.ModelError.InputRefusal;
 
 pub const TerminalPayload = struct {
     /// Applied by the main thread only when the terminal event drain completes.
@@ -1122,6 +1117,16 @@ pub const SendInputReason = enum {
     /// a later turn, queued work, or the facts changed since it was offered.
     /// Runtime-only (#701).
     continue_unavailable,
+    /// Another product continued the shared conversation before this message
+    /// was sent. The text goes back into the input, to be read against what is
+    /// there now. Runtime-only.
+    conversation_moved_on,
+    /// The edited message can no longer be replaced: something written elsewhere
+    /// has its place or stands behind it, or it is not in the shared
+    /// conversation. The text goes back into the input. Runtime-only.
+    edit_continued_elsewhere,
+    /// The shared conversation could not be opened or was in use. Runtime-only.
+    shared_conversation_unavailable,
 };
 
 pub const SendInputResult = struct {
@@ -1240,6 +1245,9 @@ pub const CheckpointExportContext = struct {
     last_run_id: u64,
     last_compact_id: u64,
     model: []const u8,
+    /// What the Conversation is saved as is told also where no checkpoint can
+    /// be stored.
+    shared: bool = false,
 };
 
 pub const AutomaticTitleState = enum(u8) {
@@ -1296,6 +1304,58 @@ pub const CheckpointPostprocessState = enum(u8) {
     settled,
 };
 
+pub const SharedCopyReading = struct {
+    /// Owned, and apart: every Run in memory has room for a candidate.
+    content_id: []u8,
+    count: u64,
+
+    /// Null for a copy that holds nothing yet, or that cannot be named, and
+    /// without memory for it: the copy is then only read again.
+    pub fn from(allocator: std.mem.Allocator, content_id: ?[]const u8, count: u64) ?SharedCopyReading {
+        const text = content_id orelse return null;
+        if (!shared_session.validContentId(text) or std.mem.eql(u8, text, "none")) return null;
+        return .{ .content_id = allocator.dupe(u8, text) catch return null, .count = count };
+    }
+
+    pub fn deinit(self: *SharedCopyReading, allocator: std.mem.Allocator) void {
+        allocator.free(self.content_id);
+        self.* = undefined;
+    }
+};
+
+/// The version of the shared copy MetaWork wrote last, whose last message is
+/// still to be read. Before that nothing says how much of the copy is
+/// MetaWork's own (`task_policy.confirmSharedCopy`). It is dropped wherever the
+/// Conversation goes back or is sorted anew: what is read then is of a
+/// conversation there is no longer.
+pub const SharedTail = struct {
+    session_id: shared_session.SessionId,
+    content_id: sharing.ContentId,
+    count: u64,
+    /// For the log.
+    run_id: ?u64,
+    /// What the binding said as this was taken down.
+    before: ?Known,
+    /// It is being read. One that took its place meanwhile is not.
+    asked: bool = false,
+
+    pub const Known = struct { content_id: sharing.ContentId, count: u64, tail_digest: ?[32]u8 };
+
+    pub fn of(binding: *const shared_session.Binding, reading: *const SharedCopyReading, run_id: ?u64) ?SharedTail {
+        return .{
+            .session_id = binding.session_id,
+            .content_id = sharing.ContentId.of(reading.content_id) orelse return null,
+            .count = reading.count,
+            .run_id = run_id,
+            .before = if (binding.own) |own| .{
+                .content_id = sharing.ContentId.of(own.content_id) orelse return null,
+                .count = own.count,
+                .tail_digest = own.tail_digest,
+            } else null,
+        };
+    }
+};
+
 pub const CheckpointCandidate = struct {
     record: checkpoint_record.Record,
     /// The context at the export, for the Task to observe.
@@ -1303,13 +1363,22 @@ pub const CheckpointCandidate = struct {
     /// The compact boundary at the export, for the Task to observe: a Run may
     /// have compacted by itself, which nothing else reports in time.
     compact_boundary: u64 = 0,
+    /// The shared copy at the export, for the Task to take down.
+    shared_copy: ?SharedCopyReading = null,
     metrics: struct {
         chunk_count: u64,
         export_duration_ns: i128,
     },
+
+    pub fn deinit(self: *CheckpointCandidate, allocator: std.mem.Allocator) void {
+        if (self.shared_copy) |*reading| reading.deinit(allocator);
+        self.record.deinit(allocator);
+        self.* = undefined;
+    }
 };
 
 pub const CheckpointPostprocessPayload = union(enum) {
+    /// Also of one that was not tried, for want of a place to store it.
     none,
     failure: CheckpointAttempt,
     candidate: CheckpointCandidate,
@@ -1319,6 +1388,9 @@ pub const CheckpointPostprocess = struct {
     state: std.atomic.Value(CheckpointPostprocessState) = .init(.none),
     cancelled: std.atomic.Value(bool) = .init(false),
     payload: CheckpointPostprocessPayload = .none,
+    /// Where there is no candidate: the shared copy all the same. A candidate has
+    /// its own.
+    shared_copy: ?SharedCopyReading = null,
     /// Later than the immutable execution terminal; published with readiness.
     session_disposition: ?agent.SessionDisposition = null,
     binding_epoch: u64 = 0,
@@ -1449,7 +1521,7 @@ pub const OutputRecord = struct {
     digest: ?Digest,
     redacted: bool = false,
 
-    pub const Digest = output_store.Content;
+    pub const Digest = struct { size_bytes: u64, sha256: [32]u8 };
 };
 
 /// A file an earlier Run delivered, as this Run left it after changing it
@@ -1480,6 +1552,8 @@ pub const UpdatedOutput = struct {
 
 pub const OwnedFileReaders = struct {
     vision: ?agent.view_image.Input,
+    /// The pictures GenerateImage sends, with or without a vision model.
+    images: agent.view_image.Reader,
     office: agent.read_office.Input,
     original_name_fn: *const fn (*anyopaque, []const u8) ?[]const u8,
     release_fn: *const fn (*anyopaque) void,
@@ -1495,23 +1569,23 @@ pub const OwnedFileDelivery = struct {
     /// record. The inspection result itself crosses the execution link and
     /// names only the kind of failure.
     last_error_fn: ?*const fn (*anyopaque) ?anyerror = null,
-    /// A file's size and modification time, read without reading the file:
-    /// the check at the end of a Run reads a file again only when these moved
-    /// since the Run last read it. Null when the file cannot be located.
-    stamp_fn: ?*const fn (*anyopaque, []const u8, *const std.atomic.Value(bool)) ?OutputStamp = null,
+    /// Whether a file is at its path, asked without reading the file.
+    stamp_fn: ?*const fn (*anyopaque, []const u8, *const std.atomic.Value(bool)) OutputStamp = null,
+    /// The names of the files right in a folder, empty for the Workspace
+    /// root, that have one of these sizes. Null when the folder was not looked
+    /// through to the end. Allocated in the caller's arena.
+    files_of_size_fn: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u64, *const std.atomic.Value(bool)) ?[]const []const u8 = null,
 
-    /// Writes the file into a new empty file, from one stable read, and says
-    /// what it wrote. Null when nothing keeps copies.
-    copy_fn: ?@FieldType(output_store.Source, "copy_fn") = null,
-
-    pub const OutputStamp = struct { size_bytes: u64, modified_ns: i96 };
-
-    /// Keeps the file at `path` as one of the Task's versions, if it still
-    /// holds `content`. Worker threads only.
-    pub fn keepCopy(self: *const OwnedFileDelivery, store: *output_store.Store, task_id: u64, path: []const u8, content: OutputRecord.Digest) void {
-        const copy = self.copy_fn orelse return;
-        store.keep(task_id, content, .{ .context = self.input.context, .path = path, .copy_fn = copy });
-    }
+    pub const OutputStamp = union(enum) {
+        /// The check at the end of a Run reads a file again only when these
+        /// moved since the Run last read it.
+        file: struct { size_bytes: u64, modified_ns: i96 },
+        /// The Workspace is there and the file is not.
+        gone,
+        /// Nothing certain: in use, no permission, being written, its disk
+        /// away, or the check cut short.
+        unknown,
+    };
 
     pub fn lastError(self: *const OwnedFileDelivery) ?anyerror {
         const read = self.last_error_fn orelse return null;
@@ -1566,13 +1640,29 @@ pub const RunExecution = struct {
     /// bounded trusted tail before finalization, without borrowing Agent state.
     terminal_receipts: agent.TerminalReceipts = .{},
     tracked_outputs: []TrackedOutput = &.{},
-    /// The worker's last word on the Task's copies: they hold too much.
-    copies_over_limit: bool = false,
+    missing_outputs: MissingOutputs = .{},
+};
+
+/// The outputs whose files were gone from their paths when a Run ended.
+pub const MissingOutputs = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    items: []const Entry = &.{},
+
+    /// `now` is where the same content is; null for an output of that Run
+    /// whose content is nowhere.
+    pub const Entry = struct { path: []const u8, now: ?[]const u8 };
+
+    pub fn deinit(self: *MissingOutputs) void {
+        if (self.arena) |*arena| arena.deinit();
+        self.* = .{};
+    }
 };
 
 pub const TrackedOutput = struct {
     id: [32]u8,
     locator: []u8,
+    /// What the last Run to touch the file left in it, as far as recorded.
+    recorded: ?OutputRecord.Digest = null,
     /// What the file was as the Run began.
     before: ?@FieldType(agent.FileDeliveryInspection, "verified") = null,
     /// What the Run left in the file, once it changed it.
@@ -1596,6 +1686,8 @@ pub const RunRecord = struct {
     /// What the last projection said of `task_policy.turnForgotten`; null
     /// before the first one. Never persisted.
     projected_forgotten: ?bool = null,
+    /// The same of `task_policy.turnOutsideShared`.
+    projected_outside_shared: ?bool = null,
     /// Advances whenever a Tool record of this Run is created or changes, so a
     /// paged read of the records can tell it is stale. Runtime-only.
     tool_revision: u64 = 0,
@@ -1669,6 +1761,15 @@ pub const RunRecord = struct {
     /// terminal arrives, and only `executionLoss` decides whether it is this
     /// Run's ending.
     execution_loss: ?ExecutionLoss = null,
+    shared_copy: shared_session.RunCopy = .unknown,
+    /// Worker writes before publishing terminal; readers require that publication.
+    saved_copy: agent.control.SavedCopy = .none,
+    /// Core compacted the Conversation by itself during this Run, once or
+    /// more. Durable, so the reply still says so after a restart; false for
+    /// history written before migration 38, which did not keep it.
+    context_compacted: bool = false,
+    /// Runtime-only, for the log: when Core last said it began compacting.
+    compacting_since_ms: ?u64 = null,
     /// The route id of the Session this Run was prepared on, which a lost
     /// execution process names in its range. Runtime-only.
     route_id: ?u64 = null,
@@ -1805,6 +1906,16 @@ pub const RunRecord = struct {
         return terminal.outcome == .failed and (terminal.cause == .admission_budget_unknown or terminal.cause == .conversation_too_large);
     }
 
+    /// Why AgentCore took nothing of this Run's message in and sent nothing,
+    /// when a message over the model's context window is why. The Conversation
+    /// is as it was. One that grew over the window as a whole is not this: that
+    /// request was sent, and its message is in the Conversation. Read from what
+    /// history keeps, so it is the same after a restart.
+    pub fn refusedInput(self: *const RunRecord) ?RefusedInput {
+        const failure = (terminalPayload(self) orelse return null).model_error orelse return null;
+        return failure.detail.inputRefusal();
+    }
+
     pub fn processRevision(self: *const RunRecord) u64 {
         return self.tool_revision +% self.process_state_revision;
     }
@@ -1890,6 +2001,8 @@ pub const CompactRecord = struct {
     event_stream_finalized: bool = false,
     terminal_diagnostic: []u8,
     redaction_secret: []const u8 = &.{},
+    /// As `RunRecord.saved_copy`.
+    saved_copy: agent.control.SavedCopy = .none,
     checkpoint_export_context: CheckpointExportContext = undefined,
     checkpoint: CheckpointPostprocess = .{},
 };
@@ -1909,6 +2022,10 @@ pub const UiRecordState = enum {
     /// asked about, and the Run went on. Never a person's decision, so
     /// `answered_by` is null.
     unanswered,
+    /// The user inserted a message into the Run, and the model had not seen
+    /// it yet: the step was dropped and the Run went on. Nobody decided
+    /// about the step itself, so `answered_by` is null.
+    skipped_for_input,
 };
 
 pub const UiRecord = struct {
@@ -1946,6 +2063,11 @@ pub const UiRecord = struct {
     review_reason_len: usize = 0,
     agent_request_id: [permission_summary_field_capacity]u8 = undefined,
     agent_request_id_len: usize = 0,
+    /// The call it asked about, by the identity that call's events carry. Not
+    /// saved: `tool_order` says which it was from then on.
+    tool_call: ?[tool_route_digest_bytes]u8 = null,
+    /// The order of that call's own record, once it was reported.
+    tool_order: ?u64 = null,
     permission: ?PermissionSummary = null,
     detail: [ui_record_detail_capacity]u8 = undefined,
     detail_len: usize = 0,
@@ -1962,9 +2084,10 @@ pub const UiRecord = struct {
 
     /// The conversation shows a line of its own at this record, so the Run's
     /// process groups split there: a step that did not run, whoever denied
-    /// it, or a step nobody answered. Steps that ran stay inside their group.
+    /// it, a step nobody answered, or one an inserted message dropped.
+    /// Steps that ran stay inside their group.
     pub fn splitsProcessGroup(self: *const UiRecord) bool {
-        return self.isDenial() or self.state == .unanswered;
+        return self.isDenial() or self.state == .unanswered or self.state == .skipped_for_input;
     }
 
     pub fn detailSlice(self: *const UiRecord) []const u8 {
@@ -2058,6 +2181,9 @@ pub const PermissionGrants = struct {
 /// Owned, secret-free intent for the next Run; independent of the installed
 /// execution and every historical Run. Absence preserves an unknown legacy
 /// source instead of inventing a binding from today's global default.
+pub const ReasoningEffort = models_contract.ReasoningEffort;
+pub const KeptReasoningEffort = models_contract.KeptReasoningEffort;
+
 pub const ModelIntent = struct {
     source_id: []u8,
     model_id: []u8,
@@ -2167,6 +2293,10 @@ pub const DurableTaskRecord = struct {
     execution_protocol: Protocol,
     execution_model: []u8,
     model_intent: ?ModelIntent = null,
+    /// What a person chose for the model of the next Run. It goes with that
+    /// model: another model takes its own. Null as an earlier version left
+    /// it, until a start fills it in; it counts as `unset`.
+    reasoning_effort: ?KeptReasoningEffort = .unset,
     permission_profile: PermissionProfile,
     /// `noninteractive`: a schedule created this Task. Not whether anyone is
     /// there to answer; see `PermissionInteraction`.
@@ -2186,6 +2316,10 @@ pub const DurableTaskRecord = struct {
     workspace_root: []u8,
     title: []u8,
     title_redacted: bool = false,
+    /// Whether the user gave the title in MetaWork, and not the model, the
+    /// first message or another application. Null as an earlier version left
+    /// it, which did not say.
+    title_by_user: ?bool = false,
     archived: bool = false,
     /// The user pinned this Task. Kept while archived; navigation decides
     /// where an archived Task shows, not this fact.
@@ -2210,6 +2344,10 @@ pub const DurableTaskRecord = struct {
     checkpoint: ?checkpoint_record.Record = null,
     checkpoint_anchor: CheckpointAnchor = .none,
     checkpoint_attempt: CheckpointAttempt = .none,
+    /// The saved session this Task shares with other products.
+    shared: shared_session.State = .none,
+    /// What other products wrote into it, by where it belongs among the Runs.
+    foreign_segments: std.ArrayList(shared_session.Segment) = .empty,
     pub fn takePresentationOrder(self: *DurableTaskRecord) error{ProjectionCapacity}!u64 {
         if (self.next_presentation_order == 0 or self.next_presentation_order == std.math.maxInt(u64)) return error.ProjectionCapacity;
         const order = self.next_presentation_order;
@@ -2245,6 +2383,8 @@ pub const ApprovalChange = struct {
     correcting_mode: bool = false,
     recovery_attempt_id: ?u64 = null,
     recovery_wait: ?struct { binding_epoch: u64, reason: ApprovalRecoveryWait } = null,
+    /// A shared Task's conversation was asked to be opened for it.
+    shared_open_asked: bool = false,
     unknown_history: ?struct { token: [32]u8, mode_commit: bool } = null,
     candidate: ?checkpoint_record.Record = null,
     failure: ?ApprovalFailureReason = null,
@@ -2328,6 +2468,56 @@ pub const Task = struct {
     /// The ManageScheduledTasks request waiting on a card or the reviewer,
     /// and what Control worked out for it. Runtime-only.
     scheduled_tasks_call: ?ScheduledTasksCall = null,
+    /// What the Task may do with the conversation it shares, and what is
+    /// under way. Runtime-only: a restart looks again. Changed only by
+    /// `Runtime.stepSharing`.
+    sharing: sharing.State = .closed,
+    /// Renaming, archiving and deleting what it shares (shared_changes.zig).
+    shared_progress: sharing.manage.Progress = .{},
+    /// How opening the shared conversation ended, until `sharing` is told.
+    sharing_answer: ?sharing.Answer = null,
+    /// When it is to be opened, by the clock of `sharing`.
+    sharing_open_at_ms: ?i64 = null,
+    /// Something other than a message needs the conversation open: an approval
+    /// change, or a Session that was let go for another model.
+    sharing_open_wanted: bool = false,
+    /// The one call on its Session that is under way.
+    sharing_job: ?*sharing_job.Job = null,
+    /// The adoption is applied, and history has not confirmed it.
+    sharing_commit_pending: bool = false,
+    /// The history is not known to hold the id of its session. Only while the
+    /// Task is new: one that was read from the history is named there.
+    shared_id_unrecorded: bool = false,
+    /// It was made to share its conversation, and shares nothing. Unlike
+    /// `sharing_ended` that stays so whoever has read of it.
+    gave_up_sharing: bool = false,
+    /// What is still to be read of the shared copy, and whether some of it is
+    /// being read, not whether it waits for that (control/shared_tail.zig).
+    shared_tail: ?SharedTail = null,
+    shared_tail_reading: bool = false,
+    /// Up to where the shared copy was compacted in the version the binding
+    /// names, once opening it has put what is there now into
+    /// `durable.compact_boundary`. Until that is sorted, and the binding names
+    /// it as well.
+    shared_boundary_before: ?u64 = null,
+    /// Who wrote the shared copy last, as far as it was seen.
+    sharing_last_writer: sharing.adoption.Writer = .other,
+    /// The conversation went on from the shared copy instead of the
+    /// checkpoint, and the user is told so.
+    sharing_from_copy: bool = false,
+    /// What a view tells of it: Control's, made anew after each event and
+    /// look. Null while nothing is known. Runtime-only.
+    shared_shown: ?sharing.shown.Shown = null,
+    /// Scheduled prompts that ended when the Session was let go; 0 once told.
+    shared_wakeups_ended: u32 = 0,
+    /// A message was not sent because somebody had just written. Told until it
+    /// is dismissed or something is sent.
+    shared_message_returned: bool = false,
+    /// The same of an edit that can replace nothing any more.
+    shared_edit_returned: bool = false,
+    /// It shares nothing any more, and nobody asked for that: its session could
+    /// not be made. Told until it is dismissed.
+    sharing_ended: bool = false,
 
     /// Its arguments wait for Control, which writes the card's
     /// presentation and the reviewer's Host facts from Schedule's own
@@ -3248,6 +3438,7 @@ pub fn applyEvent(
             if (tool.after_output_count == null) {
                 tool.after_output_count = run.outputPartCount();
                 tool.started_at_ms = projection.unix_ms;
+                noteRequestedCall(task, run, tool);
             }
             tool.state = .running;
             run.tool_revision +%= 1;
@@ -3326,14 +3517,8 @@ pub fn applyEvent(
                 run.agent_observation_degraded = true;
                 return .unchanged;
             }
+            run.context_compacted = true;
             task.conversation_observation.pressure = null;
-            task.conversation_observation.last_auto_compact = .{
-                .source_run_id = run.id,
-                .dropped = compact.dropped,
-                .kept = compact.kept,
-                .before_tokens = compact.before_tokens,
-                .after_tokens = compact.after_tokens,
-            };
             // Both sizes are zero where Core could not measure them.
             if (compact.before_tokens != 0)
                 task.conversation_observation.move(compact.after_tokens)
@@ -3582,6 +3767,17 @@ fn appendThinking(projection: EventProjection, run: *RunRecord, text: []const u8
     if (fresh) run.next_activity_order += 1;
     run.thinking_open = true;
     run.process_state_revision +%= 1;
+}
+
+/// A request is answered and recorded before its call is reported, whether
+/// that call then runs or was refused.
+fn noteRequestedCall(task: *Task, run: *const RunRecord, tool: *const ToolView) void {
+    for (task.durable.ui_history) |*slot| {
+        const record = &(slot.* orelse continue);
+        if (record.run_id != run.id) continue;
+        const call = record.tool_call orelse continue;
+        if (std.mem.eql(u8, &call, &tool.route_digest)) record.tool_order = tool.order;
+    }
 }
 
 /// Only the permission facts of a call name an MCP tool as its server does;

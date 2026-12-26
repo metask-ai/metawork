@@ -10,6 +10,7 @@ const snapshot_delivery_impl = @import("bridge/snapshot_delivery.zig");
 const workspace_grant_impl = @import("bridge/workspace_grant.zig");
 const dispatcher_impl = @import("bridge/dispatcher.zig");
 const notification_text_impl = @import("bridge/notification_text.zig");
+const web_page_impl = @import("bridge/web_page.zig");
 
 /// Closed-vocabulary system-notification strings the Renderer registers and
 /// the Application formats with. See the module for why the catalog cannot
@@ -35,6 +36,9 @@ pub const McpSecretSlot = dispatcher_impl.McpSecretSlot;
 pub const WindowChromePlatformEnvironment = dispatcher_impl.WindowChromePlatformEnvironment;
 pub const WindowChromeControlAction = dispatcher_impl.WindowChromeControlAction;
 pub const DirectoryOpenResult = dispatcher_impl.DirectoryOpenResult;
+/// The web pages the Task panel shows, which Application manages.
+pub const web_page = web_page_impl;
+pub const validWebAddress = dispatcher_impl.validWebAddress;
 
 pub const ProductDelivery = product_delivery_impl.Delivery;
 pub const ProductDeliveryTransport = product_delivery_impl.Transport;
@@ -116,6 +120,7 @@ pub const policy = struct {
     pub const product = policy_impl.product;
     pub const builtin = policy_impl.builtin;
     pub const origins = policy_impl.origins;
+    pub const developmentPageOrigin = policy_impl.developmentPageOrigin;
 };
 
 pub const workspace_grant = struct {

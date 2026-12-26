@@ -1,101 +1,68 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { MenuFile } from "../../components/FileMenu.tsx";
+import type { FileMenuOutcome, MenuFile } from "../../components/FileMenu.tsx";
 import type {
   AppSnapshot,
-  FileChangeDiffResult,
   FileActionState,
-  FileChangeView,
   FilePreviewLoadOptions,
   FileReferenceView,
   FileTarget,
-  FileVersion,
   TaskView,
 } from "../../contracts/contracts.ts";
 import { useHostClient, useHostSession } from "../../services/react/host.tsx";
 import { useHostCommand } from "../../services/react/host-command.ts";
-import { settledValue } from "../../services/react/settled-value.ts";
+import {
+  isStaleHostCommand,
+  settledValue,
+} from "../../services/react/settled-value.ts";
 import type { FileRequests } from "../../services/requests/files.ts";
 import type { OutputRequests } from "../../services/requests/outputs.ts";
+import type { WebPageRequests } from "../../services/requests/web-pages.ts";
 import { navigationStore } from "../../stores/navigation.ts";
 import { useStore } from "../../stores/react/use-store.ts";
+import type {
+  ChangedFile,
+  RunFileChange,
+} from "../../stores/file-change-groups.ts";
 import { findRunFileReference } from "../../stores/run-file-references.ts";
-import type { FileChangeFocus } from "./FileChangesView.tsx";
 import { sidePanelFocusReturnTarget } from "./focus-return.ts";
+import { webPageAddress } from "./web-page-address.ts";
 import {
   createTaskPanelOutputsTab,
   createTaskPanelPreviewTab,
   createTaskPanelReviewTab,
   createTaskPanelWorkspaceTab,
+  htmlFileTab,
   taskPanelFileTarget,
+  type TaskPanelFileTab,
   type TaskPanelTab,
 } from "./task-panel-state.ts";
+import { useFileChanges, type FileChangesScope } from "./useFileChanges.ts";
 import { useFilePreviewTabs } from "./useFilePreviewTabs.ts";
 import { useTaskPanelTarget } from "./useTaskPanelTarget.ts";
 import { useTaskPanelViewStates } from "./useTaskPanelViewStates.ts";
+import { WebPages } from "./web-pages.ts";
 import { useWorkspaceFileTree } from "./WorkspaceFileTree.tsx";
 
 /**
- * The Host requests the Task panel sends: `metawork.files` and
- * `metawork.outputs`; none is in `metawork.tasks`.
+ * The Host requests the Task panel sends: `metawork.files`,
+ * `metawork.outputs` and `metawork.host.webPages`; none is in
+ * `metawork.tasks`.
  */
 type TaskPanelHost = {
-  files: Pick<FileRequests, "preview" | "diff" | "listDirectory">;
+  files: Pick<FileRequests, "preview" | "diff" | "changes" | "listDirectory">;
   outputs: Pick<OutputRequests, "register">;
+  webPages: Pick<
+    WebPageRequests,
+    "open" | "openFile" | "place" | "act" | "close" | "onEvent"
+  >;
 };
-
-type FileChangeDiffUiState =
-  | {
-      phase: "idle";
-      diff: null;
-      requestGeneration?: undefined;
-    }
-  | {
-      phase: "loading";
-      diff: null;
-      requestGeneration: number;
-    }
-  | {
-      phase: "settled";
-      diff: FileChangeDiffResult;
-      requestGeneration: number;
-    }
-  | {
-      phase: "failed";
-      diff: null;
-      requestGeneration: number;
-    };
-type FileChangesIdentity = {
-  taskId: string;
-  runId: string;
-  changes: FileChangeView[];
-  sessionGeneration: number;
-  diffs: Record<string, FileChangeDiffUiState>;
-  focus: FileChangeFocus | null;
-};
-export type FileChangesUiState =
-  | {
-      kind: "closed";
-    }
-  | (FileChangesIdentity & {
-      kind: "open";
-    });
-function orderedFileChanges(changes: FileChangeView[]): FileChangeView[] {
-  return [...changes].sort((left, right) => {
-    const leftOrder = BigInt(left.order);
-    const rightOrder = BigInt(right.order);
-    return leftOrder < rightOrder ? -1 : leftOrder > rightOrder ? 1 : 0;
-  });
-}
 
 /** The file a tab shows, whose menu its button opens. */
 export function taskPanelFile(tab: TaskPanelTab): MenuFile | null {
   const target = taskPanelFileTarget(tab);
-  if (!target || !("displayPath" in tab)) return null;
-  const { displayPath } = tab;
-  if (tab.kind !== "outputVersion") return { target, displayPath };
-  return tab.version.unavailable
-    ? null
-    : { target, displayPath, keptCopy: tab.runId };
+  return target && "displayPath" in tab
+    ? { target, displayPath: tab.displayPath }
+    : null;
 }
 
 export type TaskPanelInput = {
@@ -115,10 +82,10 @@ export type TaskPanelInput = {
  * each from the Task's content. The App holds the one instance; the panel's
  * content renders from it in TaskSidePanel.
  *
- * Each read keeps its own latest-request counter: a
- * file preview per tab, a change's diff per review session, a directory
- * per tree scope. A new generation closes them all, as a security
- * invalidation closes the previews and the review.
+ * Each read keeps its own latest-request counter: a file preview per tab,
+ * what turns changed per opening of the review, a directory per tree scope.
+ * A new generation closes them all, as a security invalidation closes the
+ * previews and the review.
  */
 export function useTaskPanel({
   snapshot,
@@ -133,17 +100,10 @@ export function useTaskPanel({
   } = useStore(navigationStore);
   const [open, setOpen] = useState(false);
   const [fileTreeOpen, setFileTreeOpen] = useState(false);
-  const [fileChanges, setFileChanges] = useState<FileChangesUiState>({
-    kind: "closed",
-  });
   // Registering a change as an output is the panel's one Host command.
   const registration = useHostCommand<FileActionState>();
-  const fileChangesGeneration = useRef(0);
-  const fileChangeRequestGeneration = useRef(0);
-  const fileChangeFocusRequest = useRef(0);
-  const fileChangeRequestsInFlight = useRef(new Set<string>());
   const toggleRef = useRef<HTMLButtonElement>(null);
-  const openers = useRef(new Map<string, HTMLButtonElement | null>());
+  const openers = useRef(new Map<string, HTMLElement>());
   const activeTaskIdRef = useRef<string | null>(null);
   activeTaskIdRef.current = activeTaskId;
   const focusFrame = useRef(0);
@@ -186,129 +146,35 @@ export function useTaskPanel({
   ) {
     const tab = createTaskPanelPreviewTab(taskId, runId, selected);
     setOpen(true);
-    views.showResult(tab.tabId);
     openers.current.set(tab.tabId, opener);
     retainHistory(taskId, runId);
     target.openPreview(taskId, runId, selected);
-    previews.open(taskId, runId, selected);
+    showFile(tab);
     focusTab(tab.tabId);
+  }
+  /**
+   * Shows a file in its tab as the result it is: an HTML file as a web page,
+   * any other as its preview. Either way it is read now.
+   */
+  function showFile(tab: TaskPanelFileTab) {
+    views.showResult(tab.tabId);
+    if (htmlFileTab(tab) && webPagesAvailable)
+      webPages.openFile(tab.tabId, taskPanelFileTarget(tab)!, tab.displayPath);
+    else previews.open(tab);
+  }
+  /** Shows the source of an HTML file. It opens no web page. */
+  function showSource(tab: TaskPanelFileTab) {
+    views.setPreviewMode(tab.tabId, "source");
+    previews.open(tab);
   }
   function refreshPreview() {
     const active = target.activeTab;
-    if (
-      active?.kind === "workspace" ||
-      active?.kind === "output" ||
-      active?.kind === "outputVersion"
-    ) {
-      previews.openFile(active);
-      return;
-    }
-    if (!active || active.kind !== "preview") return;
-    previews.open(active.taskId, active.runId, {
-      id: active.referenceId,
-      title: active.title,
-      displayPath: active.displayPath,
-    });
+    if (active && "displayPath" in active) previews.open(active);
   }
-  function clearFileChanges() {
-    fileChangesGeneration.current += 1;
-    fileChangeRequestsInFlight.current.clear();
-    setFileChanges({ kind: "closed" });
-  }
-  function requestFileChangeDiff(
-    taskId: string,
-    runId: string,
-    change: FileChangeView,
-    sessionGeneration: number,
-  ) {
-    if (fileChangesGeneration.current !== sessionGeneration) return;
-    const requestKey = `${sessionGeneration}:${change.id}`;
-    if (fileChangeRequestsInFlight.current.has(requestKey)) return;
-    const requestGeneration = fileChangeRequestGeneration.current + 1;
-    fileChangeRequestGeneration.current = requestGeneration;
-    const updateDiff = (next: FileChangeDiffUiState) =>
-      setFileChanges((current) => {
-        if (
-          current.kind === "closed" ||
-          current.taskId !== taskId ||
-          current.runId !== runId ||
-          current.sessionGeneration !== sessionGeneration ||
-          !current.changes.some((candidate) => candidate.id === change.id)
-        )
-          return current;
-        return {
-          ...current,
-          diffs: { ...current.diffs, [change.id]: next },
-        };
-      });
-    if (!change.diffAvailable) {
-      updateDiff({
-        phase: "settled",
-        requestGeneration,
-        diff: {
-          status: "unavailable",
-          reason: "not_recorded",
-          content: "",
-        },
-      });
-      return;
-    }
-    fileChangeRequestsInFlight.current.add(requestKey);
-    updateDiff({ phase: "loading", diff: null, requestGeneration });
-    void client.files
-      .diff(taskId, runId, change.id)
-      .then((diff) => {
-        if (
-          fileChangesGeneration.current !== sessionGeneration ||
-          activeTaskIdRef.current !== taskId
-        )
-          return;
-        setFileChanges((current) => {
-          if (
-            current.kind === "closed" ||
-            current.taskId !== taskId ||
-            current.runId !== runId ||
-            current.sessionGeneration !== sessionGeneration ||
-            current.diffs[change.id]?.requestGeneration !== requestGeneration
-          )
-            return current;
-          return {
-            ...current,
-            diffs: {
-              ...current.diffs,
-              [change.id]: { phase: "settled", requestGeneration, diff },
-            },
-          };
-        });
-      })
-      .catch(() => {
-        if (
-          fileChangesGeneration.current !== sessionGeneration ||
-          activeTaskIdRef.current !== taskId
-        )
-          return;
-        setFileChanges((current) => {
-          if (
-            current.kind === "closed" ||
-            current.taskId !== taskId ||
-            current.runId !== runId ||
-            current.sessionGeneration !== sessionGeneration ||
-            current.diffs[change.id]?.requestGeneration !== requestGeneration
-          )
-            return current;
-          return {
-            ...current,
-            diffs: {
-              ...current.diffs,
-              [change.id]: { phase: "failed", diff: null, requestGeneration },
-            },
-          };
-        });
-      })
-      .finally(() => {
-        fileChangeRequestsInFlight.current.delete(requestKey);
-      });
-  }
+  /**
+   * Opens the review at a turn of the Task, and at one of its files if given.
+   * The review stays the one it is when it shows that turn already.
+   */
   function openFileChanges(
     taskId: string,
     runId: string,
@@ -316,147 +182,29 @@ export function useTaskPanel({
     displayPath?: string,
   ) {
     if (!snapshot.capabilities.typedFileChanges) return;
-    const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
-    const run = task?.runs.find((candidate) => candidate.id === runId);
-    const recorded = run?.fileChanges;
-    if (
-      !task ||
-      !run ||
-      !recorded ||
-      recorded.changes.length === 0 ||
-      activeTaskIdRef.current !== taskId
-    )
-      return;
-    const focus =
-      displayPath &&
-      recorded.changes.some((change) => change.displayPath === displayPath)
-        ? {
-            displayPath,
-            requestId: ++fileChangeFocusRequest.current,
-          }
-        : null;
-    const changes = orderedFileChanges(recorded.changes);
+    const run = snapshot.tasks
+      .find((candidate) => candidate.id === taskId)
+      ?.runs.find((candidate) => candidate.id === runId);
+    const recorded = run?.fileChanges?.changes ?? [];
+    if (!recorded.length || activeTaskIdRef.current !== taskId) return;
     const tab = createTaskPanelReviewTab(taskId, runId);
     setOpen(true);
     openers.current.set(tab.tabId, opener);
-    const existingReview = target.session.tabs.find(
-      (tab) => tab.kind === "review",
-    );
-    if (existingReview?.runId !== runId) views.reset(tab.tabId);
-    retainHistory(taskId, runId);
+    if (reviewTab?.runId !== runId) views.reset(tab.tabId);
     target.openReview(taskId, runId);
-    if (focus) views.setFileExpanded(tab.tabId, focus.displayPath, true);
     if (
-      existingReview?.runId === runId &&
-      fileChanges.kind === "open" &&
-      fileChanges.taskId === taskId &&
-      fileChanges.runId === runId
-    ) {
-      setFileChanges((current) =>
-        current.kind === "open" &&
-        current.taskId === taskId &&
-        current.runId === runId
-          ? { ...current, focus }
-          : current,
-      );
-      if (focus) {
-        const focusedChange = changes.find(
-          (change) => change.displayPath === focus.displayPath,
-        );
-        if (focusedChange) loadFileChangeDiff(focusedChange);
-      }
-      if (!focus) focusTab(tab.tabId);
-      return;
-    }
-    const sessionGeneration = fileChangesGeneration.current + 1;
-    fileChangesGeneration.current = sessionGeneration;
-    fileChangeRequestsInFlight.current.clear();
-    setFileChanges({
-      kind: "open",
-      taskId,
-      runId,
-      changes,
-      sessionGeneration,
-      focus,
-      diffs: Object.fromEntries(
-        changes.map((change) => [change.id, { phase: "idle", diff: null }]),
-      ),
-    });
-    requestFileChangeDiff(
-      taskId,
-      runId,
-      (focus
-        ? changes.find((change) => change.displayPath === focus.displayPath)
-        : null) ?? changes[0]!,
-      sessionGeneration,
-    );
-    if (!focus) focusTab(tab.tabId);
-  }
-  function loadFileChangeDiff(change: FileChangeView) {
-    if (fileChanges.kind === "closed") return;
-    const current = fileChanges.diffs[change.id];
-    if (
-      !current ||
-      current.phase === "loading" ||
-      (current.phase === "settled" &&
-        !(
-          current.diff.status === "unavailable" &&
-          current.diff.reason === "capacity"
-        ))
+      displayPath &&
+      recorded.some((change) => change.displayPath === displayPath)
     )
-      return;
-    requestFileChangeDiff(
-      fileChanges.taskId,
-      fileChanges.runId,
-      change,
-      fileChanges.sessionGeneration,
-    );
+      fileChanges.focusFile(displayPath);
+    else focusTab(tab.tabId);
   }
-  useEffect(() => {
-    clearFileChanges();
-  }, [activeTaskId]);
-  useEffect(() => {
-    setFileChanges((current) => {
-      if (current.kind === "closed") return current;
-      const task = snapshot.tasks.find(
-        (candidate) => candidate.id === current.taskId,
-      );
-      if (
-        !task &&
-        snapshot.taskIndex.some((entry) => entry.id === current.taskId)
-      )
-        return current;
-      const run = task?.runs.find(
-        (candidate) => candidate.id === current.runId,
-      );
-      if (
-        !run &&
-        snapshot.taskPage?.task.id === current.taskId &&
-        snapshot.taskPage.runManifest.some(
-          (entry) => entry.id === current.runId,
-        )
-      )
-        return current;
-      const recorded = run?.fileChanges;
-      if (!task || !run || !recorded || recorded.changes.length === 0) {
-        fileChangesGeneration.current += 1;
-        fileChangeRequestsInFlight.current.clear();
-        return { kind: "closed" };
-      }
-      const changes = orderedFileChanges(recorded.changes);
-      const diffs = Object.fromEntries(
-        changes.map((change) => [
-          change.id,
-          current.diffs[change.id] ?? { phase: "idle", diff: null },
-        ]),
-      );
-      return {
-        ...current,
-        changes,
-        diffs,
-      };
-    });
-  }, [snapshot.revision, snapshot.tasks, snapshot.taskIndex]);
+  /** Shows the changes of another turn, or of every one. */
+  function reviewTurn(scope: FileChangesScope) {
+    if (!reviewTab || reviewTab.runId === scope) return;
+    views.reset(reviewTab.tabId);
+    target.openReview(reviewTab.taskId, scope);
+  }
   const task = route === "workbench" ? activeTask : null;
   const workspace =
     snapshot.workspaces.find(
@@ -468,6 +216,20 @@ export function useTaskPanel({
     snapshot.taskPage?.runManifest,
     workspace,
   );
+  const reviewTab = target.session.tabs.find((tab) => tab.kind === "review");
+  const runManifest =
+    snapshot.taskPage?.task.id === task?.id
+      ? snapshot.taskPage?.runManifest
+      : undefined;
+  const fileChanges = useFileChanges({
+    client: client.files,
+    task,
+    manifest: runManifest,
+    scope: reviewTab?.runId ?? null,
+    opened: !!reviewTab,
+    showing: open && !settingsOpen && target.activeTab?.kind === "review",
+    ready: !unavailable,
+  });
   function showConversationOutputs(opener: HTMLButtonElement) {
     if (!task?.conversationOutputs) return;
     const tab = createTaskPanelOutputsTab(task.id);
@@ -541,7 +303,11 @@ export function useTaskPanel({
       [client],
     ),
   );
-  function openWorkspaceFile(path: string, opener: HTMLButtonElement | null) {
+  function openWorkspaceFile(
+    path: string,
+    opener: HTMLButtonElement | null,
+    show: (tab: TaskPanelFileTab) => void = showFile,
+  ) {
     if (!workspaceFilesAvailable || !task || !workspace) return;
     const tab = createTaskPanelWorkspaceTab(
       task.id,
@@ -549,13 +315,13 @@ export function useTaskPanel({
       workspace.epoch,
       path,
     );
-    views.showResult(tab.tabId);
-    openers.current.set(tab.tabId, opener);
+    if (opener) openers.current.set(tab.tabId, opener);
     target.openWorkspace(task.id, workspace.id, workspace.epoch, path);
-    previews.openFile(tab);
+    show(tab);
     focusTab(tab.tabId);
   }
-  function workspaceTreeFile(path: string): MenuFile | null {
+  /** The file at a path of the shown Task's workspace, for its menu. */
+  function workspaceFile(path: string): MenuFile | null {
     if (!workspaceFilesAvailable || !task || !workspace) return null;
     return {
       target: {
@@ -571,7 +337,7 @@ export function useTaskPanel({
   function openConversationWorkspaceFile(
     taskId: string,
     path: string,
-    opener: HTMLButtonElement | null,
+    opener: HTMLButtonElement,
   ) {
     if (activeTaskIdRef.current !== taskId || task?.id !== taskId) return;
     setOpen(true);
@@ -580,7 +346,7 @@ export function useTaskPanel({
   function openOutputPreview(
     taskId: string,
     path: string,
-    opener: HTMLButtonElement | null,
+    opener: HTMLButtonElement,
     videoTarget?: Extract<FileTarget, { kind: "output" }>,
   ) {
     if (!videoTarget)
@@ -589,58 +355,99 @@ export function useTaskPanel({
     const tab = target.selectTarget(videoTarget);
     if (tab?.kind !== "output") return;
     openers.current.set(tab.tabId, opener);
-    previews.openFile(tab);
+    previews.open(tab);
     focusTab(tab.tabId);
   }
-  function openOutputVersion(
-    version: Extract<FileTarget, { kind: "outputVersion" }>,
-    named: FileVersion,
+  /** Opens the source of an output that would otherwise show as a web page. */
+  function openOutputSource(
+    taskId: string,
+    path: string,
     opener: HTMLButtonElement,
   ) {
-    if (activeTaskIdRef.current !== version.taskId || !workspaceFilesAvailable)
-      return;
-    const tab = target.selectTarget({ ...version, version: named });
-    if (tab?.kind !== "outputVersion") return;
+    if (activeTaskIdRef.current !== taskId || task?.id !== taskId) return;
     setOpen(true);
-    openers.current.set(tab.tabId, opener);
-    // With no copy there is nothing to read: the tab says why.
-    if (!named.unavailable) previews.openFile(tab);
-    focusTab(tab.tabId);
+    openWorkspaceFile(path, opener, showSource);
   }
-  function openLatestOutput(
-    taskId: string,
-    outputId: string,
-    opener: HTMLButtonElement | null,
-  ) {
-    const output =
-      task?.id === taskId &&
-      task.conversationOutputs?.find((item) => item.id === outputId);
-    if (!output || output.redacted) return;
+  // The pages of the web tabs, and of the tabs that show an HTML file. They
+  // live as long as their tabs, whether or not the panel is open.
+  const [webPages] = useState(() => new WebPages(client.webPages));
+  const webPagesAvailable = Boolean(task && !unavailable);
+  /**
+   * Opens a web page in a tab of its own, or an empty tab whose address the
+   * user types. A page already open at that address is shown again. False
+   * when the panel can open none now.
+   */
+  function openWebPage(address: string | null, opener: HTMLElement | null) {
+    if (!webPagesAvailable || !task) return false;
+    const pages = webPages.get();
+    const open = address
+      ? target.session.tabs.find(
+          (tab) => tab.kind === "web" && pages[tab.pageId]?.address === address,
+        )
+      : undefined;
+    if (open) target.selectTab(open.tabId);
+    const tab =
+      open ??
+      target.selectTarget({
+        kind: "web",
+        taskId: task.id,
+        pageId: webPages.create(address),
+      });
+    if (!tab) return false;
+    if (opener) openers.current.set(tab.tabId, opener);
     setOpen(true);
-    openOutputPreview(
-      taskId,
-      output.displayPath,
-      opener,
-      output.kind === "video"
-        ? { kind: "output", taskId, runId: output.runId, outputId }
-        : undefined,
+    if (address) focusTab(tab.tabId);
+    return true;
+  }
+  useEffect(() => {
+    webPages.onNewWindow = (pageId, address) => {
+      const next = webPageAddress(address);
+      if (
+        next &&
+        target.session.tabs.some(
+          (tab) => tab.kind === "web" && tab.pageId === pageId,
+        )
+      )
+        openWebPage(next, null);
+    };
+    webPages.onFileWindow = (pageId, path) => {
+      if (
+        target.session.tabs.some((tab) => webPages.pageOf(tab.tabId) === pageId)
+      )
+        openWorkspaceFile(path, null);
+    };
+  });
+  useEffect(
+    // An event this build cannot read changes nothing the tab shows.
+    () =>
+      client.webPages.onEvent(
+        (event) => webPages.receive(event),
+        () => {},
+      ),
+    [client, webPages],
+  );
+  // A new connection comes with no page: the Host closed the old one's. That
+  // is known before the tabs go, so none of them is closed again.
+  const pagesGeneration = useRef(generation);
+  useEffect(() => {
+    if (pagesGeneration.current === generation) return;
+    pagesGeneration.current = generation;
+    webPages.reset();
+  }, [generation, webPages]);
+  useEffect(() => {
+    webPages.retain(
+      new Set(target.session.tabs.flatMap((tab) => webPageOf(tab) ?? [])),
     );
+  }, [target.session.tabs, webPages]);
+  /** The page a tab has: a web tab always, a file tab once it opened one. */
+  function webPageOf(tab: TaskPanelTab): string | undefined {
+    return tab.kind === "web" ? tab.pageId : webPages.pageOf(tab.tabId);
   }
   const views = useTaskPanelViewStates(tabIds);
   useEffect(() => {
     for (const tabId of openers.current.keys())
       if (!tabIds.has(tabId)) openers.current.delete(tabId);
   }, [tabIds]);
-  const reviewTab = target.session.tabs.find((tab) => tab.kind === "review");
-  useEffect(() => {
-    if (
-      !reviewTab ||
-      (fileChanges.kind === "open" &&
-        (fileChanges.taskId !== reviewTab.taskId ||
-          fileChanges.runId !== reviewTab.runId))
-    )
-      clearFileChanges();
-  }, [reviewTab?.taskId, reviewTab?.runId]);
   // A new generation closes every tab: its previews, review and openers
   // belong to the older connection. The first connection has none.
   const previousGeneration = useRef(generation);
@@ -650,7 +457,7 @@ export function useTaskPanel({
     if (previous === "0" || previous === generation) return;
     target.clearTarget();
     previews.clear();
-    clearFileChanges();
+    fileChanges.clear();
     openers.current.clear();
   }, [generation]);
   useEffect(() => {
@@ -684,7 +491,8 @@ export function useTaskPanel({
       : null;
     openers.current.delete(tabId);
     if (tab.kind !== "review") previews.close(tabId);
-    else clearFileChanges();
+    const page = webPageOf(tab);
+    if (page) webPages.close(page);
     target.closeTab(tabId);
     if (closingLastTab) {
       setOpen(false);
@@ -717,6 +525,31 @@ export function useTaskPanel({
     if (target.activeTab) focusTab(target.activeTab.tabId);
   }
 
+  /**
+   * Records one applied change as an output of the turn that made it, and
+   * says what came of it. An answer of an older generation says nothing; one
+   * the session could not take was not sent, and fails.
+   */
+  async function registerOutput(
+    { runId, change }: RunFileChange,
+    signal: AbortSignal,
+  ): Promise<FileMenuOutcome> {
+    if (!task) return null;
+    try {
+      const state = await settledValue(
+        registration.run(() =>
+          client.outputs.register(task.id, runId, change.id, signal),
+        ),
+      );
+      return state === "cancelled"
+        ? null
+        : { message: `outputs.state.${state}` };
+    } catch (error) {
+      if (isStaleHostCommand(error)) return null;
+      return { message: "outputs.state.failed" };
+    }
+  }
+
   return {
     /** Whether the panel is open beside the Task. */
     open,
@@ -742,20 +575,29 @@ export function useTaskPanel({
     openWorkspaceFile: openConversationWorkspaceFile,
     /** A delivered video keeps its output identity while opening and refreshing. */
     openOutputPreview,
-    /** Opens what a Run left in an output that holds other content by now. */
-    openOutputVersion,
-    /** Opens an output of the Task as it is now. */
-    openLatestOutput,
-    /** The same from a version's own tab: focus still returns to its opener. */
-    openLatestOfVersion() {
-      const active = target.activeTab;
-      if (active?.kind === "outputVersion")
-        openLatestOutput(
-          active.taskId,
-          active.outputId,
-          openers.current.get(active.tabId) ?? null,
-        );
+    openOutputSource,
+    /** Opens a web page in a tab, or an empty one without an address. */
+    openWebPage,
+    webPagesAvailable,
+    /** The pages of the tabs, as the store their views read. */
+    webPages,
+    /**
+     * The page an HTML file's tab shows now; undefined while it shows the
+     * source, and for any other tab but a web tab.
+     */
+    webPageShown(tab: TaskPanelTab): string | undefined {
+      return tab.kind === "web" ||
+        views.stateFor(tab.tabId).previewMode === "preview"
+        ? webPageOf(tab)
+        : undefined;
     },
+    /** Shows an HTML file's page again as it was left, or opens it. */
+    showWebPage(tab: TaskPanelFileTab) {
+      if (webPages.pageOf(tab.tabId))
+        views.setPreviewMode(tab.tabId, "preview");
+      else showFile(tab);
+    },
+    showSource,
     /**
      * A security invalidation drops what the previews and the review hold.
      * It uses refs and state setters only, so the acceptance hub may call
@@ -763,7 +605,7 @@ export function useTaskPanel({
      */
     securityInvalidated() {
       previews.clear();
-      clearFileChanges();
+      fileChanges.clear();
     },
 
     // What the panel's content renders from (TaskSidePanel).
@@ -771,38 +613,9 @@ export function useTaskPanel({
     previews,
     views,
     fileChanges,
-    loadFileChangeDiff,
-    fileChangeFocusHandled(requestId: number) {
-      setFileChanges((current) =>
-        current.kind === "open" && current.focus?.requestId === requestId
-          ? { ...current, focus: null }
-          : current,
-      );
-    },
-    /**
-     * Whether a change can be registered as an output now: only while the
-     * session can take commands. The review's button is unavailable
-     * otherwise, and available again as soon as the session is.
-     */
-    outputRegistrationAvailable: !unavailable,
-    /**
-     * Records one applied change of the reviewed Run as an output. An
-     * answer of an older generation rejects with StaleHostCommandError,
-     * which the review shows nothing for; one the session could not take
-     * was not sent, and fails.
-     */
-    registerOutput(
-      taskId: string,
-      runId: string,
-      changeId: string,
-      signal: AbortSignal,
-    ) {
-      return settledValue(
-        registration.run(() =>
-          client.outputs.register(taskId, runId, changeId, signal),
-        ),
-      );
-    },
+    /** Every Run of the Task, loaded or not. */
+    runManifest: runManifest ?? [],
+    reviewTurn,
     refreshPreview,
     fileTreeOpen,
     toggleFileTree() {
@@ -811,7 +624,23 @@ export function useTaskPanel({
     tree,
     treeScope,
     openTreeFile: openWorkspaceFile,
-    treeFile: workspaceTreeFile,
+    treeFile: workspaceFile,
+    /**
+     * The menu of a file the review lists. Its change is offered as an
+     * output where the Host takes it as one.
+     */
+    changedFile({
+      displayPath,
+      changes,
+    }: Pick<ChangedFile, "displayPath" | "changes">): MenuFile | null {
+      const file = workspaceFile(displayPath);
+      const last = changes.at(-1);
+      if (!file || !last?.change.outputRegistrationAdmitted) return file;
+      return {
+        ...file,
+        register: (signal) => registerOutput(last, signal),
+      };
+    },
     closeTab,
   };
 }

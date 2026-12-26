@@ -16,7 +16,6 @@ import {
   useFileMenuTrigger,
 } from "../../components/FileMenu.tsx";
 import { MediaLightboxPopup } from "../../components/MediaLightboxPopup.tsx";
-import { VersionNote } from "../../components/VersionNote.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -30,7 +29,6 @@ import {
   type FileDescriber,
   type FilePreviewLoader,
 } from "./reply-files.ts";
-import { useFileDescription } from "./useFileDescription.ts";
 import { playbackId, usePlaybackSource, useVisible } from "./playback.ts";
 
 export type ReplyVideoItem = {
@@ -39,8 +37,6 @@ export type ReplyVideoItem = {
   openable?: boolean;
   /** A new one is other content: the video is read again. */
   contentVersion?: string | null;
-  /** Of an earlier version: opens the file as it is now. */
-  onLatest?: (opener: HTMLButtonElement | null) => void;
 };
 type Options = {
   load: FilePreviewLoader;
@@ -537,15 +533,13 @@ function VideoGallery({
     !strip || viewer ? load : undefined,
     !!viewer,
   );
-  const version = useFileDescription(
-    viewer && item.target.kind === "outputVersion" ? item.target : null,
-    describe,
-  )?.version;
   const { media: video } = source;
   const [ready, setReady] = useState<{
     video: FilePreviewPlayback;
     size: MediaSize;
   }>();
+  // The player has a frame of its own to show.
+  const [drawn, setDrawn] = useState<FilePreviewPlayback>();
   const {
     covers,
     pending,
@@ -572,6 +566,16 @@ function VideoGallery({
   const playerSize =
     size ??
     (typeof selectedCover === "object" ? selectedCover.size : defaultSize);
+  const playing = !!video && drawn === video;
+  // The cover stands in for the player until then, unless it is of earlier
+  // content.
+  const standIn =
+    !playing &&
+    !source.failed &&
+    typeof selectedCover === "object" &&
+    covers.get(keys[selected])?.id === id
+      ? selectedCover
+      : undefined;
   function coverFor(index: number) {
     const key = ids[index];
     const cover = coverOf(index);
@@ -597,6 +601,7 @@ function VideoGallery({
         }}
         onOpen={() => {
           select(index);
+          setDrawn(undefined);
           setViewer("open");
         }}
       />
@@ -622,22 +627,9 @@ function VideoGallery({
         >
           <MediaLightboxPopup
             name={fileName(item.displayPath)}
+            identity={id}
             motion={viewer}
             finalFocus={opener}
-            note={
-              version && (
-                <VersionNote
-                  version={version}
-                  onLatest={
-                    item.onLatest &&
-                    (() => {
-                      setViewer(null);
-                      item.onLatest?.(opener.current);
-                    })
-                  }
-                />
-              )
-            }
             navigation={
               strip && (
                 <MediaChoices
@@ -662,50 +654,59 @@ function VideoGallery({
               )
             }
             video={
-              video
+              video || standIn
                 ? {
                     ...playerSize,
                     content: (
-                      <video
-                        key={id}
-                        ref={viewer === "open" ? playSelected : undefined}
-                        src={video.src}
-                        controls
-                        playsInline
-                        aria-label={t("video_preview.label")}
-                        disablePictureInPicture
-                        controlsList="nodownload noremoteplayback"
-                        onLoadedMetadata={(event) =>
-                          setReady({
-                            video,
-                            size: videoSize(event.currentTarget),
-                          })
-                        }
-                        onLoadedData={(event) => {
-                          if (strip && covers.get(keys[selected])?.id !== id)
-                            snapshot(id, event.currentTarget);
-                        }}
-                        onError={source.fail}
-                        {...trigger}
-                      />
+                      <>
+                        {video && (
+                          <video
+                            key={id}
+                            ref={viewer === "open" ? playSelected : undefined}
+                            src={video.src}
+                            controls
+                            playsInline
+                            aria-label={t("video_preview.label")}
+                            disablePictureInPicture
+                            controlsList="nodownload noremoteplayback"
+                            onLoadedMetadata={(event) =>
+                              setReady({
+                                video,
+                                size: videoSize(event.currentTarget),
+                              })
+                            }
+                            onLoadedData={(event) => {
+                              setDrawn(video);
+                              if (
+                                strip &&
+                                covers.get(keys[selected])?.id !== id
+                              )
+                                snapshot(id, event.currentTarget);
+                            }}
+                            onError={source.fail}
+                            {...trigger}
+                          />
+                        )}
+                        {standIn && <CoverFrame frame={standIn.frame} />}
+                      </>
                     ),
                   }
                 : undefined
             }
           >
             {/* Loading shows no text: only screen readers hear it. */}
-            <p
-              className={source.failed ? "media-lightbox-state" : "sr-only"}
-              role="status"
-            >
-              {t(
-                !source.failed
-                  ? "file_preview.loading"
-                  : version?.unavailable
-                    ? `outputs.version.${version.unavailable}`
-                    : "video_preview.failed",
-              )}
-            </p>
+            {!playing && (
+              <p
+                className={source.failed ? "media-lightbox-state" : "sr-only"}
+                role="status"
+              >
+                {t(
+                  source.failed
+                    ? "video_preview.failed"
+                    : "file_preview.loading",
+                )}
+              </p>
+            )}
           </MediaLightboxPopup>
         </Dialog.Root>
       )}

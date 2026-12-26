@@ -7,9 +7,9 @@ import {
 import { RunFiles } from "./RunFiles.tsx";
 import { RunMedia } from "./RunMedia.tsx";
 import {
+  currentContents,
   menuFile,
-  outputRows,
-  type EarlierOutputs,
+  withCurrentContents,
   type FileDescriber,
   type FilePreviewLoader,
   type FileThumbnailLoader,
@@ -96,9 +96,10 @@ import { isRunInFlight } from "../../stores/selectors.ts";
 import {
   RunProcess,
   RunStage,
+  RunStageAnnouncement,
   RunElapsed,
-  formatElapsedDuration,
 } from "./RunProcess.tsx";
+import { liveTarget } from "./live-line.ts";
 import {
   RunToolsCache,
   type RunToolSource,
@@ -114,13 +115,17 @@ import {
   type RunReadingPlan,
   type ProcessFold,
   type RunReadingEntry,
+  type HandledOperation,
   hasVisibleFileChanges,
 } from "./assistant-output.ts";
+import { compactionLine, type CompactionLine } from "./compaction-line.ts";
 import {
+  formatElapsedDuration,
   formatRunTimestamp,
   modelErrorMessageVisible,
 } from "./run-presentation.ts";
 import { DeniedStep, HandledSteps } from "./PermissionSteps.tsx";
+import { placeAmongRuns } from "./shared-task.ts";
 import {
   copyCodeText,
   copyResponseMarkdown,
@@ -388,8 +393,9 @@ function terminalNoticeLabel(
   const terminal = run.terminal;
   if (!terminal) return "";
   const { modelError, feedback, environmentFault } = terminal;
-  const reason =
-    terminal.cause === "provider_failure"
+  const reason = run.refusedInput
+    ? t(`run.refused_input.${run.refusedInput.kind}`)
+    : terminal.cause === "provider_failure"
       ? t(
           feedback.reason
             ? `run.model_error.reason.${feedback.reason}`
@@ -514,6 +520,7 @@ function RunInputEditor({
   text,
   quotes,
   disabled,
+  sendDisabled,
   onChange,
   onRemoveQuote,
   onCancel,
@@ -524,6 +531,8 @@ function RunInputEditor({
   /** What the message quotes, less what the user took off. */
   quotes: readonly MessageQuote[];
   disabled: boolean;
+  /** Only sending has to wait. */
+  sendDisabled: boolean;
   onChange: (text: string) => void;
   onRemoveQuote: (index: number) => void;
   onCancel: () => void;
@@ -550,7 +559,7 @@ function RunInputEditor({
       data-reading-id={readingId}
       onSubmit={async (event) => {
         event.preventDefault();
-        if (locked || !trimmed) return;
+        if (locked || sendDisabled || !trimmed) return;
         setSending(true);
         try {
           await onSend(trimmed);
@@ -597,7 +606,7 @@ function RunInputEditor({
             size="sm"
             variant="primary"
             className="run-input-edit-send"
-            disabled={locked || !trimmed}
+            disabled={locked || sendDisabled || !trimmed}
           >
             {t("run.submit")}
           </Button>
@@ -744,6 +753,12 @@ type TaskContentProps = {
     onRelease?: (taskId: string, runId: string) => void;
   };
   localSubmissions?: readonly (LocalReadingInput & { content: ReactNode })[];
+  /** What other applications wrote, in order, and the Run each part follows. */
+  writtenElsewhere?: readonly {
+    key: string;
+    afterRunId: string | null;
+    content: ReactNode;
+  }[];
   snapshotReceivedAt: number | null;
   synchronized: boolean;
   requestingStop: boolean;
@@ -751,6 +766,9 @@ type TaskContentProps = {
   responseDisabled: boolean;
   /** What starting the execution process meets now (#701). */
   execution?: ExecutionStatus;
+  /** Nobody can tell yet whether the last change of the history was saved: no
+   * message begins a turn before that. */
+  historyUnconfirmed?: boolean;
   fileChangesEnabled: boolean;
   outputsEnabled: boolean;
   webLink: MarkdownWebLink;
@@ -833,14 +851,6 @@ type TaskContentProps = {
     opener: HTMLButtonElement,
   ) => void;
   onShowOutputs?: (taskId: string, opener: HTMLButtonElement) => void;
-  /** Opens what a Run left in an output that holds other content by now. */
-  onPreviewOutputVersion?: EarlierOutputs["open"];
-  /** Opens an output as it is now. */
-  onPreviewLatestOutput?: (
-    taskId: string,
-    outputId: string,
-    opener: HTMLButtonElement | null,
-  ) => void;
   onReviewFileChanges: (
     taskId: string,
     runId: string,
@@ -868,6 +878,7 @@ export function TaskContent({
   revision,
   responseDisabled,
   execution,
+  historyUnconfirmed = false,
   fileChangesEnabled,
   outputsEnabled,
   onShowOutputs: onShowOutputsProp,
@@ -877,6 +888,7 @@ export function TaskContent({
   onRetryRun: onRetryRunProp,
   onContinueRun: onContinueRunProp,
   onRestartExecution: onRestartExecutionProp,
+  writtenElsewhere,
   onRetryInput: onRetryInputProp,
   onDiscardInputRetry: onDiscardInputRetryProp,
   onDeleteInput: onDeleteInputProp,
@@ -894,8 +906,6 @@ export function TaskContent({
   workspaceRoot = null,
   workspaceIdentity: workspace = null,
   onPreviewWorkspaceFile: onPreviewWorkspaceFileProp,
-  onPreviewOutputVersion: onPreviewOutputVersionProp,
-  onPreviewLatestOutput: onPreviewLatestOutputProp,
   loadFilePreview,
   loadFileThumbnail,
   describeFile,
@@ -922,8 +932,6 @@ export function TaskContent({
   const onShowOutputs = useEventCallback(onShowOutputsProp);
   const onPreviewFile = useEventCallback(onPreviewFileProp);
   const onPreviewWorkspaceFile = useEventCallback(onPreviewWorkspaceFileProp);
-  const onPreviewOutputVersion = useEventCallback(onPreviewOutputVersionProp);
-  const onPreviewLatestOutput = useEventCallback(onPreviewLatestOutputProp);
   const onOpenSentAttachment = useEventCallback(onOpenSentAttachmentProp);
   const onReviewFileChanges = useEventCallback(onReviewFileChangesProp);
   const report = useEventCallback(
@@ -1016,15 +1024,6 @@ export function TaskContent({
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const [scrollable, setScrollable] = useState(false);
   const rail = useMemo(() => railEntries(runManifest), [runManifest]);
-  const conversationOutputs = task?.conversationOutputs;
-  const outputsCount = useMemo(
-    () =>
-      (conversationOutputs ?? []).reduce(
-        (rows, output) => rows + outputRows(output),
-        0,
-      ),
-    [conversationOutputs],
-  );
   const [editing, setEditing] = useState<{
     taskId: string;
     runId: string;
@@ -1051,6 +1050,13 @@ export function TaskContent({
     !synchronized ||
     Boolean(task?.sessionCloseRetryAvailable) ||
     task?.lifecycle === "closing";
+  // Another application has the conversation, or its news is not here yet: a
+  // message sent again now would only come back again.
+  const resendDisabled =
+    retryDisabled || task?.sharing?.controls.send === false;
+  // The Host says whether the conversation can be changed now: retried, gone
+  // on with, or edited. Only a shared one ever cannot for that.
+  const changeHeld = task?.sharing?.controls.change === false;
   const canEdit =
     !retryDisabled &&
     task?.activeOperation === null &&
@@ -1088,6 +1094,28 @@ export function TaskContent({
           (run.input.kind !== "retry" && !plan?.transferred.has(run.id)),
       )
       .at(-1)?.id ?? null;
+  /** The message in the way may be on a page that is not loaded, or hold what
+   * cannot be edited here; then the notice alone says what to do. */
+  const editEarlier = (refused: RunView) => {
+    const id = refused.refusedInput?.goBackTo;
+    const earlier = id ? task?.runs.find((run) => run.id === id) : undefined;
+    const text =
+      taskId && onEditInput && canEdit && earlier?.editAdmitted
+        ? editableRunText(earlier.input)
+        : null;
+    if (!taskId || !earlier || text === null) return undefined;
+    return () => {
+      // The editor takes the focus where it is; it may be far above.
+      scrollToRun(earlier.id);
+      setEditing({
+        taskId,
+        runId: earlier.id,
+        text,
+        quotes:
+          earlier.input.kind === "text" ? (earlier.input.quotes ?? []) : [],
+      });
+    };
+  };
   const renderRunInput = useCallback(
     (run: ReturnType<typeof readingInputRun>, anchoredOperationId?: string) => {
       // A retry has no message: its reply follows the turn it retried.
@@ -1106,6 +1134,7 @@ export function TaskContent({
             text={editing.text}
             quotes={editing.quotes}
             disabled={editText === null}
+            sendDisabled={changeHeld}
             onChange={(text) => setEditing({ ...editing, text })}
             onRemoveQuote={(index) =>
               setEditing({
@@ -1145,6 +1174,7 @@ export function TaskContent({
                       run.input.kind === "text" ? (run.input.quotes ?? []) : [],
                   })
           }
+          editDisabled={changeHeld}
         />
       );
       const input = (
@@ -1181,6 +1211,7 @@ export function TaskContent({
       taskId,
       onEditInput,
       canEdit,
+      changeHeld,
       editing,
       locale,
       nowUnixMs,
@@ -1190,6 +1221,7 @@ export function TaskContent({
     ],
   );
 
+  const waitsForHistory = historyUnconfirmed && !isRunInFlight(task);
   const renderSubmission = useCallback(
     (record: ReadingSubmission) => {
       // The reading plan places later Run inputs at their submission anchors.
@@ -1219,7 +1251,9 @@ export function TaskContent({
               <p className="projection-note">
                 {t(
                   record.state === "waiting"
-                    ? "input.waiting"
+                    ? waitsForHistory
+                      ? "input.waiting_for_history"
+                      : "input.waiting"
                     : record.state === "cancelled"
                       ? "input.cancelled"
                       : "input.unexecuted",
@@ -1275,7 +1309,7 @@ export function TaskContent({
                       type="button"
                       size="sm"
                       variant="secondary"
-                      disabled={retryDisabled}
+                      disabled={resendDisabled}
                       onClick={() =>
                         onRetryInput(taskId, record.submission.operationId)
                       }
@@ -1306,7 +1340,7 @@ export function TaskContent({
                       type="button"
                       size="sm"
                       variant="secondary"
-                      disabled={retryDisabled}
+                      disabled={resendDisabled}
                       onClick={() =>
                         onRetryInput(taskId, record.submission.operationId)
                       }
@@ -1361,10 +1395,11 @@ export function TaskContent({
       taskId,
       taskTitle,
       task?.compactBlocker,
+      waitsForHistory,
       onCompact,
       onInspectDraft,
       responseDisabled,
-      retryDisabled,
+      resendDisabled,
       synchronized,
       onRetryInput,
       onDiscardInputRetry,
@@ -1978,6 +2013,15 @@ export function TaskContent({
     return () => observer.disconnect();
   }, [task?.id, reading]);
   useEffect(() => () => cancelReaderScroll(), []);
+  const elsewhere = placeAmongRuns(
+    task ? (writtenElsewhere ?? []) : [],
+    plan?.runs.map(({ run }) => run.id) ?? [],
+    Boolean(history?.available),
+  );
+  const renderElsewhere = (afterRunId: string | null) =>
+    elsewhere
+      .get(afterRunId)
+      ?.map(({ key, content }) => <Fragment key={key}>{content}</Fragment>);
   return (
     <>
       <Conversation
@@ -2107,11 +2151,12 @@ export function TaskContent({
           </p>
         )}
         {plan?.before.map(renderOutside)}
+        {renderElsewhere(null)}
         {task &&
           plan?.runs.map((runPlan) => {
             const { run } = runPlan;
             const isCurrent = run.id === currentRun?.id;
-            return (
+            const exchange = (
               <RunExchange
                 key={`${task.id}:${run.id}`}
                 taskId={task.id}
@@ -2119,6 +2164,7 @@ export function TaskContent({
                 isCurrent={isCurrent}
                 latestRunInfo={run.id === latestRunInfoId}
                 latestInput={run.id === latestInputId}
+                onEditEarlier={editEarlier(run)}
                 pendingUi={
                   isCurrent &&
                   runPlan.pendingOrder !== null &&
@@ -2142,6 +2188,7 @@ export function TaskContent({
                 metaskPageFailed={metaskPages?.failedRunId === run.id}
                 onReport={report}
                 localNodes={runPlan.local.length ? localNodes : undefined}
+                compaction={compactionLine(task.compacts, run)}
                 synchronized={synchronized}
                 requestingStop={requestingStop}
                 execution={execution}
@@ -2149,15 +2196,13 @@ export function TaskContent({
                 responseDisabled={responseDisabled}
                 fileChangesEnabled={fileChangesEnabled}
                 outputsEnabled={outputsEnabled}
-                outputsCount={outputsCount}
+                outputsCount={task.conversationOutputs?.length ?? 0}
                 onShowOutputs={onShowOutputsProp ? onShowOutputs : undefined}
                 webLink={webLink}
                 workspaceIdentity={workspaceIdentity}
                 workspaceRoot={workspaceRoot}
                 onPreviewWorkspaceFile={onPreviewWorkspaceFile}
-                earlierOutputs={earlierOutputs(task, run)}
-                onPreviewOutputVersion={onPreviewOutputVersion}
-                onPreviewLatestOutput={onPreviewLatestOutput}
+                outputContents={currentContents(task, run)}
                 onCompact={task.compactBlocker === null ? onCompact : undefined}
                 onRetryRun={onRetryRunProp ? onRetryRun : undefined}
                 onContinueRun={onContinueRunProp ? onContinueRun : undefined}
@@ -2178,6 +2223,8 @@ export function TaskContent({
                 securityEpoch={securityEpoch}
                 renderRunSupplement={renderRunSupplement}
                 retryDisabled={retryDisabled}
+                resendDisabled={resendDisabled}
+                changeHeld={changeHeld}
                 onOpenMetaskPage={onOpenMetaskPage}
                 renderRunInput={renderRunInput}
                 renderSubmission={renderSubmission}
@@ -2189,9 +2236,18 @@ export function TaskContent({
                 onRecordsShown={onRecordsShown}
               />
             );
+            return elsewhere.has(run.id) ? (
+              <Fragment key={`${task.id}:${run.id}`}>
+                {exchange}
+                {renderElsewhere(run.id)}
+              </Fragment>
+            ) : (
+              exchange
+            );
           })}
         {task &&
           task.runs.length === 0 &&
+          elsewhere.size === 0 &&
           (plan?.before.length ?? 0) === 0 &&
           (plan?.after.length ?? 0) === 0 &&
           !localSubmissions?.length && (
@@ -2232,8 +2288,6 @@ type RunExchangeProps = Pick<
   | "workspaceIdentity"
   | "workspaceRoot"
   | "onPreviewWorkspaceFile"
-  | "onPreviewOutputVersion"
-  | "onPreviewLatestOutput"
   | "onCompact"
   | "onRetryRun"
   | "onContinueRun"
@@ -2256,15 +2310,19 @@ type RunExchangeProps = Pick<
 > & {
   taskId: string;
   outputsCount: number;
-  /** The Run's outputs whose files hold other content by now. */
-  earlierOutputs: string;
+  /** What the files the Run shows hold by now (`currentContents`). */
+  outputContents: string;
   plan: RunReadingPlan;
   isCurrent: boolean;
   latestRunInfo: boolean;
   latestInput: boolean;
+  /** Opens the earlier message that keeps this one from being sent. */
+  onEditEarlier?: () => void;
   pendingUi?: ReactNode;
   reviewingPermission: boolean;
   retryDisabled: boolean;
+  resendDisabled: boolean;
+  changeHeld: boolean;
   /** No operation, approval change or queued message holds the Task. */
   taskIdle: boolean;
   metaskPageAvailable?: boolean;
@@ -2275,6 +2333,8 @@ type RunExchangeProps = Pick<
   renderRunInput: (run: ReturnType<typeof readingInputRun>) => ReactNode;
   renderSubmission: (record: ReadingSubmission) => ReactNode;
   localNodes?: ReadonlyMap<string, ReactNode>;
+  /** What the line under this turn says of a compaction. */
+  compaction: CompactionLine | null;
   toolsCache: RunToolsCache;
   processDisclosure: TaskReadingMemory["processDisclosure"];
   toolDisclosure: TaskReadingMemory["toolDisclosure"];
@@ -2284,22 +2344,6 @@ type RunExchangeProps = Pick<
 };
 
 type DisplayEntry = RunReadingEntry | ProcessFold;
-
-/**
- * The ids of a Run's outputs that hold other content now than the Run left,
- * as one string: a later turn leaves the replies it does not touch as they are.
- */
-function earlierOutputs(task: TaskView, run: RunView): string {
-  return run.outputs
-    .filter((output) => {
-      const latest = task.conversationOutputs?.find(
-        (item) => item.id === output.id,
-      );
-      return latest && latest.contentVersion !== output.contentVersion;
-    })
-    .map((output) => output.id)
-    .join(" ");
-}
 
 /** The Metask pages a failed Run's guidance may name, and their words. */
 type MetaskPage = "recharge" | "membership";
@@ -2330,9 +2374,7 @@ const RunExchange = memo(function RunExchange({
   workspaceIdentity,
   workspaceRoot,
   onPreviewWorkspaceFile,
-  earlierOutputs,
-  onPreviewOutputVersion,
-  onPreviewLatestOutput,
+  outputContents,
   onCompact,
   onRetryRun,
   onContinueRun,
@@ -2355,9 +2397,12 @@ const RunExchange = memo(function RunExchange({
   isCurrent,
   latestRunInfo,
   latestInput,
+  onEditEarlier,
   pendingUi,
   reviewingPermission,
   retryDisabled,
+  resendDisabled,
+  changeHeld,
   metaskPageAvailable,
   metaskPageBusy,
   metaskPageFailed,
@@ -2367,6 +2412,7 @@ const RunExchange = memo(function RunExchange({
   renderRunInput,
   renderSubmission,
   localNodes,
+  compaction,
   toolsCache,
   processDisclosure,
   toolDisclosure,
@@ -2374,18 +2420,8 @@ const RunExchange = memo(function RunExchange({
   followDeferredOutput,
   onRecordsShown,
 }: RunExchangeProps) {
-  const { run, presentation, flow: readingFlow, showRoot } = plan;
+  const { run, presentation, flow: readingFlow, showRoot, lastWork } = plan;
   const { locale, t } = useI18n();
-  const earlier = useMemo((): EarlierOutputs => {
-    const ids = new Set(earlierOutputs.split(" "));
-    return {
-      has: (outputId) => ids.has(outputId),
-      open: onPreviewOutputVersion,
-      openLatest:
-        onPreviewLatestOutput &&
-        ((outputId, opener) => onPreviewLatestOutput(taskId, outputId, opener)),
-    };
-  }, [earlierOutputs, onPreviewOutputVersion, onPreviewLatestOutput, taskId]);
   const [, setDisclosureRevision] = useState(0);
   const terminal = run.terminal;
   const wasActive = useRef(false);
@@ -2439,16 +2475,19 @@ const RunExchange = memo(function RunExchange({
   const recoveryInMenu = primarySettingsAction ? recovery : null;
   const recoveryBlocker = isCurrent ? (run.recovery?.blocker ?? null) : null;
   // At most one sentence about a turn the Conversation left out (#694): why it
-  // cannot go on, how it can, or that the model has lost it.
+  // cannot go on, how it can, or that the model has lost it, with how it left
+  // the shared conversation when that is why.
   const lostTurnNote: MessageId | null = recoveryBlocker
     ? `run.recovery_blocker.${recoveryBlocker}`
     : run.conversationCoverage === "excluded" &&
         recovery &&
         offered === "continue"
       ? "run.lost_turn.continue"
-      : run.forgotten
-        ? "run.lost_turn.forgotten"
-        : null;
+      : run.leftConversation
+        ? `run.lost_turn.${run.leftConversation}`
+        : run.forgotten
+          ? "run.lost_turn.forgotten"
+          : null;
   // The turn's own record of why its process went; a paused start policy
   // is lifted from here, which starts nothing by itself.
   const restartExecution =
@@ -2456,6 +2495,8 @@ const RunExchange = memo(function RunExchange({
     terminal?.executionLoss != null &&
     execution?.availability === "paused" &&
     execution.restartAvailable &&
+    // Said over the conversation, with what has to be put right first.
+    execution.refusal === undefined &&
     onRestartExecution !== undefined;
   // Stop does not hold back the tools of a batch that had not started yet:
   // they may still have run, so the card says to look before continuing.
@@ -2463,13 +2504,19 @@ const RunExchange = memo(function RunExchange({
     terminal?.outcome === "cancelled" &&
     terminal.cause === "user_cancel" &&
     run.toolLog.count !== "0";
-  const guidanceText =
-    guidance &&
-    guidance !== "none" &&
-    guidance !== "account_settings" &&
-    guidance !== "model_settings" &&
-    guidance !== "recharge" &&
-    guidance !== "membership"
+  const guidanceText = run.refusedInput
+    ? t(
+        run.refusedInput.replacedTurnGone &&
+          run.refusedInput.kind === "message_too_long"
+          ? "run.refused_input.shorten"
+          : `run.refused_input.${run.refusedInput.kind}_help`,
+      )
+    : guidance &&
+        guidance !== "none" &&
+        guidance !== "account_settings" &&
+        guidance !== "model_settings" &&
+        guidance !== "recharge" &&
+        guidance !== "membership"
       ? guidance === "review_connector" && terminal?.environmentFault
         ? t("run.guidance.review_connector", {
             name: faultConnectorName(terminal.environmentFault, connectorNames),
@@ -2513,6 +2560,29 @@ const RunExchange = memo(function RunExchange({
       : null;
   const processFold = readingFlow.find((entry) => entry.kind === "fold");
   const changeFoldId = processFold?.identity ?? `run-changes:${run.id}`;
+  // A step names a file only where no card of the reply does.
+  const cards = useMemo(
+    () =>
+      new Set(
+        outputsEnabled
+          ? run.outputs
+              .filter((output) => !output.redacted)
+              .map((output) => output.displayPath)
+          : [],
+      ),
+    [run.outputs, outputsEnabled],
+  );
+  const approvals = useMemo(
+    () =>
+      new Map<string, HandledOperation>(
+        plan.handled.map((operation) => [operation.requestId, operation]),
+      ),
+    [plan.handled],
+  );
+  const refused = useMemo(
+    () => new Set(plan.denials.map((denial) => denial.requestId)),
+    [plan.denials],
+  );
   const changeSummary = visibleChanges && (
     <RunFileChangesSummary
       changes={visibleChanges}
@@ -2537,9 +2607,11 @@ const RunExchange = memo(function RunExchange({
   const lastDeliveryEntry = [...readingFlow]
     .reverse()
     .find(isDelivery)?.identity;
+  // It leads to what the reply does not show already: other turns' outputs.
   const outputsEntry = outputsEnabled &&
-    outputsCount > 0 &&
+    run.terminal !== null &&
     run.outputs.length > 0 &&
+    outputsCount > run.outputs.length &&
     onShowOutputs && (
       <button
         type="button"
@@ -2636,10 +2708,23 @@ const RunExchange = memo(function RunExchange({
     securityEpoch,
     revision: run.process.revision,
   };
-  let runningTool: RunView["process"]["segments"][number]["running"] = null;
-  for (const segment of run.process.segments) {
-    if (segment.running) runningTool = segment.running;
-  }
+  const lastGroup = lastWork?.kind === "group" ? lastWork : null;
+  const live = liveTarget({
+    presentation,
+    synchronized,
+    requestingStop,
+    reviewingPermission,
+    segments: run.process.segments,
+    current: lastGroup?.segment ?? null,
+  });
+  // A text that grows shows its own progress, and one that ended the turn
+  // leaves nothing to say of it being put away.
+  const textIsProgress =
+    lastWork?.kind === "assistant" &&
+    synchronized &&
+    !requestingStop &&
+    (presentation.activity?.kind === "writing_response" ||
+      presentation.activity?.kind === "finalizing");
   const completed = run.phase === "completed";
   const supplementSlot = renderRunSupplement?.({
     taskId,
@@ -2671,19 +2756,33 @@ const RunExchange = memo(function RunExchange({
       )}
     </span>
   );
-  const supplement = (
-    <>
-      {supplementSlot}
-      {presentation.active && (
+  const compactionRow = compaction && (
+    <p
+      key="compaction"
+      className="conversation-compaction"
+      data-state={compaction}
+      role={isCurrent ? "status" : undefined}
+    >
+      <Icon name={compaction === "failed" ? "warning" : "compact"} />
+      <span>{t(`compact.line.${compaction}`)}</span>
+    </p>
+  );
+  // The line reads right after the reply: above what the Run does now while
+  // it works, and the last of its turn once it ended. It is the same element
+  // in both places.
+  const supplement = [
+    <Fragment key="slot">{supplementSlot}</Fragment>,
+    presentation.active && compactionRow,
+    <Fragment key="run">
+      {live && !lastGroup && !textIsProgress && (
         <RunStage
-          presentation={presentation}
-          synchronized={synchronized}
-          requestingStop={requestingStop}
-          reviewingPermission={reviewingPermission}
-          runningTool={runningTool}
+          target={live}
           connectorNames={connectorNames}
+          cards={cards}
+          afterText={lastWork?.kind === "assistant"}
         />
       )}
+      {live && isCurrent && <RunStageAnnouncement target={live} />}
       <div className="run-terminal-feedback">
         {presentation.showTerminalNotice && terminal && (
           <Activity
@@ -2701,6 +2800,9 @@ const RunExchange = memo(function RunExchange({
                     {modelError.message}
                   </span>
                   {guidanceText && <span>{guidanceText}</span>}
+                  {run.refusedInput?.replacedTurnGone && (
+                    <span>{t("run.refused_input.replaced_turn_gone")}</span>
+                  )}
                 </>
               ) : (
                 guidanceText
@@ -2712,8 +2814,19 @@ const RunExchange = memo(function RunExchange({
               recovery ||
               restartExecution ||
               compact ||
+              onEditEarlier ||
               unsent ? (
                 <div className="run-terminal-actions">
+                  {onEditEarlier && (
+                    <button
+                      className="ai-activity-retry focus-ring"
+                      data-primary="true"
+                      disabled={responseDisabled || !synchronized || changeHeld}
+                      onClick={onEditEarlier}
+                    >
+                      {t("run.refused_input.edit_earlier")}
+                    </button>
+                  )}
                   {compact && (
                     <button
                       className="ai-activity-retry focus-ring"
@@ -2726,7 +2839,7 @@ const RunExchange = memo(function RunExchange({
                   {unsent && onRetryInput && (
                     <button
                       className="ai-activity-retry focus-ring"
-                      disabled={retryDisabled || !synchronized}
+                      disabled={resendDisabled || !synchronized}
                       onClick={() => onRetryInput(taskId, unsent.operationId)}
                     >
                       {t("input.retry_original")}
@@ -2783,7 +2896,7 @@ const RunExchange = memo(function RunExchange({
                       className="ai-activity-retry focus-ring"
                       data-primary="true"
                       title={recovery.help}
-                      disabled={responseDisabled}
+                      disabled={responseDisabled || changeHeld}
                       onClick={recovery.start}
                     >
                       {recovery.label}
@@ -2822,7 +2935,10 @@ const RunExchange = memo(function RunExchange({
               <Menu.Positioner>
                 <Menu.Popup>
                   {recoveryInMenu && (
-                    <Menu.Item onClick={recoveryInMenu.start}>
+                    <Menu.Item
+                      disabled={changeHeld}
+                      onClick={recoveryInMenu.start}
+                    >
                       {recoveryInMenu.label}
                     </Menu.Item>
                   )}
@@ -2851,8 +2967,9 @@ const RunExchange = memo(function RunExchange({
         </p>
       )}
       {!footerAt && responseFooter}
-    </>
-  );
+    </Fragment>,
+    !presentation.active && compactionRow,
+  ];
   function renderEntry(entry: DisplayEntry): ReactNode {
     if (entry.kind === "fold") {
       const open =
@@ -2875,11 +2992,7 @@ const RunExchange = memo(function RunExchange({
             onClick={() => toggle(entry.identity, !open)}
           >
             <Icon name="chevron" />
-            {completed ? (
-              terminalHeading
-            ) : (
-              <strong>{t("file_changes.title")}</strong>
-            )}
+            {terminalHeading}
           </button>
           {open && (
             <div className="run-process-body">
@@ -2891,47 +3004,41 @@ const RunExchange = memo(function RunExchange({
       );
     }
     if (entry.kind === "group") {
-      const { segment } = entry;
-      // While the Run works its groups stay in the flow and open on request.
-      // Once it ends they keep their summaries, failure reasons and review
-      // links only.
-      const live = presentation.active;
-      // One root whatever the group holds: a handled step arriving or
-      // leaving must not remount the group (its focus, its loaded tools).
+      const last = entry.identity === lastGroup?.identity;
       return (
-        <Fragment key={entry.identity}>
-          <RunProcess
-            segment={segment}
-            connectorNames={connectorNames}
-            terminal={!live}
-            expanded={
-              live &&
-              (processDisclosure.get(disclosureKey + ":" + entry.identity) ??
-                false)
-            }
-            onExpandedChange={
-              live ? (open) => toggle(entry.identity, open) : undefined
-            }
-            toolSource={toolSource}
-            fileChanges={fileChangesEnabled ? run.fileChanges : null}
-            expandedToolIds={expandedToolIds}
-            onToolExpandedChange={setToolExpanded}
-            onRecordsShown={onRecordsShown}
-            onReviewFileChanges={(path, opener) =>
-              onReviewFileChanges(taskId, run.id, opener, path)
-            }
-          />
-          {/* The steps the reviewer or MetaWork's rules let through read
-            under the group that ran them. */}
-          {entry.handled.length > 0 && (
-            <HandledSteps
-              identity={`${entry.identity}:handled`}
-              handled={entry.handled}
-            />
-          )}
-        </Fragment>
+        <RunProcess
+          key={entry.identity}
+          segment={entry.segment}
+          connectorNames={connectorNames}
+          live={last ? live : null}
+          active={presentation.active}
+          stopped={last && !presentation.active}
+          // What the user opened stays open, whatever the Run does next.
+          expanded={
+            processDisclosure.get(disclosureKey + ":" + entry.identity) ?? false
+          }
+          onExpandedChange={(open) => toggle(entry.identity, open)}
+          toolSource={toolSource}
+          cards={cards}
+          approvals={approvals}
+          refused={refused}
+          handled={entry.handled}
+          fileChanges={fileChangesEnabled ? run.fileChanges : null}
+          expandedToolIds={expandedToolIds}
+          onToolExpandedChange={setToolExpanded}
+          onRecordsShown={onRecordsShown}
+          onReviewFileChanges={(path, opener) =>
+            onReviewFileChanges(taskId, run.id, opener, path)
+          }
+        />
       );
     }
+    if (entry.kind === "changes")
+      return changeSummary ? (
+        <div key={entry.identity} className="run-changes">
+          {changeSummary}
+        </div>
+      ) : null;
     if (entry.kind === "permission-denied")
       return (
         <DeniedStep
@@ -2973,7 +3080,7 @@ const RunExchange = memo(function RunExchange({
         resend={
           entry.input.retryAvailable && onRetryInput && onDiscardInputRetry
             ? {
-                retryDisabled,
+                retryDisabled: resendDisabled,
                 discardDisabled: !synchronized,
                 onRetry: () => onRetryInput(taskId, entry.input.operationId),
                 onDiscard: () =>
@@ -3004,8 +3111,7 @@ const RunExchange = memo(function RunExchange({
               key={securityEpoch}
               taskId={taskId}
               runId={run.id}
-              outputs={entry.outputs}
-              earlier={earlier}
+              outputs={withCurrentContents(entry.outputs, outputContents)}
               enabled={Boolean(synchronized && !responseDisabled)}
               describe={describeFile}
               load={loadFilePreview}
@@ -3039,8 +3145,7 @@ const RunExchange = memo(function RunExchange({
               kind={entry.media}
               taskId={taskId}
               runId={run.id}
-              outputs={entry.outputs}
-              earlier={earlier}
+              outputs={withCurrentContents(entry.outputs, outputContents)}
               segments={run.process.segments}
               toolSource={toolSource}
               active={presentation.active}
@@ -3138,7 +3243,8 @@ const RunExchange = memo(function RunExchange({
         {!completed && terminalHeading}
         {readingFlow.map((entry) => (
           <Fragment key={entry.identity}>
-            {!processFold &&
+            {completed &&
+              !processFold &&
               entry.identity === detailsBefore &&
               (visibleChanges
                 ? renderEntry({
@@ -3146,7 +3252,7 @@ const RunExchange = memo(function RunExchange({
                     identity: changeFoldId,
                     entries: [],
                   })
-                : completed && terminalHeading)}
+                : terminalHeading)}
             {renderEntry(entry)}
           </Fragment>
         ))}

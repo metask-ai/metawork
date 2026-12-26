@@ -186,7 +186,7 @@ pub fn driveApproval(self: *Runtime) bool {
         .published => self.bumpRevision(),
         .model_intent => |done| {
             self.history_writer.finishModelIntentReadback(done.commit, done.failure_origin);
-            if (done.installed) |task_id| self.rememberTaskModelPreference(task_id);
+            if (done.installed) |installed| self.rememberInstalledModelIntent(installed);
         },
     };
     changed = report.changed;
@@ -699,7 +699,7 @@ fn taskLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
         .operation = operation,
         .redaction = self.taskRedactionEffects(),
         .workspace_order = slot.workspace_order orelse self.ignoredWorkspaceOrder(),
-        .recovery = .{ .agent_runtime = self.agent_runtime.*, .durable_budget = control.durable_budget },
+        .recovery = .{ .agent_runtime = self.agent_runtime.*, .io = self.io, .durable_budget = control.durable_budget },
     };
 }
 
@@ -728,6 +728,7 @@ fn execute(context: *ExecContext, need: protocol.Need) protocol.Outcome {
             .approval_confirmation => .{ .persist = exec_resources.captureApprovalConfirmation(context.control) },
         },
         .commit_removal => |removal| .{ .removal = exec_resources.commitRemoval(context.control, removal.workspace_id) },
+        .commit_deletion_mark => .{ .deletion_mark = exec_resources.commitDeletionMark(context.control) },
         .retire_credential => |retiring| .{ .retirement = exec_resources.retireCredentialOutside(context.control, retiring.value) },
         .gather_restore_inputs => |request| .{ .restore_inputs = switch (request) {
             .admit => |admit| if (exec_resources.gatherRestoreInputs(context.control, task_id, admit.candidate, admit.captured, .{

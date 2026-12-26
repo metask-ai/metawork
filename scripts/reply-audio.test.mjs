@@ -171,7 +171,7 @@ function host(answers = {}) {
         redacted: false,
         audio: {
           src,
-          bytes: null,
+          version: src,
           valid: () => valid,
           subscribe: (listener) => {
             listeners.add(listener);
@@ -472,31 +472,17 @@ test("a full window leaves the length open, and playing waits for the room other
   cleanup();
 });
 
-test("a file that is no longer audio is a card, and an earlier version says which it is", async () => {
-  const from = host({ changed: { state: "unsupported" }, kept: 20 });
-  let latest = 0;
+test("a file that is no longer audio is a card", async () => {
+  const from = host({ changed: { state: "unsupported" } });
   const { container } = render(
     localized(
       createElement(ReplyAudioGroup, {
-        items: [
-          item("changed"),
-          item("kept", {
-            target: target("kept", "outputVersion"),
-            onLatest: () => latest++,
-          }),
-        ],
+        items: [item("changed")],
         load: from.load,
-        describe: async (asked) =>
-          asked.kind === "outputVersion"
-            ? {
-                state: "ready",
-                file: { kind: "audio", sizeBytes: "20" },
-                version: { number: 2, unavailable: null },
-              }
-            : {
-                state: "ready",
-                file: { kind: "file", sizeBytes: "2048", previewable: false },
-              },
+        describe: async () => ({
+          state: "ready",
+          file: { kind: "file", sizeBytes: "2048", previewable: false },
+        }),
       }),
     ),
   );
@@ -506,12 +492,6 @@ test("a file that is no longer audio is a card, and an earlier version says whic
     container.querySelector(".file-card-name").textContent,
     "changed.mp3",
   );
-  const [player] = players(container);
-  await arrive(player);
-  const note = container.querySelector(".file-version-note");
-  assert.equal(note.textContent.includes("2"), true);
-  await click(note.querySelector("button"));
-  assert.equal(latest, 1);
   cleanup();
 });
 

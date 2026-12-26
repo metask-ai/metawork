@@ -102,6 +102,7 @@ import { ScheduledTaskRequests } from "./requests/scheduled-tasks.ts";
 import { SkillRequests } from "./requests/skills.ts";
 import { TaskRequests } from "./requests/tasks.ts";
 import { UpdateRequests } from "./requests/updates.ts";
+import { WebPageRequests } from "./requests/web-pages.ts";
 import { WorkspaceRequests } from "./requests/workspaces.ts";
 export {
   RendererBridgeContractError,
@@ -185,10 +186,8 @@ export class BridgeClient {
       this.fileOperation(command, request, operation, signal),
   );
   /** The `metawork.outputs` requests, on the same file operation runner. */
-  readonly outputs = new OutputRequests(
-    (command, payload) => this.invoke(command, payload),
-    (command, request, operation, signal) =>
-      this.fileOperation(command, request, operation, signal),
+  readonly outputs = new OutputRequests((command, request, operation, signal) =>
+    this.fileOperation(command, request, operation, signal),
   );
   /**
    * The `metawork.attachments` requests: adds on this connection's attachment
@@ -256,6 +255,18 @@ export class BridgeClient {
   readonly skills = new SkillRequests(
     (command, payload, timeoutMs) => this.invoke(command, payload, timeoutMs),
     () => this.attachmentConnection?.generation,
+  );
+  /** The `metawork.host.webPages` requests and their event. */
+  readonly webPages = new WebPageRequests(
+    (command, payload) => this.invoke(command, payload),
+    () => this.attachmentConnection?.generation,
+    (consume) =>
+      (this.bridgeOverride ?? window.zero)?.on<unknown>(
+        events.webPage,
+        consume,
+      ) ?? (() => {}),
+    (command, request, operation, signal) =>
+      this.fileOperation(command, request, operation, signal),
   );
   /** The next attachment batch identity on this connection. */
   private nextAttachmentBatchId() {

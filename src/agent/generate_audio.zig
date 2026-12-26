@@ -7,9 +7,9 @@ const images = @import("image_generation.zig");
 const media_job = @import("media_job.zig");
 
 pub const name = "GenerateAudio";
-pub const description = "Generate one new MP3 audio file from a prompt and save it in the current workspace: a narration, a conversation between several voices or a podcast, with background music and sound effects if wanted. The audio plays in the conversation after a successful save. The saved audio becomes a result of this turn automatically. If it is material for another file, present that other file instead. After submission, the remote job may complete and be charged even if the local call fails or stops. Do not automatically submit another generation after a failure.";
+pub const description = "Generate one new MP3 audio file from a prompt and save it in the current workspace: a narration, a conversation between several voices or a podcast, with background music and sound effects if wanted, or music or sound effects alone. The audio plays in the conversation after a successful save. The saved audio becomes a result of this turn automatically. If it is material for another file, present that other file instead. After submission, the remote job may complete and be charged even if the local call fails or stops. Do not automatically submit another generation after a failure.";
 pub const schema =
-    \\{"type":"object","properties":{"prompt":{"type":"string","description":"Describe the requested audio, in at most 10,000 characters: the voices and their tone, every line to be spoken, any music or sound effects, and the length, up to 6 minutes. Write out all the spoken lines in full. A request with nothing to speak, such as music or sound effects alone, may be rejected."}},"required":["prompt"],"additionalProperties":false}
+    \\{"type":"object","properties":{"prompt":{"type":"string","description":"Describe the requested audio, in at most 10,000 characters: the voices and their tone, every line to be spoken, any music or sound effects, and the length, up to 6 minutes. Write out all the spoken lines in full."}},"required":["prompt"],"additionalProperties":false}
 ;
 
 /// What the gateway takes in one request.
@@ -53,9 +53,9 @@ fn acceptMp3(_: ?[]const u8, _: ?u64, reader: *std.Io.Reader) media_job.Tool.Acc
 }
 
 test "GenerateAudio says what it makes, what the prompt must hold and that a job may be charged" {
-    for ([_][]const u8{ "narration", "conversation", "podcast", "music and sound effects", "result of this turn automatically", "present that other file", "material for another file", "charged even if", "Do not automatically submit" }) |required|
+    for ([_][]const u8{ "narration", "conversation", "podcast", "music and sound effects", "or music or sound effects alone", "result of this turn automatically", "present that other file", "material for another file", "charged even if", "Do not automatically submit" }) |required|
         try std.testing.expect(std.mem.indexOf(u8, description, required) != null);
-    for ([_][]const u8{ "10,000 characters", "every line to be spoken", "up to 6 minutes", "may be rejected" }) |required|
+    for ([_][]const u8{ "10,000 characters", "every line to be spoken", "up to 6 minutes" }) |required|
         try std.testing.expect(std.mem.indexOf(u8, schema, required) != null);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, schema, .{});
     defer parsed.deinit();
@@ -100,6 +100,8 @@ const Fixture = struct {
     stop_at_download: ?usize = null,
     /// What ends the call there is its deadline, not the Run.
     expires: bool = false,
+    /// The Run stops the call as the file's answer begins.
+    stops_as_it_comes: bool = false,
     call: ?*images.Call = null,
     creates: usize = 0,
     queried: usize = 0,
@@ -151,6 +153,7 @@ const Fixture = struct {
             .status => |status| return .{ .status = status, .body = &.{} },
             .failure => |failure| return failure,
             .body => |bytes| {
+                if (self.stops_as_it_comes) self.call.?.cancellation.request();
                 var reader: std.Io.Reader = .fixed(bytes);
                 stream.receive_fn(stream.context, null, null, &reader);
             },
@@ -248,6 +251,7 @@ test "every way GenerateAudio fails has one result, and none names the file's ad
         queries: ?[]const Fixture.Answer = null,
         downloads: []const Fixture.Download = &.{.{ .body = Fixture.mp3 }},
         stop_at_download: ?usize = null,
+        stops_as_it_comes: bool = false,
         deadline_ms: u32 = 60_000,
         text: []const u8,
         creates: usize = 1,
@@ -287,9 +291,10 @@ test "every way GenerateAudio fails has one result, and none names the file's ad
         .{ .downloads = &.{.{ .body = "RIFF\x24\x00\x00\x00WAVEfmt " }}, .text = invalid, .downloaded = 1 },
         .{ .downloads = &.{.{ .body = "ID3" }}, .text = invalid, .downloaded = 1 },
         .{ .stop_at_download = 0, .text = "{\"status\":\"cancelled\"}", .downloaded = 1 },
+        .{ .stops_as_it_comes = true, .text = "{\"status\":\"cancelled\"}", .downloaded = 1 },
     }) |case| {
         errdefer std.debug.print("expected {s}\n", .{case.text});
-        var fixture: Fixture = .{ .downloads = case.downloads, .stop_at_download = case.stop_at_download };
+        var fixture: Fixture = .{ .downloads = case.downloads, .stop_at_download = case.stop_at_download, .stops_as_it_comes = case.stops_as_it_comes };
         defer fixture.saved.deinit(std.testing.allocator);
         if (case.created) |created| fixture.created = created;
         if (case.queries) |queries| fixture.queries = queries;

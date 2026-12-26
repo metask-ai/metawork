@@ -5,7 +5,7 @@ import { BridgeClient } from "../frontend/src/services/client.ts";
 import {
   decodeFileActionResult,
   decodeFileActionCancel,
-  decodeOutputVersions,
+  decodeFileChangesPage,
 } from "../frontend/src/contracts/decode-contracts.ts";
 const fixture = JSON.parse(
   readFileSync(
@@ -51,38 +51,53 @@ test("Output registration sends only its recorded change identity", async () => 
   await assert.rejects(register);
 });
 
-test("an output's versions are asked for by its identity and come numbered in order", async () => {
-  const versions = [
-    {
-      runId: "7",
-      sizeBytes: "42",
-      version: { number: 1, unavailable: "not_kept" },
-    },
-    { runId: "8", sizeBytes: null, version: { number: 2, unavailable: null } },
-  ];
-  const outputId = "03".repeat(16);
+test("what a Task's turns changed is asked for a page at a time and comes in order", async () => {
+  const page = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/file-changes.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const asked = [];
   const client = new BridgeClient({
     bridge: bridge(async (command, payload) => {
-      assert.equal(command, "metawork.outputs.versions");
-      assert.deepEqual(payload, { taskId: "3", runId: "7", outputId });
-      return { versions };
+      assert.equal(command, "metawork.files.changes");
+      asked.push(payload);
+      return page;
     }),
   });
-  assert.deepEqual(await client.outputs.versions("3", "7", outputId), versions);
-  assert.deepEqual(decodeOutputVersions({ versions: [] }), []);
-  const [first, second] = versions;
+  assert.deepEqual(await client.files.changes("3", null), page);
+  const after = { runId: "6", order: "9" };
+  await client.files.changes("3", after);
+  assert.deepEqual(asked, [
+    { taskId: "3", after: null },
+    { taskId: "3", after },
+  ]);
+  const [run] = page.runs;
+  const [first, second] = run.changes;
+  const next = { runId: "7", order: "2" };
+  assert.deepEqual(decodeFileChangesPage({ ...page, next }).next, next);
+  assert.deepEqual(decodeFileChangesPage({ runs: [], next: null }).runs, []);
   for (const bad of [
     {},
-    { versions: null },
-    { versions, total: 2 },
-    { versions: [second, first] },
-    { versions: [first, first] },
-    { versions: [{ ...first, sha256: "secret" }] },
-    { versions: [{ ...first, sizeBytes: 42 }] },
-    { versions: [{ ...first, runId: "0" }] },
-    { versions: [{ ...first, version: { number: 1, unavailable: "gone" } }] },
+    { ...page, total: 2 },
+    { runs: [], next },
+    { ...page, next: { runId: "7", order: "1" } },
+    { ...page, runs: [{ runId: "7", changes: [] }] },
+    { ...page, runs: [{ runId: "7", changes: [second, first] }] },
+    { ...page, runs: [run, { ...run, runId: "6" }] },
+    { ...page, runs: [run, run] },
+    { ...page, runs: [{ ...run, runId: "0" }] },
+    { ...page, runs: [{ ...run, changes: [{ ...first, content: "x" }] }] },
+    {
+      ...page,
+      runs: [{ ...run, changes: [{ ...first, fromDisplayPath: "a" }] }],
+    },
   ])
-    assert.throws(() => decodeOutputVersions(bad), JSON.stringify(bad));
+    assert.throws(() => decodeFileChangesPage(bad), JSON.stringify(bad));
 });
 
 test("Output action shared Host fixture is exact and malformed or authoritative extras fail", () => {

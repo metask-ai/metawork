@@ -8,12 +8,12 @@ const credential_match = @import("product_credential_match");
 const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const checkpoint_store = @import("product_task_checkpoint_store");
-const output_store = @import("product_task_output_store");
 const agent_session = @import("product_task_agent_session");
 const state = @import("product_task_state");
 const policy = @import("product_task_policy");
 const terminal_rules = @import("product_task_terminal");
 const worker_lease = @import("product_task_worker_lease");
+pub const missing_outputs = @import("missing_outputs.zig");
 
 pub const Notifier = struct {
     context: ?*anyopaque = null,
@@ -148,7 +148,8 @@ pub const RunJob = struct {
     notifier: Notifier,
     projector: TextProjector,
     checkpoint: CheckpointResources,
-    outputs: ?*output_store.Store = null,
+    /// The application exits: the check of the Run's files is cut short.
+    exiting: *const std.atomic.Value(bool),
     access: ?agent_session.Access = null,
 
     pub fn sessionAccess(self: *RunJob) *agent_session.Access {
@@ -257,24 +258,24 @@ pub fn executeRun(context: *anyopaque) void {
     // Session's begin wake came before the store and Core may say nothing
     // until it ends, so the pass that sees the Run running needs this wake.
     job.notifier.notify();
-    const exiting: *const std.atomic.Value(bool) = if (job.outputs) |store| &store.stopping else &never_exiting;
-    observeOutputs(run, .before, &.{}, exiting);
+    observeOutputs(run, .before, &.{}, job.exiting);
     var terminal = agent_run.execute();
-    const terminal_allocator = terminal.allocator;
     if (terminal.coreWasInvoked()) {
-        refreshShownOutputs(run, terminal.receipts.shown.items, exiting);
-        observeOutputs(run, .after, terminal.receipts.shown.items, exiting);
+        findMissingOutputs(run, terminal.receipts.shown.items, job.exiting);
+        refreshShownOutputs(run, terminal.receipts.shown.items, job.exiting);
+        observeOutputs(run, .after, terminal.receipts.shown.items, job.exiting);
     }
     run.agent_handoff.store(.finishing, .release);
     // Core had nothing to retry: the Conversation never held this Run, so
     // no checkpoint can be taken that ends with it.
     if (terminal.refused_before_admission) run.core_handoff.store(.not_handed, .release);
     _ = commitAgentTerminal(job.projector, run, &terminal);
-    const checkpoint_eligible = terminal.coreWasInvoked() and !terminal.refused_before_admission and
+    // A message Core took nothing in of leaves the Conversation the last
+    // checkpoint has. Where an edit took a turn back first, that checkpoint is
+    // the only place the turn still is.
+    const nothing_taken_in = if (terminal.model_error) |*failure| failure.inputRefusal() != null else false;
+    const checkpoint_eligible = terminal.coreWasInvoked() and !terminal.refused_before_admission and !nothing_taken_in and
         terminal.session_disposition_at_completion == .reusable;
-    var shown = terminal.receipts.shown;
-    defer shown.deinit(terminal_allocator);
-    terminal.receipts.shown = .empty;
     terminal.deinit();
     agent_run.deinit();
     _ = checkpoint_eligible and postprocessCheckpoint(
@@ -286,27 +287,25 @@ pub fn executeRun(context: *anyopaque) void {
     );
     job.releaseSessionAccess();
     job.notifier.notify();
-    if (job.outputs) |store| keepOutputs(store, job.task_id, run, shown.items);
 }
 
-/// Copies what the Run left in the files it showed or changed, under the
-/// contents its record names. The Run has ended by now: nobody waits for the
-/// copies, and the lease this job still holds keeps the Task's next Run from
-/// changing the files meanwhile.
-fn keepOutputs(store: *output_store.Store, task_id: u64, run: *const state.RunRecord, shown: []const agent.OutputReceipt) void {
-    const delivery = if (run.file_delivery) |*value| value else return;
+/// Finds where the files of the Task's outputs went that are no longer at
+/// their paths, by the content each was last known with: so before the files
+/// this Run showed are read again. Cut short, it says nothing of any.
+fn findMissingOutputs(run: *state.RunRecord, shown: []const agent.OutputReceipt, exiting: *const std.atomic.Value(bool)) void {
+    const delivery = run.file_delivery orelse return;
     const execution = run.execution orelse return;
-    for (shown) |*receipt|
-        delivery.keepCopy(store, task_id, receipt.pathView(), .{ .size_bytes = receipt.size_bytes, .sha256 = receipt.sha256 });
-    for (execution.tracked_outputs) |*output|
-        if (output.after) |content| delivery.keepCopy(store, task_id, output.locator, content);
-    execution.copies_over_limit = store.overLimit(task_id);
+    const missing = &execution.missing_outputs;
+    missing.arena = .init(execution.allocator);
+    missing.items = missing_outputs.find(missing.arena.?.allocator(), &delivery, shown, execution.tracked_outputs, exiting) catch &.{};
+    if (endCheckCut(run, exiting)) missing.deinit();
 }
 
 /// Reads every file this Run showed once more as it ended, so its record
 /// holds what the file is when the turn is over: a file shown early and
-/// changed later needs no second showing. One that cannot be read now (gone,
-/// changing, the check cut short) keeps the facts it was shown with.
+/// changed later needs no second showing. One that cannot be read now (in
+/// use, changing, the check cut short) keeps the facts it was shown with, and
+/// one that is gone is `findMissingOutputs`'s.
 fn refreshShownOutputs(run: *state.RunRecord, shown: []agent.OutputReceipt, exiting: *const std.atomic.Value(bool)) void {
     const delivery = run.file_delivery orelse return;
     for (shown) |*receipt| {
@@ -355,9 +354,6 @@ fn observeOutputs(run: *state.RunRecord, phase: enum { before, after }, shown: [
     }
 }
 
-/// Without a store of copies there is no exit to hear of.
-const never_exiting: std.atomic.Value(bool) = .init(false);
-
 /// Whether the check of a Run's files as it ends goes no further: only when
 /// the application exits. A Run stopped before that keeps the reason it was
 /// stopped for, so the exit is asked about on its own too.
@@ -370,9 +366,13 @@ fn endCheckCut(run: *const state.RunRecord, exiting: *const std.atomic.Value(boo
 /// cannot be located has nothing to say.
 fn mayHaveChanged(delivery: *const state.OwnedFileDelivery, path: []const u8, size_bytes: u64, modified_ns: i96, exiting: *const std.atomic.Value(bool)) bool {
     const stamp = delivery.stamp_fn orelse return true;
-    const now = stamp(delivery.input.context, path, exiting) orelse return false;
-    return now.size_bytes != size_bytes or now.modified_ns != modified_ns;
+    return switch (stamp(delivery.input.context, path, exiting)) {
+        .file => |now| now.size_bytes != size_bytes or now.modified_ns != modified_ns,
+        .gone, .unknown => false,
+    };
 }
+
+const never_exiting: std.atomic.Value(bool) = .init(false);
 
 test "Run output observation compares against bytes at execution start" {
     const Source = struct {
@@ -407,17 +407,15 @@ test "the end of a Run reads a shown file again only when its size or modificati
         modified_ns: i96 = 10,
         byte: u8 = 2,
         reads: usize = 0,
-        missing: bool = false,
+        unreadable: ?state.OwnedFileDelivery.OutputStamp = null,
         fn inspect(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.reads += 1;
-            if (self.missing) return .{ .failed = .missing };
             return .{ .verified = .{ .size_bytes = self.size, .sha256 = @splat(self.byte), .kind = .image, .modified_ns = self.modified_ns } };
         }
-        fn stamp(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) ?state.OwnedFileDelivery.OutputStamp {
+        fn stamp(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) state.OwnedFileDelivery.OutputStamp {
             const self: *@This() = @ptrCast(@alignCast(context));
-            if (self.missing) return null;
-            return .{ .size_bytes = self.size, .modified_ns = self.modified_ns };
+            return if (self.unreadable) |answer| answer else .{ .file = .{ .size_bytes = self.size, .modified_ns = self.modified_ns } };
         }
         fn release(_: *anyopaque) void {}
     };
@@ -443,11 +441,14 @@ test "the end of a Run reads a shown file again only when its size or modificati
     try std.testing.expectEqual(agent.OutputKind.image, shown[0].kind);
     try std.testing.expectEqualStrings("report.docx", shown[0].pathView());
 
-    source.missing = true;
+    // What cannot be read now, or is gone, keeps the facts it was read with.
     source.modified_ns = 12;
-    refreshShownOutputs(&run, &shown, &never_exiting);
-    try std.testing.expectEqual(@as(usize, 1), source.reads);
-    try std.testing.expectEqual(@as(i96, 11), shown[0].modified_ns);
+    for ([_]state.OwnedFileDelivery.OutputStamp{ .unknown, .gone }) |answer| {
+        source.unreadable = answer;
+        refreshShownOutputs(&run, &shown, &never_exiting);
+        try std.testing.expectEqual(@as(usize, 1), source.reads);
+        try std.testing.expectEqual(@as(i96, 11), shown[0].modified_ns);
+    }
 }
 
 test "a Run is checked as it ends whatever stopped it, except the exit" {
@@ -459,9 +460,12 @@ test "a Run is checked as it ends whatever stopped it, except the exit" {
             self.reads += 1;
             return .{ .verified = .{ .size_bytes = 4, .sha256 = @splat(@intCast(self.modified_ns)), .kind = .file, .modified_ns = self.modified_ns } };
         }
-        fn stamp(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) ?state.OwnedFileDelivery.OutputStamp {
+        fn stamp(context: *anyopaque, path: []const u8, _: *const std.atomic.Value(bool)) state.OwnedFileDelivery.OutputStamp {
             const self: *@This() = @ptrCast(@alignCast(context));
-            return .{ .size_bytes = 4, .modified_ns = self.modified_ns };
+            return if (std.mem.eql(u8, path, "deleted.docx")) .gone else .{ .file = .{ .size_bytes = 4, .modified_ns = self.modified_ns } };
+        }
+        fn filesOfSize(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u64, _: *const std.atomic.Value(bool)) ?[]const []const u8 {
+            return &.{};
         }
         fn release(_: *anyopaque) void {}
     };
@@ -469,7 +473,7 @@ test "a Run is checked as it ends whatever stopped it, except the exit" {
         errdefer std.debug.print("{t}, exits {}\n", .{ reason, exits });
         var source: Source = .{};
         var tracked = [_]state.TrackedOutput{.{ .id = ("01" ** 16).*, .locator = @constCast("earlier.docx") }};
-        var execution: state.RunExecution = .{ .tracked_outputs = &tracked };
+        var execution: state.RunExecution = .{ .allocator = std.testing.allocator, .tracked_outputs = &tracked };
         var run: state.RunRecord = undefined;
         run.execution = &execution;
         run.pending_termination = .init(.none);
@@ -477,6 +481,7 @@ test "a Run is checked as it ends whatever stopped it, except the exit" {
             .input = .{ .context = &source, .inspect_fn = Source.inspect },
             .release_fn = Source.release,
             .stamp_fn = Source.stamp,
+            .files_of_size_fn = Source.filesOfSize,
         };
         var shown = [_]agent.OutputReceipt{try .init(("02" ** 8).*, "report.docx", .{ .size_bytes = 4, .sha256 = @splat(10), .kind = .file, .modified_ns = 10 })};
         observeOutputs(&run, .before, &.{}, &never_exiting);
@@ -496,6 +501,13 @@ test "a Run is checked as it ends whatever stopped it, except the exit" {
         try std.testing.expectEqual(@as(usize, if (checked) 3 else 1), source.reads);
         try std.testing.expectEqual(@as(u8, if (checked) 11 else 10), shown[0].sha256[0]);
         try std.testing.expectEqual(checked, tracked[0].after != null);
+
+        // Nothing is given up by a search the exit cut short.
+        const deleted = [_]agent.OutputReceipt{try .init(("03" ** 8).*, "deleted.docx", .{ .size_bytes = 4, .sha256 = @splat(10), .kind = .file, .modified_ns = 10 })};
+        findMissingOutputs(&run, &deleted, &exiting);
+        defer execution.missing_outputs.deinit();
+        try std.testing.expectEqual(@as(usize, if (checked) 1 else 0), execution.missing_outputs.items.len);
+        if (checked) try std.testing.expect(execution.missing_outputs.items[0].now == null);
     };
 }
 
@@ -657,6 +669,7 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
     }
     run.completed_input_counts = result.input_counts;
     run.permission_verification = result.permission_verification;
+    run.saved_copy = result.saved_copy;
     if (result.file_changes_lost and run.file_change_observation != null) {
         run.file_changes_known_loss = true;
         run.file_change_observation = .incomplete;
@@ -720,7 +733,7 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
         result.session_disposition_at_completion,
         diagnostic,
         truncated,
-        result.refused_before_admission,
+        result.refused_before_admission or (if (result.model_error) |*detail| detail.inputRefusal() != null else false),
         if (result.model_error) |detail| projectModelError(projector, detail, &run.initialRedactionSecrets()) else null,
         observed.environment_fault,
         result.event_delivery_lost,
@@ -771,6 +784,7 @@ fn commitCompactTerminal(
     result: *const agent.CompactTerminalResult,
 ) void {
     const decision = policy.classifyCompactTerminal(result);
+    compact.saved_copy = result.saved_copy;
     _ = commitCompactProductTerminal(
         projector,
         compact,
@@ -855,8 +869,8 @@ fn postprocessCheckpoint(
     context: state.CheckpointExportContext,
     checkpoint_lease: *?worker_lease.WorkerLease,
 ) bool {
-    if (resources.store_health.load(.acquire) != .ready) return false;
-    const store = resources.store orelse return false;
+    const usable = if (resources.store_health.load(.acquire) == .ready) resources.store else null;
+    if (usable == null and !context.shared) return false;
     std.debug.assert(postprocess.lease == null);
     if (checkpoint_lease.*) |*lease| {
         postprocess.lease = lease.take();
@@ -868,7 +882,14 @@ fn postprocessCheckpoint(
         publishCheckpointFailure(postprocess, .cancelled);
         return true;
     }
+    const store = usable orelse {
+        tellUnstoredCopy(resources, access, postprocess, context);
+        postprocess.payload = .none;
+        postprocess.state.store(.failure_ready, .release);
+        return true;
+    };
     var writer = store.begin(context.task_id, resources.limits.hard_bytes) catch {
+        if (context.shared) tellUnstoredCopy(resources, access, postprocess, context);
         publishCheckpointFailure(postprocess, .io_failed);
         return true;
     };
@@ -882,11 +903,7 @@ fn postprocessCheckpoint(
         context.last_compact_id,
         context.model,
     ) catch {
-        postprocess.session_disposition = switch (access.sessionState()) {
-            .poisoned => .poisoned,
-            .closing, .closed => .closing,
-            else => .reusable,
-        };
+        postprocess.session_disposition = dispositionNow(access);
         publishCheckpointFailure(postprocess, .export_failed);
         return true;
     };
@@ -895,6 +912,8 @@ fn postprocessCheckpoint(
     switch (outcome) {
         .failure => |failure| {
             const attempt = policy.checkpointFailureAttempt(failure);
+            if (failure.saved_version) |*version|
+                postprocess.shared_copy = .from(resources.allocator, version.content_id.slice(), version.count);
             postprocess.session_disposition = switch (failure.disposition) {
                 .reusable => .reusable,
                 .poisoned => .poisoned,
@@ -910,6 +929,7 @@ fn postprocessCheckpoint(
             const compact_boundary = success.description.compact_boundary;
             var candidate = state.CheckpointCandidate{
                 .context = context_usage,
+                .shared_copy = .from(resources.allocator, success.description.content_id, success.description.message_count),
                 .record = takeCheckpointRecord(
                     success,
                     context.task_id,
@@ -926,13 +946,15 @@ fn postprocessCheckpoint(
                 candidate.record.blob.digest,
                 candidate.record.blob.byte_size,
             ) catch |err| {
+                postprocess.shared_copy = candidate.shared_copy;
+                candidate.shared_copy = null;
                 if (err == error.PersistenceOutcomeUnknown) {
                     resources.store_health.store(.outcome_unknown, .release);
-                    candidate.record.deinit(resources.allocator);
+                    candidate.deinit(resources.allocator);
                     publishCheckpointFailure(postprocess, .outcome_unknown);
                     return true;
                 }
-                candidate.record.deinit(resources.allocator);
+                candidate.deinit(resources.allocator);
                 publishCheckpointFailure(postprocess, .io_failed);
                 return true;
             };
@@ -942,6 +964,42 @@ fn postprocessCheckpoint(
             return true;
         },
     }
+}
+
+/// What the Session is good for after a call on it that came to nothing.
+fn dispositionNow(access: *agent_session.Access) agent.SessionDisposition {
+    return switch (access.sessionState()) {
+        .poisoned => .poisoned,
+        .closing, .closed => .closing,
+        else => .reusable,
+    };
+}
+
+/// Takes down what the shared copy holds after an operation no checkpoint of
+/// which can be stored. The Session tells it as it does where storing one
+/// fails, and what became of the Session itself is taken down as it is there.
+fn tellUnstoredCopy(resources: CheckpointResources, access: *agent_session.Access, postprocess: *state.CheckpointPostprocess, context: state.CheckpointExportContext) void {
+    const nowhere = struct {
+        fn write(_: ?*anyopaque, _: []const u8) agent.CheckpointSinkWriteResult {
+            return .io_failed;
+        }
+    }.write;
+    var outcome = access.exportCheckpoint(
+        resources.limits,
+        .{ .context = null, .write_fn = nowhere },
+        context.last_run_id,
+        context.last_compact_id,
+        context.model,
+    ) catch {
+        postprocess.session_disposition = dispositionNow(access);
+        return;
+    };
+    defer outcome.deinit();
+    postprocess.session_disposition = .reusable;
+    if (outcome != .failure) return;
+    if (outcome.failure.disposition == .poisoned) postprocess.session_disposition = .poisoned;
+    if (outcome.failure.saved_version) |*version|
+        postprocess.shared_copy = .from(resources.allocator, version.content_id.slice(), version.count);
 }
 
 fn publishCheckpointFailure(postprocess: *state.CheckpointPostprocess, attempt: state.CheckpointAttempt) void {
@@ -959,6 +1017,7 @@ fn takeCheckpointRecord(
     const description = &success.description;
     if (description.skill_catalog_revision) |value| description.allocator.free(value);
     description.allocator.free(description.mcp_selection_fingerprint);
+    if (description.content_id) |value| description.allocator.free(value);
     const terminal: checkpoint_record.Terminal = switch (terminal_kind) {
         .run => .{ .run = terminal_id },
         .compact => .{ .compact = terminal_id },
@@ -977,6 +1036,7 @@ fn takeCheckpointRecord(
             .last_compact_id = description.last_compact_id,
             .model = description.model,
             .message_count = description.message_count,
+            .told = .of(description.told.last_run_id, description.told.last_compact_id, description.last_run_id, description.last_compact_id),
         },
         .anchor = .{ .terminal = terminal, .binding_epoch = binding_epoch },
     };

@@ -68,6 +68,9 @@ pub const Work = union(enum) {
     /// released everything it held, with what of the Workspace and Skill
     /// goes with it (an Automatic Workspace the Task owned).
     commit_removal: Removal,
+    /// The history write that says a Task with a shared copy is being
+    /// deleted, before that copy is.
+    commit_deletion_mark,
     /// A Task's retired credential, still known: Schedule prepares to let it
     /// go and every projection outside Task is scrubbed of it. Task scrubs
     /// its own and releases it in `settle`, only then.
@@ -84,6 +87,7 @@ pub const Outcome = union(enum) {
     restore_inputs: RestoreInputsResult,
     persist: PersistResult,
     removal: RemovalResult,
+    deletion_mark: RemovalResult,
     retirement: RetirementResult,
     initial_catalog: InitialCatalogResult,
 };
@@ -224,12 +228,16 @@ pub const ProjectionAuthority = struct {
     checkpoint_store_ready: bool,
     execution_admission: task_recovery.ExecutionAdmission,
     workspace_identity_exact: bool,
+    workspace_root: task_view.RootKind = .chosen,
     automatic_owner_exact: bool,
     /// What the Agent answers about one more Session for this Task. Whether
     /// that is enough is Task's to decide.
     restore_capacity: RestoreCapacity,
     authority_stable: bool,
     model_selection_availability: task_view.ModelSelectionAvailability,
+    /// For the projection: the effort of the Task's next Run, null when its
+    /// model offers none.
+    reasoning_effort: ?models_contract.ReasoningEffort = null,
     model_rebind_required: bool = false,
     /// What a Metask use may do now, for a Task that uses Metask. Null when
     /// no Account governs the use.

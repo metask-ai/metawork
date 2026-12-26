@@ -1,4 +1,5 @@
 //! Product's finalized Run observation. Only typed facts cross the Sink port.
+const std = @import("std");
 const log = @import("metawork_log_contract");
 const state = @import("product_task_state");
 const agent = @import("metawork_agent_contract");
@@ -23,6 +24,39 @@ fn providerOrigin(category: agent.ModelError.Category) log.Origin {
         .invalid_request, .not_found => .internal,
         .unknown => .unknown,
     };
+}
+
+/// Why Core compacted during a Run, in its own names. Its set is open: a name
+/// not listed here is recorded as `other`, never as the text it came in.
+const AutoCompactCause = enum {
+    pre_sampling_pending_turn_threshold,
+    pre_sampling_previous_model_smaller_window,
+    post_tool_follow_up_threshold,
+    context_window_exceeded_recovery,
+    context_window_exceeded_trim,
+    durable_capacity_threshold,
+    durable_capacity_recovery,
+    summary_fallback,
+    tool_result_pressure,
+    other,
+};
+
+/// One compaction Core made by itself; a manual one is `task.compact_finished`.
+pub fn contextCompacted(sink: log.Sink, task_id: u64, run_id: u64, compact: anytype, duration_ms: ?u64) void {
+    const cause = std.meta.stringToEnum(AutoCompactCause, compact.cause) orelse .other;
+    // Both dropped the earlier messages and left no summary of them.
+    const unsummarized = cause == .summary_fallback or cause == .context_window_exceeded_trim;
+    sink.record(if (unsummarized) .warn else .info, .@"run.context_compacted", .{
+        .task_id = task_id,
+        .run_id = run_id,
+        .cause = cause,
+        .origin = if (unsummarized) @as(?log.Origin, .unknown) else null,
+        .before_tokens = compact.before_tokens,
+        .after_tokens = compact.after_tokens,
+        .dropped = compact.dropped,
+        .kept = compact.kept,
+        .duration_ms = duration_ms,
+    });
 }
 
 pub const Classification = struct { level: log.Level, origin: ?log.Origin, interruption: Interruption };

@@ -3012,6 +3012,7 @@ test("Control review and title jobs own their data without holding Task lifecycl
   for (const path of [
     "src/product/control/permission_job.zig",
     "src/product/control/title_job.zig",
+    "src/product/control/shared_change_job.zig",
   ]) {
     const job = read(path);
     assert.doesNotMatch(
@@ -3026,6 +3027,7 @@ test("Control review and title jobs own their data without holding Task lifecycl
       "pub const PreparedPermissionReview = struct {",
     ],
     ["src/product/task/automatic_title.zig", "pub const Prepared = struct {"],
+    ["src/product/task/shared_changes.zig", "pub const Prepared = struct {"],
   ]) {
     const preparation = read(path).split(marker)[1]?.split("pub fn deinit")[0];
     assert.ok(preparation);
@@ -4186,6 +4188,127 @@ function usesStandardLog(source) {
   return members.some(([, receiver]) => standard.has(receiver));
 }
 
+/**
+ * Comparisons of the folder a shared Task was saved in, letter by letter. The
+ * folder may have been moved since, with a link left in its place: whether it
+ * is the one in use, only `saved_change.sameDirectory` tells. Finds a `.root`
+ * given to a comparison in a file that knows shared Tasks, also by the name of
+ * a constant it was put in, or of a parameter it is passed as in that file.
+ */
+function storedFolderComparisons(file, source) {
+  if (file === "src/agent/session/saved_change.zig") return [];
+  const code = zigWithoutTests(source).replace(/\/\/[^\n]*/gu, "");
+  if (
+    !/\b(?:shared_session|saved_change|[sS]haredTarget|UnmadeSession)\b|\bdurable\.shared\b/u.test(
+      code,
+    )
+  )
+    return [];
+  // From the bracket at `open` to the one that closes it.
+  const bracketed = (open) => {
+    const [start, stop] = code[open] === "(" ? "()" : "{}";
+    let end = open + 1;
+    for (let depth = 1; end < code.length && depth > 0; end += 1)
+      depth += code[end] === start ? 1 : code[end] === stop ? -1 : 0;
+    return code.slice(open, end);
+  };
+  const names = [
+    ...code.matchAll(
+      /\b(?:const|var)\s+(\w+)\s*(?::[^=;]+)?=\s*[^;{]*\.root\b\s*(?:orelse[^;]*)?;/gu,
+    ),
+  ].map(([, name]) => name);
+  const scopes = [{ text: code, names }];
+  for (const [declared, name] of code.matchAll(/\bfn\s+(\w+)\(/gu)) {
+    const at = code.indexOf(declared) + declared.length - 1;
+    const parameters = bracketed(at);
+    const calls = [
+      ...code.matchAll(new RegExp(`(?<!fn\\s)\\b${name}\\(`, "gu")),
+    ].map((call) => bracketed(call.index + call[0].length - 1));
+    const passed = [...parameters.matchAll(/(\w+)\s*:/gu)]
+      .map(([, parameter]) => parameter)
+      .filter((_, index) =>
+        calls.some((call) =>
+          /\.root$/u.test(call.slice(1, -1).split(",")[index]?.trim() ?? ""),
+        ),
+      );
+    if (passed.length > 0)
+      scopes.push({
+        text: bracketed(code.indexOf("{", at + parameters.length)),
+        names: passed,
+      });
+  }
+  const found = new Set();
+  for (const scope of scopes) {
+    const stored = new RegExp(
+      `\\.root\\b${scope.names.map((name) => `|(?<![.\\w])${name}\\b`).join("")}`,
+      "u",
+    );
+    for (const call of scope.text.matchAll(
+      /\b(?:mem\.(?:eql|order|startsWith|endsWith|indexOf)|ascii\.\w*IgnoreCase|spelledAlike)(?=\()/gu,
+    )) {
+      let end = call.index + call[0].length + 1;
+      for (let depth = 1; end < scope.text.length && depth > 0; end += 1)
+        depth += scope.text[end] === "(" ? 1 : scope.text[end] === ")" ? -1 : 0;
+      const text = scope.text.slice(call.index, end);
+      if (stored.test(text)) found.add(`${file}: ${text}`);
+    }
+  }
+  return [...found];
+}
+
+/**
+ * Where the same spelling saves asking the disk, and another decides nothing:
+ * an opening then waits for a look, and folders are listed once more.
+ */
+const spelledAlikeUses = new Set([
+  "src/product/control/shared_watch.zig: spelledAlike(root, target.root)",
+  "src/product/control/shared_watch.zig: spelledAlike(known.root, root)",
+  "src/product/task/sharing_runtime.zig: spelledAlike(known, saved.root)",
+]);
+
+test("only one function tells whether a shared Task's folder is the one in use", () => {
+  const found = zigFiles("src/").flatMap((file) =>
+    storedFolderComparisons(file, read(file)),
+  );
+  assert.deepEqual(new Set(found), spelledAlikeUses);
+});
+
+test("the shared folder rule rejects comparisons letter by letter", () => {
+  const knows = 'const saved_change = @import("x");\n';
+  for (const source of [
+    "if (std.mem.eql(u8, session.root, directory)) {}",
+    "const same = std.mem.eql(u8, folder orelse return, (binding.root));",
+    "if (std.ascii.eqlIgnoreCase(task.durable.shared.binding().?.root, root)) {}",
+    "const kept = target.root;\nif (!mem.eql(u8, root, kept)) {}",
+    "if (saved_change.spelledAlike(binding.root, root)) return .same;",
+    "fn elsewhere(root: []const u8, saved: []const u8) bool {\n  return !std.mem.eql(u8, saved, root);\n}\nconst moved = elsewhere(root, target.root);",
+  ])
+    assert.equal(
+      storedFolderComparisons("src/product/x.zig", knows + source).length,
+      1,
+      source,
+    );
+  for (const source of [
+    "const same = try saved_change.sameDirectory(arena, io, root, binding.root);",
+    "if (std.mem.eql(u8, id, &binding.session_id)) use(binding.root);",
+    "// std.mem.eql(u8, binding.root, root)",
+    'test "a" { try expect(std.mem.eql(u8, binding.root, root)); }',
+  ])
+    assert.deepEqual(
+      storedFolderComparisons("src/product/x.zig", knows + source),
+      [],
+      source,
+    );
+  // Folders of something else, in a file that knows nothing of shared Tasks.
+  assert.deepEqual(
+    storedFolderComparisons(
+      "src/product/x.zig",
+      "std.mem.eql(u8, info.root, root)",
+    ),
+    [],
+  );
+});
+
 test("product logging uses registered events", () => {
   for (const file of zigFiles("src/"))
     assert.equal(usesStandardLog(read(file)), false, file);
@@ -4254,17 +4377,26 @@ test("Native SDK use needs no compatibility seam", () => {
   ])
     assert.ok(!existsSync(new URL(path, root)), `retired: ${path}`);
   assert.doesNotMatch(read("build.zig"), /test-installed-host/);
-  // HTML outputs go to the default browser. One in the Workspace root goes
-  // as a file, through Runtime.defaultApp and Runtime.openPath. One in a
-  // folder goes as its local web site, through the system opener and only
-  // with the URL the site owner built: http://127.0.0.1:<port>/<name>.
+  // An HTML file opened in the default browser goes as its local web site,
+  // through the system opener and only with the URL the site owner built:
+  // http://127.0.0.1:<port>/<name>. Only from the root of a directory the
+  // user chose does it go as a file, through Runtime.defaultApp and
+  // Runtime.openPath.
+  const asSite = read("src/app/platform.zig").match(
+    /\n {4}fn opensAsSite\([\s\S]*?\n {4}\}\n/,
+  )?.[0];
+  assert.ok(asSite);
+  assert.match(
+    asSite,
+    /return root == \.own or std\.mem\.indexOfScalar\(u8, relative, '\/'\) != null;/,
+  );
   const platformAdapter = read("src/app/platform.zig");
   assert.doesNotMatch(
     platformAdapter,
     /AssocQueryString|ShellExecute|LSCopyDefaultApplication|LSOpenFromURLSpec|metawork_output_browser_handoff/,
   );
   const browserOpen = platformAdapter.match(
-    /\.browser => if \(inFolder\(self\.relative\)\) try self\.openSite\(\) else \{[\s\S]*?\n {16}\},/,
+    /\.browser => if \(opensAsSite\(self\.root_kind, self\.relative\)\) try self\.openSite\(\) else \{[\s\S]*?\n {16}\},/,
   )?.[0];
   assert.ok(browserOpen);
   assert.match(
@@ -4284,13 +4416,39 @@ test("Native SDK use needs no compatibility seam", () => {
     siteOpen,
     /openPath|defaultApp|directoryFileUrl|absolutePath|nativePath|"http/,
   );
-  // The adapter activates a site in that one place, with what its worker
+  // The Task panel's web pages take it from the same site, and are the only
+  // other place one goes: the adapter hands them the site and no URL.
+  const sitePage = platformAdapter.match(
+    /\n {8}fn showIn\(self: \*FileEffect, [\s\S]*?\n {8}\}\n/,
+  )?.[0];
+  assert.ok(sitePage);
+  assert.match(
+    sitePage,
+    /output_file\.revalidateName\([\s\S]*sites\.activate\(site\);\s*pages\.openFile\(page\.id, page\.bounds, site, self\.relative\)/,
+  );
+  assert.doesNotMatch(
+    sitePage,
+    /openExternalUrl|openPath|absolutePath|\.url\(\)|"http/,
+  );
+  // The adapter activates a site in those two places, with what its worker
   // prepared; the URL is built only from the site owner's port and the name
   // the request rules accept.
-  assert.equal([...platformAdapter.matchAll(/\.activate\(/g)].length, 1);
+  assert.equal([...platformAdapter.matchAll(/\.activate\(/g)].length, 2);
   assert.match(
     platformAdapter,
-    /self\.site = try sites\.prepare\(self\.root, self\.relative, cancelled\)/,
+    /self\.site = try sites\.prepare\(self\.root, self\.root_kind, self\.relative, cancelled\)/,
+  );
+  // What a Workspace's root is, and so how an HTML file in it opens and how
+  // much of it a site serves, is Product's to say from the Workspace's kind.
+  // The Renderer names none.
+  assert.match(
+    read("src/product/control/files.zig"),
+    /fn rootKindOf\(kind: product_workspace\.Kind\) control_ports\.RootKind \{\s*return switch \(kind\) \{\s*\.automatic => \.own,\s*\.manual => \.chosen,/,
+  );
+  assert.doesNotMatch(
+    read("src/bridge/dispatcher.zig").split(/\ntest "/u, 1)[0] +
+      read("src/bridge/handlers.zig"),
+    /RootKind|root_kind|own_root/,
   );
   // What the files run, before their tests.
   const production = (file) =>
@@ -4322,8 +4480,15 @@ test("Native SDK use needs no compatibility seam", () => {
   );
   // The Bridge and the Renderer never name a site, its port or its URL.
   assert.doesNotMatch(
-    read("src/bridge/dispatcher.zig") + read("src/bridge.zig"),
+    read("src/bridge/dispatcher.zig") +
+      read("src/bridge/web_page.zig") +
+      read("src/bridge.zig"),
     /web_site|WebSite|web-sites/,
+  );
+  // Of a page on its own site Application reports the file alone.
+  assert.match(
+    read("src/app/web_pages.zig"),
+    /\.address = if \(shown == null\) address else null,\s*\.file = shown,/,
   );
   // The WebView engine comes from the SDK, no process reads the system
   // language, and ⌘Q is an ordinary shutdown.
@@ -4591,6 +4756,8 @@ test("only the owners of the whole data directory are handed it", () => {
       "const claim = instance.claim(init.io, init.gpa, init.minimal.args, paths_state.dataDir());",
       "var lease = (instance_lease.acquireWithin(init.io, paths_state.dataDir(), instance_lease.wait_ms) catch |err| {",
       // The execution process, which closes it to the Agent.
+      ".data_root = paths_state.dataDir(),",
+      // The check that sessions shared with MetaCodes stay out of it.
       ".data_root = paths_state.dataDir(),",
       // The identity migration, before and after history, and on request.
       ".data_dir = paths_state.dataDir(),",
@@ -4918,7 +5085,9 @@ function instanceEffectsViolations(source) {
 function runnerPermissions(source) {
   const match = source
     .replace(/\/\/[^\n]*/g, "")
-    .match(/\.security\s*=\s*\.\{\s*\.permissions\s*=\s*&\.\{([^}]*)\}/);
+    .match(
+      /fn securityPolicy\([^)]*\) native_sdk\.SecurityPolicy \{\s*return \.\{\s*\.permissions\s*=\s*&\.\{([^}]*)\}/,
+    );
   return match
     ? match[1]
         .split(",")
@@ -4968,6 +5137,11 @@ test("the Runtime grants reach only openPath and the five updater requests", () 
     runnerPermissions(read("src/app.zig")),
   );
   assert.match(read("src/app.zig"), /\.js_window_api = false,/);
+  // The runner is given that policy itself.
+  assert.match(
+    read("src/app.zig"),
+    /runner\.runWithOptions\([\s\S]*?\n        \.security = securityPolicy\(app\.automation\.allowedOrigins\(bridge_api\.policy\.origins\(mode\)\)\),\n    \}, init\);/,
+  );
   const policy = read("src/bridge/policy.zig");
   assert.deepEqual(builtinBridgeCommands(policy), sdkUpdaterRequests);
   assert.match(
@@ -5039,10 +5213,82 @@ test("the Runtime grants reach only openPath and the five updater requests", () 
   );
   assert.deepEqual(
     runnerPermissions(
-      '.security = .{\n    .permissions = &.{ native_sdk.security.permission_filesystem, "window" },',
+      'fn securityPolicy(main_origins: []const []const u8) native_sdk.SecurityPolicy {\n    return .{\n    .permissions = &.{ native_sdk.security.permission_filesystem, "window" },',
     ),
     ["native_sdk.security.permission_filesystem", '"window"'],
   );
+});
+
+test("only Application's web pages are child WebViews, without a Bridge", () => {
+  const owner = "src/app/web_pages.zig";
+  const production = (file) =>
+    read(file)
+      .split(/\n(?:const Fixture = struct|test ")/u, 1)[0]
+      .replace(/\/\/[^\n]*/g, "");
+  // The SDK's view calls take any label, `main` included, so one owner makes
+  // them, and only for its own fixed labels.
+  const viewCalls =
+    /\.(?:createView|updateView|closeView|focusView|webViewAction|createShellViews)\(/u;
+  for (const file of zigFiles("src/"))
+    if (file !== owner)
+      assert.doesNotMatch(read(file).split(/\ntest "/u, 1)[0], viewCalls, file);
+  const pages = production(owner);
+  for (const [, label] of pages.matchAll(
+    /\.(?:updateView|closeView|webViewAction)\(window_id, ([^,)]+)/gu,
+  ))
+    assert.equal(label, "labels[index]");
+  assert.deepEqual(
+    [...pages.matchAll(/\.label = (\S+),/gu)].map(([, label]) => label),
+    ["label", "labels[index]"],
+  );
+  assert.deepEqual(
+    [...pages.matchAll(/\.bridge_enabled = (\w+)/gu)].map(([, on]) => on),
+    ["false"],
+  );
+  assert.match(
+    pages,
+    /std\.fmt\.comptimePrint\("web-page-\{d\}", \.\{number\}\)/u,
+  );
+  // What a page reports is told to the Renderer and recorded nowhere.
+  assert.doesNotMatch(pages, /log|std\.debug|writeFile/u);
+  assert.match(
+    read("src/app.zig"),
+    /\.navigation = \.\{ \.allowed_origins = main_origins \},[\s\S]*?\.webviews = &web_pages\.policies,/u,
+  );
+  // The SDK also tells the main page itself, naming views: the Renderer
+  // takes Application's event alone.
+  const sdkPageEvents =
+    /webview:(?:navigate|new-window)|\bon(?:<[^>]*>)?\(\s*["'`]download["'`]/u;
+  for (const file of filesWithExtensions("frontend/src/", [".ts", ".tsx"]))
+    assert.doesNotMatch(read(file), sdkPageEvents, file);
+  assert.match('bridge.on<unknown>("download", consume)', sdkPageEvents);
+  // A request names a page, never a view.
+  const requests = [
+    ...read("src/bridge/handlers.zig").matchAll(
+      /pub const WebPage\w+ = struct \{([^}]*)\};/gu,
+    ),
+  ];
+  assert.equal(requests.length, 6);
+  for (const [, fields] of requests)
+    for (const [, field] of fields.matchAll(/(\w+):/gu))
+      assert.ok(
+        [
+          "generation",
+          "operationId",
+          "pageId",
+          "target",
+          "url",
+          "bounds",
+          "action",
+          "x",
+          "y",
+          "width",
+          "height",
+          "scale",
+        ].includes(field),
+        field,
+      );
+  assert.match("runtime.updateView(1, label, patch)", viewCalls);
 });
 
 test("Host URL handoff preserves denied WebView navigation", () => {
@@ -5144,6 +5390,7 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
     "app.previous_exit_unclean": "fault report_bytes origin",
     "app.fault_capture_unavailable": "origin reason",
     "app.office_skill_unavailable": "error origin",
+    "app.shared_sessions_resolved": "source reason origin",
   };
   const seen = new Set();
   for (const path of [
@@ -5151,6 +5398,7 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
     "src/app/inbox_coordinator.zig",
     "src/app/update_log.zig",
     "src/app/feedback_coordinator.zig",
+    "src/app/shared_sessions.zig",
     "src/app.zig",
   ]) {
     for (const [, event, args] of read(path).matchAll(
@@ -5231,6 +5479,7 @@ test("execution logging owners only emit classified failures, identifiers and me
       "commit_available_mib",
       "commit_limit_mib",
     ],
+    "execution.start_refused": ["origin", "process_number", "reason"],
     "execution.exiting": [
       "origin",
       "reason",
@@ -5250,6 +5499,7 @@ test("execution logging owners only emit classified failures, identifiers and me
     ],
     "agent.runtime_shutdown_failed": ["origin", "reason"],
     "agent.write_rules_not_carried": ["origin", "patterns", "not_carried"],
+    "agent.observation_dropped": ["origin", "kind", "recognized"],
     "app.timer_gap": ["observer", "gap_ms"],
     "host_tool.failed": [
       "task_id",
@@ -5550,8 +5800,6 @@ const outputPresentationFiles = [
   "frontend/src/features/tasks/DescribedFileCard.tsx",
   "frontend/src/features/tasks/media-grid.ts",
   "frontend/src/features/tasks/RunOutputs.tsx",
-  "frontend/src/features/tasks/OutputFileRow.tsx",
-  "frontend/src/features/tasks/OutputVersions.tsx",
   "frontend/src/features/task-panel/TaskSidePanel.tsx",
 ];
 
@@ -5710,6 +5958,120 @@ test("transition T7 knows the earlier places of configuration files in one modul
     ["src/app.zig", "config_files.earlier_places.resolve(&directories);"],
   ])
     assert.notDeepEqual(earlierPlacesViolations(file, source), [], source);
+});
+
+/**
+ * Transition T8 (docs/transition-compatibility.md): the directory 0.3.11 kept
+ * copies of delivered files in is named only by its module, which only
+ * Application's composition reaches, and by the directory register, which
+ * keeps it closed to the Agent. Nothing keeps, reads or lists copies again.
+ */
+const earlierCopies = "src/app/earlier_output_copies.zig";
+
+function earlierCopiesViolations(file, source) {
+  if (file === earlierCopies) return [];
+  const code = zigWithoutTests(source).replace(/\/\/[^\n]*/gu, "");
+  return [
+    ...code.matchAll(
+      /\b(?:directory|get|path)\((?:[^()]*,\s*)?\.outputs\)|\bdata_directories\.Directory\.outputs\b/gu,
+    ),
+    ...(file === "src/app.zig"
+      ? code.matchAll(/\bearlier_output_copies\.(?!directory\(|zig"\);)/gu)
+      : code.matchAll(/\bearlier_output_copies\b/gu)),
+  ].map(([use]) => `${file}: ${use}`);
+}
+
+test("transition T8 names the output copies of 0.3.11 in one module", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(earlierCopiesViolations(file, read(file)), [], file);
+  assert.match(read(earlierCopies), /return paths\.directory\(\.outputs\);/u);
+  // The cleaner alone is handed it, and it stays registered until it is gone.
+  assert.match(
+    read("src/app.zig"),
+    /const retired_directories = [^;]*earlier_output_copies\.directory\(&paths_state\)[^;]*;/u,
+  );
+  assert.match(read("src/app/data_directories.zig"), /^ {4}outputs,$/mu);
+  for (const [file, source] of [
+    ["src/app/stores.zig", "const root = paths.directory(.outputs);"],
+    ["src/app.zig", "const root = paths_state.directory(.outputs);"],
+    [
+      "src/app/stores.zig",
+      "const path = try data_directories.path(allocator, root, .outputs);",
+    ],
+    [
+      "src/app/stores.zig",
+      'const copies = @import("earlier_output_copies.zig");',
+    ],
+    ["src/app.zig", "earlier_output_copies.keep(io);"],
+  ])
+    assert.notDeepEqual(earlierCopiesViolations(file, source), [], source);
+});
+
+/**
+ * Transition T9 (docs/transition-compatibility.md): what gives the Tasks and
+ * plans of earlier versions an effort is one module. Only the two stores that
+ * load them reach it, and nothing else looks for a Task without one.
+ */
+const earlierEfforts = "src/product/control/earlier_reasoning_efforts.zig";
+const earlierEffortsUsers = ["src/app/stores.zig", "src/app/history_store.zig"];
+
+function earlierEffortsViolations(file, source) {
+  if (file === earlierEfforts) return [];
+  let code = zigWithoutTests(source).replace(/\/\/[^\n]*/gu, "");
+  // Product Control's surface passes it on, and does nothing else with it.
+  if (file === "src/product/control.zig")
+    code = code
+      .replace(
+        'const earlier_efforts_impl = @import("control/earlier_reasoning_efforts.zig");',
+        "",
+      )
+      .replace(
+        "pub const EarlierReasoningEfforts = earlier_efforts_impl.EarlierReasoningEfforts;",
+        "",
+      );
+  return [
+    ...code.matchAll(/\breasoning_effort\s+IS\s+(?:NOT\s+)?NULL\b/giu),
+    ...(earlierEffortsUsers.includes(file)
+      ? []
+      : code.matchAll(
+          /\bEarlierReasoningEfforts\b|\bearlier_reasoning_efforts\b/gu,
+        )),
+    ...(["src/product/models.zig", "src/product/models/runtime.zig"].includes(
+      file,
+    )
+      ? []
+      : code.matchAll(/\bdecodeReasoningEfforts\b/gu)),
+  ].map(([use]) => `${file}: ${use}`);
+}
+
+test("transition T9 fills the efforts of old Tasks and plans in one module", () => {
+  for (const file of zigFiles("src/"))
+    if (!file.endsWith("_test.zig"))
+      assert.deepEqual(earlierEffortsViolations(file, read(file)), [], file);
+  assert.match(read(earlierEfforts), /WHERE reasoning_effort IS NULL/u);
+  for (const [file, source] of [
+    [
+      "src/product/task/runtime.zig",
+      "const old = product.EarlierReasoningEfforts{};",
+    ],
+    [
+      "src/app.zig",
+      "const efforts: product_control.EarlierReasoningEfforts = .{};",
+    ],
+    [
+      "src/product/control/persistence/codec.zig",
+      '"UPDATE tasks SET reasoning_effort=?1 WHERE reasoning_effort IS NULL",',
+    ],
+    [
+      "src/product/control.zig",
+      'const earlier = @import("control/earlier_reasoning_efforts.zig");',
+    ],
+    [
+      "src/app/stores.zig",
+      "const entries = try models.decodeReasoningEfforts(allocator, bytes);",
+    ],
+  ])
+    assert.notDeepEqual(earlierEffortsViolations(file, source), [], source);
 });
 
 /**
