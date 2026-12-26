@@ -1329,6 +1329,27 @@ test("a poisoned Session shows a neutral unavailable Composer placeholder", () =
   assert.doesNotMatch(markup, /End this task and start a new one/);
 });
 
+test("a Conversation that is lost says so in the Composer, and one that only cannot go on now does not", () => {
+  const lost =
+    /This task(?:'|&#x27;)s conversation can(?:'|&#x27;)t be recovered, so it can(?:'|&#x27;)t go on\. You can still view and copy it; start a new task to continue/;
+  const placeholder = (unavailableReason) =>
+    render({ unavailable: true, unavailableReason }).match(
+      /<textarea[^>]*>/,
+    )?.[0] ?? "";
+  assert.match(placeholder("conversation_lost"), lost);
+  assert.doesNotMatch(placeholder("conversation_lost"), /right now/);
+  for (const reason of [
+    "checkpoint_unavailable",
+    "persistence_unavailable",
+    "runtime_unavailable",
+    "authority_unavailable",
+    "workspace_unavailable",
+  ]) {
+    assert.match(placeholder(reason), /This task cannot continue right now/);
+    assert.doesNotMatch(placeholder(reason), lost);
+  }
+});
+
 test("execution target incompatibility does not mislabel the Conversation as lost", () => {
   const markup = render({
     unavailable: true,

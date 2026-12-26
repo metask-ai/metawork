@@ -6674,6 +6674,13 @@ test "a checkpoint that cannot be used leaves the other Tasks their conversation
             fake_core.setRestoredLogicalId(self.logical_ids[task_id - 1]);
         }
 
+        /// Whether the view of `task_id` says that its conversation is lost.
+        fn saidLost(self: *@This(), task_id: u64) !bool {
+            var buffer: [256 * 1024]u8 = undefined;
+            const view = try self.control.writeViewFixture(&buffer, .{ .task_id = task_id });
+            return std.mem.indexOf(u8, view, "\"continuationUnavailableReason\":\"conversation_lost\"") != null;
+        }
+
         /// Sends a message to `task_id`; why it was not sent, or null once
         /// its Run ended.
         fn send(self: *@This(), operation: []const u8, task_id: u64) !?task_state.SendInputReason {
@@ -6759,7 +6766,11 @@ test "a checkpoint that cannot be used leaves the other Tasks their conversation
             }
             try std.testing.expect(task.runtime.hasAttachedSession());
         }
+        // A file that only cannot be read now says nothing of what is in it,
+        // also once a message has tried.
+        try std.testing.expectEqual(fault != .unreadable, try saved.saidLost(1));
         try std.testing.expectEqual(.checkpoint_unavailable, (try saved.send("before", 1)).?);
+        try std.testing.expectEqual(fault != .unreadable, try saved.saidLost(1));
         if (held) |*blob| {
             blob.release();
             try std.testing.expectEqual(null, try saved.send("after", 1));

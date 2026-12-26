@@ -5748,6 +5748,7 @@ function decodeTask(
       "authority_unavailable",
       "runtime_unavailable",
       "history_read_only",
+      "conversation_lost",
     ] as const,
   );
   if (continuationAvailable !== (continuationUnavailableReason === null))

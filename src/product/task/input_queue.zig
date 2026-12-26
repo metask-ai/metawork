@@ -518,7 +518,7 @@ fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const p
         };
         const reason: SendInputReason = if (continuation == .unavailable) switch (continuation.unavailable) {
             .session_poisoned => .session_poisoned,
-            .checkpoint_unavailable => .checkpoint_unavailable,
+            .checkpoint_unavailable, .conversation_lost => .checkpoint_unavailable,
             .execution_rebind_required => .execution_rebind_required,
             .workspace_unavailable => .workspace_unavailable,
             // The Session has to be made anew, and was not given up.

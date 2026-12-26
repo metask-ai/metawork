@@ -10435,6 +10435,46 @@ test "pending model rebind never hides poisoned or closing attachment truth" {
     try std.testing.expectEqual(.closing, closing.continuation.unavailable);
 }
 
+test "a Task's conversation is lost only without a checkpoint to come and without a shared copy" {
+    const allocator = std.testing.allocator;
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    defer task.durable.shared.deinit(allocator);
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(1, "a")};
+    task.durable.runs = &runs;
+    const authority: ProjectionAuthority = .{
+        .shutting_down = false,
+        .task_persistence_ready = true,
+        .checkpoint_store_ready = true,
+        .execution_admission = .available,
+        .workspace_identity_exact = true,
+        .automatic_owner_exact = true,
+        .restore_capacity = .{ .admission = .available },
+        .authority_stable = true,
+        .model_selection_availability = .available,
+    };
+    // The turn's checkpoint may still be made.
+    runs[0].?.coverage = .pending;
+    try std.testing.expectEqual(.checkpoint_unavailable, runtime.recoveryProjectionWithAuthority(&task, authority).continuation.unavailable);
+    runs[0].?.coverage = .covered;
+    try std.testing.expectEqual(.conversation_lost, runtime.recoveryProjectionWithAuthority(&task, authority).continuation.unavailable);
+    // While it is being restored, or somebody works on it, that is not known.
+    task.runtime.active_operation = .{ .restore = .{ .id = 1 } };
+    try std.testing.expectEqual(.session_recovery_in_progress, runtime.recoveryProjectionWithAuthority(&task, authority).continuation.unavailable);
+    task.runtime.active_operation = .none;
+    var lease = try task.runtime.worker_leases.acquire();
+    try std.testing.expectEqual(.checkpoint_unavailable, runtime.recoveryProjectionWithAuthority(&task, authority).continuation.unavailable);
+    lease.deinit();
+    // No checkpoint ever had the turn: the conversation begins anew.
+    runs[0].?.coverage = .excluded;
+    try std.testing.expectEqual(.session_recovery_required, runtime.recoveryProjectionWithAuthority(&task, authority).continuation.unavailable);
+    // The shared copy has the conversation, whatever became of the checkpoint.
+    runs[0].?.coverage = .covered;
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    try std.testing.expectEqual(.checkpoint_unavailable, runtime.recoveryProjectionWithAuthority(&task, authority).continuation.unavailable);
+}
+
 test "a shared Task's open Session says a recovery is in progress only during one" {
     const allocator = std.testing.allocator;
     var runtime = try Runtime.init(allocator, 1);

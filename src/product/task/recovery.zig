@@ -22,6 +22,10 @@ pub const UnavailableReason = enum {
     authority_unavailable,
     runtime_unavailable,
     history_read_only,
+    /// Its Conversation goes on from a checkpoint, and it is certain that the
+    /// Task has none any more: there is none, its file is gone or damaged, or it
+    /// is not this history's. Never said while anything may still turn that.
+    conversation_lost,
 };
 
 pub const Capability = union(enum) { available, unavailable: UnavailableReason };
@@ -45,6 +49,9 @@ pub const CoreRecoveryAuthority = struct {
     checkpoint_available: bool = false,
     checkpoint_binding_exact: bool = false,
     checkpoint_history_exact: bool = false,
+    /// What is known of the checkpoint is all there will be, and nothing else
+    /// has the Conversation.
+    checkpoint_final: bool = false,
     workspace_identity_exact: bool = false,
     automatic_owner_exact: bool = false,
     authority_stable: bool = false,
@@ -79,7 +86,7 @@ pub fn evaluateRecoveryAdmission(facts: RecoveryAdmissionFacts) AdmissionDecisio
         if (!facts.core.checkpoint_available or
             !facts.core.checkpoint_binding_exact or
             !facts.core.checkpoint_history_exact)
-            return .{ .denied = .checkpoint_unavailable };
+            return .{ .denied = if (facts.core.checkpoint_final) .conversation_lost else .checkpoint_unavailable };
     }
     if (facts.execution_admission != .available)
         return .{ .denied = .execution_rebind_required };
@@ -199,6 +206,33 @@ test "covered history without a checkpoint remains fail closed" {
         UnavailableReason.checkpoint_unavailable,
         result.continuation.unavailable,
     );
+}
+
+test "a Conversation is lost only once its checkpoint is known not to be there, and nothing else has it" {
+    const Core = enum { available, binding_exact, history_exact };
+    for (std.enums.values(Core)) |missing| {
+        var facts = eligibleFacts();
+        switch (missing) {
+            .available => facts.core.checkpoint_available = false,
+            .binding_exact => facts.core.checkpoint_binding_exact = false,
+            .history_exact => facts.core.checkpoint_history_exact = false,
+        }
+        // Not known yet, or something else may have it.
+        try std.testing.expectEqual(UnavailableReason.checkpoint_unavailable, project(facts).continuation.unavailable);
+        facts.core.checkpoint_final = true;
+        const lost = project(facts);
+        try std.testing.expectEqual(UnavailableReason.conversation_lost, lost.continuation.unavailable);
+        try std.testing.expect(!lost.recovery_available);
+        // Without the store nobody can say what is in it.
+        facts.checkpoint_store_ready = false;
+        try std.testing.expectEqual(UnavailableReason.checkpoint_unavailable, project(facts).continuation.unavailable);
+        facts.checkpoint_store_ready = true;
+        facts.task_persistence_ready = false;
+        try std.testing.expectEqual(UnavailableReason.persistence_unavailable, project(facts).continuation.unavailable);
+    }
+    var usable = eligibleFacts();
+    usable.core.checkpoint_final = true;
+    try std.testing.expectEqual(UnavailableReason.session_recovery_required, project(usable).continuation.unavailable);
 }
 
 test "recovery admission is fail closed for every core prerequisite" {

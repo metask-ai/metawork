@@ -577,6 +577,10 @@ pub fn recoveryAdmissionFacts(
                 task_policy.checkpointMatchesCurrentHistory(task, record)
             else
                 false,
+            // A turn that still waits for its checkpoint may bring one, and a
+            // shared conversation goes on from the shared copy.
+            .checkpoint_final = task.durable.shared.bindingConst() == null and
+                !task_policy.hasPendingConversationCoverage(task) and !task.runtime.worker_leases.hasLive(),
             .workspace_identity_exact = external.workspace_identity_exact,
             .automatic_owner_exact = external.automatic_owner_exact,
             .authority_stable = !self.recovery_poisoned and external.authority_stable,

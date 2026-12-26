@@ -2176,6 +2176,8 @@ export type TaskView = {
     | "authority_unavailable"
     | "runtime_unavailable"
     | "history_read_only"
+    /** Nothing has the conversation any more: it never goes on. */
+    | "conversation_lost"
     | null;
   continuationRecoveryAvailable: boolean;
   archived: boolean;

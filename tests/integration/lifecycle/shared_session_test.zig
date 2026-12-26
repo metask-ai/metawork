@@ -3542,6 +3542,37 @@ test "a session whose first Run was cut short is given up only when the director
     try std.testing.expect(rig.binding(draftless) != null);
 }
 
+test "a shared Task whose checkpoint is gone goes on from the shared copy, and only one without a copy is said to be lost" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const shared = try rig.create();
+    const id = rig.binding(shared).?.session_id;
+    rig.new_tasks_share = false;
+    const alone = try rig.create();
+    var paths: [2][160]u8 = undefined;
+    var gone: [2][]const u8 = undefined;
+    for ([_]u64{ shared, alone }, &paths, &gone) |task_id, *storage, *path| {
+        for ([_][]const u8{ "Turn 01", "Turn 02" }) |text| try rig.say(task_id, text);
+        const blob = rig.task(task_id).durable.checkpoint.?.blob;
+        path.* = try std.fmt.bufPrint(storage, "store/{d}/{d}-{s}.ckpt", .{ task_id, blob.generation, std.fmt.bytesToHex(blob.digest, .lower) });
+    }
+    rig.close();
+    for (gone) |path| try rig.dir.deleteFile(io, path);
+    try rig.open();
+
+    const lost = "\"continuationUnavailableReason\":\"conversation_lost\"";
+    const buffer = try allocator.alloc(u8, 1024 * 1024);
+    defer allocator.free(buffer);
+    for ([_]u64{ shared, alone }) |task_id| {
+        try std.testing.expectEqual(.blob_missing, rig.task(task_id).durable.checkpoint_anchor);
+        const view = try rig.host.control.writeViewFixture(buffer, .{ .task_id = task_id });
+        try std.testing.expectEqual(task_id == alone, std.mem.indexOf(u8, view, lost) != null);
+    }
+    try rig.say(shared, "Turn 03");
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03" });
+}
+
 test "a Task from before sharing goes on from its checkpoint and never reaches the shared directory" {
     var rig: Rig = undefined;
     try rig.init();

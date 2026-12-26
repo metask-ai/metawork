@@ -1473,6 +1473,8 @@ export const enUS = {
   "run.placeholder_archived": "Restore this task to continue",
   "run.placeholder_closing": "This task is ending",
   "run.placeholder_unavailable": "This task cannot continue right now",
+  "run.placeholder_conversation_lost":
+    "This task's conversation can't be recovered, so it can't go on. You can still view and copy it; start a new task to continue",
   "run.placeholder_execution_rebind_required":
     "The current execution cannot run this conversation. Switch to an account or connection that supports the task model",
   "run.placeholder_history_read_only":

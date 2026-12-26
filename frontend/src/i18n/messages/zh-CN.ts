@@ -1306,6 +1306,8 @@ export const zhCN: Record<MessageId, string> = {
   "run.placeholder_archived": "恢复此任务后才能继续",
   "run.placeholder_closing": "此任务正在结束",
   "run.placeholder_unavailable": "当前任务暂时无法继续",
+  "run.placeholder_conversation_lost":
+    "此任务的对话已无法恢复，不能继续发送；之前的内容仍可查看和复制，请新建任务继续",
   "run.placeholder_execution_rebind_required":
     "当前执行配置无法承载此会话，请切换到支持该任务模型的账号或连接",
   "run.placeholder_history_read_only":
