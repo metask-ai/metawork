@@ -6,7 +6,9 @@ import type {
   ProviderCreateResult,
   ReasoningEffort,
   ReasoningEffortResult,
+  TaskReasoningEffortResult,
 } from "../../contracts/contracts.ts";
+import type { MessageId } from "../../i18n/context.ts";
 import type { BridgeClient } from "../../services/client.ts";
 import type { ModelRequests } from "../../services/requests/models.ts";
 import {
@@ -220,16 +222,46 @@ type EffortModel = Pick<
   "selectionId" | "modelRef" | "reasoningEffort"
 >;
 
+/** Why an effort was not set, in the words of the menu it was chosen in. */
+function effortRefusal(
+  result: ReasoningEffortResult | TaskReasoningEffortResult,
+): MessageId | null {
+  if (result.accepted) return null;
+  switch ("reason" in result ? result.reason : result.errorCode) {
+    case "unavailable":
+    case "model_selection_changed":
+      return "model_picker.effort_unavailable";
+    case "read_failed":
+      return "model_picker.effort_read_failed";
+    case "model_changed":
+      return "mutation.reason.model_changed";
+    case "persistence_outcome_unknown":
+      return "model_picker.effort_unconfirmed";
+    case "task_unavailable":
+      return "mutation.reason.task_unavailable";
+    default:
+      return "model_picker.effort_not_saved";
+  }
+}
+
+type EffortHost = {
+  models: Pick<BridgeClient["models"], "setReasoningEffort">;
+  tasks: Pick<BridgeClient["tasks"], "setReasoningEffort">;
+};
+
 /**
- * The reasoning effort of the model the composer shows: one choice at a
+ * The reasoning effort of the model the composer shows, for the Task shown
+ * or, without one, for the new Tasks to come: one choice at a
  * time in a generation, with its feedback. A result or a
  * failure awaits the committed view in its generation before it shows; one
  * that ends in a newer generation shows nothing, and a choice can be made
  * at once in the new one.
  */
 export function useReasoningEffort() {
-  const client: ModelsHost = useHostClient();
-  const command = useHostCommand<ReasoningEffortResult>({
+  const client: EffortHost = useHostClient();
+  const command = useHostCommand<
+    ReasoningEffortResult | TaskReasoningEffortResult
+  >({
     exclusive: true,
     refresh: true,
     refreshOnError: true,
@@ -237,30 +269,37 @@ export function useReasoningEffort() {
   async function select(
     option: EffortModel | undefined,
     effort: ReasoningEffort,
+    taskId: string | null,
   ) {
     if (!option?.reasoningEffort) return;
-    const audience = { scope: "execution" } as const;
+    const audience: StatusAudience =
+      taskId === null ? { scope: "execution" } : { scope: "task", taskId };
     await command.run(
-      () => client.models.setReasoningEffort(option.modelRef, effort),
+      (): Promise<ReasoningEffortResult | TaskReasoningEffortResult> =>
+        taskId === null
+          ? client.models.setReasoningEffort(option.modelRef, effort)
+          : client.tasks.setReasoningEffort(taskId, option.modelRef, effort),
       {
+        // One choice for a Task at a time, its model's included.
+        key: taskId === null ? undefined : `task:${taskId}`,
         feedback: {
-          source: `model-effort:${option.selectionId}`,
+          source:
+            taskId === null
+              ? `model-effort:${option.selectionId}`
+              : `task-model:${taskId}`,
           audience,
-          settle: (result) =>
-            result.kind === "failed"
-              ? attentionStatus("model_picker.effort_not_saved", audience, {
+          settle: (result) => {
+            if (result.kind === "failed")
+              return attentionStatus(
+                "model_picker.effort_not_saved",
+                audience,
+                {
                   diagnostic: errorText(result.error),
-                })
-              : result.value.accepted
-                ? null
-                : attentionStatus(
-                    result.value.errorCode === "unavailable"
-                      ? "model_picker.effort_unavailable"
-                      : result.value.errorCode === "read_failed"
-                        ? "model_picker.effort_read_failed"
-                        : "model_picker.effort_not_saved",
-                    audience,
-                  ),
+                },
+              );
+            const refusal = effortRefusal(result.value);
+            return refusal && attentionStatus(refusal, audience);
+          },
         },
       },
     );

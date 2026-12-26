@@ -11593,14 +11593,16 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .web-page-toolbar {
   display: flex;
   flex: none;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
   padding: 6px 8px;
   border-bottom: 1px solid var(--ui-border);
 }
+/* Beside an open file tree it takes a line of its own, where its text shows. */
 .web-page-address {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 104px;
   margin: 0 4px;
 }
 .web-page-notice {

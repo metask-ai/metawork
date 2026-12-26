@@ -48,6 +48,8 @@ export const zhCN: Record<MessageId, string> = {
   "model_picker.vip_locked": "当前等级暂不可用",
   "model_picker.effort_unavailable": "这个推理强度现在不能设置。",
   "model_picker.effort_not_saved": "推理强度没有保存，仍按原来的设置。",
+  "model_picker.effort_unconfirmed":
+    "推理强度的保存结果尚未确认，请恢复任务历史后再发送。",
   "model_picker.effort_read_failed":
     "暂时无法读取已保存的推理强度，这次不能更改。原文件没有改动，请重启 MetaWork 再试。",
   "task.project_change_body": "更改所属项目会保留这条会话的工作目录。",
@@ -1890,10 +1892,13 @@ export const zhCN: Record<MessageId, string> = {
   "web_page.reload": "刷新",
   "web_page.stop": "停止加载",
   "web_page.address": "网址",
+  "web_page.file": "正在显示的文件",
   "web_page.address_placeholder": "输入网址",
   "web_page.open_in_browser": "用浏览器打开",
   "web_page.not_address": "这不是网址。请输入网址，例如 example.com。",
   "web_page.download_refused": "这里不能下载文件，请用浏览器打开后下载。",
+  "web_page.incomplete":
+    "这个网页还用到旁边的文件，这里显示不全，请用浏览器打开。",
   "web_page.problem.network": "无法连接到这个网站。请检查网络后重试。",
   "web_page.problem.host_not_found": "找不到这个网站。请检查网址是否正确。",
   "web_page.problem.timeout": "网站太久没有响应。",

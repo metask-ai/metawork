@@ -2683,6 +2683,90 @@ test("App sets a model's reasoning effort through Models and keeps Host's value 
   assert.equal(screen.queryByRole("radiogroup"), null);
 });
 
+test("a reasoning effort chosen in a Task is that Task's, shows Host's value, and says why it was refused", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const provider = fixture.snapshot.models.providers[0];
+  const modelRef = { sourceId: "metask", modelId: "kimi-k3.1-pro" };
+  provider.models = [
+    {
+      ...provider.models[0],
+      id: modelRef.modelId,
+      displayName: "kimi-k3.1-pro",
+      reasoningEffort: { efforts: ["low", "high", "max"], selected: "max" },
+    },
+  ];
+  fixture.task.modelIntent = {
+    modelRef,
+    selectionRevision: "1",
+    state: "committed",
+  };
+  fixture.task.reasoningEffort = "high";
+  await fixture.publish();
+  const { ModelRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/models.ts",
+  );
+  const { TaskRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/tasks.ts",
+  );
+  const forNewTasks = ctx.mock.method(
+    ModelRequests.prototype,
+    "setReasoningEffort",
+    async () => assert.fail("a Task's choice is not for new Tasks"),
+  );
+  let answer = async () => {
+    fixture.task.reasoningEffort = "low";
+    return { accepted: true, taskId: fixture.task.id, reason: null };
+  };
+  const setEffort = ctx.mock.method(
+    TaskRequests.prototype,
+    "setReasoningEffort",
+    () => answer(),
+  );
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  await user.click(
+    await screen.findByRole("button", { name: "Model details" }),
+  );
+  const group = await screen.findByRole("radiogroup", {
+    name: "Reasoning effort",
+  });
+  const checked = () =>
+    within(group)
+      .getAllByRole("radio")
+      .filter((radio) => radio.getAttribute("aria-checked") === "true")
+      .map((radio) => radio.textContent)
+      .join();
+  // The Task's own, not the one last chosen for the model.
+  assert.equal(checked(), "High");
+  await user.click(within(group).getByRole("radio", { name: "Low" }));
+  assert.deepEqual(setEffort.mock.calls[0].arguments, [
+    fixture.task.id,
+    modelRef,
+    "low",
+  ]);
+  await waitFor(() => assert.equal(checked(), "Low"));
+
+  answer = async () => ({
+    accepted: false,
+    taskId: fixture.task.id,
+    reason: "persistence_failed",
+  });
+  await waitFor(() =>
+    assert.equal(
+      within(group).getByRole("radio", { name: "Max" }).disabled,
+      false,
+    ),
+  );
+  await user.click(within(group).getByRole("radio", { name: "Max" }));
+  // Shown once, beside what is read aloud.
+  await screen.findByText(
+    "The reasoning effort wasn't saved; the previous one still applies.",
+    { selector: "strong" },
+  );
+  assert.equal(checked(), "Low");
+  assert.equal(forNewTasks.mock.callCount(), 0);
+});
+
 test("the task model menu omits routine help but still explains a VIP lock", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
   const user = userEvent.setup({ document });

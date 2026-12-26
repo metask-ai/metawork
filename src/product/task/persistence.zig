@@ -835,6 +835,8 @@ pub const TaskWire = struct {
     last_live_profile_run_id: ?u64 = null,
     binding: BindingWire,
     model_intent: ?ModelIntentWire = null,
+    /// A `KeptReasoningEffort` by name; null as `DurableTaskRecord` has it.
+    reasoning_effort: ?[]const u8 = null,
     next_run_generation: u64,
     /// The highest compaction boundary this Task has observed. Positions at
     /// or below it were summarized away and can no longer be named.
@@ -1487,7 +1489,7 @@ pub const UiRecordWire = struct {
     redacted: bool,
     agent_request_id: []const u8 = "",
     /// The order of the call it asked about, once that call was reported.
-    /// Null in every record written before migration 39.
+    /// Null in every record written before migration 40.
     tool_order: ?u64 = null,
     permission: ?PermissionSummaryWire = null,
     answered_by: ?[]const u8 = null,
@@ -1786,6 +1788,7 @@ pub fn projectTask(
             .model_id = intent.model_id,
             .revision = intent.revision,
         } else null,
+        .reasoning_effort = if (task.durable.reasoning_effort) |kept| @tagName(kept) else null,
         .binding = .{
             .epoch = task.durable.binding_epoch,
             .execution_generation = task.durable.execution_generation,
@@ -2465,6 +2468,10 @@ pub fn restoreTask(
     else
         null;
     errdefer if (model_intent) |*intent| intent.deinit(projection.allocator);
+    const reasoning_effort: ?task_state.KeptReasoningEffort = if (wire.reasoning_effort) |name|
+        std.meta.stringToEnum(task_state.KeptReasoningEffort, name) orelse return error.TaskStoreCorrupt
+    else
+        null;
     const handoff = if (wire.handoff) |link| try link.clone(projection.allocator) else null;
     errdefer if (handoff) |link| link.deinit(projection.allocator);
     const workspace_root = try projection.copy(
@@ -2570,6 +2577,7 @@ pub fn restoreTask(
             .approval_revision = wire.approval_revision,
             .last_live_profile_run_id = wire.lastLiveProfileRunId(),
             .model_intent = model_intent,
+            .reasoning_effort = reasoning_effort,
             .binding_epoch = wire.binding.epoch,
             .project_id = wire.project_id,
             .handoff = handoff,
@@ -4636,6 +4644,7 @@ fn validateTask(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !v
         if (!task_state.ModelIntent.valid(.{ .source_id = intent.source_id, .model_id = intent.model_id }, intent.revision))
             return error.Invalid;
     }
+    if (task.reasoning_effort) |name| if (std.meta.stringToEnum(task_state.KeptReasoningEffort, name) == null) return error.Invalid;
     // A schedule's auto-review mode delegates its Task too.
     if (task.permission_review_delegated and
         !std.mem.eql(u8, task.permission_profile, "approval_required"))
@@ -7456,6 +7465,7 @@ fn testLimits() Limits {
 test "Task model intent survives framed history independently of installed binding" {
     var tasks = [_]TaskWire{reviewTestTask()};
     tasks[0].model_intent = .{ .source_id = "other-connection", .model_id = "next-model", .revision = 7 };
+    tasks[0].reasoning_effort = "xhigh";
     var workspaces = [_]WorkspaceWire{.{ .id = 1, .epoch = 1, .kind = "manual", .canonical_root = "/tmp/repo", .display_name = "repo", .visible = true, .recent_order = 1 }};
     var output: [64 * 1024]u8 = undefined;
     const bytes = try encode(&output, .{ .next_workspace_id = 2, .next_workspace_recent_order = 2, .next_task_id = 2, .next_task_recent_order = 2, .workspaces = &workspaces, .tasks = &tasks }, testLimits());
@@ -7465,6 +7475,7 @@ test "Task model intent survives framed history independently of installed bindi
     try std.testing.expectEqualStrings("other-connection", restored.model_intent.?.source_id);
     try std.testing.expectEqualStrings("next-model", restored.model_intent.?.model_id);
     try std.testing.expectEqual(@as(u64, 7), restored.model_intent.?.revision);
+    try std.testing.expectEqualStrings("xhigh", restored.reasoning_effort.?);
     try std.testing.expectEqualStrings("m", restored.binding.model);
     try std.testing.expectEqual(@as(u64, 1), restored.binding.epoch);
 }
@@ -7511,7 +7522,7 @@ test "legacy Task missing model intent preserves unknown source" {
     try std.testing.expectEqualStrings("m", parsed.value.binding.model);
 }
 
-test "Task model intent rejects malformed identity and zero revision" {
+test "Task model intent rejects malformed identity and zero revision, and its effort any unknown name" {
     const invalid = [_]ModelIntentWire{
         .{ .source_id = "", .model_id = "model", .revision = 1 },
         .{ .source_id = "source", .model_id = "", .revision = 1 },
@@ -7524,6 +7535,15 @@ test "Task model intent rejects malformed identity and zero revision" {
     for (invalid) |intent| {
         task.model_intent = intent;
         try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    }
+    task.model_intent = null;
+    for ([_][]const u8{ "", "none", "turbo", "High" }) |name| {
+        task.reasoning_effort = name;
+        try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    }
+    for ([_]?[]const u8{ null, "unset", "minimal", "max" }) |name| {
+        task.reasoning_effort = name;
+        try validateTask(std.testing.allocator, task, testLimits());
     }
     const extra = "{\"source_id\":\"source\",\"model_id\":\"model\",\"revision\":1,\"credential\":\"forbidden\"}";
     try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(ModelIntentWire, std.testing.allocator, extra, .{}));

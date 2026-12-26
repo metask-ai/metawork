@@ -1076,6 +1076,7 @@ test("a page reads where the person is in the very render that shows it", async 
         modelRef: { sourceId: "custom-1", modelId: "model" },
         sourceGeneration: "1",
         protocol: "openai_chat_completions",
+        reasoningEffort: null,
       },
       input: { kind: "text", text: "Review every line", redacted: false },
       recurrence: {

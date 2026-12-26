@@ -224,12 +224,16 @@ pub const ProjectionAuthority = struct {
     checkpoint_store_ready: bool,
     execution_admission: task_recovery.ExecutionAdmission,
     workspace_identity_exact: bool,
+    workspace_root: task_view.RootKind = .chosen,
     automatic_owner_exact: bool,
     /// What the Agent answers about one more Session for this Task. Whether
     /// that is enough is Task's to decide.
     restore_capacity: RestoreCapacity,
     authority_stable: bool,
     model_selection_availability: task_view.ModelSelectionAvailability,
+    /// For the projection: the effort of the Task's next Run, null when its
+    /// model offers none.
+    reasoning_effort: ?models_contract.ReasoningEffort = null,
     model_rebind_required: bool = false,
     /// What a Metask use may do now, for a Task that uses Metask. Null when
     /// no Account governs the use.

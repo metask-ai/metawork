@@ -146,6 +146,7 @@ pub const max_permission_presentation_bytes = view.max_permission_presentation_b
 pub const ProjectionText = view.TextProjection;
 pub const FileOpenKind = view.FileOpenKind;
 pub const FileOpen = view.FileOpen;
+pub const RootKind = view.RootKind;
 pub const ToolProjection = view.ToolProjection;
 pub const writeInput = view.writeInput;
 pub const writeSendInputResult = view.writeSendInputResult;

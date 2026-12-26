@@ -29,6 +29,7 @@ const product_task = @import("metawork_product_task");
 const task_runtime = product_task;
 const file_change_store = product_task.file_change_store;
 const control_ports = @import("metawork_product_control_ports");
+const product_workspace = @import("metawork_product_workspace");
 const AttachmentStagingSink = runtime_module.AttachmentStagingSink;
 const DirectoryEntry = runtime_module.DirectoryEntry;
 const FileAction = runtime_module.FileAction;
@@ -136,10 +137,23 @@ pub fn workspaceLocation(self: *const Runtime, target: FileTarget.Workspace, all
     };
 }
 
+/// What the root of a Workspace a file was resolved in is.
+fn rootKind(self: *const Runtime, workspace_id: u64) control_ports.RootKind {
+    return rootKindOf(self.workspace.facts(workspace_id).?.kind);
+}
+
+/// An automatic Workspace is made for one Task and holds only its files.
+pub fn rootKindOf(kind: product_workspace.Kind) control_ports.RootKind {
+    return switch (kind) {
+        .automatic => .own,
+        .manual => .chosen,
+    };
+}
+
 pub const FileActionAdmission = union(enum) { choosing, queued, immediate: FileActionState };
 
 /// A file operation the user asked for, as its one failure record names it.
-pub const FileOperation = enum { open, reveal, copy_path, check_current, save, check, register, preview, describe, thumbnail, list_directory, media_preview, diff };
+pub const FileOperation = enum { open, show_page, reveal, copy_path, check_current, save, check, register, preview, describe, thumbnail, list_directory, media_preview, diff };
 
 /// Numeric identities only: a reference or output id, a change id and every
 /// path are text and stay out of the record. The completion id is new for
@@ -162,6 +176,7 @@ fn targetIds(completion_id: u64, target: FileTarget) FileOperationIds {
 fn actionIds(completion_id: u64, input: *const file_action.Input) FileOperationIds {
     var ids: FileOperationIds = switch (input.subject) {
         .file => |value| targetIds(completion_id, value.target),
+        .page => |value| targetIds(completion_id, value.target),
         .registration => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .run_id = value.run_id },
     };
     ids.workspace_id = input.location.workspace_id;
@@ -182,6 +197,7 @@ fn actionOperation(action: FileAction) FileOperation {
 fn inputOperation(input: *const file_action.Input) FileOperation {
     return switch (input.subject) {
         .file => |value| actionOperation(value.action),
+        .page => .show_page,
         .registration => .register,
     };
 }
@@ -206,11 +222,14 @@ fn fileActionFailureLevel(state: FileActionState, failure: ?file_action.Failure)
     };
 }
 
-/// Product's own rules refuse links, names it does not write, the source as
-/// its own target, and files that are not regular. Any other refusal comes
-/// from the system: permissions, a lock, the device.
+/// Product's own rules refuse a file its Workspace no longer allows, links,
+/// names it does not write, the source as its own target, and files that are
+/// not regular. Any other refusal comes from the system: permissions, a
+/// lock, the device.
 fn refusedBySystem(err: anyerror) bool {
     return switch (err) {
+        error.RestrictedFile,
+        error.UnsupportedFile,
         error.InvalidOutputPath,
         error.InvalidWorkspaceRoot,
         error.InvalidOutputDestination,
@@ -361,7 +380,7 @@ pub fn beginFileAction(self: *Runtime, completion_id: u64, target: FileTarget, a
     ids.workspace_id = location.workspace_id;
     if (action == .open) {
         const effects = self.file_effects orelse return refuseFileAction(self, operation, ids, location, .unavailable, .{ .stage = .admission });
-        if (effects.open_kind_fn(effects.context, location.relative) == null) return refuseFileAction(self, operation, ids, location, .open_unsupported, null);
+        if (effects.open_kind_fn(effects.context, rootKind(self, location.workspace_id), location.relative) == null) return refuseFileAction(self, operation, ids, location, .open_unsupported, null);
     }
     var input = file_action.Input.init(self.allocator, .{ .file = .{ .target = target, .action = action } }, location, self.projection_security_epoch) catch |err|
         return refuseFileAction(self, operation, ids, location, .failed, .{ .stage = .admission, .err = err });
@@ -387,6 +406,25 @@ pub fn beginFileAction(self: *Runtime, completion_id: u64, target: FileTarget, a
     }
     const result = queueFileAction(self, completion_id, input);
     if (result == .queued) input_owned = false;
+    return result;
+}
+
+/// Shows a Workspace file in a web page of the Task panel. The Renderer
+/// names the file and the page, and learns no address: Application serves
+/// the file and opens the page once this admits it, and again only if the
+/// same target still resolves to the same place.
+pub fn beginFilePage(self: *Runtime, completion_id: u64, target: FileTarget, page: control_ports.FilePage) FileActionAdmission {
+    var ids = targetIds(completion_id, target);
+    if (self.shutting_down or self.file_actions.stopping)
+        return refuseFileAction(self, .show_page, ids, null, .failed, .{ .stage = .admission, .err = error.ShuttingDown });
+    var scratch: [file_target.max_path_bytes]u8 = undefined;
+    const location = resolveFileTarget(self, target, &scratch) catch |err|
+        return refuseFileAction(self, .show_page, ids, null, fileActionAuthorityState(err), .{ .stage = .authority, .err = err });
+    ids.workspace_id = location.workspace_id;
+    var input = file_action.Input.init(self.allocator, .{ .page = .{ .target = target, .page = page } }, location, self.projection_security_epoch) catch |err|
+        return refuseFileAction(self, .show_page, ids, location, .failed, .{ .stage = .admission, .err = err });
+    const result = queueFileAction(self, completion_id, input);
+    if (result != .queued) input.deinit();
     return result;
 }
 
@@ -436,6 +474,7 @@ pub fn revalidateFileLocation(self: *const Runtime, input: *const file_action.In
     var scratch: [file_target.max_path_bytes]u8 = undefined;
     const current = switch (input.subject) {
         .file => |value| try resolveFileTarget(self, value.target, &scratch),
+        .page => |value| try resolveFileTarget(self, value.target, &scratch),
         .registration => |value| try registrationLocation(self, value),
     };
     if (!current.eql(input.location)) return error.RestrictedFile;
@@ -444,6 +483,7 @@ pub fn revalidateFileLocation(self: *const Runtime, input: *const file_action.In
 pub fn queueFileAction(self: *Runtime, completion_id: u64, input: file_action.Input) FileActionAdmission {
     const effect: ?control_ports.FileEffect = switch (input.subject) {
         .registration => null,
+        .page => |value| .{ .page = value.page },
         .file => |value| switch (value.action) {
             .check => null,
             .open => .open,
@@ -457,7 +497,7 @@ pub fn queueFileAction(self: *Runtime, completion_id: u64, input: file_action.In
     const ids = actionIds(completion_id, &input);
     var work: file_action.Work = if (effect) |kind| prepared: {
         const effects = self.file_effects orelse return refuseFileAction(self, operation, ids, input.location, .unavailable, .{ .stage = .prepare });
-        break :prepared .{ .effect = effects.prepare_fn(effects.context, input.location.root, input.location.relative, kind) catch |err|
+        break :prepared .{ .effect = effects.prepare_fn(effects.context, input.location.root, rootKind(self, input.location.workspace_id), input.location.relative, kind) catch |err|
             return refuseFileAction(self, operation, ids, input.location, file_action.effectFailure(err), .{ .stage = .prepare, .err = err }) };
     } else prepared: {
         const preparation = self.file_delivery_preparation orelse return refuseFileAction(self, operation, ids, input.location, .unavailable, .{ .stage = .prepare });
@@ -609,7 +649,7 @@ pub fn drainFileActions(self: *Runtime, sink: FileActionSink) void {
         }
         if (state == .ready) state = switch (taken.input.subject) {
             .registration => registerInspectedOutput(self, taken.input, taken.job.inspected.?, &failure),
-            .file => |value| performed: {
+            .file, .page => performed: {
                 if (taken.job.work == .effect) {
                     const effect = taken.job.work.effect;
                     effect.perform_fn(effect.context) catch |err| {
@@ -617,12 +657,12 @@ pub fn drainFileActions(self: *Runtime, sink: FileActionSink) void {
                         break :performed file_action.effectFailure(err);
                     };
                 }
-                break :performed switch (value.action) {
-                    .open => .opened,
+                break :performed switch (inputOperation(taken.input)) {
+                    .open, .show_page => .opened,
                     .reveal => .revealed,
                     .copy_path => .path_copied,
                     .check, .check_current => .ready,
-                    .save => unreachable,
+                    else => unreachable,
                 };
             },
         };

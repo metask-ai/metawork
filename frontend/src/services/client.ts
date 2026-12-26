@@ -265,6 +265,8 @@ export class BridgeClient {
         events.webPage,
         consume,
       ) ?? (() => {}),
+    (command, request, operation, signal) =>
+      this.fileOperation(command, request, operation, signal),
   );
   /** The next attachment batch identity on this connection. */
   private nextAttachmentBatchId() {

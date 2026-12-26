@@ -30,13 +30,21 @@ pub const ModelIntentError = std.mem.Allocator.Error || error{
     InvalidTaskModel,
 };
 
-/// Synchronous history overlay. Control must complete the durable write before
-/// completing this transaction, or roll it back before publishing a snapshot.
-/// Neither path changes the installed Session, Run, or permission authority.
+/// Synchronous history overlay: another model with the effort it starts at, or
+/// another effort for the model the Task has. Control must complete the
+/// durable write before completing this transaction, or roll it back before
+/// publishing a snapshot. Neither path changes the installed Session, Run, or
+/// permission authority.
 pub const PreparedModelIntent = struct {
     allocator: std.mem.Allocator,
     task: *task_state.Task,
-    previous: ?task_state.ModelIntent,
+    change: union(enum) {
+        /// The intent this one replaced.
+        model: ?task_state.ModelIntent,
+        /// The effort a person chose; the intent stays.
+        effort: models_contract.ReasoningEffort,
+    },
+    previous_effort: ?task_state.KeptReasoningEffort,
     active: bool = true,
     /// The confirmed write's token when its outcome is unknown: the intent
     /// stays prepared until a readback on the approval lane decides it.
@@ -44,15 +52,24 @@ pub const PreparedModelIntent = struct {
 
     pub fn complete(self: *PreparedModelIntent) void {
         std.debug.assert(self.active);
-        if (self.previous) |*intent| intent.deinit(self.allocator);
+        switch (self.change) {
+            .model => |*previous| if (previous.*) |*intent| intent.deinit(self.allocator),
+            .effort => {},
+        }
         self.task.model_intent_prepared = false;
         self.active = false;
     }
 
     pub fn rollback(self: *PreparedModelIntent) void {
         std.debug.assert(self.active);
-        self.task.durable.model_intent.?.deinit(self.allocator);
-        self.task.durable.model_intent = self.previous;
+        switch (self.change) {
+            .model => |previous| {
+                self.task.durable.model_intent.?.deinit(self.allocator);
+                self.task.durable.model_intent = previous;
+            },
+            .effort => {},
+        }
+        self.task.durable.reasoning_effort = self.previous_effort;
         self.task.model_intent_prepared = false;
         self.active = false;
     }
@@ -90,11 +107,47 @@ pub fn prepareModelIntent(
     task_id: u64,
     expected_revision: u64,
     target: models_contract.ModelRef,
+    last_effort: task_state.KeptReasoningEffort,
 ) ModelIntentError!u64 {
     if (modelIntentPending(self)) return error.TaskBusy;
-    const prepared = try prepareModelIntentOverlay(self, task_id, expected_revision, target);
+    const prepared = try prepareModelIntentOverlay(self, task_id, expected_revision, target, last_effort);
     self.pending_model_intent = prepared;
     return prepared.task.durable.model_intent.?.revision;
+}
+
+/// Prepares the effort a person chose for `model`, which must still be the
+/// one the Task's next Run uses: a choice made for the model just left never
+/// lands on the new one.
+pub fn prepareReasoningEffort(
+    self: *Runtime,
+    task_id: u64,
+    model: models_contract.ModelRef,
+    effort: models_contract.ReasoningEffort,
+) ModelIntentError!void {
+    if (modelIntentPending(self)) return error.TaskBusy;
+    const task = find(self, task_id) orelse return error.UnknownTask;
+    if (!modelIntentEditable(task)) return error.TaskClosing;
+    if (task.approval_change != null or task.model_intent_prepared) return error.TaskBusy;
+    if (!usesModel(self, task_id, model)) return error.TaskModelMismatch;
+    self.pending_model_intent = .{
+        .allocator = self.allocator,
+        .task = task,
+        .change = .{ .effort = effort },
+        .previous_effort = task.durable.reasoning_effort,
+    };
+    task.durable.reasoning_effort = .of(effort);
+    task.model_intent_prepared = true;
+}
+
+fn usesModel(self: *const Runtime, task_id: u64, model: models_contract.ModelRef) bool {
+    const facts = modelFacts(self, task_id) orelse return false;
+    return if (facts.next_model) |current| current.eql(model) else false;
+}
+
+/// What a Task keeps of the effort for the model of its next Run.
+pub fn reasoningEffortChoice(self: *const Runtime, task_id: u64) ?models_contract.ReasoningEffort {
+    const task = findConst(self, task_id) orelse return null;
+    return (task.durable.reasoning_effort orelse return null).chosen();
 }
 
 /// What the history writer's confirmed write of a prepared intent came to.
@@ -106,9 +159,16 @@ pub const ModelIntentWrite = union(enum) {
     unknown: task_persistence.CommitToken,
 };
 
+/// A confirmed change, for Models to remember.
+pub const InstalledModelIntent = struct {
+    task_id: u64,
+    /// Set when what changed is the effort a person chose.
+    effort: ?models_contract.ReasoningEffort,
+};
+
 /// Only confirmed history makes the new preference available to callers.
-/// The Task whose intent was installed, or null.
-pub fn settleModelIntent(self: *Runtime, write: ModelIntentWrite) ?u64 {
+/// What was installed, or null.
+pub fn settleModelIntent(self: *Runtime, write: ModelIntentWrite) ?InstalledModelIntent {
     var pending = self.pending_model_intent orelse return null;
     switch (write) {
         .committed => {},
@@ -124,9 +184,15 @@ pub fn settleModelIntent(self: *Runtime, write: ModelIntentWrite) ?u64 {
         },
     }
     self.pending_model_intent = null;
-    const task_id = pending.task.durable.id;
+    const installed: InstalledModelIntent = .{
+        .task_id = pending.task.durable.id,
+        .effort = switch (pending.change) {
+            .model => null,
+            .effort => |effort| effort,
+        },
+    };
     pending.complete();
-    return task_id;
+    return installed;
 }
 
 /// The unknown confirmed write of the prepared intent, for its readback.
@@ -140,6 +206,7 @@ pub fn prepareModelIntentOverlay(
     task_id: u64,
     expected_revision: u64,
     target: models_contract.ModelRef,
+    last_effort: task_state.KeptReasoningEffort,
 ) ModelIntentError!PreparedModelIntent {
     const task = find(self, task_id) orelse return error.UnknownTask;
     if (!modelIntentEditable(task)) return error.TaskClosing;
@@ -154,8 +221,12 @@ pub fn prepareModelIntentOverlay(
     const prepared = PreparedModelIntent{
         .allocator = self.allocator,
         .task = task,
-        .previous = task.durable.model_intent,
+        .change = .{ .model = task.durable.model_intent },
+        .previous_effort = task.durable.reasoning_effort,
     };
+    // The same model chosen again keeps the Task's own effort; another one
+    // starts at what was last chosen for it.
+    if (!usesModel(self, task_id, target)) task.durable.reasoning_effort = last_effort;
     task.durable.model_intent = replacement;
     task.model_intent_prepared = true;
     return prepared;

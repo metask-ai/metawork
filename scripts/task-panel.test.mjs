@@ -10978,8 +10978,8 @@ test("file preview resources load independently and reject closed or switched Ta
   }
   const view = render(createElement(Harness, { activeTaskId: "3" }));
   await act(async () => {
-    previewTabs.open("3", "9", references[0]);
-    previewTabs.open("3", "9", references[1]);
+    previewTabs.open(tabs[0]);
+    previewTabs.open(tabs[1]);
   });
   assert.deepEqual(
     requests.map(({ target }) => target),
@@ -11008,7 +11008,7 @@ test("file preview resources load independently and reject closed or switched Ta
   assert.equal(previewTabs.resources[tabs[0].tabId].preview.content, "first");
   assert.equal(previewTabs.resources[tabs[1].tabId].preview.content, "second");
 
-  await act(async () => previewTabs.open("3", "9", references[0]));
+  await act(async () => previewTabs.open(tabs[0]));
   assert.equal(requests.length, 3);
   assert.equal(previewTabs.resources[tabs[0].tabId].preview.content, "first");
   await act(async () => previewTabs.close(tabs[0].tabId));
@@ -11055,8 +11055,7 @@ function workspaceTabs(paths) {
   const view = render(createElement(Harness, { activeTaskId: "3" }));
   return {
     requests,
-    open: (index = 0) =>
-      act(async () => previews.current.openFile(tabs[index])),
+    open: (index = 0) => act(async () => previews.current.open(tabs[index])),
     close: (index = 0) =>
       act(async () => previews.current.close(tabs[index].tabId)),
     showNext: (next) =>
