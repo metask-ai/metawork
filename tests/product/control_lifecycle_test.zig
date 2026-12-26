@@ -17806,8 +17806,18 @@ fn checkLiveApprovalCrash(case: CrashProfileCase) !void {
     const baseline = task.durable.checkpoint.?.blob;
     fake_core.setSessionPlan(.controlled);
     fake_core.rearmControlled();
+    // Like real Core, announce this Run: once `first` has taken `starting`, the
+    // Run is in Core and a mode change is not answered `busy`. It is taken
+    // before `restored` exists, which drains the same composition's queue and
+    // knows none of `first`'s Sessions.
+    fake_core.input_enabled = true;
     const active = try runPreparedTask(&first, id, .{ .text = "still running at restart" });
-    try waitControlSnapshot(&first, "\"currentRunPhase\":\"running\"");
+    var announced = beginControlWait(&first);
+    while (true) : (try announced.next()) {
+        try first.drainAgentEvents();
+        if (task.durable.runs[1].?.agent_phase == .starting) break;
+    }
+    fake_core.input_enabled = false;
     var revision = task.durable.approval_revision;
     const changes: []const task_state.ApprovalMode = switch (case) {
         .no_switch => &.{},
