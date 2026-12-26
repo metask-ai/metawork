@@ -8666,6 +8666,7 @@ const ScheduledApproval = struct {
         plan: fixture.Plan = .ui_wait,
         approval_mode: product_control.ApprovalMode = .manual,
         sensitive_places: []const product_control.SensitivePlace = &.{},
+        file_readers: @FieldType(product_control.Configuration, "file_readers") = null,
         /// The reviewer an auto-review plan asks, and a boot clock to time it.
         reviewer: ?*ReviewerTransport = null,
     };
@@ -8703,6 +8704,7 @@ const ScheduledApproval = struct {
         var configuration = productControlConfiguration();
         configuration.directories.testing_automatic_workspace_root = &self.automatic_root;
         configuration.directories.sensitive_places = options.sensitive_places;
+        configuration.file_readers = options.file_readers;
         configuration.schedule_timer = self.schedule_support.timer();
         configuration.schedule_persistence = self.schedule_support.persistence();
         configuration.schedule_notifier = self.schedule_support.notifier();
@@ -8948,6 +8950,41 @@ test "an unattended Run's routine MetaWork tool runs at once: nobody is waited o
     try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
     try std.testing.expectEqual(@as(usize, 0), scenario.approvals_announced);
     try std.testing.expectEqual(@as(usize, 0), ScheduledApproval.unavailableCallbacks());
+}
+
+test "an unattended full-access Run may send its Workspace's pictures to be edited, never one in a sensitive place" {
+    const io = std.testing.io;
+    const Readers = struct {
+        fn open(io_value: std.Io, root: []const u8, relative: []const u8) anyerror!std.Io.File {
+            var dir = try std.Io.Dir.openDirAbsolute(io_value, root, .{});
+            defer dir.close(io_value);
+            return dir.openFile(io_value, relative, .{});
+        }
+    };
+    // Every Automatic Workspace of this test lies below it.
+    const everything = try std.Io.Dir.cwd().realPathFileAlloc(io, ".zig-cache/tmp", std.testing.allocator);
+    defer std.testing.allocator.free(everything);
+    for ([_][]const product_control.SensitivePlace{ &.{}, &.{.{ .id = .ssh, .path = everything }} }) |places| {
+        var scenario: ScheduledApproval = undefined;
+        try scenario.init(.{ .sensitive_places = places, .file_readers = .{
+            .transport = undefined,
+            .decoder = .{ .decode_fn = product_control.TestSupport.attachment_images.decode },
+            .open_file = Readers.open,
+            .office_reader = undefined,
+        } });
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        const task = scenario.control.testTask(try scenario.runNow(.full_access)).?;
+        const run = &task.durable.runs[0].?;
+        try std.testing.expectEqual(task_state.PermissionInteraction.noninteractive, run.permission_interaction);
+        const path = try std.fs.path.join(std.testing.allocator, &.{ task.durable.workspace_root, "photo.png" });
+        defer std.testing.allocator.free(path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = product_control.TestSupport.attachment_images.png });
+        const images = run.file_readers.?.images;
+        const read = images.read_fn(images.context, std.testing.allocator, "photo.png", &.{});
+        defer if (read == .image) std.testing.allocator.free(read.image.bytes);
+        if (places.len == 0) try std.testing.expect(read == .image) else try std.testing.expectEqual(.path_denied, std.meta.activeTag(read.failed));
+    }
 }
 
 test "a person who answers before the limit decides the step, and nothing ends it unanswered later" {

@@ -207,6 +207,9 @@ pub const Callback = enum(u16) {
     /// `answer_memory`. Names the Session and carries the Run. Since
     /// revision 21.
     memory = 18,
+    /// A picture a Run's GenerateImage call names, as `vision_read` answers
+    /// one. Since revision 30.
+    image_read = 19,
 };
 
 pub const MediaTool = enum { image, video, audio, vision };
@@ -565,7 +568,7 @@ fn CallbackRequest(comptime callback: Callback) type {
         .memory => MemoryCall,
         .office_read => struct { run_id: u64, args: contract.read_office.Arguments },
         .python_runtime => struct { run_id: u64 },
-        .vision_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
+        .vision_read, .image_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
         .media_credential_read => struct { run_id: u64, tool: MediaTool, capacity: u32 },
         .media_perform => struct { run_id: u64, tool: MediaTool, request: HttpRequest, response_capacity: u64 },
         .image_commit => struct { run_id: u64, bytes: []const u8, format: contract.image_generation.Format },
@@ -584,7 +587,7 @@ fn CallbackResponse(comptime callback: Callback) type {
         .memory => contract.manage_memory.Submitted,
         .office_read => contract.read_office.Outcome,
         .python_runtime => ?contract.load_python_runtime.Outcome,
-        .vision_read => contract.view_image.Read,
+        .vision_read, .image_read => contract.view_image.Read,
         .delivery_inspect => contract.FileDeliveryInspection,
         .media_credential_read => ?[]const u8,
         .media_perform => HttpOutcome,
