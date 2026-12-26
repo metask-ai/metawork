@@ -927,15 +927,16 @@ pub fn discardSelectedSkill(effects: OperationEffects, record: task_state.Select
 /// do the files and other effects they produced: only the Conversation lost
 /// them. A Run with no recorded position cannot be placed against the
 /// position, so it is left alone rather than guessed at. Turns the
-/// Conversation lost share the position of whatever came after them; one
-/// before the edited turn is not part of what the edit replaces.
+/// Conversation lost or never took in share the position of whatever came
+/// after them; one before the edited turn is not part of what the edit
+/// replaces.
 pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edited_run_id: u64, by_run_id: u64) void {
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
         if (run.id == by_run_id or run.superseded_by_run_id != null) continue;
         const recorded = run.conversation_position orelse continue;
         if (recorded < position) continue;
-        if (recorded == position and run.id < edited_run_id and run.coverage == .excluded) continue;
+        if (recorded == position and run.id < edited_run_id and (run.coverage == .excluded or !task_policy.turnTakenIn(run))) continue;
         run.superseded_by_run_id = by_run_id;
         run.noteProjectionChange();
         // The one explicit resend a retired message gets is offered in its own

@@ -984,6 +984,13 @@ test("model error details accept the Host fixture and reject malformed or author
     decodeAppSnapshot(value).tasks[0].runs[0].terminal.modelError,
     detail,
   );
+  // AgentCore did not send this turn's message, so no service answered.
+  const unsent = { ...detail, attempts: "0", httpStatus: null };
+  run.terminal.modelError = unsent;
+  assert.deepEqual(
+    decodeAppSnapshot(value).tasks[0].runs[0].terminal.modelError,
+    unsent,
+  );
   for (const patch of [
     { agentRunId: "0" },
     { agentRunId: "01" },

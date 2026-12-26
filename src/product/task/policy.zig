@@ -1620,10 +1620,13 @@ pub fn turnForgotten(task: *const task_state.Task, run: *const task_state.RunRec
 /// and did not refuse it at admission. A turn it never took in (stopped
 /// before the Run began, a begin that failed, an executor that could not
 /// take it, history too old to say, or Core's own refusal) left nothing to
-/// continue: a resend is its recovery, if any.
+/// continue: a resend is its recovery, if any. Nor did it take in a message
+/// that does not fit the model, which it leaves out before the Run's first
+/// step; only such a Run has a model error without an attempt.
 pub fn turnTakenIn(run: *const task_state.RunRecord) bool {
     const payload = task_state.terminalPayload(run) orelse return false;
     if (run.core_handoff.load(.acquire) != .handed or payload.exclude_on_product_terminal or run.retryableBudgetRefusal()) return false;
+    if (payload.model_error) |failure| if (failure.detail.attempts == 0) return false;
     if (payload.cause) |cause| switch (cause) {
         .stale_catalog, .skill_not_found, .invalid_skill_arguments, .skill_policy_violation, .skill_unavailable, .image_input_unsupported, .admission_budget_unknown, .resource_limit => return false,
         .conversation_too_large, .checkpoint_item_too_large, .edit_and_rerun, .user_cancel, .approval_mode_change, .account_logout, .timeout, .session_close, .app_shutdown, .event_pipeline_failure, .event_payload_too_large, .queue_capacity_failure, .ui_pipeline_failure, .permission_required, .agent_failure, .provider_failure, .tool_failure, .environment_unavailable, .max_turns, .dependency_contract_failure => {},

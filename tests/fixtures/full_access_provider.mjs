@@ -5,7 +5,7 @@
 // - "Protected env write." -> Write(<envFile>), then text.
 // - "Core safety bash." -> Bash(security find-generic-password -s metawork-probe -w > metawork-probe.txt), then text.
 // - "Compound core safety bash." -> Bash(ls "<sshDir>" && security find-generic-password -s metawork-probe -w), then text.
-// - "Credential file ssh bash." -> Bash(D="<sshDir>"; . "$D/env" > metawork-probe.txt), then text.
+// - "Credential file ssh bash." -> Bash(ls "<sshDir>" && security -i > metawork-probe.txt), then text.
 // - "Live switch expand." -> Bash(echo first-step), then Read(<sshFile>), then Bash(ls "<sshDir>"), then text.
 // - "Live switch tighten." -> Bash(security find-generic-password -s metawork-probe -w > metawork-probe.txt), then Read(<sshFile>), then WebFetch(https://unapproved.example/), then Bash(ls "<sshDir>"), then text.
 // - "Bash ssh." -> Bash(ls "<sshDir>"), then text.
@@ -140,7 +140,7 @@ const server = createServer((request, response) => {
         if (done === 0) {
           response.end(
             protocolToolSse("anthropic", messages.length, "Bash", {
-              command: `D="${sshDir}"; . "$D/env" > metawork-probe.txt`,
+              command: `ls "${sshDir}" && security -i > metawork-probe.txt`,
             }),
           );
           return;

@@ -3431,6 +3431,7 @@ const fake_runtime_api = wire.RuntimeApiV1{
     .destroy = runtimeDestroy,
     .lock_process_spawn = unopenedProcessSpawnLock,
     .unlock_process_spawn = unopenedProcessSpawnLock,
+    .describe_directories = unopenedJsonRequest,
 };
 
 const fake_session_api = wire.SessionApiV1{
@@ -3710,6 +3711,8 @@ const fake_session_control_api = wire.SessionControlApiV1{
     .set_additional_directories = unopenedSessionJsonRequest,
     .poll_events = unopenedSessionOperation,
     .append_input = unopenedAppendInput,
+    .rename_session = unopenedSessionJsonRequest,
+    .handoff = unopenedSessionJsonRequest,
 };
 
 const fake_skill_api = wire.SkillApiV1{
@@ -3788,6 +3791,12 @@ const fake_transcript_api = wire.TranscriptApiV1{
     .import_session = unopenedJsonRequest,
     .delete_session = unopenedJsonRequest,
     .export_session = unopenedJsonRequest,
+    .rename_session = unopenedJsonRequest,
+    .set_archived = unopenedJsonRequest,
+    .migrate_sessions = unopenedJsonRequest,
+    .session_occupancy = unopenedJsonRequest,
+    .request_handoff = unopenedJsonRequest,
+    .import_progress = unopenedJsonRequest,
 };
 
 const fake_jobs_api = wire.JobsApiV1{

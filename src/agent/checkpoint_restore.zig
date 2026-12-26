@@ -380,7 +380,8 @@ fn failureForStatus(status: sdk.Status, local: LocalSourceFailure) Failure {
         .checkpoint_corrupt => reusableFailure(.restore, .checkpoint_corrupt),
         .checkpoint_unsupported => reusableFailure(.restore, .checkpoint_unsupported),
         .checkpoint_incompatible => reusableFailure(.restore, .checkpoint_incompatible),
-        .logical_session_conflict => reusableFailure(.restore, .logical_session_conflict),
+        // A Session another application is taking over is in use like any other.
+        .logical_session_conflict, .session_handoff_in_progress => reusableFailure(.restore, .logical_session_conflict),
         .mcp_not_refreshed => reusableFailure(.restore, .mcp_not_refreshed),
         .checkpoint_io => switch (local) {
             .cancelled => reusableFailure(.restore, .cancelled),
@@ -518,6 +519,7 @@ test "restore status mapping keeps checkpoint failures retryable" {
         .{ .status = .checkpoint_unsupported, .reason = .checkpoint_unsupported },
         .{ .status = .checkpoint_incompatible, .reason = .checkpoint_incompatible },
         .{ .status = .logical_session_conflict, .reason = .logical_session_conflict },
+        .{ .status = .session_handoff_in_progress, .reason = .logical_session_conflict },
         .{ .status = .mcp_not_refreshed, .reason = .mcp_not_refreshed },
     };
     for (cases) |case| {
