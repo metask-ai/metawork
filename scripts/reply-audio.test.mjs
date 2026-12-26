@@ -171,7 +171,7 @@ function host(answers = {}) {
         redacted: false,
         audio: {
           src,
-          bytes: null,
+          version: src,
           valid: () => valid,
           subscribe: (listener) => {
             listeners.add(listener);

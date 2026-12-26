@@ -6,6 +6,7 @@ const image_metadata = @import("metawork_image_metadata");
 const image_pixels = @import("metawork_image_pixels");
 const image_encode = @import("metawork_image_encode");
 const file_target = @import("product_control_file_target");
+const fs = @import("metawork_fs_contract");
 
 pub const max_in_flight: usize = 8;
 pub const worker_count: usize = 2;
@@ -53,8 +54,32 @@ comptime {
 pub const min_video_bytes: u64 = 16;
 pub const max_video_bytes: u64 = 64 * 1024 * 1024;
 pub const max_audio_bytes: u64 = 64 * 1024 * 1024;
-pub const media_chunk_bytes: usize = 262143;
-pub const max_media_slots: usize = max_image_slots + 1;
+/// Video and audio files handed over to be played at once.
+pub const max_playbacks: usize = 4;
+pub const max_media_slots: usize = max_image_slots + 1 + max_playbacks;
+/// A file handed over to be played keeps its job, beside those in flight.
+const max_jobs: usize = max_in_flight + max_playbacks;
+
+/// Where the content a preview hands over is written for the interface to load:
+/// a private directory of MetaWork's own. A copy is of the bytes that were
+/// checked, whatever becomes of the file, and lives until its preview is
+/// released.
+pub const Copies = struct {
+    files: fs.Files,
+    dir: std.Io.Dir,
+    /// The absolute path of `dir`.
+    path: []const u8,
+
+    pub const prefix: fs.Prefix = .init("preview");
+};
+
+/// One copy, as it was written.
+pub const Copy = struct {
+    name: fs.TempName,
+    size_bytes: usize,
+    /// Of the content alone: two copies of the same content have the same.
+    version: u64,
+};
 /// What a read is of. A Workspace file carries the identity the Renderer
 /// addressed it with, which the owner resolves again before it delivers
 /// anything. `draft_attachment` and `task_attachment` are both Product-owned
@@ -151,13 +176,15 @@ pub const State = enum {
     image_limit,
     animated_image,
     changing,
+    /// As many files are handed over to be played as may be at once.
+    capacity,
     failed,
 };
 
 /// Where a read stopped short: opening the Workspace root, opening the
 /// file or directory, its metadata, reading it, holding its bytes, listing
-/// a directory, or encoding what was derived from it.
-pub const Stage = enum { open_root, open, stat, read, allocate, list, encode };
+/// a directory, encoding what was derived from it, or writing its copy.
+pub const Stage = enum { open_root, open, stat, read, allocate, list, encode, copy };
 
 /// The stage and error behind a `failed` or `restricted` read, for the
 /// owner's one record of it. A read that was cancelled or ran out of time
@@ -212,6 +239,10 @@ pub const Completion = struct {
     /// `content` is an image the Host derived, not the file's own bytes.
     derived: ?Derived = null,
     truncated: bool,
+    /// The copy was asked for, and `state` is what became of it. The content
+    /// itself is gone.
+    copied: bool = false,
+    copy: ?Copy = null,
 };
 
 /// What a derivation made: its size and format, and the size the original
@@ -349,6 +380,15 @@ const Job = struct {
     audio: ?audio_format.Format = null,
     size_bytes: u64 = 0,
     description: ?Description = null,
+    copying: bool = false,
+    staged: ?fs.Staged = null,
+    copy_bytes: usize = 0,
+    copy_version: u64 = 0,
+    /// Counted among the files handed over to be played, from before its copy
+    /// is written.
+    held_playback: bool = false,
+    /// Handed over to be played: no longer in flight, and without a deadline.
+    settled: bool = false,
     cancelled: std.atomic.Value(bool) = .init(false),
     created_at: std.Io.Timestamp,
     state: State = .failed,
@@ -359,6 +399,11 @@ const Job = struct {
 
     fn execute(context: *anyopaque) void {
         const self: *Job = @ptrCast(@alignCast(context));
+        if (self.copying) {
+            self.writeCopy();
+            self.lane.publish(self);
+            return;
+        }
         self.readWithRetry();
         if (self.mode == .describe) self.describe();
         if (self.cancelled.load(.acquire)) {
@@ -390,10 +435,46 @@ const Job = struct {
             else
                 .{ .file = .{ .previewable = true } } },
             .unsupported, .image_limit, .animated_image => .{ .size_bytes = self.size_bytes, .kind = .{ .file = .{ .previewable = false } } },
-            .busy, .stale_security, .missing, .restricted, .changing, .failed => null,
+            .busy, .stale_security, .missing, .restricted, .changing, .capacity, .failed => null,
         };
         if (self.description != null) self.state = .ready;
         self.clearContent();
+    }
+
+    /// Writes the content it holds as a copy and gives the content up. The
+    /// place it takes among the originals, or the played, stays its own.
+    fn writeCopy(self: *Job) void {
+        self.state = .failed;
+        self.failure = null;
+        const copies = self.lane.copies.?;
+        if (self.stageCopy(copies)) |staged| {
+            self.staged = staged;
+            self.state = .ready;
+        } else |err| if (err != error.Cancelled) {
+            self.failure = .{ .stage = .copy, .err = err };
+        }
+        if (self.buffer.len != 0) wipe(self.lane.allocator, self.buffer);
+        self.buffer = &.{};
+        self.content = &.{};
+        if (self.reserved_playback) self.lane.releasePlayback();
+        self.reserved_playback = false;
+    }
+
+    fn stageCopy(self: *Job, copies: Copies) !fs.Staged {
+        const io = self.lane.io;
+        if (self.cancelled.load(.acquire)) return error.Cancelled;
+        var staged = try copies.files.stage(io, copies.dir, Copies.prefix, null);
+        errdefer copies.files.discard(io, &staged);
+        var written: usize = 0;
+        while (written < self.content.len) {
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
+            const amount = @min(self.content.len - written, 4 * 1024 * 1024);
+            try staged.file.writePositionalAll(io, self.content[written..][0..amount], written);
+            written += amount;
+        }
+        self.copy_bytes = written;
+        self.copy_version = std.hash.XxHash3.hash(0, self.content);
+        return staged;
     }
 
     fn cancel(context: *anyopaque) void {
@@ -746,6 +827,8 @@ const Job = struct {
 
     fn deinit(self: *Job) void {
         self.clearContent();
+        if (self.staged) |*staged| self.lane.copies.?.files.discard(self.lane.io, staged);
+        if (self.held_playback) self.lane.releaseHeldPlayback();
         self.location.free(self.lane.allocator);
         self.subject.free(self.lane.allocator);
         self.lane.allocator.destroy(self);
@@ -758,17 +841,23 @@ pub const Lane = struct {
     notifier: Notifier,
     executor: Executor,
     mutex: std.Io.Mutex = .init,
-    completions: [max_in_flight]?*Job = @splat(null),
+    completions: [max_jobs]?*Job = @splat(null),
     completion_head: usize = 0,
     completion_tail: usize = 0,
     completion_count: usize = 0,
+    /// Every job there is, and those of them handed over to be played.
     active_count: usize = 0,
+    settled_count: usize = 0,
     accepting: bool = true,
-    jobs: [max_in_flight]?*Job = @splat(null),
+    jobs: [max_jobs]?*Job = @splat(null),
     image_count: usize = 0,
     image_bytes: usize = 0,
     /// One video or audio file is held whole at a time.
     playback_reserved: bool = false,
+    held_playbacks: usize = 0,
+    /// Null where it could not be opened: no image, video or audio is handed
+    /// over then.
+    copies: ?Copies = null,
     /// The platform decoder, called on the lane's workers.
     decoder: image_pixels.Decoder,
     source_bytes: usize = 0,
@@ -799,7 +888,7 @@ pub const Lane = struct {
             self.unlock();
             return error.ShuttingDown;
         }
-        if (self.active_count == max_in_flight) {
+        if (self.active_count - self.settled_count == max_in_flight) {
             self.unlock();
             return error.Capacity;
         }
@@ -866,6 +955,7 @@ pub const Lane = struct {
         std.debug.assert(self.image_count == 0 and self.image_bytes == 0);
         std.debug.assert(self.source_bytes == 0 and self.buffer_bytes == 0);
         std.debug.assert(!self.playback_reserved);
+        std.debug.assert(self.held_playbacks == 0 and self.settled_count == 0);
         const allocator = self.allocator;
         allocator.destroy(self);
     }
@@ -898,6 +988,8 @@ pub const Lane = struct {
                 .image_info = job.image_info,
                 .derived = job.derived,
                 .truncated = job.truncated,
+                .copied = job.copying,
+                .copy = if (job.staged) |staged| .{ .name = staged.name, .size_bytes = job.copy_bytes, .version = job.copy_version } else null,
             },
         };
     }
@@ -911,14 +1003,50 @@ pub const Lane = struct {
         };
         std.debug.assert(self.active_count != 0);
         self.active_count -= 1;
+        if (job.settled) self.settled_count -= 1;
         self.unlock();
         job.deinit();
     }
 
+    /// Has the content of a finished read, which its owner has checked,
+    /// written as a copy. The same job comes back through `take`, and is
+    /// released like any other. Until then it belongs to a worker: cancelling
+    /// it is all its owner may do.
+    pub fn copy(self: *Lane, taken: Taken) error{ Capacity, ShuttingDown, NoCopyDirectory }!void {
+        const job: *Job = @ptrCast(@alignCast(taken.job));
+        std.debug.assert(job.mode == .deliver and !job.copying and job.staged == null);
+        if (self.copies == null) return error.NoCopyDirectory;
+        if (job.video or job.audio != null) {
+            self.lock();
+            defer self.unlock();
+            if (self.held_playbacks == max_playbacks) return error.Capacity;
+            self.held_playbacks += 1;
+            job.held_playback = true;
+        }
+        job.copying = true;
+        self.executor.enqueue(.{
+            .identity = job,
+            .context = job,
+            .execute_fn = Job.execute,
+            .cancel_fn = Job.cancel,
+        }) catch return error.ShuttingDown;
+    }
+
+    /// The file is handed over to be played, for as long as it is.
+    pub fn settle(self: *Lane, taken: Taken) void {
+        const job: *Job = @ptrCast(@alignCast(taken.job));
+        std.debug.assert(job.held_playback and !job.settled);
+        self.lock();
+        defer self.unlock();
+        job.settled = true;
+        self.settled_count += 1;
+    }
+
+    /// Whether anything is in flight. What is handed over to be played is not.
     pub fn hasActive(self: *Lane) bool {
         self.lock();
         defer self.unlock();
-        return self.active_count != 0;
+        return self.active_count != self.settled_count;
     }
     pub fn wasCancelled(_: *Lane, taken: Taken) bool {
         const job: *Job = @ptrCast(@alignCast(taken.job));
@@ -929,7 +1057,7 @@ pub const Lane = struct {
         self.lock();
         defer self.unlock();
         for (self.jobs) |entry| if (entry) |job| {
-            if (job.created_at.durationTo(timestamp).nanoseconds >= 30 * std.time.ns_per_s)
+            if (!job.settled and job.created_at.durationTo(timestamp).nanoseconds >= 30 * std.time.ns_per_s)
                 job.cancelled.store(true, .release);
         };
     }
@@ -1002,6 +1130,13 @@ pub const Lane = struct {
         defer self.unlock();
         std.debug.assert(self.playback_reserved);
         self.playback_reserved = false;
+    }
+
+    fn releaseHeldPlayback(self: *Lane) void {
+        self.lock();
+        defer self.unlock();
+        std.debug.assert(self.held_playbacks > 0);
+        self.held_playbacks -= 1;
     }
 
     fn publish(self: *Lane, job: *Job) void {
@@ -1500,6 +1635,238 @@ fn testPngOf(allocator: std.mem.Allocator, width: u32, height: u32, animated: bo
         try bytes.appendSlice(allocator, &word);
     }
     return bytes.toOwnedSlice(allocator);
+}
+
+/// A Files port over a directory of its own, which writes and deletes as the
+/// engine does and fails where it is told to.
+pub const testing = struct {
+    pub const CopyDirectory = struct {
+        tmp: std.testing.TmpDir,
+        path: [:0]u8,
+        vtable: fs.Files.VTable = undefined,
+        staged: usize = 0,
+        fail: enum { nothing, stage, write } = .nothing,
+
+        pub fn init(self: *CopyDirectory) !void {
+            self.* = .{ .tmp = std.testing.tmpDir(.{ .iterate = true }), .path = undefined };
+            self.path = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+            self.vtable.stage = stage;
+            self.vtable.discard = discard;
+        }
+
+        pub fn deinit(self: *CopyDirectory) void {
+            std.testing.allocator.free(self.path);
+            self.tmp.cleanup();
+        }
+
+        pub fn copies(self: *CopyDirectory) Copies {
+            return .{ .files = .{ .context = self, .vtable = &self.vtable }, .dir = self.tmp.dir, .path = self.path };
+        }
+
+        /// The files in it now.
+        pub fn count(self: *CopyDirectory) !usize {
+            var entries = self.tmp.dir.iterate();
+            var found: usize = 0;
+            while (try entries.next(std.testing.io)) |_| found += 1;
+            return found;
+        }
+
+        fn stage(context: *anyopaque, io: std.Io, dir: std.Io.Dir, prefix: fs.Prefix, _: ?*fs.Diagnostic) fs.Error!fs.Staged {
+            const self: *CopyDirectory = @ptrCast(@alignCast(context));
+            if (self.fail == .stage) return error.NoSpace;
+            self.staged += 1;
+            var nonce: [fs.nonce_bytes]u8 = undefined;
+            std.Io.randomSecure(io, &nonce) catch return error.Failed;
+            const name = fs.tempName(prefix, nonce);
+            var file = dir.createFile(io, name.slice(), .{ .exclusive = true }) catch return error.Failed;
+            if (self.fail == .write) {
+                file.close(io);
+                file = dir.openFile(io, name.slice(), .{}) catch return error.Failed;
+            }
+            return .{ .file = file, .dir = dir, .name = name };
+        }
+
+        fn discard(_: *anyopaque, io: std.Io, value: *fs.Staged) void {
+            value.file.close(io);
+            value.dir.deleteFile(io, value.name.slice()) catch {};
+        }
+    };
+};
+
+/// An executor that runs a job as it is given, or holds it for the test.
+const CopyHarness = struct {
+    held: bool = false,
+    refuse: bool = false,
+    waiting: ?ExecutorJob = null,
+
+    fn enqueue(context: *anyopaque, job: ExecutorJob) error{ ExecutorShuttingDown, QueueFull }!void {
+        const self: *CopyHarness = @ptrCast(@alignCast(context));
+        if (self.refuse) return error.ExecutorShuttingDown;
+        if (self.held) self.waiting = job else job.execute_fn(job.context);
+    }
+    fn wake(_: ?*anyopaque) bool {
+        return true;
+    }
+    fn lane(self: *CopyHarness, directory: *testing.CopyDirectory) !*Lane {
+        const made = try Lane.create(std.testing.io, std.testing.allocator, .{ .wake_fn = wake }, .{ .context = self, .enqueue_fn = enqueue }, test_decoder.decoder(null));
+        made.copies = directory.copies();
+        return made;
+    }
+    fn read(made: *Lane, root: []const u8, path: []const u8, id: u64) !Taken {
+        var input = testInput(.{ .file = test_output }, root, path);
+        input.completion_id = id;
+        try made.begin(input);
+        return made.take().?;
+    }
+};
+
+test "file preview copies what it read, gives the bytes up and deletes the copy with its release" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var directory: testing.CopyDirectory = undefined;
+    try directory.init();
+    defer directory.deinit();
+    var harness: CopyHarness = .{};
+    const lane = try harness.lane(&directory);
+    defer {
+        lane.stopAdmission();
+        lane.deinit();
+    }
+    const mp4 = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00 and the frames";
+    var versions: [2]u64 = undefined;
+    for ([_][]const u8{ test_jpeg, mp4 }, [_][]const u8{ "a.jpg", "b.mp4" }, 0..) |bytes, path, index| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+        const read = try CopyHarness.read(lane, root, path, index + 1);
+        try std.testing.expectEqualStrings(bytes, read.completion.content);
+        try std.testing.expect(!read.completion.copied);
+        // Whatever becomes of the file now is not what is handed over.
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "other words" });
+        try lane.copy(read);
+        const copied = lane.take().?;
+        try std.testing.expect(copied.job == read.job and copied.completion.copied);
+        try std.testing.expectEqual(State.ready, copied.completion.state);
+        try std.testing.expectEqual(@as(usize, 0), copied.completion.content.len);
+        try std.testing.expect(!lane.playback_reserved);
+        const made = copied.completion.copy.?;
+        try std.testing.expectEqual(bytes.len, made.size_bytes);
+        versions[index] = made.version;
+        const written = try directory.tmp.dir.readFileAlloc(io, made.name.slice(), std.testing.allocator, .limited(4096));
+        defer std.testing.allocator.free(written);
+        try std.testing.expectEqualStrings(bytes, written);
+        try std.testing.expect(fs.isTempName(Copies.prefix, made.name.slice()));
+        lane.release(copied);
+        try std.testing.expectEqual(@as(usize, 0), try directory.count());
+        try std.testing.expect(!lane.hasActive());
+    }
+    try std.testing.expect(versions[0] != versions[1]);
+}
+
+test "file preview hands four files over to be played, without a deadline or a place in flight" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "clip.mp4", .data = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "text" });
+    var directory: testing.CopyDirectory = undefined;
+    try directory.init();
+    defer directory.deinit();
+    var harness: CopyHarness = .{};
+    const lane = try harness.lane(&directory);
+    defer {
+        lane.stopAdmission();
+        lane.deinit();
+    }
+    var played: [max_playbacks]Taken = undefined;
+    for (&played, 1..) |*slot, id| {
+        try lane.copy(try CopyHarness.read(lane, root, "clip.mp4", id));
+        slot.* = lane.take().?;
+        lane.settle(slot.*);
+    }
+    try std.testing.expect(!lane.hasActive());
+    for (played) |entry| {
+        const job: *Job = @ptrCast(@alignCast(entry.job));
+        job.created_at = job.created_at.subDuration(.fromMilliseconds(60_000));
+    }
+    lane.expireRequests();
+    for (played) |entry| try std.testing.expect(!lane.wasCancelled(entry));
+    // A fifth is refused before anything of it is written.
+    const fifth = try CopyHarness.read(lane, root, "clip.mp4", 9);
+    try std.testing.expectError(error.Capacity, lane.copy(fifth));
+    lane.release(fifth);
+    try std.testing.expectEqual(max_playbacks, directory.staged);
+    // Every other read still has all its places.
+    var reads: [max_in_flight]Taken = undefined;
+    for (&reads, 20..) |*slot, id| slot.* = try CopyHarness.read(lane, root, "note.txt", id);
+    try std.testing.expectError(error.Capacity, lane.begin(testInput(.{ .file = test_output }, root, "note.txt")));
+    for (reads) |entry| lane.release(entry);
+    lane.release(played[0]);
+    try lane.copy(try CopyHarness.read(lane, root, "clip.mp4", 10));
+    played[0] = lane.take().?;
+    try std.testing.expectEqual(State.ready, played[0].completion.state);
+    for (played) |entry| lane.release(entry);
+    try std.testing.expectEqual(@as(usize, 0), try directory.count());
+}
+
+test "file preview leaves nothing of a copy that failed, was cancelled or was never begun" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.jpg", .data = test_jpeg });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.mp4", .data = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00" });
+    var directory: testing.CopyDirectory = undefined;
+    try directory.init();
+    defer directory.deinit();
+    var harness: CopyHarness = .{};
+    const lane = try harness.lane(&directory);
+    defer {
+        lane.stopAdmission();
+        lane.deinit();
+    }
+    for ([_][]const u8{ "a.jpg", "b.mp4" }) |path| {
+        directory.fail = .stage;
+        try lane.copy(try CopyHarness.read(lane, root, path, 1));
+        const unmade = lane.take().?;
+        try std.testing.expectEqual(State.failed, unmade.completion.state);
+        try std.testing.expectEqualDeep(Failure{ .stage = .copy, .err = error.NoSpace }, unmade.completion.failure.?);
+        try std.testing.expect(unmade.completion.copy == null);
+        lane.release(unmade);
+        directory.fail = .write;
+        try lane.copy(try CopyHarness.read(lane, root, path, 2));
+        const unwritten = lane.take().?;
+        try std.testing.expectEqual(State.failed, unwritten.completion.state);
+        try std.testing.expectEqual(Stage.copy, unwritten.completion.failure.?.stage);
+        lane.release(unwritten);
+        directory.fail = .nothing;
+        // Cancelled while it waits for a worker, which then runs or is gone.
+        for ([_]bool{ true, false }) |runs| {
+            const read = try CopyHarness.read(lane, root, path, 3);
+            harness.held = true;
+            try lane.copy(read);
+            try std.testing.expect(lane.cancelRequest(3));
+            const job = harness.waiting.?;
+            if (runs) job.execute_fn(job.context) else job.cancel_fn(job.context);
+            harness.held = false;
+            const cancelled = lane.take().?;
+            try std.testing.expectEqual(State.failed, cancelled.completion.state);
+            try std.testing.expect(cancelled.completion.failure == null and cancelled.completion.copied);
+            lane.release(cancelled);
+        }
+        const refused = try CopyHarness.read(lane, root, path, 4);
+        harness.refuse = true;
+        try std.testing.expectError(error.ShuttingDown, lane.copy(refused));
+        harness.refuse = false;
+        lane.release(refused);
+        try std.testing.expectEqual(@as(usize, 0), try directory.count());
+        try std.testing.expect(!lane.hasActive() and !lane.playback_reserved);
+        try std.testing.expectEqual(@as(usize, 0), lane.held_playbacks);
+    }
 }
 
 test "file preview describes every file as previewing it would turn out" {

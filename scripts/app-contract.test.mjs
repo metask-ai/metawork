@@ -5882,7 +5882,6 @@ test("file preview admits only bounded ready original image descriptors", () => 
   );
   const decoded = decodeFilePreview(value);
   assert.equal(decoded.image.sizeBytes, 10485760);
-  assert.equal(decoded.image.chunkBytes, 262143);
   for (const invalid of [
     { ...value, state: "missing" },
     { ...value, state: "busy" },
@@ -5890,14 +5889,16 @@ test("file preview admits only bounded ready original image descriptors", () => 
     { ...value, truncated: true },
     ...[
       { mediaType: "image/svg+xml" },
-      { token: "file:///image.png" },
+      { address: "file:///image.png" },
+      { address: "https://native-sdk-app.localhost/preview/image.png" },
+      { version: "a1" },
+      { token: "0".repeat(48) },
       { sizeBytes: "10485761" },
       { sizeBytes: "01" },
       { width: 0 },
       { height: 8193 },
       { width: 4097, height: 4097 },
       { width: 1.5 },
-      { chunkBytes: "262144" },
       { securityEpoch: "0" },
       { dataBase64: "iVBORw0KGgo=" },
     ].map((change) => ({ ...value, image: { ...value.image, ...change } })),
@@ -5928,7 +5929,6 @@ test("file image preview matches the Host shared fixture", () => {
     image: {
       ...value.image,
       sizeBytes: Number(value.image.sizeBytes),
-      chunkBytes: Number(value.image.chunkBytes),
     },
   });
 });

@@ -55,44 +55,24 @@ function release(resource: FilePreviewTabState | undefined) {
   resource.next?.release?.();
 }
 
-async function sameBytes(left: Blob, right: Blob): Promise<boolean> {
-  if (left.size !== right.size) return false;
-  const step = 4 * 1024 * 1024;
-  for (let offset = 0; offset < left.size; offset += step) {
-    const [a, b] = await Promise.all(
-      [left, right].map(
-        async (blob) =>
-          new Uint8Array(await blob.slice(offset, offset + step).arrayBuffer()),
-      ),
-    );
-    if (a!.some((byte, index) => byte !== b![index])) return false;
-  }
-  return true;
-}
-
 /**
  * Whether two reads gave the same content. What is shown then stays as it is:
- * a player keeps playing, and nothing is highlighted or decoded again.
+ * a player keeps playing, and nothing is highlighted or decoded again. One let
+ * go meanwhile, as by a player that failed, shows nothing to keep.
  */
-async function sameContent(
-  shown: FilePreview,
-  read: FilePreview,
-): Promise<boolean> {
-  if (
-    shown.state !== "ready" ||
-    read.state !== "ready" ||
-    shown.content !== read.content ||
-    shown.truncated !== read.truncated ||
-    shown.redacted !== read.redacted ||
-    shown.image?.src !== read.image?.src
-  )
-    return false;
-  const [played, replayed] = [shown, read].map(
-    (preview) => preview.video ?? preview.audio,
+function sameContent(shown: FilePreview, read: FilePreview): boolean {
+  const [had, has] = [shown, read].map(
+    ({ image, video, audio }) => image ?? video ?? audio,
   );
-  if (!played || !replayed) return played === replayed;
-  const [before, after] = [played.bytes, replayed.bytes];
-  return !!before && !!after && sameBytes(before, after);
+  return (
+    shown.state === "ready" &&
+    read.state === "ready" &&
+    shown.content === read.content &&
+    shown.truncated === read.truncated &&
+    shown.redacted === read.redacted &&
+    had?.version === has?.version &&
+    (had?.valid() ?? true)
+  );
 }
 
 /**
@@ -180,7 +160,7 @@ export function useFilePreviewTabs(
       preview = await attempt();
     }
     const unchanged =
-      isCurrent() && kept !== null && (await sameContent(kept, preview));
+      isCurrent() && kept !== null && sameContent(kept, preview);
     if (!isCurrent()) {
       preview.release?.();
       return;

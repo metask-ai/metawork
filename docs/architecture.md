@@ -139,6 +139,8 @@ Application 只通过以下受限路径消费系统 effect、主循环唤醒、�
 
 Application 把公开的 `PlatformServices.decodeImage` 包成解码能力交给 Product。SDK 合同允许任意线程并发调用，所以附件 lane、ViewImage 与 File Preview 的 worker 在各自线程上解码，像素写入 worker 提供的有界缓冲区；Product Control 在 Application 停止平台服务之前关闭这些 worker。交给 Product 的像素按原件的 Exif 方向转正，转正由 SDK 的解码完成，Application 不再转动；Windows 的 WIC 不报告 PNG eXIf 的方向，这类 PNG 按存储方向交出，是登记在[验证规范](validation.md#native-sdk-能力证据)的已知缺口。添加附件时同批图片逐张解码，解码和转换都在附件 worker 上，不占主循环。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 或 JPEG 并派生 PNG 缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
 
+预览图片、视频和音频经 SDK 公开的 `RunOptions.web_resource` 交给界面：`src/app/preview_resource.zig` 登记 `/preview/` 前缀，在主线程上回答每次请求，SDK 负责读文件和按范围传输。这个能力会收到所有 WebView 发往界面来源的请求，包括右侧栏的网页，所以先按窗口和 view 身份确认是主界面，再由 Bridge 与 Product 复核授权。它只交出 Product 写好的[预览副本](product-architecture.md#3-并发与生命周期)，不按路径找文件；精确行为见 [Renderer Bridge 合同](renderer-bridge-contract.md#预览地址)。
+
 系统 effect 与 SDK-owned runtime state 在 Runtime API 已提供语义等价能力时，必须通过 Runtime 消费；等价性包含参数约束、policy、状态与生命周期，不能仅凭方法同名判断。公开 PlatformServices 只在本节定义的正常路径内使用。MetaWork 不访问 `PlatformServices.context`、SDK 私有实现类型或未登记的 system handle，也不建立第二份窗口、WebView、托盘、实例、credential 或应用生命周期状态，不让 OS 状态与 Runtime 状态静默分裂。
 
 System WebView 标题栏拖拽使用 SDK 正式的 `window_drag_regions` 声明和 `data-native-window-drag` / `data-native-window-drag-exclude`。SDK 独占真实原生输入、命中与系统拖动/双击；Application 和 Bridge 不建立手势命令、点击计数、坐标授权或拖动实现。区域与交互排除的产品合同见 [UI 设计规范](ui-design.md#43-一体化窗口栏)，目标平台证据见 [验证规范](validation.md#native-sdk-能力证据)。

@@ -2319,6 +2319,19 @@ function sourceSide(value: unknown, path: string): number {
     fail(path, "invalid image dimension");
   return value as number;
 }
+/** Where the Host serves what a preview hands over: under the origin its
+ * WebView gives the interface's own assets, on either platform. */
+const previewAddress =
+  /^(?:https:\/\/native-sdk-app\.localhost|zero:\/\/app)\/preview\/[a-f0-9]{48}$/;
+
+function handedOver(entry: Record<string, unknown>, path: string) {
+  const address = stringValue(entry.address, `${path}.address`);
+  const version = stringValue(entry.version, `${path}.version`);
+  if (!previewAddress.test(address) || !/^[a-f0-9]{16}$/.test(version))
+    fail(path, "invalid preview address");
+  return { address, version };
+}
+
 export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const raw = record(value, "$");
   const hasImage = Object.hasOwn(raw, "image");
@@ -2352,12 +2365,13 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   ] as const);
   const reason = hasReason
     ? enumValue(item.reason, "$.reason", [
+        "capacity",
         "image_limit",
         "animated_image",
       ] as const)
     : undefined;
-  if (reason && state !== "unsupported")
-    fail("$.reason", "reason requires unsupported preview");
+  if (reason && state !== (reason === "capacity" ? "error" : "unsupported"))
+    fail("$.reason", "reason does not go with this preview state");
   const content = stringValue(item.content, "$.content");
   const truncated = booleanValue(item.truncated, "$.truncated");
   const redacted = booleanValue(item.redacted, "$.redacted");
@@ -2367,13 +2381,12 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   ) {
     const path = `$.${kind}`;
     const entry = object(item[kind], path, [
-      "token",
+      "address",
+      "version",
       "mediaType",
       "sizeBytes",
-      "chunkBytes",
       "securityEpoch",
     ]);
-    const token = stringValue(entry.token, `${path}.token`);
     const mediaType = enumValue(
       entry.mediaType,
       `${path}.mediaType`,
@@ -2381,9 +2394,6 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     );
     const sizeBytes = Number(
       positiveU64WireId(entry.sizeBytes, `${path}.sizeBytes`),
-    );
-    const chunkBytes = Number(
-      positiveU64WireId(entry.chunkBytes, `${path}.chunkBytes`),
     );
     const securityEpoch = positiveU64WireId(
       entry.securityEpoch,
@@ -2393,13 +2403,16 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       content !== "" ||
       truncated ||
       redacted ||
-      !/^[a-f0-9]{48}$/.test(token) ||
       sizeBytes < (kind === "video" ? 16 : 12) ||
-      sizeBytes > maxPreviewPlaybackBytes ||
-      chunkBytes !== 262143
+      sizeBytes > maxPreviewPlaybackBytes
     )
       fail(path, `invalid ${kind} preview descriptor`);
-    return { token, mediaType, sizeBytes, chunkBytes, securityEpoch };
+    return {
+      ...handedOver(entry, path),
+      mediaType,
+      sizeBytes,
+      securityEpoch,
+    };
   }
   const video = hasVideo
     ? playback("video", ["video/mp4"] as const)
@@ -2408,16 +2421,15 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   let image: FilePreviewResponse["image"];
   if (hasImage) {
     const entry = object(item.image, "$.image", [
-      "token",
+      "address",
+      "version",
       "mediaType",
       "sizeBytes",
       "width",
       "height",
       "original",
-      "chunkBytes",
       "securityEpoch",
     ]);
-    const token = stringValue(entry.token, "$.image.token");
     const mediaType = enumValue(entry.mediaType, "$.image.mediaType", [
       "image/png",
       "image/jpeg",
@@ -2425,9 +2437,6 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     ] as const);
     const sizeBytes = Number(
       positiveU64WireId(entry.sizeBytes, "$.image.sizeBytes"),
-    );
-    const chunkBytes = Number(
-      positiveU64WireId(entry.chunkBytes, "$.image.chunkBytes"),
     );
     const width = positiveNumber(entry.width, "$.image.width");
     const height = positiveNumber(entry.height, "$.image.height");
@@ -2460,22 +2469,19 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       content !== "" ||
       truncated ||
       redacted ||
-      !/^[a-f0-9]{48}$/.test(token) ||
       sizeBytes > maxPreviewImageBytes ||
-      chunkBytes !== 262143 ||
       !Number.isInteger(width) ||
       !Number.isInteger(height) ||
       !bounded
     )
       fail("$.image", "invalid bounded original-image descriptor");
     image = {
-      token,
+      ...handedOver(entry, "$.image"),
       mediaType,
       sizeBytes,
       width,
       height,
       original,
-      chunkBytes,
       securityEpoch,
     };
   }
@@ -2584,40 +2590,6 @@ export function decodeMediaThumbnail(value: unknown): MediaThumbnailResponse {
       dataBase64,
     },
   };
-}
-export function decodePreviewChunk(value: unknown) {
-  const raw = record(value, "$");
-  const state = enumValue(raw.state, "$.state", [
-    "ready",
-    "stale_security",
-    "restricted",
-    "expired",
-    "error",
-  ] as const);
-  if (state !== "ready") {
-    object(value, "$", ["state"]);
-    return { state };
-  }
-  const item = object(value, "$", [
-    "state",
-    "token",
-    "offset",
-    "bytes",
-    "dataBase64",
-  ]);
-  const token = stringValue(item.token, "$.token");
-  const offset = Number(wireId(item.offset, "$.offset"));
-  const bytes = Number(positiveU64WireId(item.bytes, "$.bytes"));
-  const dataBase64 = stringValue(item.dataBase64, "$.dataBase64");
-  if (
-    !/^[a-f0-9]{48}$/.test(token) ||
-    !Number.isSafeInteger(offset) ||
-    bytes > 262143 ||
-    dataBase64.length !== Math.ceil(bytes / 3) * 4 ||
-    !/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64)
-  )
-    fail("$", "invalid preview image chunk");
-  return { state, token, offset, bytes, dataBase64 };
 }
 export function decodePreviewRelease(
   value: unknown,
