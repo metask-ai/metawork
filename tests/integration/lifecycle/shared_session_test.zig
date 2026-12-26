@@ -1544,6 +1544,37 @@ const Rig = struct {
         try self.open();
     }
 
+    /// Sends one turn, and ends the app as a crash does while the model has
+    /// said nothing of an answer yet. The Run it had.
+    fn cutShort(self: *Rig, task_id: u64, comptime text: []const u8, with_file: bool) !u64 {
+        const control = &self.host.control;
+        const before = latestRun(self.task(task_id));
+        try self.provider.hold();
+        const sent = if (with_file) sent: {
+            var descriptors: [1]control_api.AttachmentDescriptor = undefined;
+            const staged = try control.stageAttachments(&.{.{ .display_name = "a.png", .bytes = control_api.TestSupport.attachment_images.png }}, &descriptors);
+            break :sent try control.sendInput("cut-short", task_id, .{ .multimodal = .{ .text = text, .attachment_ids = &.{staged[0].id} } });
+        } else try control.sendInput("cut-short", task_id, .{ .text = text });
+        try std.testing.expectEqual(.accepted, sent.outcome);
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (self.task(task_id).runtime.active_operation != .run) try self.passSince(began, task_id, "the turn to begin");
+        try self.provider.untilAsked(text);
+        // The history has the turn by now, and the shared copy nothing of it.
+        try self.keepStore();
+        try self.copyStore("shared", "kept-shared");
+        try self.provider.release();
+        self.close();
+        try self.copyStore("kept-shared", "shared");
+        try self.crashedThen();
+        const cut = latestRun(self.task(task_id));
+        try std.testing.expect(cut != before);
+        const run = self.runOf(task_id, cut);
+        try std.testing.expectEqual(.interrupted, state.productTerminalFacts(run).?.outcome);
+        try std.testing.expectEqual(.excluded, run.coverage);
+        try std.testing.expectEqual(.unknown, run.shared_copy);
+        return cut;
+    }
+
     fn copyStore(self: *Rig, from: []const u8, to: []const u8) !void {
         try self.dir.deleteTree(io, to);
         try self.dir.createDirPath(io, to);
@@ -6124,9 +6155,12 @@ test "behind a message that was too long for its model, the way out of a shared 
     const whole = half.detail;
     half.detail.category = .stream_interrupted;
     half.detail.http_status = null;
+    // Changed behind the application's back, which keeps a view until then.
+    rig.host.control.bumpRevision();
     try std.testing.expectEqual(null, policy.unansweredMessage(rig.task(task_id), last));
     try rig.expectRefusedShown(task_id, refused[1], "{\"kind\":\"earlier_message_too_long\",\"returned\":true,\"replacedTurnGone\":false,\"goBackTo\":null}");
     half.detail = whole;
+    rig.host.control.bumpRevision();
 
     // The input has the text now, and the record stays.
     try std.testing.expectEqual(.deleted, rig.host.control.deleteTaskInput(task_id, "shorter"));
@@ -6244,6 +6278,89 @@ test "a message that was too long takes nothing of what others wrote with it, on
     }
     try rig.say(task_id, "Turn 06");
     try rig.expectLastTurns("Turn 01,Turn 03,Turn 04,Turn 05,Turn 06");
+}
+
+test "an edit of a message that was cut short takes out nothing others wrote since, and its text comes back" {
+    for ([_]bool{ false, true }) |with_file| {
+        errdefer std.debug.print("with a file: {}\n", .{with_file});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        if (with_file) {
+            rig.takes_files = true;
+            try rig.restart();
+        }
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        try rig.say(task_id, "Turn 01");
+        const first = Rig.latestRun(rig.task(task_id));
+        const cut = try rig.cutShort(task_id, "Turn 02", with_file);
+        try rig.expectConversation(&id, &.{"Turn 01"});
+        // Their first message has the place it was to have.
+        try rig.goOnElsewhere(&id, "Turn 03");
+        const seen = try rig.watch(task_id, news);
+        try rig.expectText(task_id, seen.content.?.version, &.{"Turn 03"}, &.{ "Turn 01", "Turn 02" });
+
+        // It is on screen and not sorted yet, so the edit is still offered. It
+        // opens the conversation, and there it turns out.
+        try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+        try std.testing.expectEqual(policy.EditablePosition{ .position = 3 }, policy.editablePosition(rig.task(task_id), rig.runOf(task_id, cut)));
+        try std.testing.expectEqual(.accepted, (try rig.host.control.editTaskInput("edit-cut-short", task_id, cut, .{ .text = "Turn 12" })).outcome);
+        try std.testing.expect(!try rig.settled(task_id, "edit-cut-short", cut));
+        const back = try messageOf(&rig, task_id, "edit-cut-short");
+        try std.testing.expectEqual(.conversation_moved_on, back.reason.?);
+        try std.testing.expectEqualStrings("Turn 12", back.input.text.value);
+        try std.testing.expect(back.retry_payload != null);
+        try std.testing.expect(rig.task(task_id).shared_message_returned);
+        // Nothing was begun for it, and nothing was taken back.
+        try std.testing.expectEqual(cut, Rig.latestRun(rig.task(task_id)));
+        try std.testing.expectEqual(null, rig.runOf(task_id, cut).superseded_by_run_id);
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 03" });
+        // The input has the text, and the record goes.
+        try std.testing.expectEqual(.deleted, rig.host.control.deleteTaskInput(task_id, "edit-cut-short"));
+
+        for ([_][]const u8{ "again", "after-restart" }) |operation_id| {
+            errdefer std.debug.print("{s}\n", .{operation_id});
+            try std.testing.expectEqualDeep(@as([]const shared_session.Segment, &.{
+                .{ .after_run_id = first, .first_message = 2, .last_message = 3, .kind = .metacodes },
+            }), rig.task(task_id).durable.foreign_segments.items);
+            try std.testing.expectEqual(policy.EditablePosition{ .unavailable = .continued_elsewhere }, policy.editablePosition(rig.task(task_id), rig.runOf(task_id, cut)));
+            const refused = try rig.host.control.editTaskInput(operation_id, task_id, cut, .{ .text = "Turn 12" });
+            try std.testing.expectEqual(.rejected, refused.outcome);
+            try std.testing.expectEqual(.conversation_moved_on, refused.reason.?);
+            try rig.restart();
+        }
+        const again = try rig.watch(task_id, struct {
+            fn known(shown: *const Shown) bool {
+                return shown.controls.send and shown.adopted.state == .ready and shown.adopted.version != null;
+            }
+        }.known);
+        try rig.expectText(task_id, again.adopted.version.?, &.{ "Turn 03", "Answered." }, &.{"Turn 01"});
+        try rig.say(task_id, "Turn 04");
+        try rig.expectLastTurns("Turn 01,Turn 03,Turn 04");
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 03", "Turn 04" });
+    }
+}
+
+test "a message that was cut short can be edited where nobody went on" {
+    for ([_]bool{ false, true }) |with_file| {
+        errdefer std.debug.print("with a file: {}\n", .{with_file});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        if (with_file) {
+            rig.takes_files = true;
+            try rig.restart();
+        }
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        try rig.say(task_id, "Turn 01");
+        const cut = try rig.cutShort(task_id, "Turn 02", with_file);
+        _ = try rig.watch(task_id, Rig.canSend);
+        _ = try rig.edit(task_id, cut, "Turn 12");
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 12" });
+        try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+    }
 }
 
 test "a Task's conversation is kept where the application says, whatever METASK_HOME names for the execution process" {

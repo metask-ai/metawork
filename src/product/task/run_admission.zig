@@ -186,8 +186,10 @@ pub fn prepareRun(
         .unavailable => |reason| return switch (reason) {
             .compacted => error.RewindCompacted,
             // The shared conversation was opened for this edit, and there it
-            // turned out that the turn can no longer be replaced.
-            .continued_elsewhere, .not_in_conversation => error.RewindPositionRejected,
+            // turned out that the turn can no longer be replaced. No Run was
+            // prepared for it, and nothing was taken back: the message returns
+            // to the input like any other written before what is there now.
+            .continued_elsewhere, .not_in_conversation => error.ContinuedElsewhere,
             .no_position, .superseded, .no_message => error.RewindPositionRejected,
         },
     } else null;

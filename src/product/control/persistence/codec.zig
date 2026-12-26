@@ -1119,7 +1119,7 @@ comptime {
     // and written with their Run; recovery_source_run_id, execution_loss,
     // core_received_input and the unfinished tool names are their own
     // columns (migration 31), and so are context_compacted (migration 38) and
-    // shared_copy (migration 39).
+    // shared_copy (migration 41).
     if (std.meta.fields(wire.RunWire).len != 44) @compileError("Review every history SQL field mapping after RunWire changes");
     // batch.json/row.json preserve the full typed input, including its reading anchor.
     if (std.meta.fields(wire.AdditionalInputWire).len != 12) @compileError("Review history input JSON mapping after AdditionalInputWire changes");

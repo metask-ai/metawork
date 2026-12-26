@@ -459,6 +459,8 @@ pub fn keepUnshared(self: *Runtime, task_id: u64) bool {
     const gone = task.sharing == .viewer and task.sharing.viewer.remote == .deleted;
     if (!gone or task.deletion != .idle or task.shared_progress.asking != null) return false;
     if (!task.durable.shared.detach(self.allocator, .absent, true)) return false;
+    // What was still to go back into the input stays where it is from now on.
+    for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.refusedInput() != null) self.releaseUnsentInput(run);
     task.shared_progress = .{};
     return true;
 }

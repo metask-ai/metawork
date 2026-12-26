@@ -823,6 +823,68 @@ test("a message that was too long comes back with its files, and the Host lets g
   );
 });
 
+test("an edit the conversation went on without comes back to the input, and the Host lets go of it last", async (ctx) => {
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (task) => {
+      // The turn it was to replace stays, and so does its own message.
+      task.runs = [
+        finishedRun({
+          id: "9",
+          input: { kind: "text", text: "as it was", redacted: false },
+        }),
+      ];
+      task.inputSubmissions = [
+        {
+          submission: {
+            operationId: "edit",
+            receivedAtUnixMs: null,
+            presentationOrder: null,
+            anchorRunId: "9",
+            afterOutputCount: 0,
+          },
+          input: { kind: "text", text: "as it was edited", redacted: false },
+          state: "failed",
+          reason: "conversation_moved_on",
+          retryAvailable: true,
+        },
+      ];
+    },
+  });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  await until(
+    () => composerInput().value === "as it was edited",
+    "the edited text",
+  );
+  await until(
+    () => app.named(fileCommand.draftsWrite).length >= 1,
+    "draftsWrite",
+  );
+  // The Host's copy is the only other one until the draft is saved.
+  assert.equal(app.named(fileCommand.deleteInput).length, 0);
+  const write = app.named(fileCommand.draftsWrite)[0][1];
+  assert.equal(write.value.draft.text, "as it was edited");
+  await app.answer(fileCommand.draftsWrite, {
+    requestId: write.requestId,
+    outcome: "saved",
+  });
+  await until(
+    () => app.named(fileCommand.deleteInput).length >= 1,
+    "deleteInput",
+  );
+  assert.deepEqual(app.named(fileCommand.deleteInput)[0][1], {
+    taskId: "3",
+    operationId: "edit",
+  });
+  assert.equal(composerInput().value, "as it was edited");
+});
+
 test("a message that was too long waits for a Skill draft to go, then comes back", async (ctx) => {
   const app = await renderApp(ctx, {
     files: true,

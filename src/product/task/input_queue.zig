@@ -163,7 +163,8 @@ pub fn editablePosition(self: *const Runtime, task_id: u64, run_id: u64) EditErr
             // A turn a previous rewind already took out of the
             // Conversation is not there to be replaced a second time.
             .superseded => error.RunChanged,
-            .no_position, .no_message, .continued_elsewhere, .not_in_conversation => error.RewindUnavailable,
+            .no_position, .no_message => error.RewindUnavailable,
+            .continued_elsewhere, .not_in_conversation => error.ContinuedElsewhere,
             .compacted => error.RewindCompacted,
         },
     };
@@ -1108,6 +1109,7 @@ pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: Inp
     record.state = .failed;
     self.input_failure_changed = true;
     record.reason = reason;
+    if (reason == .conversation_moved_on) task.shared_message_returned = true;
     record.delivery = .next_run;
     anchorAtTail(task, &record.submission);
     record.blocking_task_id = blocking_task_id;

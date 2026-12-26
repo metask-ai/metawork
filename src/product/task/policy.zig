@@ -615,6 +615,7 @@ pub const AdmissionError = error{
     MissingInstruction,
     RewindCompacted,
     RewindPositionRejected,
+    ContinuedElsewhere,
     RewindFailed,
     RunCapacity,
     RunGenerationExhausted,
@@ -671,6 +672,7 @@ pub fn refusalReason(err: AdmissionError) SendInputReason {
         error.MissingInstruction => .missing_instruction,
         error.RewindCompacted => .rewind_compacted,
         error.RewindPositionRejected => .rewind_position_rejected,
+        error.ContinuedElsewhere => .conversation_moved_on,
         error.RewindFailed => .rewind_failed,
         error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory => .capacity_reached,
         error.ExecutorShuttingDown => .shutting_down,
@@ -730,7 +732,7 @@ pub fn dispose(unit: InputUnit, err: AdmissionError) InputDisposition {
             // D3 (§7 Q1): MCP applying its configuration holds the restore
             // back for a moment; its apply ends with a wake.
             error.McpRestoreBusy => .{ .wait = .session_recovering },
-            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
+            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.ContinuedElsewhere, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
         },
         // The restore entry already reported the refusal as the user would
         // see it; every refusal it reports fails the message
@@ -738,12 +740,12 @@ pub fn dispose(unit: InputUnit, err: AdmissionError) InputDisposition {
         // before the entry is called, and the message waits for it (D3).
         .queued_restore => switch (err) {
             error.McpRestoreBusy => .{ .wait = .session_recovering },
-            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.TaskBusy, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogLoading, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
+            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.TaskBusy, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogLoading, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.ContinuedElsewhere, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
         },
         .continuation_binding, .continuation_run, .command_run => fail,
         .continuation_preparation => switch (err) {
             error.CatalogLoading, error.TaskBusy => .{ .wait = null },
-            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.McpRestoreBusy, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
+            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.ContinuedElsewhere, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.McpRestoreBusy, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
         },
     };
 }
@@ -1606,11 +1608,28 @@ pub fn editablePosition(
     } };
     const position = run.conversation_position orelse return .{ .unavailable = .no_position };
     if (position <= task.durable.compact_boundary) return .{ .unavailable = .compacted };
-    // Its place is that of the message sent after it, which may be somebody
-    // else's, from when the Task was shared.
-    if (run.refusedInput() != null) for (task.durable.foreign_segments.items) |segment|
-        if (segment.last_message >= position -| 1) return .{ .unavailable = .continued_elsewhere };
+    if (takesOthers(task, run, position)) return .{ .unavailable = .continued_elsewhere };
     return .{ .position = position };
+}
+
+/// Whether a rewind to `position` would take out something others wrote. Asked
+/// by the place alone: a message that never got into the Conversation, because
+/// its turn was cut short or was not taken in, stands behind none of theirs and
+/// yet has the place of the first of them.
+///
+/// Segments count in the shared copy, and a Session of it is open and sorted by
+/// the time this decides (`prepareRun`). A Task that shares nothing any more
+/// keeps them, and may have gone on from a checkpoint without what they stand
+/// for. A turn of its own that is in the Conversation has nothing of theirs
+/// behind it that `editBlock` does not know, so only the others are asked here.
+fn takesOthers(task: *const task_state.Task, run: *const task_state.RunRecord, position: u64) bool {
+    if (task.durable.shared.bindingConst() == null and run.coverage == .covered and run.refusedInput() == null) return false;
+    for (task.durable.foreign_segments.items) |segment| {
+        // What a Run of MetaWork's own left when it was cut short.
+        if (segment.kind == .interrupted_run) continue;
+        if (segment.last_message >= position -| 1) return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------- recovery

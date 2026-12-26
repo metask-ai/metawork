@@ -1124,7 +1124,10 @@ test "a write denied for the session stays denied by either name of the file, al
     const task = rig.control.testTask(task_id).?;
     _ = try rig.control.setApprovalMode(task_id, .auto_review, task.durable.binding_epoch, task.durable.approval_revision);
     var changed = rig.wakes.begin();
-    while (task.approval_change != null) : (try changed.next()) try rig.turn();
+    while (true) : (try changed.next()) {
+        try rig.turn();
+        if (task.approval_change == null) break;
+    }
     try std.testing.expect(task.durable.permission_review_delegated);
     // The message that led to the answer is gone. The answer is not.
     const again = try rig.playInstead(task_id, denied, &.{ .write(rig.other_file, "second"), .write(by_link, "third") }, &.{});

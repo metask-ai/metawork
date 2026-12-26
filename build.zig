@@ -445,6 +445,9 @@ pub fn build(b: *std.Build) void {
     shared_restore_cases.addImport("shared_sessions", shared_sessions);
     shared_restore_cases.addOptions("shared_restore_options", shared_restore_options);
     const shared_restore_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-shared-restore", .root_module = shared_restore_cases }));
+    // The options alone tie the peer to its tests only after this function, too
+    // late for agentcore_bundle.useBundledUbsan to find it.
+    shared_restore_tests.step.dependOn(&shared_peer.step);
     b.step("test-shared-restore", "Run canonical Core's answers to opening a conversation two products share against a local provider").dependOn(&shared_restore_tests.step);
     artifacts.tests.step.dependOn(&shared_restore_tests.step);
     const shared_session_cases = b.createModule(.{

@@ -595,6 +595,9 @@ pub const RunError = agent.Error || std.mem.Allocator.Error || error{
     RunNotReady,
     RewindCompacted,
     RewindPositionRejected,
+    /// The shared conversation went on elsewhere: an edit would take that out,
+    /// or what it was to replace is not there.
+    ContinuedElsewhere,
     ProjectionCapacity,
     UnknownTask,
     BindingEpochMismatch,
@@ -625,6 +628,8 @@ pub const EditError = error{
     TaskBusy,
     /// There is no recorded position for this Run, so nothing can name it.
     RewindUnavailable,
+    /// See `RunError`.
+    ContinuedElsewhere,
     /// The position was summarized away: the turn is gone from the
     /// Conversation for good.
     RewindCompacted,
@@ -14395,14 +14400,18 @@ test "a message AgentCore did not take in goes back into the input where the con
         .retry = .not_retryable,
         .attempts = 0,
     }) };
-    const theirs: task_state.shared_session.Segment = .{ .after_run_id = 1, .first_message = 2, .last_message = 3, .kind = .metacodes };
-    for ([_]struct { name: []const u8, shared: bool, left: bool = false, continued: bool, returned: bool, editable: task_policy.EditablePosition }{
-        .{ .name = "in MetaWork alone", .shared = false, .continued = false, .returned = false, .editable = .{ .position = 3 } },
-        .{ .name = "shared", .shared = true, .continued = false, .returned = true, .editable = .{ .unavailable = .not_in_conversation } },
-        .{ .name = "shared, and others went on", .shared = true, .continued = true, .returned = true, .editable = .{ .unavailable = .not_in_conversation } },
-        .{ .name = "no longer shared", .shared = true, .left = true, .continued = false, .returned = false, .editable = .{ .position = 3 } },
+    const Segment = task_state.shared_session.Segment;
+    const theirs: Segment = .{ .after_run_id = 1, .first_message = 2, .last_message = 3, .kind = .metacodes };
+    for ([_]struct { name: []const u8, shared: bool, left: bool = false, continued: ?Segment = null, returned: bool, editable: task_policy.EditablePosition }{
+        .{ .name = "in MetaWork alone", .shared = false, .returned = false, .editable = .{ .position = 3 } },
+        .{ .name = "shared", .shared = true, .returned = true, .editable = .{ .unavailable = .not_in_conversation } },
+        .{ .name = "shared, and others went on", .shared = true, .continued = theirs, .returned = true, .editable = .{ .unavailable = .not_in_conversation } },
+        .{ .name = "no longer shared", .shared = true, .left = true, .returned = false, .editable = .{ .position = 3 } },
         // Their first message has its place.
-        .{ .name = "no longer shared, and others went on before", .shared = true, .left = true, .continued = true, .returned = false, .editable = .{ .unavailable = .continued_elsewhere } },
+        .{ .name = "no longer shared, and others went on before", .shared = true, .left = true, .continued = theirs, .returned = false, .editable = .{ .unavailable = .continued_elsewhere } },
+        .{ .name = "the same, with one message of theirs", .shared = true, .left = true, .continued = .{ .after_run_id = 1, .first_message = 2, .last_message = 2, .kind = .metacodes }, .returned = false, .editable = .{ .unavailable = .continued_elsewhere } },
+        // Their last one is right before it.
+        .{ .name = "no longer shared, and what others wrote ends before it", .shared = true, .left = true, .continued = .{ .after_run_id = null, .first_message = 0, .last_message = 1, .kind = .metacodes }, .returned = false, .editable = .{ .position = 3 } },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case.name});
         var task = testModelIntentTask();
@@ -14419,11 +14428,123 @@ test "a message AgentCore did not take in goes back into the input where the con
         defer task.durable.shared.deinit(allocator);
         defer task.durable.foreign_segments.deinit(allocator);
         if (case.shared) task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
-        if (case.continued) try task.durable.foreign_segments.append(allocator, theirs);
+        if (case.continued) |segment| try task.durable.foreign_segments.append(allocator, segment);
         if (case.left) try std.testing.expect(task.durable.shared.detach(allocator, .absent, true));
         try std.testing.expectEqual(case.returned, task_policy.returnedInput(&task, &runs[1].?) != null);
         try std.testing.expectEqual(case.editable, task_policy.editablePosition(&task, &runs[1].?));
     }
+}
+
+test "no message is edited in a place where others wrote since, whatever kept its turn out of the conversation" {
+    const allocator = std.testing.allocator;
+    const digest = agent.saved_session.textInputDigest;
+    const Position = task_policy.EditablePosition;
+    const here: Position = .{ .position = 3 };
+    const elsewhere: Position = .{ .unavailable = .continued_elsewhere };
+    const outside: Position = .{ .unavailable = .not_in_conversation };
+    const nowhere: Position = .{ .unavailable = .no_position };
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    const cases = [_]struct {
+        name: []const u8,
+        phase: task_state.RunPhase = .interrupted,
+        coverage: task_state.ConversationCoverage = .excluded,
+        copy: task_state.shared_session.RunCopy = .unknown,
+        position: ?u64 = 3,
+        /// The history cannot compare what was typed with what is there.
+        blind: bool = false,
+        /// What stands in its place now.
+        said: []const u8 = "theirs",
+        writer: task_sharing.adoption.Writer = .metacodes,
+        before: Position = here,
+        after: Position = elsewhere,
+    }{
+        .{ .name = "cut short with nothing saved" },
+        .{ .name = "cut short in a Run that is not settled yet", .coverage = .pending },
+        // Its own beginning is there, and is not known for it.
+        .{ .name = "cut short with a file, and partly saved", .blind = true, .said = "two" },
+        .{ .name = "cut short and partly saved", .said = "two" },
+        .{ .name = "cut short, and nothing says where", .position = null, .before = nowhere, .after = nowhere },
+        .{ .name = "ended, and not saved", .phase = .completed, .coverage = .covered, .copy = .unsaved, .after = outside },
+        .{ .name = "ended, saved neither there nor here", .phase = .completed, .copy = .unsaved, .after = outside },
+        .{ .name = "ended, and nothing was said of saving it", .phase = .completed, .coverage = .covered, .after = outside },
+        // What is there is MetaWork's own, whether or not it is known for it.
+        .{ .name = "cut short with a file, and nobody went on", .blind = true, .said = "two", .writer = .metawork, .after = here },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        var task = testModelIntentTask();
+        var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "one"), reviewHistoryTestRun(2, "two"), null };
+        for (runs[0..2], [_]task_state.RunPhase{ .completed, case.phase }) |*run, phase| {
+            run.*.?.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = phase, .outcome = if (phase == .interrupted) .interrupted else .completed, .cause = null, .session_disposition_at_completion = .reusable };
+            run.*.?.terminal_publication = .init(.published);
+        }
+        runs[0].?.conversation_position = 1;
+        runs[0].?.coverage = .covered;
+        runs[0].?.shared_copy = .saved;
+        runs[1].?.conversation_position = case.position;
+        runs[1].?.coverage = case.coverage;
+        runs[1].?.shared_copy = case.copy;
+        runs[1].?.input.text.redacted = case.blind;
+        task.durable.runs = &runs;
+        task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+        defer task.durable.shared.deinit(allocator);
+        defer task.durable.foreign_segments.deinit(allocator);
+        try task.durable.shared.binding().?.setOwn(allocator, "120:ab:cd", 2, @splat(7));
+        task.sharing_last_writer = case.writer;
+        const edited = &runs[1].?;
+        try std.testing.expectEqual(case.before, task_policy.editablePosition(&task, edited));
+
+        const turns: agent.SavedTurns = .{ .content_id = agent.SyncConfirmation.ContentId.from("240:ef:cd").?, .count = 6, .before_digest = @splat(7), .last_digest = @splat(9), .turns = &.{ .{ .at = 2, .input = digest(case.said) }, .{ .at = 4, .input = digest("more") } } };
+        try sharing_runtime.takeOver(&runtime, &task, .transcript, &turns);
+        try std.testing.expect(task.durable.foreign_segments.items.len != 0);
+        try std.testing.expectEqual(case.after, task_policy.editablePosition(&task, edited));
+        // Kept in MetaWork alone, what was found there still stands.
+        try std.testing.expect(task.durable.shared.detach(allocator, .absent, true));
+        try std.testing.expectEqual(case.after, task_policy.editablePosition(&task, edited));
+        // And what is said from then on is MetaWork's own, also where it goes on
+        // from a checkpoint without what they wrote, and counts as before that.
+        runs[2] = reviewHistoryTestRun(3, "three");
+        runs[2].?.conversation_position = 3;
+        runs[2].?.coverage = .covered;
+        try std.testing.expectEqual(here, task_policy.editablePosition(&task, &runs[2].?));
+    }
+}
+
+test "a Task the user keeps in MetaWork alone holds no message back for the input any more" {
+    const allocator = std.testing.allocator;
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    var failure: task_state.RunModelError = .{ .detail = try .init(.{
+        .run_id = 1,
+        .category = .context_window,
+        .code = "message_exceeds_context_window",
+        .message = "too long",
+        .retry = .not_retryable,
+        .attempts = 0,
+    }) };
+    var task = testModelIntentTask();
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(1, "far too long")};
+    runs[0].?.terminal_payload = .{ .exclude_on_product_terminal = true, .phase = .failed, .outcome = .failed, .cause = .provider_failure, .session_disposition_at_completion = .reusable, .model_error = &failure };
+    runs[0].?.terminal_publication = .init(.published);
+    runs[0].?.unsent_input = try task_state.OwnedRunInput.cloneSelected(allocator, .{ .text = "far too long" }, std.math.maxInt(usize), null);
+    runtime.pending_input_bytes = runs[0].?.unsent_input.?.bytes.len;
+    defer runtime.releaseUnsentInput(&runs[0].?);
+    task.durable.runs = &runs;
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(allocator);
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    // Not while the shared copy may still be there.
+    task.sharing = .{ .viewer = .{} };
+    try std.testing.expect(!runtime.keepUnshared(task.durable.id));
+    try std.testing.expect(runs[0].?.unsent_input != null);
+    task.sharing.viewer.remote = .deleted;
+    try std.testing.expect(runtime.keepUnshared(task.durable.id));
+    try std.testing.expectEqual(null, runs[0].?.unsent_input);
+    try std.testing.expectEqual(0, runtime.pending_input_bytes);
+    // What was said stays, and is edited there.
+    try std.testing.expectEqualStrings("far too long", runs[0].?.input.text.value);
 }
 
 test "an edited message takes what it replaced out of the shared copy once it is saved there" {

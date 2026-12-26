@@ -225,6 +225,7 @@ const input_admission_dispositions = struct {
         .{ .err = error.MissingInstruction, .queued_run = .{ .fail = .missing_instruction }, .reason = .missing_instruction },
         .{ .err = error.RewindCompacted, .queued_run = .{ .fail = .rewind_compacted }, .reason = .rewind_compacted },
         .{ .err = error.RewindPositionRejected, .queued_run = .{ .fail = .rewind_position_rejected }, .reason = .rewind_position_rejected },
+        .{ .err = error.ContinuedElsewhere, .queued_run = .{ .fail = .conversation_moved_on }, .reason = .conversation_moved_on },
         .{ .err = error.RewindFailed, .queued_run = .{ .fail = .rewind_failed }, .reason = .rewind_failed },
         .{ .err = error.RunCapacity, .queued_run = .{ .fail = .capacity_reached }, .reason = .capacity_reached },
         .{ .err = error.RunGenerationExhausted, .queued_run = .{ .fail = .capacity_reached }, .reason = .capacity_reached },

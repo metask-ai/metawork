@@ -536,6 +536,34 @@ test("an edit leaves the draft as it is: a refused one says why, an accepted one
   );
 });
 
+test("an edit refused for what others wrote keeps its text on screen, also once the message cannot be edited any more", async (ctx) => {
+  const app = await renderApp(ctx, { setup: editableTask });
+  await edit("Edited request");
+  await waitFor(() => assert.equal(app.named(command.editInput).length, 1));
+  await app.answer(
+    command.editInput,
+    refused(
+      "3",
+      app.named(command.editInput)[0][1].operationId,
+      "conversation_moved_on",
+    ),
+  );
+  assert.equal(notices(t("mutation.reason.conversation_moved_on")), 1);
+  await app.viewsRead();
+  app.task.runs[0] = { ...app.task.runs[0], editAdmitted: false };
+  await app.publish();
+  const editor = screen.getByRole("textbox", { name: t("input.edit") });
+  assert.equal(editor.value, "Edited request");
+  // To be copied, and not to be sent.
+  assert.equal(editor.readOnly, true);
+  assert.equal(
+    screen.getByRole("button", { name: t("run.submit") }).disabled,
+    true,
+  );
+  assert.equal(app.named(command.editInput).length, 1);
+  assert.equal(composerInput().value, "");
+});
+
 test("a stopped message resends from its kept copy or is deleted; each reads the view, a lost delete is unconfirmed", async (ctx) => {
   const app = await renderApp(ctx, {
     setup: (task) => (task.inputSubmissions = [stoppedInput()]),
