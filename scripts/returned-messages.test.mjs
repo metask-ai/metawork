@@ -29,6 +29,9 @@ test("only messages the conversation went on without come back, edits with nothi
     reason: "edit_continued_elsewhere",
   });
   const model = record("m", text("six"), { reason: "model_not_changed" });
+  const modelEdit = record("n", text("seven"), {
+    reason: "edit_model_not_changed",
+  });
   const task = {
     inputSubmissions: [
       back,
@@ -37,9 +40,10 @@ test("only messages the conversation went on without come back, edits with nothi
       record("d", text("four"), { state: "cancelled", reason: null }),
       edit,
       model,
+      modelEdit,
     ],
   };
-  assert.deepEqual(returnedMessages(task), [back, edit, model]);
+  assert.deepEqual(returnedMessages(task), [back, edit, model, modelEdit]);
   assert.deepEqual(returnedMessages(null), []);
 });
 

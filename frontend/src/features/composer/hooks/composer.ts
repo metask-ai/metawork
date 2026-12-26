@@ -814,19 +814,24 @@ export function useComposer(input: ComposerInput) {
         await client.tasks
           .deleteInput(taskId, operationId)
           .catch(() => undefined);
-      // The model button says why the model stays. That nothing was sent with
-      // it is told here, in place of that.
-      if (
-        waiting.some(
-          ({ reason, submission }) =>
-            reason === "model_not_changed" &&
-            next.operationIds.includes(submission.operationId),
+      // That nothing was sent with the model that stays is told here. Sent
+      // again an edit is a message like any other, and that is told too.
+      const reasons = waiting
+        .filter(({ submission }) =>
+          next.operationIds.includes(submission.operationId),
         )
-      ) {
+        .map(({ reason }) => reason);
+      const edited = reasons.includes("edit_model_not_changed");
+      if (edited || reasons.includes("model_not_changed")) {
         const audience: StatusAudience = { scope: "task", taskId };
         settleOperationFeedback(
           beginOperationFeedback(`task-model:${taskId}`, audience),
-          attentionStatus("task.model.messages_returned", audience),
+          attentionStatus(
+            edited
+              ? "task.model.edit_returned"
+              : "task.model.messages_returned",
+            audience,
+          ),
         );
       }
       await refreshSnapshot().catch(() => undefined);

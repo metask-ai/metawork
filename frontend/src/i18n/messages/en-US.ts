@@ -2924,8 +2924,12 @@ export const enUS = {
   "task.model.changing": "Changing the model…",
   "task.model.messages_returned":
     "The model or effort was not changed, so the waiting messages were not sent. Their text is back in the input.",
+  "task.model.edit_returned":
+    "The model or effort was not changed, so the waiting messages were not sent. Their text is back in the input. The original message was not changed: to replace it, edit it again.",
   "mutation.reason.model_not_changed":
     "The model or effort was not changed, so this message was not sent. You can send it again.",
+  "mutation.reason.edit_model_not_changed":
+    "The model or effort was not changed, so this edit was not sent. The original message was not changed: to replace it, edit it again. Sent again, this one is a new message.",
   "mutation.reason.no_history": "Run this task once before compacting context.",
   "mutation.reason.catalog_loading":
     "Capabilities are refreshing. Please wait a moment and try again.",

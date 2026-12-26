@@ -1066,6 +1066,63 @@ test("messages whose model was not taken come back to the input in their order, 
   assert.equal(app.named(fileCommand.deleteInput).length, 2);
 });
 
+test("an edit whose model was not taken comes back to the input, and it says that the original message stays", async (ctx) => {
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (task) => {
+      task.runs = [
+        finishedRun({
+          id: "9",
+          input: { kind: "text", text: "as it was", redacted: false },
+        }),
+      ];
+      task.inputSubmissions = [
+        {
+          submission: {
+            operationId: "edit",
+            receivedAtUnixMs: null,
+            presentationOrder: null,
+            anchorRunId: "9",
+            afterOutputCount: 0,
+          },
+          input: { kind: "text", text: "as it was edited", redacted: false },
+          state: "failed",
+          reason: "edit_model_not_changed",
+          retryAvailable: true,
+        },
+      ];
+    },
+  });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  await until(
+    () => composerInput().value === "as it was edited",
+    "the edited text",
+  );
+  await app.sent(fileCommand.draftsWrite);
+  const write = app.named(fileCommand.draftsWrite)[0][1];
+  await app.answer(fileCommand.draftsWrite, {
+    requestId: write.requestId,
+    outcome: "saved",
+  });
+  await app.sent(fileCommand.deleteInput);
+  await app.answer(fileCommand.deleteInput, {
+    taskId: "3",
+    operationId: "edit",
+    deleted: true,
+    reason: null,
+  });
+  await until(
+    () => notices(t("task.model.edit_returned")) === 1,
+    "that the original message stays",
+  );
+});
+
 test("a message that was too long waits for a Skill draft to go, then comes back", async (ctx) => {
   const app = await renderApp(ctx, {
     files: true,

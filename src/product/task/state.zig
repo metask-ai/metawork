@@ -1131,6 +1131,9 @@ pub const SendInputReason = enum {
     /// message is not sent with the one the Task has instead; its text goes back
     /// into the input. Runtime-only.
     model_not_changed,
+    /// The same of an edit: the message it was to replace is as it was, and what
+    /// is sent again replaces nothing. Runtime-only.
+    edit_model_not_changed,
 };
 
 pub const SendInputResult = struct {

@@ -1755,6 +1755,7 @@ export const sendInputReasons = [
   "edit_continued_elsewhere",
   "shared_conversation_unavailable",
   "model_not_changed",
+  "edit_model_not_changed",
 ] as const;
 export type SendInputReason = (typeof sendInputReasons)[number];
 /** What the user chose for a message sent while a Run is running. */

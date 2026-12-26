@@ -676,7 +676,10 @@ pub const DeleteOutcome = enum { deleted, not_stopped, task_unavailable };
 fn deletable(record: *const task_state.InputSubmission) bool {
     return switch (record.state) {
         .cancelled => true,
-        .failed => record.reason == .conversation_moved_on or record.reason == .edit_continued_elsewhere or record.reason == .model_not_changed,
+        .failed => switch (record.reason orelse return false) {
+            .conversation_moved_on, .edit_continued_elsewhere, .model_not_changed, .edit_model_not_changed => true,
+            else => false,
+        },
         else => false,
     };
 }
@@ -1093,7 +1096,7 @@ pub fn inputFailureLevel(reason: SendInputReason, cause: ?anyerror) log.Level {
         .admission_failed, .rewind_position_rejected, .rewind_failed, .session_close_failed, .session_poisoned, .schedule_failed, .checkpoint_failed => .@"error",
         .session_releasing, .binding_unavailable, .models_catalog_failed, .metask_connection_unavailable, .workspace_unavailable, .catalog_unavailable, .checkpoint_unavailable => .warn,
         .session_capacity, .binding_changed, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit => .info,
-        .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large, .previous_run_ended, .continue_unavailable, .conversation_moved_on, .edit_continued_elsewhere, .shared_conversation_unavailable, .model_not_changed => .info,
+        .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large, .previous_run_ended, .continue_unavailable, .conversation_moved_on, .edit_continued_elsewhere, .shared_conversation_unavailable, .model_not_changed, .edit_model_not_changed => .info,
     };
 }
 
@@ -1102,7 +1105,7 @@ pub fn inputFailureOrigin(reason: SendInputReason, cause: ?anyerror) log.Origin 
     return switch (reason) {
         .session_releasing, .session_capacity, .session_close_failed, .session_poisoned, .binding_changed, .binding_unavailable, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit, .admission_failed, .rewind_position_rejected, .rewind_failed, .schedule_failed => .internal,
         .models_catalog_failed => .external_service,
-        .workspace_unavailable, .metask_connection_unavailable, .shared_conversation_unavailable, .model_not_changed => .environment,
+        .workspace_unavailable, .metask_connection_unavailable, .shared_conversation_unavailable, .model_not_changed, .edit_model_not_changed => .environment,
         .catalog_unavailable, .checkpoint_unavailable, .checkpoint_failed => .unknown,
         .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large, .continue_unavailable, .conversation_moved_on, .edit_continued_elsewhere => .user,
         // Follows the Run that ended; the Run's own record says why.
@@ -1189,7 +1192,10 @@ pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: Inp
 pub fn returnInputsForModel(self: *Runtime, task_id: u64) void {
     const task = find(self, task_id) orelse return;
     if (task.model_intent_prepared) return;
-    for (0..task.input_submissions.items.len) |index| failWaitingInput(self, task_id, index, .{ .reason = .model_not_changed });
+    for (0..task.input_submissions.items.len) |index| {
+        const edits = task.input_submissions.items[index].edited_run_id != null;
+        failWaitingInput(self, task_id, index, .{ .reason = if (edits) .edit_model_not_changed else .model_not_changed });
+    }
 }
 
 pub fn takeInputFailureChanges(self: *Runtime) bool {

@@ -1315,6 +1315,7 @@ pub const InputFailureReason = enum {
             .edit_continued_elsewhere,
             .shared_conversation_unavailable,
             .model_not_changed,
+            .edit_model_not_changed,
             => null,
             inline else => |tag| @field(InputFailureReason, @tagName(tag)),
         };

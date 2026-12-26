@@ -11256,6 +11256,82 @@ test "a message to be inserted that the Run in flight has not taken in begins no
     try std.testing.expect(task_state.findRun(task.durable.runs, run_id).?.additional_inputs[0] == null);
 }
 
+test "an edit, a continue and a retry given back for a model leave their turn as it was, and it can be taken up again" {
+    const Kind = enum { edit, @"continue", retry };
+    for ([_]Kind{ .edit, .@"continue", .retry }) |kind| {
+        errdefer std.debug.print("{t}\n", .{kind});
+        var checkpoints: RecoveryStore = undefined;
+        try checkpoints.init();
+        defer checkpoints.deinit();
+        const scenario = if (kind == .retry)
+            try failedAtModel(checkpoints.configuration(), 3, "the turn")
+        else
+            try ReviewScenario.initConfigured(checkpoints.configuration(), 3, .controlled, true);
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        const control = &scenario.control;
+        const id = scenario.task_id;
+        const task = control.testTask(id).?;
+        const source_id = task.durable.runs[0].?.id;
+        switch (kind) {
+            .edit => {
+                fake_core.releaseControlled();
+                _ = try settleRecoverySource(scenario, source_id);
+            },
+            .@"continue" => {
+                try control.stopTask(id);
+                _ = try settleRecoverySource(scenario, source_id);
+                fake_core.releaseControlled();
+            },
+            .retry => {},
+        }
+        const calls = fake_core.run_calls;
+        const Ask = struct {
+            fn again(control_: *product_control.Runtime, task_id: u64, run_id: u64, what: Kind, operation_id: []const u8) !void {
+                const answer = switch (what) {
+                    .edit => try control_.editTaskInput(operation_id, task_id, run_id, .{ .text = "edited" }),
+                    .@"continue" => try control_.recoverTaskRun(task_id, run_id, operation_id, .{ .@"continue" = "Continue" }),
+                    .retry => try control_.recoverTaskRun(task_id, run_id, operation_id, .retry),
+                };
+                try std.testing.expectEqual(.accepted, answer.outcome);
+                try std.testing.expectEqualStrings(operation_id, answer.operation_id[0..answer.operation_id_len]);
+            }
+        };
+        control.task_runtime.holdInputsForModel(id, true);
+        try Ask.again(control, id, source_id, kind, "first");
+        for (0..3) |_| {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+        }
+        try std.testing.expectEqual(.waiting, findSubmission(task, "first").?.state);
+        control.task_runtime.returnInputsForModel(id);
+        control.task_runtime.holdInputsForModel(id, false);
+        try settleInputScenario(scenario);
+        const record = findSubmission(task, "first").?;
+        try std.testing.expectEqual(.failed, record.state);
+        try std.testing.expectEqual(if (kind == .edit) task_state.SendInputReason.edit_model_not_changed else .model_not_changed, record.reason.?);
+        // What a continue or a retry says is nothing without its turn.
+        try std.testing.expectEqual(kind == .edit, record.retry_payload != null);
+        // Nothing went out, and the turn is as it was.
+        try std.testing.expectEqual(calls, fake_core.run_calls);
+        try std.testing.expect(task.durable.runs[1] == null);
+        try std.testing.expectEqual(null, task.durable.runs[0].?.superseded_by_run_id);
+
+        fake_core.setSessionPlan(.immediate);
+        try Ask.again(control, id, source_id, kind, "again");
+        try settleInputScenario(scenario);
+        try std.testing.expectEqual(calls + 1, fake_core.run_calls);
+        const next = &task.durable.runs[1].?;
+        switch (kind) {
+            .edit => {
+                try std.testing.expectEqualStrings("edited", next.input.text.value);
+                try std.testing.expectEqual(next.id, task.durable.runs[0].?.superseded_by_run_id.?);
+            },
+            .@"continue", .retry => try std.testing.expectEqual(source_id, next.recovery_source_run_id.?),
+        }
+    }
+}
+
 test "an effort chosen while the history is being written is the Task's as soon as that is over" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });

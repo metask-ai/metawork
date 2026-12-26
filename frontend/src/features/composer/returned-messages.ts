@@ -40,7 +40,8 @@ export function returnedMessages(task: TaskView | null): Returned[] {
       record.state === "failed" &&
       (record.reason === "conversation_moved_on" ||
         record.reason === "edit_continued_elsewhere" ||
-        record.reason === "model_not_changed"),
+        record.reason === "model_not_changed" ||
+        record.reason === "edit_model_not_changed"),
   );
   return [...refused, ...moved];
 }
