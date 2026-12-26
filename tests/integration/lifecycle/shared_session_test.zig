@@ -5050,6 +5050,69 @@ test "a turn stopped for a message is MetaWork's own, and so is that message, wh
     }
 }
 
+test "a turn stopped before AgentCore had it makes nothing of MetaWork's somebody else's, and what others replaced is still seen" {
+    for ([_]enum { goes_on, replaces }{ .goes_on, .replaces }) |theirs| {
+        errdefer std.debug.print("{t}\n", .{theirs});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        defer stuck.last_goes.set(io);
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        try rig.say(task_id, "Turn 01");
+        const second = try Stopped.not_begun.begin(&rig, task_id);
+        try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("now", task_id, .{ .text = "Turn 03" })).outcome);
+        try rig.stopFor(task_id, second, "now");
+        try Stopped.over(&rig);
+        const third = try rig.untilTurn(task_id, "Turn 03");
+        try std.testing.expectEqual(rig.runOf(task_id, second).conversation_position, rig.runOf(task_id, third).conversation_position);
+        try rig.say(task_id, "Turn 04");
+        // The last message of an edit is not read before the app crashes, so of
+        // what was confirmed nobody knows what it ends with.
+        stuck.hold_last.store(.unread, .release);
+        const edited = try rig.edit(task_id, Rig.latestRun(rig.task(task_id)), "Turn 14");
+        try std.testing.expect(stuck.last_waiting.load(.acquire));
+        try std.testing.expectEqual(4, rig.binding(task_id).?.own.?.count);
+        try std.testing.expect(rig.binding(task_id).?.own.?.tail_digest == null);
+        try rig.keepStore();
+        rig.close();
+        {
+            const workspace = try std.fs.path.join(allocator, &.{ rig.root, "workspace" });
+            defer allocator.free(workspace);
+            var metacodes: shared_peer.Peer = try .start(options.peer_path, rig.root, workspace, rig.provider.endpoint);
+            defer metacodes.deinit();
+            try rig.openElsewhere(&metacodes, &id);
+            // In the place of `Turn 03`, and of all behind it.
+            if (theirs == .replaces) try metacodes.rewind(3);
+            try metacodes.run(1, "Turn 05");
+            try metacodes.close();
+            try metacodes.finish();
+        }
+        try rig.crashedThen();
+        _ = try rig.watch(task_id, news);
+        try rig.say(task_id, "Turn 06");
+        const Segment = shared_session.Segment;
+        const segments: []const Segment = rig.task(task_id).durable.foreign_segments.items;
+        switch (theirs) {
+            .goes_on => {
+                try std.testing.expectEqualDeep(@as([]const Segment, &.{.{ .after_run_id = edited, .first_message = 6, .last_message = 7, .kind = .metacodes }}), segments);
+                for ([_]u64{ third, edited }) |run_id| try std.testing.expectEqual(.saved, rig.runOf(task_id, run_id).shared_copy);
+                try rig.expectCopy(task_id, &.{ ">Turn 01", "<Answered.", ">Turn 03", "<Answered.", ">Turn 14", "<Answered.", ">Turn 05", "<Answered.", ">Turn 06", "<Answered." });
+            },
+            .replaces => {
+                // Where theirs begins cannot be told, so none of it is said to be
+                // MetaWork's, and nothing there can be edited away.
+                try std.testing.expectEqualDeep(@as([]const Segment, &.{.{ .after_run_id = edited, .first_message = 0, .last_message = 3, .kind = .metacodes }}), segments);
+                for ([_]u64{ third, edited }) |run_id| try std.testing.expectEqual(.rewound, rig.runOf(task_id, run_id).shared_copy);
+                const first = rig.runSaying(task_id, "Turn 01") orelse return error.TurnGone;
+                try std.testing.expect(policy.editablePosition(rig.task(task_id), rig.runOf(task_id, first)) == .unavailable);
+                try rig.expectCopy(task_id, &.{ ">Turn 01", "<Answered.", ">Turn 05", "<Answered.", ">Turn 06", "<Answered." });
+            },
+        }
+        try std.testing.expect(rig.runOf(task_id, second).shared_copy != .saved);
+    }
+}
+
 test "who asks for a conversation between a stopped turn and the message it was stopped for is told so at once, and has it after that" {
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();

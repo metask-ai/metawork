@@ -24,6 +24,10 @@ pub const OwnRun = struct {
     retries: bool = false,
     /// History has its result. False: interrupted.
     finished: bool,
+    /// AgentCore never had it: it was stopped, or failed, before it began. It is
+    /// nowhere, and the Run after it has its place. Not said where only nothing
+    /// is known of a Run: that one may have been there.
+    unbegun: bool = false,
     /// The stored checkpoint has it.
     covered: bool = false,
     copy: Copy = .unknown,
@@ -259,7 +263,7 @@ fn keepsOwn(input: Input) bool {
     // what is stored of those is their place.
     for (input.runs) |run| {
         const at = run.at orelse continue;
-        if (at >= input.own_count or !run.finished or run.retries or isOutside(run)) continue;
+        if (at >= input.own_count or !run.finished or run.retries or run.unbegun or isOutside(run)) continue;
         if (turnOf(input.turns, run) == null) return false;
     }
     return true;
@@ -276,7 +280,7 @@ fn shortenedTo(input: Input) ?u64 {
     var last: ?OwnRun = null;
     const end = for (input.runs) |run| {
         const at = run.at orelse continue;
-        if (!run.finished or run.retries or isOutside(run)) continue;
+        if (!run.finished or run.retries or run.unbegun or isOutside(run)) continue;
         // The first that is not there.
         if (run.copy != .saved or turnOf(input.turns, run) == null) break at;
         last = run;
@@ -404,6 +408,14 @@ fn attached(id: u64, at: ?u64, copy: Copy) OwnRun {
 fn again(id: u64, at: ?u64, copy: Copy) OwnRun {
     var run = attached(id, at, copy);
     run.retries = true;
+    return run;
+}
+
+/// One stopped while it waited for AgentCore.
+fn unbegun(id: u64, at: ?u64) OwnRun {
+    var run = ran(id, at, .unknown);
+    run.covered = false;
+    run.unbegun = true;
     return run;
 }
 
@@ -582,6 +594,32 @@ test "each part of the conversation is shown once, and as whose it is" {
             .marks = &.{.{ .run = 2, .copy = .rewound }},
             .segments = &.{.{ .after_run_id = 2, .first_message = 0, .last_message = 5, .kind = .metacodes }},
             .drop = true,
+        },
+        .{
+            .name = "an unknown tail behind a Run that never began, in whose place the next one is",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), unbegun(2, 2), ran(3, 2, .saved) }, .own_count = 4, .own_tail = .unknown, .count = 6, .turns = &.{ .{ .at = 0, .input = said(1) }, .{ .at = 2, .input = said(3) }, .{ .at = 4, .input = said(50) } }, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 3, .first_message = 4, .last_message = 5, .kind = .metacodes }},
+        },
+        .{
+            .name = "the same, and others replaced the one that is in its place",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), unbegun(2, 2), ran(3, 2, .saved) }, .own_count = 4, .own_tail = .unknown, .count = 6, .turns = &.{ .{ .at = 0, .input = said(1) }, .{ .at = 2, .input = said(50) }, .{ .at = 4, .input = said(51) } }, .last_writer = .metacodes },
+            .marks = &.{ .{ .run = 2, .copy = .left_out }, .{ .run = 3, .copy = .rewound } },
+            .segments = &.{.{ .after_run_id = 3, .first_message = 0, .last_message = 5, .kind = .metacodes }},
+            .drop = true,
+        },
+        .{
+            // Nothing was said of saving it, and it may have been there: that
+            // something else is in its place is how a change is seen.
+            .name = "an unknown tail behind a Run that began, which others may have replaced",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), ran(2, 2, .unknown), ran(3, 4, .saved) }, .own_count = 6, .own_tail = .unknown, .count = 8, .turns = &.{ .{ .at = 0, .input = said(1) }, .{ .at = 2, .input = said(50) }, .{ .at = 4, .input = said(3) }, .{ .at = 6, .input = said(51) } }, .last_writer = .metacodes },
+            .marks = &.{.{ .run = 2, .copy = .left_out }},
+            .segments = &.{.{ .after_run_id = 3, .first_message = 0, .last_message = 7, .kind = .metacodes }},
+            .drop = true,
+        },
+        .{
+            .name = "an edit the history never heard of, behind what others wrote and a Run that never began",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), unbegun(2, 2), ran(3, 2, .saved), ran(4, 6, .saved) }, .own_count = 8, .own_tail = .changed, .count = 6, .turns = &.{ .{ .at = 0, .input = said(1) }, .{ .at = 2, .input = said(3) }, .{ .at = 4, .input = said(50) } }, .last_writer = .metawork, .placed_after = 3, .placed_to = 6 },
+            .marks = &.{.{ .run = 4, .copy = .rewound }},
         },
         .{
             .name = "an unknown tail behind what others wrote",

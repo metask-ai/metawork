@@ -15985,6 +15985,46 @@ test "what was confirmed without its last message is known no further than what 
     }
 }
 
+test "a Run AgentCore never had is not looked for in a shared conversation, and any other is" {
+    const allocator = std.testing.allocator;
+    const digest = agent.saved_session.textInputDigest;
+    const Segment = task_state.shared_session.Segment;
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    // The second was stopped, and the third is in its place. Nothing was said of
+    // saving the second, and what was confirmed last lacks its last message.
+    for ([_]task_state.CoreHandoff{ .not_handed, .handed, .unknown }) |handoff| {
+        errdefer std.debug.print("{t}\n", .{handoff});
+        var task = testModelIntentTask();
+        var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "one"), reviewHistoryTestRun(2, "two"), reviewHistoryTestRun(3, "three") };
+        for (&runs, [_]u64{ 1, 3, 3 }) |*run, position| {
+            run.*.?.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+            run.*.?.terminal_publication = .init(.published);
+            run.*.?.conversation_position = position;
+            run.*.?.coverage = .covered;
+            run.*.?.shared_copy = .saved;
+            run.*.?.core_handoff = .init(.handed);
+        }
+        runs[1].?.terminal_payload.phase = .cancelled;
+        runs[1].?.terminal_payload.outcome = .cancelled;
+        runs[1].?.terminal_payload.cause = .user_cancel;
+        runs[1].?.coverage = .excluded;
+        runs[1].?.shared_copy = .unknown;
+        runs[1].?.core_handoff = .init(handoff);
+        task.durable.runs = &runs;
+        task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+        defer task.durable.shared.deinit(allocator);
+        defer task.durable.foreign_segments.deinit(allocator);
+        try task.durable.shared.binding().?.setOwn(allocator, "120:ab:cd", 4, null);
+        task.sharing_last_writer = .metacodes;
+        const turns: agent.SavedTurns = .{ .content_id = agent.SyncConfirmation.ContentId.from("240:ef:cd").?, .count = 6, .before_digest = null, .last_digest = @splat(9), .turns = &.{ .{ .at = 0, .input = digest("one") }, .{ .at = 2, .input = digest("three") }, .{ .at = 4, .input = digest("theirs") } } };
+        try sharing_runtime.takeOver(&runtime, &task, .transcript, &turns);
+        const first: u64 = if (handoff == .not_handed) 4 else 0;
+        try std.testing.expectEqualDeep(@as([]const Segment, &.{.{ .after_run_id = 3, .first_message = first, .last_message = 5, .kind = .metacodes }}), @as([]const Segment, task.durable.foreign_segments.items));
+        for ([_]usize{ 0, 2 }) |index| try std.testing.expectEqual(.saved, runs[index].?.shared_copy);
+    }
+}
+
 test "what an edit left is known no further than what was asked last where it was not saved before others wrote" {
     const allocator = std.testing.allocator;
     const digest = agent.saved_session.textInputDigest;

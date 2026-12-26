@@ -247,6 +247,7 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
             .input = inputDigest(run),
             .retries = run.input == .retry,
             .finished = terminal.phase != .interrupted,
+            .unbegun = run.core_handoff.load(.acquire) == .not_handed,
             .covered = run.coverage == .covered,
             .copy = run.shared_copy,
             .added = try addedDigests(arena.allocator(), run),
