@@ -3840,7 +3840,8 @@ pub const Session = struct {
         }
         var arena = std.heap.ArenaAllocator.init(runtime.allocator);
         defer arena.deinit();
-        const request = generate_image.request(arena.allocator(), bytes, limits.prompt_bytes) catch return .{ .failed = .invalid_arguments };
+        const request = generate_image.request(arena.allocator(), bytes, limits.prompt_bytes) catch |err|
+            return .{ .failed = if (err == error.OutOfMemory) .capacity else .invalid_arguments };
         const working = limits.workingBytes() + image_generation.Limits.inputBytes(request.images.len);
         runtime.image_budget.acquire(runtime.io, working, &call.cancellation) catch |err| return .{ .failed = switch (err) {
             error.Cancelled => .cancelled,

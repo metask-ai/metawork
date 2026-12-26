@@ -22,7 +22,7 @@ pub fn request(arena: std.mem.Allocator, arguments: []const u8, limit: usize) !R
     const value = std.json.parseFromSliceLeaky(struct { prompt: []const u8, aspect_ratio: ?[]const u8 = null, images: ?[]const []const u8 = null }, arena, arguments, .{
         .duplicate_field_behavior = .@"error",
         .max_value_len = @max(limit, max_path_bytes),
-    }) catch return error.InvalidArguments;
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidArguments;
     if (value.prompt.len == 0 or value.prompt.len > limit or std.mem.trim(u8, value.prompt, " \r\n\t").len == 0 or
         !std.unicode.utf8ValidateSlice(value.prompt)) return error.InvalidArguments;
     if (value.images) |paths| {
