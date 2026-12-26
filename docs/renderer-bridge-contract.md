@@ -453,7 +453,7 @@ worker 完成后以同一身份再解析一次，结果与接纳时不同即 `re
 
 文件操作接受预览接受的路径，只拒绝本平台不能有的名字：Windows 不接受含 `<>"|?*`、以点或空格结尾、或是保留设备名的段，段长最多 255 个 UTF-16 单元；其他平台段长最多 255 字节。不满足时立即返回 `restricted`，`save` 不弹保存对话框；另存的目标文件名适用同一规则。成果登记的路径仍受回执规则约束，两个平台相同。
 
-`metawork.outputs.register` 是异步请求，精确输入 `{ generation, operationId, taskId, runId, changeId }`，与 `metawork.files.action` 共用 operationId 空间和在途名额。changeId 是所属 Run 的 File Change 身份，长度 1–128 bytes。Host 对可提交登记的记录追加 `outputRegistrationAdmitted: true`，其余记录省略该字段。登记成功只返回 `registered`，不运输成果字节或新的文件 authority；通过正常 Task 投影返回成果。
+`metawork.outputs.register` 是异步请求，精确输入 `{ generation, operationId, taskId, runId, changeId }`，与 `metawork.files.action` 共用 operationId 空间和在途名额。changeId 是所属 Run 的 File Change 身份，长度 1–128 bytes。Host 对可提交登记的记录追加 `outputRegistrationAdmitted: true`，其余记录省略该字段。历史正在写时，Host 先检查文件，等那次写入结束再登记，最多等 10 秒，仍在写时返回 `busy`；较早一次写入结果未知时立即返回 `busy`。等待期间占用在途名额，可以取消。登记成功只返回 `registered`，不运输成果字节或新的文件 authority；通过正常 Task 投影返回成果。
 
 两个请求的结果精确为 `{ generation, operationId, state }`，身份与请求一致。state 为 `ready | revealed | saved | registered | outputs_full | opened | open_unsupported | open_failed | path_copied | copy_failed | save_failed | target_changed | cleanup_failed | busy | missing | restricted | changed | too_large | cancelled | timed_out | stale_security | unavailable | failed`。每种请求只有一个成功状态：`open` 为 `opened`，`reveal` 为 `revealed`，`copy_path` 为 `path_copied`，`check_current` 与 `check` 为 `ready`，`save` 为 `saved`，登记为 `registered`；所属 Run 已有 64 条成果时登记返回 `outputs_full`，不改变成果。`revealed` 与 `opened` 只表示系统接收了请求，`saved` 只证明选定目标已原子发布。`changed` 在 `check` 中表示与交付时不同，在其他请求中表示操作期间文件变化。save_failed、target_changed 与 cleanup_failed 分别说明保存失败、目标身份已变化及临时文件清理未完成，只出现在保存请求。后续每次操作都重新校验。
 

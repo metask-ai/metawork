@@ -106,6 +106,9 @@ pub const Failure = struct { stage: Stage, err: ?anyerror = null };
 
 pub const max_in_flight = 2;
 const timeout_ns = 30 * std.time.ns_per_s;
+/// How long a checked file waits for the history to be free, within the time
+/// the whole operation has.
+pub const history_wait_ns = 10 * std.time.ns_per_s;
 pub const Notifier = struct { context: ?*anyopaque, wake_fn: *const fn (?*anyopaque) bool };
 
 pub const Work = union(enum) {
@@ -142,6 +145,8 @@ const Job = struct {
     inspected: ?Inspected = null,
     expired: bool = false,
     taken: bool = false,
+    /// Main loop: since when its result waits for the history to be free.
+    history_since: ?std.Io.Timestamp = null,
 
     fn execute(context: *anyopaque) void {
         const self: *Job = @ptrCast(@alignCast(context));
@@ -368,9 +373,34 @@ pub const Lane = struct {
         return false;
     }
 
+    /// Keeps what a finished job found until the history can have it: it is taken
+    /// again after `resumeWaiting`. False once that took too long.
+    pub fn waitForHistory(_: *Lane, io: std.Io, taken: Taken) bool {
+        const job = taken.job;
+        const now: std.Io.Timestamp = .now(io, .awake);
+        if (job.history_since == null) job.history_since = now;
+        return job.history_since.?.durationTo(now).nanoseconds < history_wait_ns and
+            job.created_at.durationTo(now).nanoseconds < timeout_ns;
+    }
+
+    pub fn resumeWaiting(self: *Lane) void {
+        for (self.jobs) |entry| if (entry) |job| {
+            if (job.history_since != null) job.taken = false;
+        };
+    }
+
+    pub fn waitsForHistory(self: *const Lane) bool {
+        for (self.jobs) |entry| if (entry) |job| {
+            if (job.history_since != null) return true;
+        };
+        return false;
+    }
+
     pub fn expire(self: *Lane, io: std.Io) void {
         const now: std.Io.Timestamp = .now(io, .awake);
         for (self.jobs) |entry| if (entry) |job| {
+            // Its work is done in time; `waitForHistory` says when it ends.
+            if (job.history_since != null) continue;
             if (job.created_at.durationTo(now).nanoseconds < timeout_ns) continue;
             if (job.decision.cmpxchgStrong(.waiting, .timed_out, .acq_rel, .acquire)) |old| {
                 if (old == .commit) continue;

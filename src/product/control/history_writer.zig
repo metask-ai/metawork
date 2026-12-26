@@ -274,6 +274,15 @@ pub const Writer = struct {
         return self.backgroundBlocked() or self.ordinaryPending();
     }
 
+    /// When a required commit may be made, for one that would wait. A write
+    /// under way ends by itself, one whose outcome is unknown may not.
+    pub fn requiredTurn(self: *const Writer) enum { now, after_write, unknown } {
+        if (!self.requiredBlocked()) return .now;
+        if (self.ordinaryPending() or self.background_unknown != null or
+            self.controlConst().task_runtime.approvalHistoryUnknown()) return .unknown;
+        return .after_write;
+    }
+
     /// The readback of `ordinary_unknown` decided: the write landed or it did
     /// not. A handoff that waited on it ends now; otherwise what memory has
     /// that the store may not is written again. A write the readback proves
@@ -529,6 +538,9 @@ pub const Writer = struct {
     pub fn flushProjection(self: *Writer) void {
         self.pumpReadback();
         if (self.gate(.background_projection) != .open) return;
+        // A file added to the outputs waited for the lane. It is saved first,
+        // by the drain that follows this pass, and the rest with it.
+        if (self.controlConst().file_actions.waitsForHistory()) return;
         self.queueProjection() catch |err| switch (err) {
             error.QueueFull, error.TaskBusy => {},
             else => self.markWriteFailed(.unknown),

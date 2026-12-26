@@ -29473,6 +29473,165 @@ test "Output registration waits for terminal receipt drain, deduplicates, and pe
     try std.testing.expectEqual(@as([32]u8, @splat(9)), output.sha256.?);
 }
 
+/// A finished turn with a file to add to its outputs, over a history whose
+/// writes on the approval lane do not come back before `released`.
+const RegistrationHarness = struct {
+    files: FileActionHarness,
+    released: std.Io.Event = .unset,
+    lane_result: TaskPersistenceCommit = .committed,
+    lane_writes: std.atomic.Value(usize) = .init(0),
+    /// The main thread's own writes, and what they come to.
+    saves: usize = 0,
+    save_result: TaskPersistenceCommit = .committed,
+
+    fn commit(context: ?*anyopaque, _: *task_persistence.Candidate) TaskPersistenceCommit {
+        const self: *RegistrationHarness = @ptrCast(@alignCast(context.?));
+        self.saves += 1;
+        return self.save_result;
+    }
+
+    fn confirm(context: ?*anyopaque, candidate: *task_persistence.Candidate) TaskPersistenceCommit {
+        const self: *RegistrationHarness = @ptrCast(@alignCast(context.?));
+        self.released.waitUncancelable(std.testing.io);
+        _ = self.lane_writes.fetchAdd(1, .acq_rel);
+        candidate.token = @splat(37);
+        return self.lane_result;
+    }
+
+    fn validate(_: []const u8) error{InvalidOutputPath}!void {}
+
+    fn run(control: *Runtime) *TestRunRecord {
+        return &control.testTask(3).?.durable.runs[0].?;
+    }
+
+    /// The lane writes, and the file is asked for and checked meanwhile.
+    fn begin(self: *RegistrationHarness, control: *Runtime) !void {
+        control.setFileDeliveryPreparation(.{ .context = &self.files, .prepare_fn = FileActionHarness.prepare, .validate_path_fn = validate });
+        var event = try testEnvelope(3, 7, "{\"file_changes\":{\"id\":\"tool-1\",\"name\":\"Edit\",\"changes\":[{\"locator\":{\"workspace_path\":\"results/年度报告.docx\"},\"kind\":\"modified\",\"status\":\"applied\",\"tool\":\"Edit\",\"tool_use_id\":\"tool-1\",\"agent_depth\":0,\"before_bytes\":42,\"after_bytes\":51,\"diff_complete\":true}],\"overflow\":false,\"lost\":false}}");
+        defer event.deinit();
+        try control.applyEvent(&event);
+        try std.testing.expect(commitTerminal(run(control), .completed, .completed, null, .reusable, "", false));
+        control.markTerminalRunsBeforeEventDrain();
+        finalizeTestTerminalDrain(control);
+        try settleTestHistoryWriter(control);
+
+        control.task_persistence = .{ .context = self, .enabled = true, .commit_fn = commit, .confirmed_commit_fn = confirm };
+        control.history_writer.health = .ready;
+        control.history_writer.noteDurableChange();
+        control.syncLifecycle();
+        try std.testing.expect(control.task_runtime.approvalHistoryWorkerActive());
+        try std.testing.expect(control.beginOutputRegistration(1, 3, 7, run(control).file_changes[0].?.id) == .queued);
+        for (0..5000) |_| {
+            control.drainFileActions(self.files.sink());
+            if (control.file_actions.waitsForHistory()) break;
+            try std.testing.expectEqual(@as(usize, 0), self.files.count);
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        } else return error.TestTimeout;
+        self.saves = 0;
+    }
+};
+
+test "a file added to the outputs while the history is being written is saved once that is over, before its next write" {
+    var harness: RegistrationHarness = .{ .files = .{ .main_thread_id = std.Thread.getCurrentId() } };
+    var control = try testRuntime();
+    defer control.deinit();
+    defer harness.released.set(std.testing.io);
+    try harness.begin(&control);
+    // It is not shown before it is saved, and nobody is told meanwhile.
+    for (0..3) |_| control.drainFileActions(harness.files.sink());
+    try std.testing.expectEqual(@as(usize, 0), harness.files.count);
+    try std.testing.expectEqual(@as(usize, 0), RegistrationHarness.run(&control).outputs.items.len);
+
+    // There is more to write by the time the lane is free.
+    control.history_writer.noteDurableChange();
+    harness.released.set(std.testing.io);
+    try settleTestHistoryWriter(&control);
+    try std.testing.expectEqual(@as(usize, 1), harness.lane_writes.load(.acquire));
+    control.drainFileActions(harness.files.sink());
+    try std.testing.expectEqual(@as(usize, 1), harness.files.count);
+    try std.testing.expectEqual(FileActionState.registered, harness.files.lastState());
+    try std.testing.expectEqual(@as(usize, 1), RegistrationHarness.run(&control).outputs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), harness.saves);
+    // That write took the rest with it.
+    try settleTestHistoryWriter(&control);
+    try std.testing.expectEqual(@as(usize, 1), harness.lane_writes.load(.acquire));
+    try std.testing.expect(!control.hasFileActions());
+    try std.testing.expectEqual(harness.files.prepares, harness.files.releases);
+}
+
+test "a file that waits for the history is not added once that takes too long, it is cancelled, its Task goes, MetaWork quits, or the write fails" {
+    const Ends = enum { waited_out, cancelled, connection_gone, task_deleted, quitting, outcome_unknown, not_saved };
+    for (std.enums.values(Ends)) |ends| {
+        errdefer std.debug.print("ends: {t}\n", .{ends});
+        var harness: RegistrationHarness = .{ .files = .{ .main_thread_id = std.Thread.getCurrentId() } };
+        var control = try testRuntime();
+        defer control.deinit();
+        defer harness.released.set(std.testing.io);
+        try harness.begin(&control);
+        const task = control.testTask(3).?;
+        defer task.deletion = .idle;
+        const waiting = control.file_actions.jobs[0].?;
+        const expected: FileActionState = switch (ends) {
+            .waited_out => state: {
+                waiting.history_since.?.nanoseconds -= file_action.history_wait_ns;
+                break :state .busy;
+            },
+            .cancelled => state: {
+                try std.testing.expectEqual(FileActionCancel.job_cancelling, control.cancelFileAction(1));
+                break :state .cancelled;
+            },
+            .connection_gone => state: {
+                harness.files.requester_active = false;
+                break :state .cancelled;
+            },
+            .task_deleted => state: {
+                task.deletion = .deleting;
+                break :state .restricted;
+            },
+            .quitting => state: {
+                control.shutdownFileActions();
+                break :state .cancelled;
+            },
+            .outcome_unknown => state: {
+                harness.lane_result = .outcome_unknown;
+                harness.released.set(std.testing.io);
+                try settleTestHistoryWriter(&control);
+                break :state .busy;
+            },
+            .not_saved => state: {
+                harness.save_result = .failed;
+                harness.released.set(std.testing.io);
+                try settleTestHistoryWriter(&control);
+                break :state .failed;
+            },
+        };
+        control.drainFileActions(harness.files.sink());
+        try std.testing.expectEqual(@as(usize, 1), harness.files.count);
+        try std.testing.expectEqual(expected, harness.files.lastState());
+        try std.testing.expectEqual(@as(usize, 0), RegistrationHarness.run(&control).outputs.items.len);
+        try std.testing.expectEqual(@as(usize, @intFromBool(ends == .not_saved)), harness.saves);
+        try std.testing.expect(!control.hasFileActions() and !control.file_actions.waitsForHistory());
+        try std.testing.expectEqual(harness.files.prepares, harness.files.releases);
+    }
+}
+
+test "a file is not added behind a write whose outcome is unknown, and is told so at once" {
+    for (history_unknown_dispositions.rows) |row| {
+        errdefer std.debug.print("history unknown row {s}\n", .{@tagName(row.write)});
+        var history: TestUnknownHistory = .{ .main_thread = std.Thread.getCurrentId() };
+        var control = try testRuntime();
+        defer control.deinit();
+        control.task_persistence = history.capability();
+        control.history_writer.health = .ready;
+        try history_unknown_dispositions.leaveUnknown(&control, row.write);
+        try std.testing.expectEqual(FileActionState.busy, control.beginOutputRegistration(1, 3, 7, "change").immediate);
+        // The readback the lane does next is no write that ends the wait.
+        control.syncLifecycle();
+        try std.testing.expectEqual(FileActionState.busy, control.beginOutputRegistration(2, 3, 7, "change").immediate);
+        try std.testing.expect(!control.hasFileActions());
+    }
+}
+
 test "Output check cancellation bounds active and queued work without retaining effects" {
     var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
     harness.blocked.store(true, .release);
