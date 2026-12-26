@@ -185,6 +185,7 @@ pub fn startAdoption(self: *Runtime, task_id: u64, way: sharing.opening.Way, con
         .session_id = binding.session_id,
         .from = if (binding.own) |own| own.count else 0,
         .tail_digest = if (binding.own) |own| own.tail_digest else null,
+        .version = if (binding.own) |own| sharing.ContentId.of(own.content_id) else null,
         .last_turn = lastTurn(task),
         .way = way,
         .confirmed = confirmed,
@@ -272,7 +273,13 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
             // never read.
             if (unchanged) break :tail .same;
             const expected = own.tail_digest orelse break :tail .unknown;
-            const found = turns.before_digest orelse break :tail .changed;
+            const found = turns.before_digest orelse {
+                // All of it was read. It is as long as it was and ends as it
+                // did, so its turns say whether it changed before that or was
+                // only written anew, as a compaction does.
+                const ends_alike = turns.count == own.count and std.meta.eql(turns.last_digest, own.tail_digest);
+                break :tail if (ends_alike and adoption.turnsKept(runs.items, seen, own.count)) .same else .changed;
+            };
             break :tail if (std.mem.eql(u8, &expected, &found)) .same else .changed;
         },
         .count = turns.count,
@@ -294,6 +301,7 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
     try task.durable.foreign_segments.ensureUnusedCapacity(allocator, result.segments.len);
     // What fails has failed; from here on everything is taken.
     task.shared_tail = null;
+    task.shared_boundary_before = null;
     if (turns.count != 0 or way != .fresh)
         try binding.setOwn(allocator, turns.content_id.slice(), result.own_count, turns.last_digest);
     if (result.drop_segments) task.durable.foreign_segments.clearRetainingCapacity();
@@ -349,6 +357,21 @@ pub fn lastTurn(task: *const task_state.Task) ?sharing.facts.LastTurn {
     if (task.durable.foreign_segments.getLastOrNull()) |segment| if (at <= segment.last_message) return null;
     if (run.input == .multimodal and run.input.multimodal.attachments.len != 0) return null;
     return .{ .at = at, .input = inputDigest(run) orelse return null };
+}
+
+/// How many messages the shared copy has at least while every turn is there that
+/// MetaWork saved in it, counted or not. A turn that was sent again has no place
+/// of its own, and of one that was interrupted nothing may be there.
+pub fn leastCount(task: *const task_state.Task) u64 {
+    var least: u64 = 0;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        const position = run.conversation_position orelse continue;
+        if (position <= least or run.shared_copy != .saved or run.input == .retry) continue;
+        const terminal = task_state.terminalPayload(run) orelse continue;
+        if (terminal.phase == .interrupted or run.refusedInput() != null or task_policy.replacedInCopy(task, run)) continue;
+        least = position;
+    };
+    return least;
 }
 
 /// The edit whose rewind AgentCore could not write at first, and wrote as the

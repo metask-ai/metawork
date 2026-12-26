@@ -50,7 +50,8 @@ pub const Input = struct {
     own_tail: Tail,
     /// The conversation as it was read last, under the lock.
     count: u64,
-    /// Its turns from `own_count` on; all of them unless the tail is the same.
+    /// Its turns from `own_count` on; all of them unless the tail is the same,
+    /// and then there may be all of them too.
     turns: []const Turn,
     /// As it was before AgentCore confirmed: what it repairs or adds then
     /// names MetaWork.
@@ -223,6 +224,21 @@ pub fn adopt(allocator: std.mem.Allocator, input: Input) std.mem.Allocator.Error
 /// `finished` does not matter: an interrupted Run ended too.
 pub fn allSaved(runs: []const OwnRun) bool {
     for (runs) |run| if (run.copy != .saved) return false;
+    return true;
+}
+
+/// Whether every turn saved before `own_count` is still in its place, as far as
+/// what was asked can be compared. An answer that is another one is not seen.
+pub fn turnsKept(runs: []const OwnRun, turns: []const Turn, own_count: u64) bool {
+    for (runs) |run| {
+        const at = run.at orelse continue;
+        if (at >= own_count or !run.finished or run.retries or run.copy != .saved) continue;
+        const there = for (turns) |turn| {
+            if (turn.at == at) break turn;
+        } else return false;
+        const asked = there.input orelse continue;
+        if (!std.mem.eql(u8, &asked, &(run.input orelse continue))) return false;
+    }
     return true;
 }
 

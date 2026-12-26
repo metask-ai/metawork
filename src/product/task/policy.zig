@@ -4158,6 +4158,16 @@ pub fn noteSharedCopy(allocator: std.mem.Allocator, task: *task_state.Task, read
     return true;
 }
 
+/// Whether the shared conversation is being opened: what is there has not been
+/// sorted into what is MetaWork's and what is not.
+pub fn opensShared(task: *const task_state.Task) bool {
+    return switch (task.sharing) {
+        .writer => |writer| writer == .syncing,
+        .viewer => |viewer| viewer.opening != null,
+        .closed => false,
+    };
+}
+
 /// Takes down how much of the shared copy is MetaWork's own, now that the last
 /// message of the version it wrote was read. That may be long after, so only
 /// while the binding is what it was, but for the name of that very version: too
@@ -4166,12 +4176,7 @@ pub fn confirmSharedCopy(allocator: std.mem.Allocator, task: *task_state.Task, t
     const binding = task.durable.shared.binding() orelse return false;
     if (!binding.published or binding.deleting or !std.mem.eql(u8, &binding.session_id, &tail.session_id)) return false;
     // What is there is about to be sorted, from what was confirmed until now.
-    const opening = switch (task.sharing) {
-        .writer => |writer| writer == .syncing,
-        .viewer => |viewer| viewer.opening != null,
-        .closed => false,
-    };
-    if (opening) return false;
+    if (opensShared(task)) return false;
     for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return false;
     if (binding.own) |own| {
         const before = if (tail.before) |*known| known else return false;

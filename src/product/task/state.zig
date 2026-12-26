@@ -2489,6 +2489,11 @@ pub const Task = struct {
     /// being read, not whether it waits for that (control/shared_tail.zig).
     shared_tail: ?SharedTail = null,
     shared_tail_reading: bool = false,
+    /// Up to where the shared copy was compacted in the version the binding
+    /// names, once opening it has put what is there now into
+    /// `durable.compact_boundary`. Until that is sorted, and the binding names
+    /// it as well.
+    shared_boundary_before: ?u64 = null,
     /// Who wrote the shared copy last, as far as it was seen.
     sharing_last_writer: sharing.adoption.Writer = .other,
     /// The conversation went on from the shared copy instead of the

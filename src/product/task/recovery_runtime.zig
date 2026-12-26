@@ -785,6 +785,8 @@ pub fn startRebindCloseWorker(self: *Runtime, task: *task_state.Task, notifier: 
 /// of the write does no harm.
 pub fn adoptConversationNumbering(task: *task_state.Task, numbering: task_agent_session.ConversationNumbering, last_run_id: u64) bool {
     var changed = task.durable.compact_boundary != numbering.boundary;
+    // Somebody else may have compacted it: what the binding names was not.
+    if (changed and task.shared_boundary_before == null and task_policy.opensShared(task)) task.shared_boundary_before = task.durable.compact_boundary;
     task.durable.compact_boundary = numbering.boundary;
     // The turns this checkpoint does not hold are gone from the Conversation,
     // and the numbers they had go to whatever is sent next. A lost turn now

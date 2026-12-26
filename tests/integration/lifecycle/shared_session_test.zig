@@ -3740,11 +3740,16 @@ test "what somebody else wrote after the last look is not said to be MetaWork's"
 /// and put `theirs` in its place while MetaWork was closed. The model answers
 /// every turn alike, so the message MetaWork confirmed last still reads the same.
 fn lastTurnReplaced(rig: *Rig, theirs: []const []const u8) !u64 {
+    return turnsReplaced(rig, &.{ "Turn 01", "Turn 02" }, theirs);
+}
+
+/// The same of the second of `ours` and all that follow it.
+fn turnsReplaced(rig: *Rig, ours: []const []const u8, theirs: []const []const u8) !u64 {
     try rig.init();
     errdefer rig.deinit();
     const task_id = try rig.create();
     const id = rig.binding(task_id).?.session_id;
-    for ([_][]const u8{ "Turn 01", "Turn 02" }) |text| try rig.say(task_id, text);
+    for (ours) |text| try rig.say(task_id, text);
     rig.close();
     {
         const workspace = try std.fs.path.join(allocator, &.{ rig.root, "workspace" });
@@ -3780,6 +3785,84 @@ test "a turn put in place of MetaWork's last one is seen, also when the answer r
         const segments = rig.task(task_id).durable.foreign_segments.items;
         try std.testing.expect(segments.len > 0);
         try std.testing.expectEqual(.metacodes, segments[segments.len - 1].kind);
+    }
+}
+
+/// As many turns as MetaWork's, the same last one, and another before it.
+const between = struct {
+    const ours = [_][]const u8{ "Turn 01", "Turn 02", "Turn 03" };
+    const theirs = [_][]const u8{ "Turn 09", "Turn 03" };
+};
+
+test "a turn put in place of one before MetaWork's last is seen, also when all that follows reads the same" {
+    for ([_]bool{ true, false }) |looked| {
+        errdefer std.debug.print("looked first: {}\n", .{looked});
+        var rig: Rig = undefined;
+        const task_id = try turnsReplaced(&rig, &between.ours, &between.theirs);
+        defer rig.deinit();
+        const id = rig.binding(task_id).?.session_id;
+        try std.testing.expectEqual(6, rig.binding(task_id).?.own.?.count);
+        if (looked) {
+            const content = (try rig.watch(task_id, contentShown)).content.?;
+            try std.testing.expect(content.rewritten);
+            try rig.expectText(task_id, content.version, &.{"Turn 09"}, &.{"Turn 02"});
+        } else {
+            // Nobody has seen it: the message comes back, and nothing is changed.
+            const before = Rig.latestRun(rig.task(task_id));
+            try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("too-soon", task_id, .{ .text = "Turn 10" })).outcome);
+            try std.testing.expect(!try rig.settled(task_id, "too-soon", before));
+            try std.testing.expectEqual(.conversation_moved_on, (try messageOf(&rig, task_id, "too-soon")).reason.?);
+        }
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 09", "Turn 03" });
+    }
+}
+
+test "MetaWork's turn that was replaced before its last one is said to be out of the conversation, and the others are not" {
+    var rig: Rig = undefined;
+    const task_id = try turnsReplaced(&rig, &between.ours, &between.theirs);
+    defer rig.deinit();
+    const id = rig.binding(task_id).?.session_id;
+    const third = Rig.latestRun(rig.task(task_id));
+    _ = try rig.watch(task_id, contentShown);
+    try rig.say(task_id, "Turn 10");
+    for ([_]u64{ third - 2, third - 1, third, third + 1 }, [_]shared_session.RunCopy{ .saved, .rewound, .saved, .saved }) |run_id, copy| {
+        errdefer std.debug.print("run {d}\n", .{run_id});
+        try std.testing.expectEqual(copy, rig.runOf(task_id, run_id).shared_copy);
+    }
+    try std.testing.expectEqualDeep(@as([]const shared_session.Segment, &.{.{ .after_run_id = third, .first_message = 0, .last_message = 5, .kind = .metacodes }}), @as([]const shared_session.Segment, rig.task(task_id).durable.foreign_segments.items));
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 09", "Turn 03", "Turn 10" });
+}
+
+test "turns a crash kept from being counted are not shown as somebody else's, and no message comes back for them" {
+    for ([_]bool{ true, false }) |looked| {
+        errdefer std.debug.print("looked first: {}\n", .{looked});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        defer stuck.last_goes.set(io);
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        try rig.say(task_id, "Turn 01");
+        stuck.hold_last.store(.unread, .release);
+        for ([_][]const u8{ "Turn 02", "Turn 03" }) |text| try rig.say(task_id, text);
+        try std.testing.expect(stuck.last_waiting.load(.acquire));
+        // Quitting would read what is left, and count it.
+        try rig.keepStore();
+        try rig.crashedThen();
+        try std.testing.expectEqual(2, rig.binding(task_id).?.own.?.count);
+        const before = Rig.latestRun(rig.task(task_id));
+        for ([_]u64{ before - 1, before }) |run_id| try std.testing.expectEqual(.saved, rig.runOf(task_id, run_id).shared_copy);
+        if (looked) {
+            const content = (try rig.watch(task_id, contentShown)).content.?;
+            try std.testing.expectEqual(6, content.total);
+            try std.testing.expectEqual(6, content.begins);
+            try std.testing.expect(!content.rewritten);
+        }
+        try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("unseen", task_id, .{ .text = "Turn 04" })).outcome);
+        try std.testing.expect(try rig.settled(task_id, "unseen", before));
+        try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+        try std.testing.expectEqual(8, rig.binding(task_id).?.own.?.count);
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03", "Turn 04" });
     }
 }
 
