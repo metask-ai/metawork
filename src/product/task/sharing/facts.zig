@@ -160,6 +160,9 @@ pub const Answer = enum {
     deleted,
     /// The shared directory is not there, and it was. Nothing was made.
     directory_missing,
+    /// AgentCore was not asked: MetaWork's history cannot take the id of a new
+    /// session, and none is made that no Task names.
+    not_recorded,
     /// Nothing about sharing.
     failed,
 };

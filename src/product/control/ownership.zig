@@ -249,6 +249,8 @@ pub const task_port = [_]PortMethod{
     .{ .name = "setArchived", .category = .command },
     .{ .name = "setCreationReceipt", .category = .command },
     .{ .name = "giveUpSharing", .category = .command },
+    .{ .name = "noteNotShared", .category = .command },
+    .{ .name = "noteSharedIdRecorded", .category = .command },
     .{ .name = "settleUnmadeSharedSession", .category = .command },
     .{ .name = "setPinned", .category = .command },
     .{ .name = "setProject", .category = .command },

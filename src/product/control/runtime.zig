@@ -4281,8 +4281,9 @@ pub const Runtime = struct {
         allow_unowned_automatic: bool,
         project: TaskInitialProject,
     ) Error!u64 {
-        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task);
-        errdefer prepared.rollback(self);
+        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task, .by_default);
+        var prepared_live = true;
+        errdefer if (prepared_live) prepared.rollback(self);
         const created_project = project == .workspace and try self.workspace.ensureProjectEntry(workspace_id, expected_workspace_epoch);
         errdefer if (created_project) {
             _ = self.workspace.setProjectEntry(workspace_id, expected_workspace_epoch, false) catch unreachable;
@@ -4294,13 +4295,28 @@ pub const Runtime = struct {
         _ = self.task_runtime.setProject(prepared.id(), project_id) catch unreachable;
         if (self.task_runtime.sharesSession(prepared.id())) {
             // A session is made only under an id the history is known to hold.
-            // Otherwise the Task is created all the same, sharing nothing.
-            self.history_writer.commitIfConfigured(.projection) catch {
-                self.task_runtime.giveUpSharing(prepared.id());
-                try self.history_writer.commitBestEffort();
-            };
+            if (self.history_writer.commitIfConfigured(.projection)) |_|
+                self.task_runtime.noteSharedIdRecorded(prepared.id())
+            else |err| switch (err) {
+                // It is busy, and takes the id once it is not: at the latest
+                // before the first message makes the session.
+                error.TaskBusy, error.TaskPersistenceOutcomeUnknown => {},
+                // It cannot take it. The Task is made anew, sharing nothing: that
+                // one has its Session from the start, and its first message needs
+                // no history.
+                else => {
+                    prepared_live = false;
+                    prepared.rollback(self);
+                    prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task, .never);
+                    prepared_live = true;
+                    _ = self.task_runtime.setProject(prepared.id(), project_id) catch unreachable;
+                    try self.history_writer.commitBestEffort();
+                },
+            }
         } else try self.history_writer.commitBestEffort();
         const task_id = prepared.complete(self);
+        // It would be shared, were it not for the history.
+        if (!self.task_runtime.sharesSession(task_id) and self.newSharedRoot(permission) != null) self.task_runtime.noteNotShared(task_id);
         if (permission == .interactive) self.rememberTaskModelPreference(task_id);
         self.bumpRevision();
         return task_id;
@@ -4415,13 +4431,19 @@ pub const Runtime = struct {
         self.bumpRevision();
     }
 
-    /// The saved session a Task created now shares. Only a person's Task: a
-    /// schedule makes one every time it is due. And only while the history can
-    /// take the session's id before anything is made under it.
-    fn sharedForNewTask(self: *Runtime, permission: TaskPermissionRequest) ?task_runtime.SharedCreate {
+    /// Where a Task created now has its saved session. Only a person's Task: a
+    /// schedule makes one every time it is due.
+    fn newSharedRoot(self: *const Runtime, permission: TaskPermissionRequest) ?[]const u8 {
         const port = self.sharing_port orelse return null;
-        if (permission != .interactive or !self.task_persistence.enabled or self.history_writer.gate(.handoff) != .open) return null;
-        const root = port.new_task_root_fn(port.context) orelse return null;
+        return if (permission == .interactive) port.new_task_root_fn(port.context) else null;
+    }
+
+    /// The saved session a Task created now shares. Not where the history cannot
+    /// take its id before anything is made under it; that it is busy just now is
+    /// no reason.
+    fn sharedForNewTask(self: *Runtime, permission: TaskPermissionRequest) ?task_runtime.SharedCreate {
+        const root = self.newSharedRoot(permission) orelse return null;
+        if (!self.history_writer.willWrite()) return null;
         return .{ .session_id = task_runtime.newSharedSessionId(self.io), .root = root };
     }
 
@@ -4503,7 +4525,7 @@ pub const Runtime = struct {
         try self.validateProject(project_id);
         const manual = workspace.manual;
         const facts = self.workspace.facts(manual.workspace_id) orelse return error.UnknownWorkspace;
-        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, null, catalog, skills, .{ .interactive = approval }, false, .handoff);
+        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, null, catalog, skills, .{ .interactive = approval }, false, .handoff, .by_default);
         const id = created.id();
         const plan = plan: {
             errdefer created.rollback(self);
@@ -4540,6 +4562,7 @@ pub const Runtime = struct {
         permission: TaskPermissionRequest,
         allow_unowned_automatic: bool,
         entry: task_runtime.CreateEntry,
+        shares: enum { by_default, never },
     ) Error!PreparedTaskCreate {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         try self.validateNewTaskModelAdmission(model_selection);
@@ -4607,7 +4630,7 @@ pub const Runtime = struct {
         };
         const mcp_admission = try self.taskMcpTarget();
         try self.checkMetaskAuthorization(execution_input.target.provider_id);
-        const shared = self.sharedForNewTask(permission);
+        const shared = if (shares == .by_default) self.sharedForNewTask(permission) else null;
         const task_input: task_runtime.CreateTaskInput = .{
             .shared = shared,
             .agent_runtime = self.agent_runtime.*,

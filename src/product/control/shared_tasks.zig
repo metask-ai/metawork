@@ -37,6 +37,7 @@ pub fn advance(self: *Runtime) void {
                 // not that this version cannot, whatever it does first.
                 if (event == .open_answered and event.open_answered == .done) self.shared_holder.announce(self, task_id);
             },
+            .record_id => if (!recordId(self, task_id)) break,
             .open => open(self, task_id),
             .commit => if (!commit(self, task_id)) break,
         };
@@ -57,6 +58,21 @@ fn open(self: *Runtime, task_id: u64) void {
         error.RestoreBusy, error.TaskBusy, error.SessionReleasing => .busy,
         else => .failed,
     } });
+}
+
+/// Has the history take the id of the session the first message is about to
+/// make, where it was busy when the Task was created. False while it still is,
+/// or while nobody can tell what became of a write: the next pass asks again.
+/// To go on alone would not help then, no Task's message does before that is
+/// known. Only where the history cannot take the id does the Task go on alone.
+fn recordId(self: *Runtime, task_id: u64) bool {
+    if (self.history_writer.commitIfConfigured(.required)) |_| {
+        self.task_runtime.noteSharedIdRecorded(task_id);
+    } else |err| switch (err) {
+        error.TaskBusy, error.TaskPersistenceOutcomeUnknown => return false,
+        else => _ = send(self, task_id, .{ .open_answered = .not_recorded }),
+    }
+    return true;
 }
 
 /// Writes the adoption. False while the outcome is open: the writer is busy,

@@ -155,8 +155,8 @@ pub const Next = union(enum) {
     /// The session is not there: look again and judge the absence.
     look_again,
     deleted,
-    /// A new session cannot be made in the shared folder: the Task goes on
-    /// without sharing.
+    /// A new session cannot be made in the shared folder, or its id cannot be
+    /// kept: the Task goes on without sharing.
     do_not_share,
     failed: Failure,
 };
@@ -171,6 +171,8 @@ pub fn next(attempt: *Attempt, answer: Answer) Next {
         // Nobody needs the folder for a Task that never ran. Of any other the
         // next look says what is the matter.
         .directory_missing => return if (attempt.begun) .look_again else .do_not_share,
+        // Only a session that is still to be made waits for its id.
+        .not_recorded => return if (!attempt.published and (attempt.way == .fresh or attempt.unmade)) .do_not_share else .{ .failed = .failed },
         .superseded => return if (attempt.way == .checkpoint) turnTo(attempt, .transcript) else .{ .failed = .failed },
         .busy => {
             if (attempt.busy == busy_retries) return .{ .failed = .busy };
@@ -332,6 +334,8 @@ test "each answer of AgentCore leads one way" {
         .{ .way = .checkpoint, .answers = &.{ .io_failed, .done }, .expected = &.{ again, .opened } },
         .{ .way = .checkpoint, .answers = &.{ .io_failed, .io_failed }, .expected = &.{ again, .{ .failed = .copy_unwritable } } },
         .{ .way = .fresh, .published = false, .answers = &.{ .io_failed, .io_failed }, .expected = &.{ again, .do_not_share } },
+        .{ .way = .fresh, .published = false, .answers = &.{.not_recorded}, .expected = &.{.do_not_share} },
+        .{ .way = .transcript, .answers = &.{.not_recorded}, .expected = &.{.{ .failed = .failed }} },
         .{ .way = .checkpoint, .answers = &.{ .busy, .busy, .busy, .busy }, .expected = &.{ later, later, later, .{ .failed = .busy } } },
         .{ .way = .checkpoint, .answers = &.{ .busy, .done }, .expected = &.{ later, .opened } },
         .{ .way = .checkpoint, .answers = &.{.refused}, .expected = &.{.look_again} },

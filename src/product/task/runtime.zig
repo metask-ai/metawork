@@ -1972,12 +1972,29 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// The history holds the id of a new Task's session: now it may be made.
+    pub fn noteSharedIdRecorded(self: *Runtime, task_id: u64) void {
+        if (self.find(task_id)) |task| task.shared_id_unrecorded = false;
+    }
+
+    /// For a new Task that would share its conversation, had the history been
+    /// able to take the session's id.
+    pub fn noteNotShared(self: *Runtime, task_id: u64) void {
+        const task = self.find(task_id) orelse return;
+        std.debug.assert(task.durable.shared == .none);
+        task.sharing_ended = true;
+        recordSharedCopy(self, task, null, .not_shared, null);
+    }
+
     /// For a new Task whose session was not made yet, and now will not be.
     pub fn giveUpSharing(self: *Runtime, task_id: u64) void {
         const task = self.find(task_id) orelse return;
         std.debug.assert(task.durable.shared == .shared and !task.durable.shared.shared.published);
         task.durable.shared.deinit(self.allocator);
         task.sharing_ended = true;
+        task.gave_up_sharing = true;
+        task.shared_id_unrecorded = false;
+        task.sharing_open_at_ms = null;
         // What failed was opening it as a shared one. The messages that waited
         // through that are to go on without it.
         task.runtime.last_restore_failure = null;
@@ -14307,11 +14324,29 @@ test "a shared Task is created with its session's id and no Session, and a rolle
     _ = runtime.stepSharing(task_id, .{ .open = 7 }, 0).?;
     try std.testing.expectEqual(null, task_policy.savedSessionToOpen(task));
     _ = runtime.stepSharing(task_id, .{ .open_planned = runtime.planSharedOpening(task_id, false) }, 0).?;
+    // Not before the history is known to hold that id, whoever asks, and
+    // nobody is told that it could be.
+    const ready: ProjectionAuthority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .authority_stable = true, .restore_capacity = .{ .admission = .available }, .model_selection_availability = .available };
+    try std.testing.expectEqual(null, task_policy.savedSessionToOpen(task));
+    const waiting = runtime.recoveryProjectionWithAuthority(task, ready);
+    try std.testing.expect(!waiting.recovery_available and waiting.continuation.unavailable == .session_recovery_required);
+    runtime.openSharedAt(task_id, 0);
+    for (0..2) |_| try std.testing.expectEqual(.record_id, std.meta.activeTag(runtime.takeSharingDue(task_id, 0)));
+    runtime.noteSharedIdRecorded(task_id);
     try std.testing.expectEqualStrings(&binding.session_id, &task_policy.savedSessionToOpen(task).?.create);
+    try std.testing.expect(runtime.recoveryProjectionWithAuthority(task, ready).recovery_available);
+    try std.testing.expectEqual(.open, std.meta.activeTag(runtime.takeSharingDue(task_id, 0)));
     try std.testing.expect(runtime.sharesSession(task_id));
     runtime.giveUpSharing(task_id);
     try std.testing.expect(!runtime.sharesSession(task_id));
     try std.testing.expectEqual(agent.SavedSession.none, task_policy.savedSessionToOpen(task).?);
+    // It begins as a Task made without sharing does, which asks the history for
+    // nothing: also where that takes no write.
+    var unhealthy = ready;
+    unhealthy.task_persistence_ready = false;
+    try std.testing.expect(runtime.recoveryProjectionWithAuthority(task, unhealthy).recovery_available);
+    task.gave_up_sharing = false;
+    try std.testing.expect(!runtime.recoveryProjectionWithAuthority(task, unhealthy).recovery_available);
     prepared.rollback();
     try std.testing.expectEqual(@as(usize, 0), runtime.taskCount());
     try std.testing.expectEqual(@as(usize, 0), projection.charged);

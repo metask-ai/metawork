@@ -107,9 +107,13 @@ export type TaskList = {
   /**
    * Asks the Host to replace the damaged Task history store. Answers null
    * when done, a message to show, or undefined for an answer of an older
-   * generation, which shows nothing (ConfirmationNotice's convention).
+   * generation, which shows nothing (ConfirmationNotice's convention). A
+   * recheck replaces nothing: that it has begun is all there is to say.
    */
-  recoverHistory(revision: string): Promise<string | null | undefined>;
+  recoverHistory(
+    revision: string,
+    purpose?: "replace" | "recheck",
+  ): Promise<string | null | undefined>;
 
   /** The rename being written, and whether it is in flight. */
   rename: {
@@ -641,7 +645,10 @@ export function useTaskList({
     }
     requestTaskDeletion(task);
   }
-  async function recoverHistory(revision: string) {
+  async function recoverHistory(
+    revision: string,
+    purpose: "replace" | "recheck" = "replace",
+  ) {
     let result;
     try {
       result = await settledValue(
@@ -652,9 +659,10 @@ export function useTaskList({
       if (isStaleHostCommand(error)) return undefined;
       throw error;
     }
-    return result.outcome === "recovered"
-      ? null
-      : t(persistenceRecoveryErrorMessageId(result.outcome));
+    if (result.outcome === "recovered") return null;
+    if (purpose === "recheck" && result.outcome === "outcome_unknown")
+      return t("persistence.recheck.begun");
+    return t(persistenceRecoveryErrorMessageId(result.outcome));
   }
 
   return {

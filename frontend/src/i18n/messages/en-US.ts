@@ -1480,6 +1480,8 @@ export const enUS = {
     "This run is not accepting input. Your draft is preserved.",
   "input.submitting": "Submitting…",
   "input.waiting": "Waiting",
+  "input.waiting_for_history":
+    "Checking whether the last change was saved. This is sent by itself after that.",
   "queue.label": "Queued messages",
   "queue.insert_now": "Insert now",
   "queue.insert_now_shortcut": "Insert now ({shortcut})",
@@ -2857,7 +2859,7 @@ export const enUS = {
   "task.model.updated": "Task model updated.",
   "mutation.reason.task_unavailable": "This task is no longer available.",
   "mutation.reason.recovery_unavailable":
-    "This conversation can no longer be restored from the current saved state.",
+    "This conversation can't be opened right now. If it is new or still being saved, try again in a moment.",
   "mutation.reason.persistence_unavailable":
     "Model selection cannot be saved. Recover task history first.",
   "mutation.reason.persistence_failed":
@@ -2999,9 +3001,9 @@ export const enUS = {
   "task.persistence.corrupt":
     "Saved task history is invalid. The original file was kept. You can keep working, but until you recover, new work is not saved and scheduled tasks do not run.",
   "task.persistence.write_failed":
-    "The latest task change could not be saved. You can keep working while MetaWork retries later changes.",
+    "The latest task change could not be saved. You can keep working while MetaWork retries later changes. Some earlier tasks can only go on once saving works again.",
   "task.persistence.outcome_unknown":
-    "MetaWork could not confirm whether the latest task change was saved. You can keep working while later changes retry the save.",
+    "MetaWork is checking whether the latest task change was saved. Until that is known new messages wait, and are then sent by themselves. Work already running goes on.",
   "config_recovery.title":
     "Some configuration files were damaged. What they held has been reset, and the original files were kept as copies.",
   "config_recovery.acknowledge": "Got it",
@@ -3021,6 +3023,16 @@ export const enUS = {
   "config_recovery.web_sites":
     "Local web pages: their addresses will change. What the pages stored in the browser before may no longer be visible.",
   "config_recovery.memory": "Memory switch: on again.",
+  "persistence.recheck.action": "Check again now",
+  "persistence.recheck.title": "Check again now?",
+  "persistence.recheck.body":
+    "MetaWork reads the task history again at once to see whether the latest change was saved. The history is not replaced.",
+  "persistence.recheck.confirm": "Check again",
+  "persistence.recheck.running": "Checking…",
+  "persistence.recheck.begun":
+    "Checking again. Work goes on by itself once that is known.",
+  "persistence.recheck.failed":
+    "MetaWork could not check again. Try again in a moment.",
   "persistence.recovery.action": "Start with a clean store",
   "persistence.recovery.original_retained":
     "The current file will be retained as a recovery copy.",

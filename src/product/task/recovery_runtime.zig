@@ -564,7 +564,7 @@ pub fn recoveryAdmissionFacts(
         else
             task_policy.recoveryAttachment(task.runtime.attachment),
         .operation = task_policy.recoveryOperation(task.runtime.active_operation),
-        .task_persistence_ready = external.task_persistence_ready,
+        .task_persistence_ready = external.task_persistence_ready or task_policy.beginsAlone(task),
         .checkpoint_store_ready = external.checkpoint_store_ready,
         .runtime_admission = runtimeAdmission(external),
         .execution_admission = external.execution_admission,
@@ -583,6 +583,7 @@ pub fn recoveryAdmissionFacts(
         },
         .recovery_failed = task.runtime.last_restore_failure != null,
         .history_read_only = task.read_only_history != null,
+        .session_unrecorded = task.shared_id_unrecorded,
     };
 }
 
@@ -1032,6 +1033,13 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
             var install_candidate = allowed;
             const advances_binding = job.attempt.source_execution_generation != job.attempt.target_execution_generation;
             if (advances_binding or job.rebind != null) {
+                // Nothing saved is of the epoch before, so nothing waits for
+                // the history to hold this one. Its next write does, as for a
+                // Task made with its Session.
+                if (allowed and job.binding_commit == .not_started and task_policy.beginsAlone(task)) {
+                    job.binding_commit = .committed;
+                    settling.sync.durable_changed = true;
+                }
                 switch (job.binding_commit) {
                     .pending, .outcome_unknown => return,
                     .not_started => if (allowed) adoption: {

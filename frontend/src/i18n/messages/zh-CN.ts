@@ -1309,6 +1309,7 @@ export const zhCN: Record<MessageId, string> = {
   "input.not_ready": "本轮尚未开放输入，草稿会保留。",
   "input.submitting": "正在提交…",
   "input.waiting": "等待处理",
+  "input.waiting_for_history": "正在确认上一次保存，稍后自动发送。",
   "queue.label": "排队的消息",
   "queue.insert_now": "立即插入",
   "queue.insert_now_shortcut": "立即插入 ({shortcut})",
@@ -2519,7 +2520,8 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.model_changed":
     "任务模型已在其他位置更新，请刷新后重新选择。",
   "task.model.updated": "任务模型已更新。",
-  "mutation.reason.recovery_unavailable": "当前保存状态已无法恢复此会话。",
+  "mutation.reason.recovery_unavailable":
+    "现在还不能打开这个会话。如果刚新建或正在保存，请稍后再试。",
   "mutation.reason.persistence_unavailable":
     "模型选择无法保存，请先恢复任务历史存储。",
   "mutation.reason.persistence_failed": "模型选择保存失败，原选择保持不变。",
@@ -2646,9 +2648,9 @@ export const zhCN: Record<MessageId, string> = {
   "task.persistence.corrupt":
     "已保存的任务历史无效，原文件已保留。你可以继续工作，但恢复之前新内容不会保存，定时任务也不会执行。",
   "task.persistence.write_failed":
-    "最近的任务更改未能保存。你可以继续工作，MetaWork 会在后续更改时再次尝试保存。",
+    "最近的任务更改未能保存。你可以继续工作，MetaWork 会在后续更改时再次尝试保存。有些之前的任务要等能保存以后才能继续。",
   "task.persistence.outcome_unknown":
-    "无法确认最近的任务更改是否已保存。你可以继续工作，后续更改会再次尝试保存。",
+    "正在确认最近的任务更改是否已保存。确认之前，新消息会先等着，之后自动发送；正在运行的任务不受影响。",
   "config_recovery.title": "有配置文件损坏，相关内容已重置，原文件已另存。",
   "config_recovery.acknowledge": "知道了",
   "config_recovery.scheduled_tasks":
@@ -2666,6 +2668,14 @@ export const zhCN: Record<MessageId, string> = {
   "config_recovery.web_sites":
     "本地网页：地址会改变，网页以前在浏览器里保存的内容可能看不到。",
   "config_recovery.memory": "记忆开关：已恢复为开启。",
+  "persistence.recheck.action": "立即再确认",
+  "persistence.recheck.title": "现在再确认一次？",
+  "persistence.recheck.body":
+    "MetaWork 会马上重新读取任务历史，看最近的更改有没有保存。任务历史不会被替换。",
+  "persistence.recheck.confirm": "再确认一次",
+  "persistence.recheck.running": "正在确认…",
+  "persistence.recheck.begun": "已经开始重新确认，有结果后会自动继续。",
+  "persistence.recheck.failed": "没能重新确认，请稍后再试。",
   "persistence.recovery.action": "使用新的存储继续",
   "persistence.recovery.original_retained": "当前文件会保留为恢复副本。",
   "persistence.recovery.task.title": "替换已保存的任务历史？",

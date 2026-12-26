@@ -284,8 +284,28 @@ const long_turns = 2_100;
 /// be busy for as long as a Task waits to have its conversation recorded.
 const History = struct {
     inner: task_api.history.Capability,
+    main_thread: std.Thread.Id,
     refuse_next: bool = false,
+    /// Refuses the main thread for as long as this Task's session waits to be
+    /// named.
+    refuse_for: ?*const state.Task = null,
+    /// Takes nothing any more, as a full disk does.
+    refuse_all: std.atomic.Value(bool) = .init(false),
+    /// What becomes of a write is not known, and cannot be read back either.
+    unread: std.atomic.Value(bool) = .init(false),
+    /// Whether such a write is there all the same.
+    landed: bool = false,
+    /// How often one was read back in vain.
+    read_in_vain: std.atomic.Value(u32) = .init(0),
     busy_for: ?*const state.Task = null,
+    /// A write in the background does not begin before `goes` lets it.
+    hold: std.atomic.Value(bool) = .init(false),
+    held: std.atomic.Value(bool) = .init(false),
+    goes: std.Io.Semaphore = .{},
+    /// A write has begun, held or not.
+    writing: std.atomic.Value(bool) = .init(false),
+
+    const unread_token: task_api.history.CommitToken = @splat(0xee);
 
     fn capability(self: *History) task_api.history.Capability {
         var result = self.inner;
@@ -305,6 +325,23 @@ const History = struct {
     }
     fn commit(context: ?*anyopaque, candidate: *task_api.history.Candidate) task_api.history.Commit {
         const self = of(context);
+        // Before it is asked whether to hold it: `stopBetweenWrites` sees one
+        // or the other.
+        self.writing.store(true, .seq_cst);
+        defer self.writing.store(false, .release);
+        if (std.Thread.getCurrentId() != self.main_thread) {
+            if (self.hold.load(.seq_cst)) {
+                self.held.store(true, .release);
+                self.goes.waitUncancelable(io);
+                self.held.store(false, .release);
+            }
+        } else if (self.refuse_for) |task| if (task.shared_id_unrecorded) return .failed;
+        if (self.refuse_all.load(.acquire)) return .failed;
+        if (self.unread.load(.acquire)) {
+            if (self.landed and self.inner.commit_fn(self.inner.context, candidate) != .committed) return .failed;
+            candidate.token = unread_token;
+            return .outcome_unknown;
+        }
         if (self.refuse_next) {
             self.refuse_next = false;
             return .failed;
@@ -314,7 +351,30 @@ const History = struct {
     }
     fn resolve(context: ?*anyopaque, token: task_api.history.CommitToken) task_api.history.Commit {
         const self = of(context);
+        if (std.mem.eql(u8, &token, &unread_token)) {
+            if (!self.unread.load(.acquire)) return if (self.landed) .committed else .failed;
+            _ = self.read_in_vain.fetchAdd(1, .acq_rel);
+            return .outcome_unknown;
+        }
         return self.inner.resolve_commit_fn(self.inner.context, token);
+    }
+
+    /// Lets the one write go that is held, and holds the next.
+    fn letOneGo(self: *History) !void {
+        self.goes.post(io);
+        while (self.held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    /// Lets the write end that has begun in the background, and no other begin,
+    /// until `letGo`: the files are of one moment then.
+    fn stopBetweenWrites(self: *History) !void {
+        self.hold.store(true, .seq_cst);
+        while (self.writing.load(.seq_cst) and !self.held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    /// Holds none any more.
+    fn letGo(self: *History) void {
+        if (self.hold.swap(false, .acq_rel)) self.goes.post(io);
     }
 };
 
@@ -745,6 +805,8 @@ const Rig = struct {
     leap: ?struct { looks: u32, ms: u64 } = null,
     /// When the app asked to be woken, for what waits.
     wake_at: ?u64 = null,
+    /// Whether it asked to be woken to read the history back.
+    reads_back: bool = false,
     /// The wakes that a pass has followed.
     passed: u32 = 0,
     host: Host = undefined,
@@ -776,7 +838,7 @@ const Rig = struct {
             defer if (persisted) |bytes| allocator.free(bytes);
             self.typed_history = .{ .file_store = &self.history, .fixture_restore = persisted };
             errdefer self.typed_history.deinit();
-            self.refusing = .{ .inner = self.typed_history.capability() };
+            self.refusing = .{ .inner = self.typed_history.capability(), .main_thread = std.Thread.getCurrentId() };
             self.checkpoints = try task_api.checkpoint_store.FileStore.init(io, store);
             errdefer self.checkpoints.deinit();
             const attachments = try std.fs.path.join(allocator, &.{ rig.root, "attachments" });
@@ -799,6 +861,7 @@ const Rig = struct {
             }
             if (rig.reviewer) |reviewer| configuration.completion_factory = .{ .context = reviewer, .create_fn = Reviewer.create };
             configuration.log_sink = rig.trouble.sink();
+            configuration.history_readback_timer = .{ .context = rig, .enabled = true, .arm_after = readBackLater, .cancel = readBackNever };
             configuration.end_execution = .{ .end_fn = Stuck.end, .patience_ms = 300 };
             configuration.close_threads = .{ .context = rig, .start_fn = startClose };
             if (rig.ahead_ms != null) {
@@ -827,6 +890,7 @@ const Rig = struct {
         fn close(self: *Host) void {
             self.control.setSharingPort(null);
             self.control.stopCustomProviders();
+            self.refusing.letGo();
             self.control.shutdownExecutor();
             self.control.deinit();
             self.automatic_root.deinit();
@@ -907,6 +971,17 @@ const Rig = struct {
         return true;
     }
 
+    fn readBackLater(context: ?*anyopaque, _: u64) bool {
+        const self: *Rig = @ptrCast(@alignCast(context.?));
+        self.reads_back = true;
+        return true;
+    }
+
+    fn readBackNever(context: ?*anyopaque) void {
+        const self: *Rig = @ptrCast(@alignCast(context.?));
+        self.reads_back = false;
+    }
+
     fn wakeNever(context: ?*anyopaque) void {
         const self: *Rig = @ptrCast(@alignCast(context.?));
         self.wake_at = null;
@@ -984,6 +1059,35 @@ const Rig = struct {
         if (std.mem.indexOf(u8, snapshot, field) == null) return error.NotSaid;
     }
 
+    /// Passes until the Task's first turn has ended, whatever becomes of its
+    /// checkpoint.
+    fn untilAnswered(self: *Rig, task_id: u64) !void {
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (true) : (try self.passSince(began, task_id, "the turn to end")) {
+            for (self.task(task_id).input_submissions.items) |*submission| if (submission.state == .failed) {
+                std.debug.print("the message was given back: {?t}, last restore {?t}\n", .{ submission.reason, self.task(task_id).runtime.last_restore_failure });
+                return error.MessageNotSent;
+            };
+            const run_id = latestRun(self.task(task_id));
+            if (run_id == 0) continue;
+            const facts = state.productTerminalFacts(self.runOf(task_id, run_id)) orelse continue;
+            return std.testing.expectEqual(task_api.RunOutcome.completed, facts.outcome);
+        }
+    }
+
+    /// The Task shares nothing: its view says so, and the log does, once.
+    fn expectNotSharedTold(self: *Rig, task_id: u64) !void {
+        errdefer self.trouble.print();
+        try std.testing.expectEqual(.none, std.meta.activeTag(self.task(task_id).durable.shared));
+        const storage = try allocator.alloc(u8, 2 * 1024 * 1024);
+        defer allocator.free(storage);
+        const view = try self.host.control.writeViewFixture(storage, .{ .task_id = task_id });
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"sharingEnded\":true") != null);
+        self.trouble.mutex.lockUncancelable(io);
+        defer self.trouble.mutex.unlock(io);
+        try std.testing.expectEqual(1, std.mem.count(u8, self.trouble.text[0..self.trouble.len], "\"kind\":\"not_shared\""));
+    }
+
     fn restart(self: *Rig) !void {
         self.close();
         try self.open();
@@ -1001,6 +1105,22 @@ const Rig = struct {
             .trust = .explicitly_trusted,
             .approval_mode = mode,
         }, try control_api.TestSupport.fixtureModelSelection(&self.host.control));
+    }
+
+    /// One in the Workspace of `other`. That is known, so the next write is the
+    /// one with the new Task.
+    fn createBeside(self: *Rig, other: u64) !u64 {
+        const facts = &self.task(other).durable;
+        return self.host.control.createTaskInWorkspace(facts.workspace_id, facts.workspace_epoch, try control_api.TestSupport.fixtureModelSelection(&self.host.control), null, null, .{ .interactive = .full_access });
+    }
+
+    /// Something has changed, and is being written in the background, which does
+    /// not come to its end.
+    fn holdHistory(self: *Rig, task_id: u64) !void {
+        self.host.refusing.hold.store(true, .release);
+        self.host.control.history_writer.noteDurableChange();
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (!self.host.refusing.held.load(.acquire)) try self.passSince(began, task_id, "the history to be written");
     }
 
     fn task(self: *Rig, task_id: u64) *state.Task {
@@ -1371,6 +1491,10 @@ const Rig = struct {
         const control = &self.host.control;
         control.onSharedSessionTimer();
         control.onSharedWatchTimer();
+        if (self.reads_back) {
+            self.reads_back = false;
+            control.onHistoryReadbackTimer();
+        }
         try control.drainAgentEvents();
         control.syncLifecycle();
         try io.sleep(.fromMilliseconds(10), .awake);
@@ -2814,6 +2938,209 @@ test "a Task whose session id was not saved is created all the same, sharing not
     try std.testing.expect(!rig.host.refusing.refuse_next);
     try std.testing.expectEqual(.none, std.meta.activeTag(rig.task(task_id).durable.shared));
     try rig.expectSaved(&.{});
+}
+
+test "a Task made while the history is being written is shared, and its session is made once the history names it" {
+    for ([_]bool{ false, true }) |ends_before| {
+        errdefer std.debug.print("ends before its id is saved: {}\n", .{ends_before});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const first = try rig.create();
+        try rig.keepStore();
+        try rig.holdHistory(first);
+        const task_id = try rig.createBeside(first);
+        const id = (rig.binding(task_id) orelse return error.NotShared).session_id;
+        try std.testing.expect(!rig.task(task_id).sharing_ended);
+        try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("waits", task_id, .{ .text = "Turn 01" })).outcome);
+        for (0..50) |_| try rig.pass();
+        // No session is there that no Task names.
+        try rig.expectSaved(&.{});
+        if (ends_before) {
+            try rig.crashedThen();
+            try std.testing.expect(rig.host.control.testTask(task_id) == null);
+            try rig.expectSaved(&.{});
+            continue;
+        }
+        rig.host.refusing.letGo();
+        // The very moment it is there the history on the disk names it.
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (true) : (try rig.passSince(began, task_id, "the session to be made")) {
+            var arena: std.heap.ArenaAllocator = .init(allocator);
+            defer arena.deinit();
+            if ((try rig.saved(arena.allocator())).len != 0) break;
+        }
+        try rig.host.refusing.stopBetweenWrites();
+        try rig.copyStore("store", "kept");
+        rig.host.refusing.letGo();
+        try std.testing.expect(try rig.settled(task_id, "waits", 0));
+        try rig.expectConversation(&id, &.{"Turn 01"});
+        try rig.crashedThen();
+        try std.testing.expectEqualStrings(&id, &rig.binding(task_id).?.session_id);
+        try rig.expectSaved(&.{&id});
+    }
+}
+
+test "a Task made while another one's approval mode changes is shared" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const first = try rig.create();
+    try rig.say(first, "Turn 01");
+    try rig.restart();
+    // Nobody has its conversation open, so the change waits for that.
+    const changing = rig.task(first);
+    _ = try rig.host.control.setApprovalMode(first, .manual, changing.durable.binding_epoch, changing.durable.approval_revision);
+    const task_id = try rig.createBeside(first);
+    try std.testing.expect(changing.approval_change != null);
+    const id = (rig.binding(task_id) orelse return error.NotShared).session_id;
+    try rig.say(task_id, "Turn 11");
+    try rig.expectConversation(&id, &.{"Turn 11"});
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (changing.approval_change != null) try rig.passSince(began, first, "the mode to change");
+    try std.testing.expectEqual(.completed, changing.approval_result.?.outcome);
+}
+
+test "a Task made while the history takes what opened another one is shared" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const first = try rig.create();
+    const first_id = rig.binding(first).?.session_id;
+    try rig.say(first, "Turn 01");
+    try rig.restart();
+    const history = &rig.host.refusing;
+    const before = Rig.latestRun(rig.task(first));
+    history.hold.store(true, .release);
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("goes-on", first, .{ .text = "Turn 02" })).outcome);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (true) : (try rig.passSince(began, first, "what opened it to be written")) {
+        if (!history.held.load(.acquire)) continue;
+        if (rig.task(first).runtime.restore_job) |job| if (job.binding_commit != .not_started) break;
+        try history.letOneGo();
+    }
+    const task_id = try rig.createBeside(first);
+    const id = (rig.binding(task_id) orelse return error.NotShared).session_id;
+    history.letGo();
+    try std.testing.expect(try rig.settled(first, "goes-on", before));
+    try rig.expectConversation(&first_id, &.{ "Turn 01", "Turn 02" });
+    try rig.say(task_id, "Turn 11");
+    try rig.expectConversation(&id, &.{"Turn 11"});
+}
+
+test "a Task whose session the history cannot name shares nothing, says so, and can be written in at once" {
+    for ([_]enum { refused, unread }{ .refused, .unread }) |why| {
+        errdefer std.debug.print("{t}\n", .{why});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const first = try rig.create();
+        const control = &rig.host.control;
+        switch (why) {
+            .refused => rig.host.refusing.refuse_all.store(true, .release),
+            .unread => control.history_writer.health = .corrupt,
+        }
+        const task_id = try rig.createBeside(first);
+        try rig.expectNotSharedTold(task_id);
+        // The history has nothing to do with whether it can be written in.
+        try std.testing.expectEqual(.accepted, (try control.sendInput("alone", task_id, .{ .text = "Turn 01" })).outcome);
+        try rig.untilAnswered(task_id);
+        try rig.expectSaved(&.{});
+        try std.testing.expect(control.actOnShared(task_id, .dismiss) and !rig.task(task_id).sharing_ended);
+    }
+}
+
+test "a Task whose id the history was too busy for, and then refuses, goes on alone with its first message" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const first = try rig.create();
+    try rig.holdHistory(first);
+    const task_id = try rig.createBeside(first);
+    try std.testing.expect(rig.binding(task_id) != null);
+    rig.host.refusing.refuse_for = rig.task(task_id);
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("alone", task_id, .{ .text = "Turn 01" })).outcome);
+    rig.host.refusing.letGo();
+    try std.testing.expect(try rig.settled(task_id, "alone", 0));
+    try rig.expectNotSharedTold(task_id);
+    try rig.expectSaved(&.{});
+}
+
+/// The history takes nothing from before a Task is made, or from when it is
+/// made as a shared one. Its first message is answered all the same, and once
+/// the history takes writes again it has the Task, which goes on.
+fn goesOnAlone(fault: enum { full_before, full_since }) !void {
+    errdefer std.debug.print("{t}\n", .{fault});
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const first = try rig.create();
+    const history = &rig.host.refusing;
+    const writer = &rig.host.control.history_writer;
+    // The next write is the one with the new Task.
+    try rig.untilWritten();
+    switch (fault) {
+        .full_before => history.refuse_all.store(true, .release),
+        .full_since => try rig.holdHistory(first),
+    }
+    const task_id = try rig.createBeside(first);
+    try std.testing.expectEqual(fault != .full_before, rig.binding(task_id) != null);
+    if (fault == .full_since) history.refuse_all.store(true, .release);
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("alone", task_id, .{ .text = "Turn 01" })).outcome);
+    history.letGo();
+    try rig.untilAnswered(task_id);
+    try rig.expectNotSharedTold(task_id);
+    try std.testing.expect(!writer.health.operational());
+
+    history.refuse_all.store(false, .release);
+    try rig.say(task_id, "Turn 02");
+    try std.testing.expectEqual(.ready, writer.health);
+    try rig.restart();
+    try std.testing.expectEqual(.none, std.meta.activeTag(rig.task(task_id).durable.shared));
+    try rig.say(task_id, "Turn 03");
+    try rig.expectLastTurns("Turn 01,Turn 02,Turn 03");
+    try rig.expectSaved(&.{});
+}
+
+test "a Task made on a full disk is answered, and is kept and goes on once there is room" {
+    try goesOnAlone(.full_before);
+}
+
+test "a Task made just before the disk is full is answered, and is kept and goes on once there is room" {
+    try goesOnAlone(.full_since);
+}
+
+test "the first message of a Task waits while nobody can tell whether the history has that, and goes out by itself into a shared conversation" {
+    for ([_]bool{ false, true }) |landed| {
+        errdefer std.debug.print("the history has it: {}\n", .{landed});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const first = try rig.create();
+        // The next write is the one with the new Task.
+        try rig.untilWritten();
+        const history = &rig.host.refusing;
+        history.landed = landed;
+        history.unread.store(true, .release);
+        const task_id = try rig.createBeside(first);
+        const id = (rig.binding(task_id) orelse return error.NotShared).session_id;
+        try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("waits", task_id, .{ .text = "Turn 01" })).outcome);
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (history.read_in_vain.load(.acquire) < 3) try rig.passSince(began, task_id, "the history to be read back");
+        for (0..20) |_| try rig.pass();
+        // It says what it waits for, and nothing was given up.
+        const message = try messageOf(&rig, task_id, "waits");
+        try std.testing.expectEqual(.waiting, message.state);
+        try std.testing.expectEqual(.history_blocked, message.waiting_reason.?);
+        try std.testing.expectEqual(.outcome_unknown, rig.host.control.history_writer.health);
+        try std.testing.expect(rig.binding(task_id) != null and !rig.task(task_id).sharing_ended);
+        try rig.expectSaved(&.{});
+
+        history.unread.store(false, .release);
+        try std.testing.expect(try rig.settled(task_id, "waits", 0));
+        try rig.expectConversation(&id, &.{"Turn 01"});
+        try rig.goesOnAfterRestart(task_id, &.{"Turn 01"}, "Turn 02");
+    }
 }
 
 test "a shared directory nothing can be written to leaves a new Task in MetaWork alone, and working" {

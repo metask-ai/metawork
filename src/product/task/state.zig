@@ -2485,6 +2485,12 @@ pub const Task = struct {
     sharing_job: ?*sharing_job.Job = null,
     /// The adoption is applied, and history has not confirmed it.
     sharing_commit_pending: bool = false,
+    /// The history is not known to hold the id of its session. Only while the
+    /// Task is new: one that was read from the history is named there.
+    shared_id_unrecorded: bool = false,
+    /// It was made to share its conversation, and shares nothing. Unlike
+    /// `sharing_ended` that stays so whoever has read of it.
+    gave_up_sharing: bool = false,
     /// What is still to be read of the shared copy, and whether some of it is
     /// being read, not whether it waits for that (control/shared_tail.zig).
     shared_tail: ?SharedTail = null,

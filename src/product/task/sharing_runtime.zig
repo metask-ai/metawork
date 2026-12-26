@@ -22,6 +22,9 @@ pub const Due = union(enum) {
     none,
     /// Tell `sharing`.
     event: sharing.Event,
+    /// Have the history take the id of the session that is to be made: nothing
+    /// is made under it before.
+    record_id,
     /// Start the restore that opens it.
     open,
     /// Write the adoption that is already applied.
@@ -59,6 +62,7 @@ pub fn takeDue(self: *Runtime, task_id: u64, now_ms: i64) Due {
     };
     if (task.sharing_commit_pending) return .commit;
     if (task.sharing_open_at_ms) |at| if (now_ms >= at and !waitsForTitle(task, now_ms - at)) {
+        if (task.shared_id_unrecorded) return .record_id;
         task.sharing_open_at_ms = null;
         // A restore would only refuse it, without saying why.
         if (task_policy.sharedWay(task) == .checkpoint and !checkpointUsable(task))
