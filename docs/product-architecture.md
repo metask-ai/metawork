@@ -108,7 +108,7 @@ Metask catalog completion 只交付 owned 目录，不选择模型。Models 独�
 
 Metask 的输入能力仅来自 `capabilities.input.{text,image,pdf,audio,video}.supported`，输出能力仅来自 `capabilities.output.{text,image,audio,video,embedding}.supported`；只有 boolean true 表示支持，缺失、null、false 均投影为不支持，非法已知字段类型使整个目录响应无效。旧 `*_input/*_output`、`input.document` 与端点内部 input/output 不解析、不回退；PDF 支持只由 `input.pdf.supported` 声明，格式列表不能授予能力。Models 有界持有全部已知声明并随目录复制和替换，下游 metadata 保存这些事实；图片输入与 token 上限声明随已解析执行配置冻结并交给 Agent，Session 创建、恢复与模型切换的消费合同见 [AgentCore 集成契约](agentcore-integration.md)。声明不增加第二套模型用途 gate，也不自动开放 MetaWork 尚未实现的附件或输出功能。
 
-Metask 的推理强度只来自 `capabilities.reasoning`：`supported` 为 true 时，`efforts` 按返回顺序去掉 `none`、本版不认识的取值和重复项，剩下至少两档才算这个对话模型可选，`default_effort` 只在它是其中一档时保留；生图、生视频、生音频模型和自定义服务商没有可选档位。`reasoning.disable` 仍只供 ViewImage 关闭思考，旧 `effort`、`thinking` 声明和网关的 `translated` 都不参与。每个模型记住用户上次为它选的档位，全部 Task 共用，模型之间互不影响。Models 投影每个可选模型的档位和选中项，选中项按顺序取：记住且仍可选的档位；`default_effort`；可选档位里离 `medium` 最近的一档，一样近时取较强的。后两项不写入记忆。只要模型可选，就一定有选中项。每一轮交给 Agent 的就是这一轮所用模型的选中项，与投影出自同一个函数（`ReasoningEffortChoices.selected`）；没有可选档位的模型不指定（null），由模型取默认。新 Task、已有 Task 与 Scheduled occurrence 都这样取，Task 和 Scheduled Task 都不保存档位。目录少了某一档时不删除记忆，这一档回来后恢复。
+Metask 的推理强度只来自 `capabilities.reasoning`：`supported` 为 true 时，`efforts` 按返回顺序去掉 `none`、本版不认识的取值和重复项，剩下至少两档才算这个对话模型可选，`default_effort` 只在它是其中一档时保留；生图、生视频、生音频模型和自定义服务商没有可选档位。`reasoning.disable` 仍只供 ViewImage 关闭思考，旧 `effort`、`thinking` 声明和网关的 `translated` 都不参与。选中项按顺序取：用户选过且仍可选的档位；`default_effort`；可选档位里离 `medium` 最近的一档，一样近时取较强的。只要模型可选，就一定有选中项。菜单、Task 投影和每一轮交给 Agent 的档位出自同一个函数（`ReasoningEffortChoices.selected`）；没有可选档位的模型不指定（null），由模型取默认。“用户选过的”有三处：Task 记着自己当前模型的档位（`KeptReasoningEffort`，见 [§4.2](#42-durable-history-与-runtime-attachment)），决定这个 Task 的投影和每一轮；Scheduled Task 的绑定记着这个计划的档位（见 [§2.3](#23-scheduled-task)），每次 occurrence 新建的 Task 从它开始；Models 记着每个模型上次选的档位，只用来开始：新建 Task、新建计划，以及把 Task 或计划换到这个模型时抄一份，没有就记 `unset`，之后互不影响。同一个模型再选一次不算换，保留 Task 自己的档位。规则自己取的档位（后两项）三处都不写。目录少了某一档时三处的记录都不动，这一档回来后恢复。
 
 Metask 模型是否受 VIP 等级限制只看模型根级的 `vip_locked`：为 `true` 表示当前账号的等级不够；`min_vip_level` 只用来说明要几级，不参与判断，不是 1–99 的整数时视为没有给出。两个字段缺失、为 null 或类型不对都当作没有限制，不使目录无效：能不能用最终由网关决定。锁定是目录内容的一部分，随目录刷新更新，升级后下一次目录就解除。锁定的模型保留在目录里，顺序不变，`ModelsView` 带上 `vip_lock`；Host 自动挑选看图、生图、生视频和生音频模型时跳过它，与默认模型不在目录时一样取下一个合格的，没有就按没有模型处理。锁定不改变精确目标的解析和准入：已有 Task 与 Scheduled Task 照常发送，由网关拒绝或放行。
 
@@ -163,7 +163,7 @@ Models 每次 resolve 只产生精确 `ModelRef + source_generation + protocol` 
 
 `models.json` 是 Models aggregate 的 canonical store，按模型记住的推理强度除外；当前 schema 3 保存 Metask 来源身份的无 secret 记录（principal 与 source generation；身份以 Models 内存为准：装入哪个账号的目录，来源就是那个账号、代次由 principal 派生；记录写不进时只是欠着，每次目录请求成功落地后补写，从不影响 Metask 的回答）、source-qualified 起始偏好及其 revision、Metask 起始偏好的可选 `default_selection.display_name`、Custom Provider 的 id/display name/protocol/normalized endpoint、有界 model metadata、credential/test status、provider/source/catalog revision 和待完成 credential deletion tombstone。旧版写入的随机 Metask source generation 以本文件的记录为准（不看内存里跟随的是哪个账号），在 Models 启动时改写为派生值：先改 Schedule 中等于它的绑定，未写成则两边都保持原值；再写本文件，未写成则文件留着原值；下次启动时重做。改写完成前，记录里的旧值只由这次改写来改：换号后目录落地也不覆盖它，内存里账号的记录先欠着，改写成功时一并写入。它不保存 Provider-local 模型选择、OAuth token、API credential、credential locator 或 Product binding generation；Custom Provider credential 只进入系统安全存储。Metask source id 固定为 `metask`。确认交互选择时，Models 从当时的有效 Metask 目录保存非空显示名。Metask 偏好缺少显示名时，新任务要求用户明确重选。读取偏好和目录刷新均不改写已保存偏好。生图不形成用户选择、独立 revision 或持久化 intent。
 
-按模型记住的推理强度单独存在 `reasoning-efforts.json`，格式为 `{"schema":1,"entries":[{"source_id","model_id","effort"}]}`，键是完整 `ModelRef`，本版只接受 Metask。它与 `models.json` 的读取和 persistence health 互不影响，其他版本不读它。文件缺失时当作空表；坏了时按[数据存储规范](data-storage.md#5-读不了怎么办)另存后从空表开始；读不出来时本次没有记忆，也不写这个文件，下次启动再读。写入是原子替换，每次只保留当前目录里还有的模型；写入失败时命令报告没有保存，内存里的记忆不变。
+每个模型上次选的推理强度单独存在 `reasoning-efforts.json`，格式为 `{"schema":1,"entries":[{"source_id","model_id","effort"}]}`，键是完整 `ModelRef`，本版只接受 Metask。它与 `models.json` 的读取和 persistence health 互不影响，其他版本不读它。文件缺失时当作空表；坏了时按[数据存储规范](data-storage.md#5-读不了怎么办)另存后从空表开始；读不出来时本次没有记忆，也不写这个文件，下次启动再读。写入是原子替换，每次只保留当前目录里还有的模型；写入失败时命令报告没有保存，内存里的记忆不变。
 
 `models.json` 坏了（包括退役格式和不认识的 schema）时按[数据存储规范](data-storage.md#5-读不了怎么办)另存原文件并从空状态开始，不恢复旧 Provider、模型、偏好或执行 authority。没有用户的删除动作就不删 Key：被另存的文件所指的 Key、内存里随它一起丢弃的 Provider 的 Key 都保留在系统凭据库，修好另存的副本时仍可用。没有文件时，不论是刚另存还是本来就没有，启动都不写文件。之后写出的清单不含另存副本里的 Provider，所以只要另存的副本还在，旧凭据的清理（[正式版身份迁移](transition-compatibility.md#正式版身份迁移)）就不按当前清单删 Key。只有当前 registry 已排队的 tombstone 照常删除：canonical 提交确认后才删除系统凭据，删除失败保留 tombstone 并跨重启重试。
 
@@ -284,7 +284,7 @@ Schedule 只持久化已提交的 occurrence 与 Task identity，不持有 Produ
 
 触发分两步。Schedule 在自己的事务里只做准入判断、预检与持久 claim，把这次 occurrence 记成内存里待启动的 claim 后返回，事务中途不建 Task、不开 Run。Product Control 在 Schedule 的调用返回之后、同一个顶层调用里执行启动：定时触发紧跟 `onTimer`，立即运行紧跟 `runNow`，所以立即运行仍然回答它开出的 Task。启动由 Task 自己建 Task、决定绑定计划与续期、开 Run，Control 做 required 提交，再用 `settleLaunch` 把结果交回 Schedule 收口；claim 与收口之间崩溃，按上文的 `host_interrupted` 收口。Schedule 给 Control 的回调只有查询与一次登记（上一轮的 Run 在等审批时登记其计划已到期），预检结果是封闭的 `ready | wait | retry | out_of_memory`；启动失败的原因由 Control 保留，Schedule 只记 occurrence 的原因。定义的标题与指令规则（去首尾空白、上限、标题不含控制字符）和上限都在 Schedule：Store 在 create、update 时规范化并检查，restore 用同一规则检查，不合规则的磁盘定义与其他非法条目一样算文件损坏：另存整个文件，从空状态开始，并告诉用户。
 
-Schedule 的可执行定义保存 `ModelRef + source_generation + protocol`。Product Control 在每次 mutation 的明确改选及 occurrence 前按该项来源、模型、source generation、目录 membership、授权与 protocol 校验并 resolve；不比较起始偏好、不保存 Product execution generation。更新请求的 modelSelection 必填但可为 null，null 精确表示保留该 item epoch 下的原绑定；创建必须为非空目标。绑定由 Product Control 的一个判断回答：一次 Account 采样（只读 `Use`）加当前目录，给出 `run{目录代次} | wait | hold{signed_out | other_account} | skip | stop`；Models 只报目录事实（不可用、来源已变、模型不在、在且带协议），Metask 来源已变即账号不符，Custom Provider 来源已变即永久失效。Schedule 只在到点、立即运行或用户命令点名某项时按结论转换；Models 与 Account 的提交只重排定时器（hold 不排），不写盘。改变 Custom Provider 来源身份的命令（换 Key、改地址或协议、删除）提交时只对该来源判 stop，`update`/`setEnabled` 只判本项。坏了的 `models.json` 另存后，绑定其中来源的项按目录事实答来源已变，到点时停。认领后的启动按判断给出的目录代次解析，不再判第二次；Task 自己的准入照旧读 Account。同一结论按项投影给 Renderer，不落盘。timer readiness 按每项计算，失效项不阻塞其他项。
+Schedule 的可执行定义保存 `ModelRef + source_generation + protocol` 和推理强度（`KeptReasoningEffort`；旧文件里没有，由启动时[补上](transition-compatibility.md#旧任务和旧计划的推理强度)）。页面选的档位要在这个模型的可选档位里；请求没带档位时，计划的模型没换就保留原来的，否则从 Models 抄上次选的；对话里新建的计划用那一轮 execution 里的模型和档位。三种情况都不改 Models 的记录。Product Control 在每次 mutation 的明确改选及 occurrence 前按该项来源、模型、source generation、目录 membership、授权与 protocol 校验并 resolve；不比较起始偏好、不保存 Product execution generation。更新请求的 modelSelection 必填但可为 null，null 精确表示保留该 item epoch 下的原绑定；创建必须为非空目标。绑定由 Product Control 的一个判断回答：一次 Account 采样（只读 `Use`）加当前目录，给出 `run{目录代次} | wait | hold{signed_out | other_account} | skip | stop`；Models 只报目录事实（不可用、来源已变、模型不在、在且带协议），Metask 来源已变即账号不符，Custom Provider 来源已变即永久失效。Schedule 只在到点、立即运行或用户命令点名某项时按结论转换；Models 与 Account 的提交只重排定时器（hold 不排），不写盘。改变 Custom Provider 来源身份的命令（换 Key、改地址或协议、删除）提交时只对该来源判 stop，`update`/`setEnabled` 只判本项。坏了的 `models.json` 另存后，绑定其中来源的项按目录事实答来源已变，到点时停。认领后的启动按判断给出的目录代次解析，不再判第二次；Task 自己的准入照旧读 Account。同一结论按项投影给 Renderer，不落盘。timer readiness 按每项计算，失效项不阻塞其他项。
 
 完整 resolve 的瞬态拒绝只为该计划设置进程内重试时间，既不推进游标、写入 occurrence 或使定义失效，也不阻塞其他计划。Host timer 自动重试仍符合准入条件的计划，恢复后按既有规则仅接纳最新的到期点。来源或授权事实刷新、明确编辑可清除重试等待。共享 Task 历史 writer 暂不可写时，自动触发在 claim 前等待 writer 恢复，不消费到期点或重置其他准入退避；立即运行返回暂忙，由用户显式重试。claim 提交前必须完成启动后结果收口所需的内存预留。occurrence 结果只观察它创建的 Task 的初始 Run；后续用户 Run 不得替换待提交的结果。中断恢复必须处理全部未收口 claim；恢复准备失败也不得重新开放 timer。
 
@@ -298,7 +298,7 @@ Schedule store 保持 canonical `schema_version = 1`，严格保存 `ModelRef + 
 
 Run 的 `ManageScheduledTasks` 调用由 Product Control 的 `scheduled_task_requests` 接住：回调线程只把调用放进有界信箱并唤醒主线程，从不等它；主线程在 `drainAgentEvents` 的事件处理之后逐个回答，经 Task 交回执行进程里等待的 Session。回答用的是定时任务页的同一组入口：`createScheduledTask`、`updateScheduledTask`、`setScheduledTaskEnabled`、`deleteScheduledTask`，校验、持久化与 epoch 并发保护都与页面相同；列出读 Schedule 的只读视图，标题与指令按页面投影的方式隐去已知凭据。
 
-审批卡、审核器和执行都经同一个 `plan` 得出一次调用要做什么。Run 的模型取自 Task 的 execution；审批模式上限是 Run 接纳时 Task 的模式（只在内存中记在 Run 上）与当前模式中较窄的一个，所以用户在卡片挂着时把 Task 改宽，建出的计划也不会比卡片显示的宽。系统时区由 Application 经端口提供，每次读取；对不上固定 IANA 集合时不猜。Task 在请求需要卡片或审核时保存参数副本；Control 在 lifecycle pass 中、审核准备之前写好卡片的 presentation 与审核器的 Host 事实，按值交给 Task。修改和删除提交列出时的 epoch，epoch 只在编辑、暂停、恢复时增加，触发运行不改变它。工具卡从历史里这次调用的结果投影，不另存记录。
+审批卡、审核器和执行都经同一个 `plan` 得出一次调用要做什么。Run 的模型和推理强度取自 Task 的 execution；审批模式上限是 Run 接纳时 Task 的模式（只在内存中记在 Run 上）与当前模式中较窄的一个，所以用户在卡片挂着时把 Task 改宽，建出的计划也不会比卡片显示的宽。系统时区由 Application 经端口提供，每次读取；对不上固定 IANA 集合时不猜。Task 在请求需要卡片或审核时保存参数副本；Control 在 lifecycle pass 中、审核准备之前写好卡片的 presentation 与审核器的 Host 事实，按值交给 Task。修改和删除提交列出时的 epoch，epoch 只在编辑、暂停、恢复时增加，触发运行不改变它。工具卡从历史里这次调用的结果投影，不另存记录。
 
 ### 2.4 Skill authority 与本地资产
 
@@ -754,7 +754,9 @@ Durable Task record 与 runtime attachment 必须分离。durable record 不保�
 
 Task 的下一轮模型意图是可空的 `ModelRef` 与非零 selection revision，独立于已安装 binding 以及历史 Run 的 execution 事实。它只保存有界、有效 UTF-8、无控制字符的来源和模型 identity，不含 credential 或连接 authority。旧 Task frame 缺少该可选字段时保持未知意图，不能从当前全局默认选择推断来源；读写继续保留原 binding、Run 历史与 checkpoint。该附属记录在既有 framed history 内编码，不改变 frame identity 或替换历史存储。
 
-推理强度不属于模型意图。两个运行入口（交互准入与 Scheduled occurrence）按这一轮所用模型（有意图时取意图目标，否则取已安装的模型）向 Models 取值，`prepareRun` 在应用模型意图之后、安装用户指令之前，每一轮都调用 Session 的 idle-only `setReasoningEffort`，不指定时也调用：检查点不带推理强度，新建与恢复的 Session 都从模型默认开始，跟踪“Session 当前是哪一档”的状态省掉，代价是每轮一次跨进程调用。Session 忙时按 `TaskBusy` 让排队稍后再来；Session 在调用中失效按用户指令同样的 poisoned 流程处理；其他拒绝（包括 provider 不接受推理强度的 `effort_unsupported`）记一条 warn 日志 `task.reasoning_effort_update_failed`，这一轮照常以 Session 已有的设置运行。推理强度不阻止用户的消息。
+Task 当前模型的推理强度和模型意图存在同一条记录里（`tasks.reasoning_effort`）：六档之一是用户选的，`unset` 是没选过，空是 0.3.11 及之前写的、还没[补上](transition-compatibility.md#旧任务和旧计划的推理强度)，按没选过处理。它没有自己的 revision，也不推进意图的 revision。选档位（`selectTaskReasoningEffort`）沿用选模型的事务：同一个 history overlay、confirmed commit、回滚与读回，一次只有一个；命令带着所选的模型，它已经不是 Task 下一轮的模型时拒绝（`TaskModelMismatch`），什么都不改。换模型时，意图和档位在同一次提交里一起换。提交确认后才更新 Models 的“上次选的”；那一步写不成只记日志，不影响 Task。
+
+两个运行入口（交互准入与 Scheduled occurrence）用 Task 记着的档位，按这一轮所用模型（有意图时取意图目标，否则取已安装的模型）向 Models 取值，`prepareRun` 在应用模型意图之后、安装用户指令之前，每一轮都调用 Session 的 idle-only `setReasoningEffort`，不指定时也调用：检查点不带推理强度，新建与恢复的 Session 都从模型默认开始，跟踪“Session 当前是哪一档”的状态省掉，代价是每轮一次跨进程调用。Session 忙时按 `TaskBusy` 让排队稍后再来；Session 在调用中失效按用户指令同样的 poisoned 流程处理；其他拒绝（包括 provider 不接受推理强度的 `effort_unsupported`）记一条 warn 日志 `task.reasoning_effort_update_failed`，这一轮照常以 Session 已有的设置运行。推理强度不阻止用户的消息。
 
 Run 的 execution generation 与 protocol 是接纳时冻结的历史事实，同一 generation 必须使用同一 protocol。非终态 Run 及属于当前 Task generation 的 Run 必须与当前 binding protocol 一致；旧 generation 的终态 Run 可以使用不同 protocol，连接切换不得重写或隔离这些合法历史。
 
@@ -911,6 +913,8 @@ DDL 负责关系列的非空、存储类型、局部唯一性与父子关系；J
 迁移 0037（`message_quotes`）不改 DDL，也不改写任何行，作为消息新形状的 migration identity：`runs.input_json`、`run_additional_inputs.payload` 与 `task_input_submissions.payload` 里的消息可以有 `quotes`，每项是 `{ source, text }`。没有引用的为 null，旧行没有这个键，读法相同。未知来源、空文字、空数组、插话超过 8 段是损坏。旧版本在解码前拒绝这个库。
 
 迁移 0038（`run_context_compacted`）给 `runs` 加一列 `context_compacted`，1 表示 AgentCore 在这一轮里自己压缩过对话。旧行为 0：此前没有记录，不从用量或位置推断。手动压缩一直保存在 `task_compacts`，不受影响。旧版本在解码前拒绝这个库。
+
+迁移 0039（`task_reasoning_effort`）给 `tasks` 加一列 `reasoning_effort`：用户为这个 Task 当前模型选的推理强度，值是六档的名称之一，或表示没选过的 `unset`，由触发器限定。规则自己取的档位不写。旧行为空，按没选过处理，直到[补上](transition-compatibility.md#旧任务和旧计划的推理强度)。旧程序不认识这个版本，不打开历史库。
 
 未执行输入的失败原因使用独立的历史枚举。仅记录已确认失败的安全类别。目录刷新中的等待、Metask 连接恢复中的等待及其续期失败、Run 接收竞态及接续状态，都不得写入此字段；旧记录缺少原因时保留为未知。
 

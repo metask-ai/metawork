@@ -237,6 +237,7 @@ pub const Input = struct {
     task: *const task_state.Task,
     recovery: task_recovery.Projection,
     model_selection_availability: ModelSelectionAvailability,
+    reasoning_effort: ?task_state.ReasoningEffort = null,
     available_approval_modes: []const task_state.ApprovalMode = &.{},
     shutting_down: bool,
     input_acceptance_reason: ?task_state.SendInputReason = null,
@@ -731,6 +732,11 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         try input.text.writeJson(writer, intent.model_id);
         writer.print("}},\"selectionRevision\":\"{d}\",\"state\":\"{s}\"}}", .{ intent.revision, if (task.model_intent_prepared) "outcome_unknown" else "committed" }) catch return error.SnapshotTooLarge;
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"reasoningEffort\":") catch return error.SnapshotTooLarge;
+    if (input.reasoning_effort) |effort|
+        writer.print("\"{s}\"", .{@tagName(effort)}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.print(",\"modelSelectionAvailability\":\"{s}\"", .{
         @tagName(input.model_selection_availability),
     }) catch return error.SnapshotTooLarge;

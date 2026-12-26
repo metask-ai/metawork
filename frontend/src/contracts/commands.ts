@@ -151,6 +151,7 @@ export const commands = {
   stop: "metawork.tasks.stop",
   setApprovalMode: "metawork.tasks.setApprovalMode",
   selectTaskModel: "metawork.tasks.selectModel",
+  setTaskReasoningEffort: "metawork.tasks.setReasoningEffort",
   restoreTask: "metawork.tasks.restore",
   retrySessionClose: "metawork.tasks.retrySessionClose",
   compact: "metawork.tasks.compact",

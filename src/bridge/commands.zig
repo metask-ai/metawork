@@ -154,6 +154,7 @@ pub const restart_execution = "metawork.execution.restart";
 pub const stop = "metawork.tasks.stop";
 pub const set_approval_mode = "metawork.tasks.setApprovalMode";
 pub const select_task_model = "metawork.tasks.selectModel";
+pub const set_task_reasoning_effort = "metawork.tasks.setReasoningEffort";
 pub const restore_task = "metawork.tasks.restore";
 pub const retry_session_close = "metawork.tasks.retrySessionClose";
 pub const compact = "metawork.tasks.compact";
@@ -324,6 +325,7 @@ pub const product = [_][]const u8{
     stop,
     set_approval_mode,
     select_task_model,
+    set_task_reasoning_effort,
     restore_task,
     retry_session_close,
     compact,

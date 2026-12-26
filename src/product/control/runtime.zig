@@ -907,6 +907,18 @@ pub const ScheduledTaskDefinitionInput = struct {
     local_recurrence: ?ScheduledTaskLocalRecurrence = null,
     approval_mode: ApprovalMode,
     timezone: ?ScheduledTaskTimeZone = null,
+    reasoning_effort: ScheduledTaskEffort = .unsaid,
+};
+
+/// Where a plan's effort comes from.
+pub const ScheduledTaskEffort = union(enum) {
+    /// The plan's own while its model stays; for a new plan or another model,
+    /// the one last chosen for that model.
+    unsaid,
+    /// Picked on the page. It is no choice for new Tasks.
+    picked: models_contract.ReasoningEffort,
+    /// The one of the Run that makes the plan, with its model.
+    run: models_contract.KeptReasoningEffort,
 };
 
 pub const WorkspaceAuthorization = product_workspace.Authorization;
@@ -4163,7 +4175,7 @@ pub const Runtime = struct {
         allow_unowned_automatic: bool,
         project: TaskInitialProject,
     ) Error!u64 {
-        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task);
+        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task);
         errdefer prepared.rollback(self);
         const created_project = project == .workspace and try self.workspace.ensureProjectEntry(workspace_id, expected_workspace_epoch);
         errdefer if (created_project) {
@@ -4322,7 +4334,7 @@ pub const Runtime = struct {
         try self.validateProject(project_id);
         const manual = workspace.manual;
         const facts = self.workspace.facts(manual.workspace_id) orelse return error.UnknownWorkspace;
-        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, catalog, skills, .{ .interactive = approval }, false, .handoff);
+        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, null, catalog, skills, .{ .interactive = approval }, false, .handoff);
         const id = created.id();
         const plan = plan: {
             errdefer created.rollback(self);
@@ -4351,6 +4363,9 @@ pub const Runtime = struct {
         workspace_id: u64,
         expected_workspace_epoch: u64,
         model_selection: NewTaskModelSelectionInput,
+        /// A plan's own effort. Null starts at the one last chosen for the
+        /// model, copied here: later choices elsewhere leave the Task alone.
+        plan_effort: ?models_contract.KeptReasoningEffort,
         expected_skill_catalog_revision: ?[]const u8,
         expected_skill_selection_revision: ?u64,
         permission: TaskPermissionRequest,
@@ -4430,6 +4445,7 @@ pub const Runtime = struct {
             .protocol = execution_input.target.protocol,
             .model = execution_input.target.model,
             .model_ref = model_selection.target,
+            .reasoning_effort = plan_effort orelse self.custom_providers.lastReasoningEffort(model_selection.target),
             .source_generation = model_selection.expected_source_generation,
             .credential_generation = credential_generation,
             .approval = permission,
@@ -5311,7 +5327,40 @@ pub const Runtime = struct {
         // writer decides whether that write may start.
         const gate = self.history_writer.gate(.model_intent);
         if (gate == .busy) return error.TaskBusy;
-        const revision = try self.task_runtime.prepareModelIntent(task_id, input.expected_selection_revision, input.target);
+        const revision = try self.task_runtime.prepareModelIntent(task_id, input.expected_selection_revision, input.target, self.custom_providers.lastReasoningEffort(input.target));
+        try self.commitPreparedModelIntent(gate);
+        return revision;
+    }
+
+    /// Commits the effort a person chose in a Task for `target`, the model of
+    /// its next Run, and nothing else: no other Task and no plan sees it. It
+    /// becomes the one last chosen for that model, which new Tasks start with.
+    // guard: reentry-root
+    pub fn selectTaskReasoningEffort(self: *Runtime, task_id: u64, target: models_contract.ModelRef, effort: models_contract.ReasoningEffort) Error!void {
+        return self.selectTaskReasoningEffortUnrecorded(task_id, target, effort) catch |err| {
+            self.recordCommandRejected(.select_model, err, task_id);
+            return err;
+        };
+    }
+
+    fn selectTaskReasoningEffortUnrecorded(self: *Runtime, task_id: u64, target: models_contract.ModelRef, effort: models_contract.ReasoningEffort) Error!void {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        self.syncLifecycle();
+        const gate = self.history_writer.gate(.model_intent);
+        if (gate == .busy) return error.TaskBusy;
+        // Task says first whether the model is still its own: an effort for
+        // the model just left is refused, whatever that one offers.
+        try self.task_runtime.prepareReasoningEffort(task_id, target, effort);
+        if (!self.custom_providers.offersReasoningEffort(target, effort)) {
+            _ = self.task_runtime.settleModelIntent(.failed);
+            return error.ModelSelectionChanged;
+        }
+        try self.commitPreparedModelIntent(gate);
+    }
+
+    /// Writes what `task_runtime` holds prepared, and settles it by what the
+    /// write came to.
+    fn commitPreparedModelIntent(self: *Runtime, gate: history_writer.Gate) Error!void {
         var rollback = true;
         defer if (rollback) {
             _ = self.task_runtime.settleModelIntent(.failed);
@@ -5328,16 +5377,14 @@ pub const Runtime = struct {
             },
             .busy, .outcome_unknown => unreachable,
         }
-        const settled_task_id = self.task_runtime.settleModelIntent(.committed).?;
-        std.debug.assert(settled_task_id == task_id);
+        const installed = self.task_runtime.settleModelIntent(.committed).?;
         rollback = false;
-        self.rememberTaskModelPreference(task_id);
+        self.rememberInstalledModelIntent(installed);
         self.bumpRevision();
-        return revision;
     }
 
-    /// Remembers the effort a Metask model is chosen at. Every Task's next
-    /// Run on that model uses it; a Run underway keeps its own.
+    /// Remembers the effort a Metask model was last chosen at outside a Task:
+    /// the next new Task on it starts there. No Task that exists sees it.
     pub fn setModelReasoningEffort(
         self: *Runtime,
         target: models_contract.ModelRef,
@@ -5349,11 +5396,19 @@ pub const Runtime = struct {
         return result;
     }
 
-    /// The effort the menu shows chosen for the model a Task's next Run uses;
-    /// null when that model offers no choice.
+    /// The effort the menu shows selected in a Task and its next Run uses;
+    /// null when the model of that Run offers no choice.
     pub fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
-        return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null);
+        return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null, self.task_runtime.reasoningEffortChoice(task_id));
+    }
+
+    /// Models remembers a confirmed choice for the Tasks that come after. The
+    /// Task's own stands whether or not that is saved.
+    pub fn rememberInstalledModelIntent(self: *Runtime, installed: task_runtime.Runtime.InstalledModelIntent) void {
+        const effort = installed.effort orelse return self.rememberTaskModelPreference(installed.task_id);
+        const facts = self.task_runtime.modelFacts(installed.task_id) orelse return;
+        _ = self.custom_providers.setReasoningEffort(facts.next_model orelse return, effort);
     }
 
     pub fn rememberTaskModelPreference(self: *Runtime, task_id: u64) void {
@@ -7463,7 +7518,9 @@ pub const Runtime = struct {
         query: task_runtime.ProjectionAuthorityQuery,
     ) task_runtime.ProjectionAuthority {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.observeTaskRecoveryAuthority(query);
+        var authority = self.observeTaskRecoveryAuthority(query);
+        authority.reasoning_effort = self.taskReasoningEffort(query.task_id);
+        return authority;
     }
 
     /// MCP is applying its configuration, and no Session is restored or
@@ -15050,6 +15107,7 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
         .cap = .auto_review,
         .source_id = binding.model_ref.source_id,
         .model_id = binding.model_ref.model_id,
+        .reasoning_effort = .low,
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -15072,6 +15130,8 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
     const stored = product_schedule.testing.item(&control.schedule, task.id).?;
     try std.testing.expectEqual(@as(?u64, 1_797_469_200), stored.next_run_at_unix_seconds);
     try std.testing.expectEqual(product_schedule.PermissionProfile.auto_review, control.schedule.itemView(task.id).?.permission_profile);
+    // The Run's own effort goes with its model.
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .low), (try control.schedule.bindingAt(task.id, task.revision)).reasoning_effort);
 
     const listed = try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"list\"}"));
     try std.testing.expectEqual(@as(usize, 1), listed.listed.len);
@@ -15090,6 +15150,7 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
     try std.testing.expectEqual(@as(?u16, 600), moved.task.schedule.minute);
     try std.testing.expectEqual(task.revision + 1, moved.task.revision);
     try std.testing.expectEqual(@as(?u64, 1_797_472_800), product_schedule.testing.item(&control.schedule, task.id).?.next_run_at_unix_seconds);
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .low), (try control.schedule.bindingAt(task.id, moved.task.revision)).reasoning_effort);
     // The same call again names a revision that is gone.
     try std.testing.expectEqual(tool.Refusal.changed, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, moved_json))).refused.reason);
     try std.testing.expectEqual(tool.Refusal.not_found, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"delete\",\"id\":\"99\",\"revision\":\"1\"}"))).refused.reason);

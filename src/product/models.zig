@@ -12,6 +12,8 @@ pub const Expect = runtime_module.Expect;
 pub const Lookup = runtime_module.Lookup;
 pub const Present = runtime_module.Present;
 pub const ResolveError = runtime_module.ResolveError;
+/// For transition T9 (docs/transition-compatibility.md) alone.
+pub const decodeReasoningEfforts = runtime_module.decodeReasoningEfforts;
 
 test {
     _ = runtime_module;

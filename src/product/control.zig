@@ -53,6 +53,7 @@ pub const ScheduledTaskTimeZone = runtime_impl.ScheduledTaskTimeZone;
 pub const ScheduledTaskCalendarFrequency = runtime_impl.ScheduledTaskCalendarFrequency;
 pub const ScheduledTaskBindingInput = runtime_impl.ScheduledTaskBindingInput;
 pub const ScheduledTaskDefinitionInput = runtime_impl.ScheduledTaskDefinitionInput;
+pub const ScheduledTaskEffort = runtime_impl.ScheduledTaskEffort;
 pub const AppDirectories = runtime_impl.AppDirectories;
 pub const SensitivePlace = runtime_impl.SensitivePlace;
 pub const sensitive_places = runtime_impl.sensitive_places;
@@ -193,3 +194,6 @@ pub const redactHistory = history_impl.repository.redact;
 pub const HistoryRelocation = history_impl.codec.wire.relocation.Relocation;
 pub const HistoryRelocated = history_impl.codec.wire.relocation.Relocated;
 pub const persistenceLimits = runtime_impl.persistenceLimits;
+
+const earlier_efforts_impl = @import("control/earlier_reasoning_efforts.zig");
+pub const EarlierReasoningEfforts = earlier_efforts_impl.EarlierReasoningEfforts;

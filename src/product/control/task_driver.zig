@@ -186,7 +186,7 @@ pub fn driveApproval(self: *Runtime) bool {
         .published => self.bumpRevision(),
         .model_intent => |done| {
             self.history_writer.finishModelIntentReadback(done.commit, done.failure_origin);
-            if (done.installed) |task_id| self.rememberTaskModelPreference(task_id);
+            if (done.installed) |installed| self.rememberInstalledModelIntent(installed);
         },
     };
     changed = report.changed;
