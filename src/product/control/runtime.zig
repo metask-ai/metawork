@@ -39,6 +39,7 @@ pub const shared_tasks = @import("shared_tasks.zig");
 pub const shared_watch = @import("shared_watch.zig");
 const shared_holder = @import("shared_holder.zig");
 const shared_tail = @import("shared_tail.zig");
+const model_choices = @import("model_choices.zig");
 const shared_page = @import("shared_page.zig");
 const title_job = @import("title_job.zig");
 const shared_change_job = @import("shared_change_job.zig");
@@ -122,6 +123,12 @@ pub const Error = view_plan.Error || view_cache.Error || task_runtime.RunError |
     TaskPersistenceUnavailable,
     TaskPersistenceFailed,
     TaskPersistenceOutcomeUnknown,
+    /// The history was being written for as long as a model choice waits.
+    HistoryBusy,
+    /// What became of an earlier write of the history is not known yet.
+    HistoryUnconfirmed,
+    /// The Task's approval mode is being changed.
+    ApprovalModeChanging,
     BindingEpochExhausted,
     RunGenerationExhausted,
     ExecutorShuttingDown,
@@ -2154,6 +2161,7 @@ pub const Runtime = struct {
     shared_holder: shared_holder.Holder = .{},
     /// Reading how much of each shared conversation is MetaWork's own.
     shared_tails: shared_tail.Tails = .{},
+    model_choices: model_choices.Choices = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// What the timer is armed at, so a pass that changes nothing re-arms
     /// nothing. Cleared when it fires.
@@ -4196,7 +4204,7 @@ pub const Runtime = struct {
     /// Records once a Task command refused because it failed. A refusal
     /// that answers the request is not one, and an error with no reason is
     /// the Bridge's to fail the command with and record.
-    fn recordCommandRejected(self: *const Runtime, command: task_rejection.Command, err: anyerror, task_id: u64) void {
+    pub fn recordCommandRejected(self: *const Runtime, command: task_rejection.Command, err: anyerror, task_id: u64) void {
         if (!(task_rejection.failure(command, err) orelse return)) return;
         const sink = self.log_sink orelse return;
         switch (command) {
@@ -5542,6 +5550,7 @@ pub const Runtime = struct {
     /// Commits only the next-Run intent. Installed execution and the active
     /// Run retain their own authority until a later execution admission.
     // guard: reentry-root
+    /// Without waiting: refused while the history is being written.
     pub fn selectTaskModel(
         self: *Runtime,
         task_id: u64,
@@ -5560,6 +5569,10 @@ pub const Runtime = struct {
     ) Error!u64 {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
+        return self.installTaskModel(task_id, input);
+    }
+
+    fn checkTaskModelSelection(self: *Runtime, input: TaskModelSelectionInput) Error!void {
         if (!input.target.valid() or input.expected_source_generation == 0 or
             input.expected_catalog_generation == 0 or
             self.containsKnownCredential(input.target.source_id) or
@@ -5571,6 +5584,10 @@ pub const Runtime = struct {
             .expected_catalog_generation = input.expected_catalog_generation,
         }) == null)
             return error.ModelSelectionChanged;
+    }
+
+    fn installTaskModel(self: *Runtime, task_id: u64, input: TaskModelSelectionInput) Error!u64 {
+        try self.checkTaskModelSelection(input);
         // Task decides the intent is confirmed before it is installed; the
         // writer decides whether that write may start.
         const gate = self.history_writer.gate(.model_intent);
@@ -5594,6 +5611,10 @@ pub const Runtime = struct {
     fn selectTaskReasoningEffortUnrecorded(self: *Runtime, task_id: u64, target: models_contract.ModelRef, effort: models_contract.ReasoningEffort) Error!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
+        return self.installTaskReasoningEffort(task_id, target, effort);
+    }
+
+    fn installTaskReasoningEffort(self: *Runtime, task_id: u64, target: models_contract.ModelRef, effort: models_contract.ReasoningEffort) Error!void {
         const gate = self.history_writer.gate(.model_intent);
         if (gate == .busy) return error.TaskBusy;
         // Task says first whether the model is still its own: an effort for
@@ -5604,6 +5625,42 @@ pub const Runtime = struct {
             return error.ModelSelectionChanged;
         }
         try self.commitPreparedModelIntent(gate);
+    }
+
+    pub const ModelChoice = model_choices.Choice;
+
+    /// The user chooses a model for the Task, or an effort for its model. While
+    /// the history is being written the choice waits for that, and whoever asked
+    /// is told later (`takeModelChoiceAnswer`).
+    // guard: reentry-root
+    pub fn chooseTaskModel(self: *Runtime, task_id: u64, choice: ModelChoice) Error!model_choices.Outcome {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        self.syncLifecycle();
+        return model_choices.choose(self, task_id, choice) catch |err| {
+            self.recordCommandRejected(.select_model, err, task_id);
+            return err;
+        };
+    }
+
+    pub fn takeModelChoiceAnswer(self: *Runtime) ?model_choices.Answer {
+        return model_choices.takeAnswer(self);
+    }
+
+    /// What of a choice does not come right by waiting.
+    pub fn checkModelChoice(self: *Runtime, task_id: u64, choice: ModelChoice) Error!void {
+        if (!self.task_runtime.taskExists(task_id)) return error.UnknownTask;
+        if (self.task_runtime.modelSelectionScope(task_id) == .unavailable) return error.TaskClosing;
+        if (choice == .model) try self.checkTaskModelSelection(choice.model);
+    }
+
+    pub fn installModelChoice(self: *Runtime, task_id: u64, choice: ModelChoice) Error!model_choices.Installed {
+        switch (choice) {
+            .model => |input| return self.installTaskModel(task_id, input),
+            .effort => |chosen| {
+                try self.installTaskReasoningEffort(task_id, chosen.target, chosen.effort);
+                return 0;
+            },
+        }
     }
 
     /// Writes what `task_runtime` holds prepared, and settles it by what the
@@ -6233,8 +6290,10 @@ pub const Runtime = struct {
         if (closes.ran_out and !self.shutting_down) _ = self.change_notifier.notify();
         const timer = self.unattended_wait_timer;
         if (!timer.enabled) return;
-        const wait_due = self.task_runtime.earliestUnattendedExpiry();
-        const due = if (self.shutting_down) null else if (wait_due) |at| @min(at, closes.due_unix_ms orelse at) else closes.due_unix_ms;
+        var due: ?u64 = null;
+        if (!self.shutting_down) for ([_]?u64{ self.task_runtime.earliestUnattendedExpiry(), closes.due_unix_ms, self.model_choices.dueUnixMs() }) |candidate| if (candidate) |at| {
+            due = @min(due orelse at, at);
+        };
         if (due == self.unattended_wait_armed_at) return;
         if (due) |at| {
             // A timer the platform refused is tried again on every pass: the
@@ -7745,6 +7804,7 @@ pub const Runtime = struct {
         self.successor_due_tasks.deinit(self.allocator);
         self.schedule_dues.deinit(self.allocator);
         self.plan_dues.deinit(self.allocator);
+        self.model_choices.deinit(self.allocator);
         if (self.unattended_wait_timer.enabled) self.unattended_wait_timer.cancel(self.unattended_wait_timer.context);
         self.history_writer.cancelTimer();
         self.inbox.deinit();
@@ -15131,6 +15191,186 @@ test "a checkpoint finds the writer busy behind a write under way, not behind an
     defer control.testTask(3).?.approval_change = null;
     try std.testing.expectEqual(.busy, control.history_writer.gate(.projection));
     try std.testing.expectEqual(.committed, control.history_writer.commitCheckpoint(null));
+}
+
+/// A history whose writes on the approval lane do not come back before
+/// `released`, as while a large one is written.
+const TestHeldLane = struct {
+    released: std.Io.Event = .unset,
+    main_thread: std.Thread.Id = 0,
+    /// The main thread's own confirmed writes, and what they come to.
+    confirmed: usize = 0,
+    result: TaskPersistenceCommit = .committed,
+
+    fn commit(_: ?*anyopaque, _: *task_persistence.Candidate) TaskPersistenceCommit {
+        return .committed;
+    }
+
+    fn confirm(context: ?*anyopaque, _: *task_persistence.Candidate) TaskPersistenceCommit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (std.Thread.getCurrentId() == self.main_thread) {
+            self.confirmed += 1;
+            return self.result;
+        }
+        self.released.waitUncancelable(std.testing.io);
+        return .committed;
+    }
+
+    /// Has the lane write, for no Task in particular.
+    fn hold(self: *@This(), control: *Runtime) !void {
+        const models = [_]models_contract.ModelView{
+            .{ .id = "fixture-model", .display_name = "Fixture model" },
+            .{ .id = "fixture-model-2", .display_name = "Fixture model 2" },
+        };
+        try TestSupport.replaceMetaskCatalog(control, &models, "fixture-model");
+        self.main_thread = std.Thread.getCurrentId();
+        control.task_persistence = .{ .context = self, .enabled = true, .commit_fn = commit, .confirmed_commit_fn = confirm };
+        control.history_writer.health = .ready;
+        control.history_writer.noteDurableChange();
+        control.syncLifecycle();
+        try std.testing.expect(control.task_runtime.approvalHistoryWorkerActive());
+    }
+};
+
+fn testModelChoice(control: *Runtime, expected_revision: u64, target_model: []const u8) Runtime.ModelChoice {
+    return .{ .model = testTaskModelSelectionInput(control, expected_revision, target_model) };
+}
+
+/// Lifecycle passes until a model choice that waited has its answer.
+fn waitTestModelChoice(control: *Runtime) !model_choices.Answer {
+    var wait = beginTestControlWait(control);
+    while (true) : (try wait.next()) {
+        control.syncLifecycle();
+        if (control.takeModelChoiceAnswer()) |answer| return answer;
+    }
+}
+
+test "a model chosen while the history is being written is taken as soon as that is over" {
+    var lane: TestHeldLane = .{};
+    var control = try testRuntime();
+    defer control.deinit();
+    defer lane.released.set(std.testing.io);
+    try lane.hold(&control);
+    const task = control.testTask(3).?;
+    const chosen = try control.chooseTaskModel(3, testModelChoice(&control, 0, "fixture-model-2"));
+    try std.testing.expect(chosen == .waiting);
+    // What is not written yet is not shown, and nobody is told meanwhile.
+    for (0..3) |_| control.syncLifecycle();
+    try std.testing.expect(task.durable.model_intent == null);
+    try std.testing.expect(control.takeModelChoiceAnswer() == null);
+    try std.testing.expectEqual(@as(usize, 0), lane.confirmed);
+
+    lane.released.set(std.testing.io);
+    const answer = try waitTestModelChoice(&control);
+    try std.testing.expectEqual(chosen.waiting, answer.ticket);
+    try std.testing.expectEqual(@as(u64, 3), answer.task_id);
+    try std.testing.expectEqual(@as(u64, 1), try answer.result);
+    try std.testing.expectEqualStrings("fixture-model-2", task.durable.model_intent.?.model_id);
+    try std.testing.expect(!task.model_choice_waits);
+    try std.testing.expect(control.takeModelChoiceAnswer() == null);
+
+    // With nothing in the way it is taken at once, as ever.
+    try settleTestHistoryWriter(&control);
+    const next = try control.chooseTaskModel(3, testModelChoice(&control, 1, "fixture-model"));
+    try std.testing.expectEqual(@as(u64, 2), next.done);
+}
+
+test "of two models chosen while the history is being written the later one counts" {
+    var lane: TestHeldLane = .{};
+    var control = try testRuntime();
+    defer control.deinit();
+    defer lane.released.set(std.testing.io);
+    try lane.hold(&control);
+    const task = control.testTask(3).?;
+    const first = try control.chooseTaskModel(3, testModelChoice(&control, 0, "fixture-model-2"));
+    const second = try control.chooseTaskModel(3, testModelChoice(&control, 0, "fixture-model"));
+    const passed_over = control.takeModelChoiceAnswer() orelse return error.NotAnswered;
+    try std.testing.expectEqual(first.waiting, passed_over.ticket);
+    try std.testing.expectError(error.TaskModelMismatch, passed_over.result);
+    try std.testing.expect(task.model_choice_waits);
+
+    lane.released.set(std.testing.io);
+    const answer = try waitTestModelChoice(&control);
+    try std.testing.expectEqual(second.waiting, answer.ticket);
+    try std.testing.expectEqual(@as(u64, 1), try answer.result);
+    try std.testing.expectEqualStrings("fixture-model", task.durable.model_intent.?.model_id);
+    // The first was never written.
+    try std.testing.expectEqual(@as(usize, 1), lane.confirmed);
+}
+
+test "a model choice that waits ends with a reason: too long, the Task closed, its approval mode changing, or not written" {
+    const Ends = enum { waited_out, archived, mode_changes, catalog_changed, not_written };
+    for (std.enums.values(Ends)) |ends| {
+        errdefer std.debug.print("ends: {t}\n", .{ends});
+        var lane: TestHeldLane = .{};
+        var clock: TestMillisecondClock = .{};
+        var control = try testRuntimeWith(.{ .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now } });
+        defer control.deinit();
+        defer lane.released.set(std.testing.io);
+        try lane.hold(&control);
+        const task = control.testTask(3).?;
+        try std.testing.expect(try control.chooseTaskModel(3, testModelChoice(&control, 0, "fixture-model-2")) == .waiting);
+        clock.now_ms += model_choices.limit_ms - 1;
+        control.syncLifecycle();
+        try std.testing.expect(control.takeModelChoiceAnswer() == null);
+        const expected: Error = switch (ends) {
+            .waited_out => reason: {
+                clock.now_ms += 1;
+                break :reason error.HistoryBusy;
+            },
+            .archived => reason: {
+                task.durable.archived = true;
+                break :reason error.TaskClosing;
+            },
+            .mode_changes => reason: {
+                // It has a mode to write, and the lane is not free for that.
+                task.approval_change = .{ .revision = 2, .target = .full_access, .phase = .mode_commit };
+                break :reason error.ApprovalModeChanging;
+            },
+            .catalog_changed => reason: {
+                try TestSupport.replaceMetaskCatalog(&control, &.{.{ .id = "fixture-model", .display_name = "Fixture model" }}, "fixture-model");
+                break :reason error.ModelSelectionChanged;
+            },
+            .not_written => reason: {
+                lane.result = .failed;
+                lane.released.set(std.testing.io);
+                break :reason error.TaskPersistenceFailed;
+            },
+        };
+        defer {
+            task.approval_change = null;
+            task.durable.archived = false;
+        }
+        const answer = try waitTestModelChoice(&control);
+        try std.testing.expectError(expected, answer.result);
+        // The Task has the model it had, and its messages wait for nothing here.
+        try std.testing.expect(task.durable.model_intent == null);
+        try std.testing.expect(!task.model_choice_waits and !task.model_intent_prepared);
+        try std.testing.expect(task_rejection.modelSelectionReason(expected) != null);
+    }
+}
+
+test "a model is not waited for behind a write whose outcome is unknown, nor behind a change of the approval mode" {
+    for (history_unknown_dispositions.rows) |row| {
+        errdefer std.debug.print("history unknown row {s}\n", .{@tagName(row.write)});
+        var history: TestUnknownHistory = .{ .main_thread = std.Thread.getCurrentId() };
+        var control = try testRuntime();
+        defer control.deinit();
+        control.task_persistence = history.capability();
+        control.history_writer.health = .ready;
+        try history_unknown_dispositions.leaveUnknown(&control, row.write);
+        const expected: Error = switch (row.write) {
+            .ordinary, .background_projection, .required, .handoff => error.HistoryUnconfirmed,
+            .model_intent => error.TaskPersistenceOutcomeUnknown,
+            .approval => error.ApprovalModeChanging,
+        };
+        try std.testing.expectError(expected, control.chooseTaskModel(3, testModelChoice(&control, 1, "fixture-model")));
+        try std.testing.expect(control.takeModelChoiceAnswer() == null);
+        try std.testing.expect(!control.testTask(3).?.model_choice_waits);
+        // Its readback is on the lane then: that is no write that ends soon.
+        try settleTestHistoryWriter(&control);
+        try std.testing.expectError(expected, control.chooseTaskModel(3, testModelChoice(&control, 1, "fixture-model")));
+    }
 }
 
 test "a readback that finds an unknown write did not land stops the writer writing on its own" {

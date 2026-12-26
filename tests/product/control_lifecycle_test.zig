@@ -11032,6 +11032,139 @@ test "an effort chosen while a Run goes on is the next Run's, and a queued messa
     try std.testing.expectEqualStrings("low", fakeSessionEffort(0).?);
 }
 
+/// `TaskPersistenceProbe`, whose writes on the approval lane do not come back
+/// while `held`.
+const HeldHistoryProbe = struct {
+    probe: TaskPersistenceProbe = .{},
+    main_thread: std.Thread.Id,
+    held: std.atomic.Value(bool) = .init(false),
+    released: std.Io.Event = .unset,
+
+    fn commit(context: ?*anyopaque, input: *product_task.history.Candidate) product_task.history.Commit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        return TaskPersistenceProbe.commit(&self.probe, input);
+    }
+
+    fn confirm(context: ?*anyopaque, input: *product_task.history.Candidate) product_task.history.Commit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (std.Thread.getCurrentId() != self.main_thread and self.held.load(.acquire)) self.released.waitUncancelable(std.testing.io);
+        return TaskPersistenceProbe.commit(&self.probe, input);
+    }
+
+    fn release(self: *@This()) void {
+        self.held.store(false, .release);
+        self.released.set(std.testing.io);
+    }
+
+    /// Has the lane write, as after a turn, once it is free.
+    fn hold(self: *@This(), control: *product_control.Runtime) !void {
+        var wait = beginControlWait(control);
+        while (true) : (try wait.next()) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (!control.task_runtime.approvalHistoryWorkerActive()) break;
+        }
+        self.held.store(true, .release);
+        control.history_writer.noteDurableChange();
+        control.syncLifecycle();
+        try std.testing.expect(control.task_runtime.approvalHistoryWorkerActive());
+    }
+};
+
+test "a message sent after a model was chosen runs with that one, or with the Task's own where it could not be changed" {
+    for ([_]bool{ true, false }) |in_time| {
+        errdefer std.debug.print("in time: {}\n", .{in_time});
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var history: HeldHistoryProbe = .{ .main_thread = std.Thread.getCurrentId() };
+        var clock_ms: u64 = 1_000;
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = .{ .context = &history, .enabled = true, .commit_fn = HeldHistoryProbe.commit, .confirmed_commit_fn = HeldHistoryProbe.confirm, .recover_fn = HeldHistoryProbe.commit };
+        configuration.run_clock = .{ .context = &clock_ms, .now_ms_fn = readOperationClock };
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 1,
+            .max_tasks = 1,
+            .max_runs_per_task = 2,
+        }, configuration);
+        defer control.deinit();
+        defer history.release();
+        try installControlExecution(&control);
+        installTwoModelCatalog(&control);
+        const task_id = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+        const task = control.testTask(task_id).?;
+        try history.hold(&control);
+        try std.testing.expect(try control.chooseTaskModel(task_id, .{ .model = taskModelSelectionInput(&control, 1, "fixture-model-2") }) == .waiting);
+        try std.testing.expectEqual(.accepted, (try control.sendInput("follow-up", task_id, .{ .text = "go on" })).outcome);
+        for (0..3) |_| {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+        }
+        try std.testing.expect(task.durable.runs[0] == null);
+        if (!in_time) {
+            clock_ms += 10_000;
+            control.syncLifecycle();
+            try std.testing.expectError(error.HistoryBusy, (control.takeModelChoiceAnswer() orelse return error.NotAnswered).result);
+        }
+
+        history.release();
+        try waitTaskRunSettled(&control, task_id, 0);
+        if (in_time) try std.testing.expectEqual(@as(u64, 2), try (control.takeModelChoiceAnswer() orelse return error.NotAnswered).result);
+        try std.testing.expect(control.takeModelChoiceAnswer() == null);
+        const expected = if (in_time) "fixture-model-2" else "fixture-model";
+        try std.testing.expectEqualStrings(expected, task.durable.model_intent.?.model_id);
+        try expectFakeSessionModel(0, expected);
+    }
+}
+
+test "an effort chosen while the history is being written is the Task's as soon as that is over" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var history: HeldHistoryProbe = .{ .main_thread = std.Thread.getCurrentId() };
+    var configuration = productControlConfiguration();
+    configuration.task_persistence = .{ .context = &history, .enabled = true, .commit_fn = HeldHistoryProbe.commit, .confirmed_commit_fn = HeldHistoryProbe.confirm, .recover_fn = HeldHistoryProbe.commit };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_tasks = 1,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer control.deinit();
+    defer history.release();
+    var vault: TaskModelsVault = .{};
+    try control.startCustomProviders(fixture.models_ports.testing.files(root), vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    try installReasoningCatalog(&control);
+    const model: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+    const task_id = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+    try history.hold(&control);
+    const chosen = try control.chooseTaskModel(task_id, .{ .effort = .{ .target = model, .effort = .low } });
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .max), control.taskReasoningEffort(task_id));
+
+    history.release();
+    var wait = beginControlWait(&control);
+    const answer = while (true) : (try wait.next()) {
+        control.syncLifecycle();
+        if (control.takeModelChoiceAnswer()) |answer| break answer;
+    };
+    try std.testing.expectEqual(chosen.waiting, answer.ticket);
+    _ = try answer.result;
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), control.taskReasoningEffort(task_id));
+}
+
 test "a Task's effort that was not written is not chosen, and one nobody can confirm holds the next Run" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });

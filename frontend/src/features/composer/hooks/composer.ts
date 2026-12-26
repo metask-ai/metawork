@@ -1247,6 +1247,7 @@ export function useComposer(input: ComposerInput) {
     attachmentAudience,
     taskCanCompose,
     taskOperationInFlight,
+    choosingModel: taskOperation.pending,
     taskDraftAction,
     taskDraftActionContext,
     attachmentView,

@@ -107,6 +107,9 @@ const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
 const { AppConnection } = await vite.ssrLoadModule(
   "/src/services/connection.ts",
 );
+const { modelChangeTiming } = await vite.ssrLoadModule(
+  "/src/features/composer/TaskComposer.tsx",
+);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
@@ -421,6 +424,55 @@ test("a Task's model choice: a refusal reads the view before it says why; an acc
     reason: null,
   });
   assert.equal(app.refreshes.length, second + 1);
+});
+
+const modelTrigger = () => screen.getByRole("combobox", { name: "Model" });
+
+test("a model choice that waits for the Host says so on the button, which keeps the model that applies", async (ctx) => {
+  const delay = modelChangeTiming.delayMs;
+  modelChangeTiming.delayMs = 0;
+  ctx.after(() => (modelChangeTiming.delayMs = delay));
+  const app = await renderApp(ctx, { setup: secondModel });
+  const shown = modelTrigger().textContent;
+  await chooseModel("Second model");
+  await waitFor(() =>
+    assert.equal(modelTrigger().getAttribute("aria-busy"), "true"),
+  );
+  assert.equal(modelTrigger().title, t("task.model.changing"));
+  assert.equal(modelTrigger().textContent, shown);
+  // Nothing else can be chosen meanwhile, and the button keeps the focus.
+  assert.equal(modelTrigger().disabled, false);
+  await userEvent.setup({ document }).click(modelTrigger());
+  assert.equal(modelTrigger().getAttribute("aria-expanded"), "false");
+  assert.equal(app.named(command.selectModel).length, 1);
+
+  await app.viewsRead();
+  await app.answer(command.selectModel, modelRefused("history_busy"));
+  await app.viewsRead();
+  await waitFor(() =>
+    assert.equal(modelTrigger().getAttribute("aria-busy"), null),
+  );
+  assert.equal(modelTrigger().textContent, shown);
+  assert.ok(notices(t("mutation.reason.history_busy")) > 0, "told why");
+});
+
+test("a model choice the Host answers soon shows no wait", async (ctx) => {
+  const delay = modelChangeTiming.delayMs;
+  modelChangeTiming.delayMs = 1_000_000;
+  ctx.after(() => (modelChangeTiming.delayMs = delay));
+  const app = await renderApp(ctx, { setup: secondModel });
+  await chooseModel("Second model");
+  await waitFor(() => assert.equal(app.named(command.selectModel).length, 1));
+  assert.equal(modelTrigger().getAttribute("aria-busy"), null);
+  await app.viewsRead();
+  await app.answer(command.selectModel, {
+    accepted: true,
+    taskId: "3",
+    selectionRevision: "2",
+    reason: null,
+  });
+  await app.viewsRead();
+  assert.equal(modelTrigger().getAttribute("aria-busy"), null);
 });
 
 test("a model choice whose answer is lost reads the view, then says it is unconfirmed", async (ctx) => {

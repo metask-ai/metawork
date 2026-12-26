@@ -54,6 +54,12 @@ export const enUS = {
     "The reasoning effort wasn't saved; the previous one still applies.",
   "model_picker.effort_unconfirmed":
     "It isn't confirmed that the reasoning effort was saved. Recover the task history before you send.",
+  "model_picker.effort_history_busy":
+    "The task history is still being saved, so the reasoning effort wasn't changed. Try again.",
+  "model_picker.effort_history_unconfirmed":
+    "It isn't confirmed that the task history was saved, so the reasoning effort wasn't changed. Recover the task history first.",
+  "model_picker.effort_approval_changing":
+    "The approval mode is being changed, so the reasoning effort wasn't. Try again when that is done.",
   "model_picker.effort_read_failed":
     "Your saved reasoning effort cannot be read right now, so it cannot be changed. The original file was not changed. Restart MetaWork to try again.",
   "task.project_change_body":
@@ -2905,6 +2911,13 @@ export const enUS = {
   "mutation.reason.persistence_outcome_unknown":
     "The model selection save is unconfirmed. Recover task history before sending.",
   "mutation.reason.task_busy": "This task is already working.",
+  "mutation.reason.history_busy":
+    "The task history is still being saved, so the model wasn't changed. Try again.",
+  "mutation.reason.history_unconfirmed":
+    "It isn't confirmed that the task history was saved, so the model wasn't changed. Recover the task history first.",
+  "mutation.reason.approval_mode_changing":
+    "The approval mode is being changed, so the model wasn't. Try again when that is done.",
+  "task.model.changing": "Changing the model…",
   "mutation.reason.no_history": "Run this task once before compacting context.",
   "mutation.reason.catalog_loading":
     "Capabilities are refreshing. Please wait a moment and try again.",

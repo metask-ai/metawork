@@ -47,6 +47,7 @@ pub const AttachmentCandidate = product_attachment.Candidate;
 pub const AttachmentDescriptor = product_attachment.Descriptor;
 pub const AttachmentReceiveFile = product_attachment.ReceiveFile;
 pub const TaskModelSelectionInput = runtime_impl.TaskModelSelectionInput;
+pub const ModelChoice = runtime_impl.Runtime.ModelChoice;
 pub const NewTaskModelSelectionInput = runtime_impl.NewTaskModelSelectionInput;
 pub const NewTaskAdmissionView = runtime_impl.NewTaskAdmissionView;
 pub const WorkspaceKind = runtime_impl.WorkspaceKind;

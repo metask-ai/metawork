@@ -60,6 +60,8 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     // it before Task reconciliation so this wake also installs/rejects the
     // candidate; snapshot reads never supply another lifecycle turn.
     changed = task_driver.driveApproval(self) or changed;
+    // A model choice that waited for that writer goes before its next write.
+    changed = @import("model_choices.zig").advance(self) or changed;
     // Restore attempts whose jobs finished settle first, so this wake
     // also installs or rejects their candidates.
     var recovery = task_driver.driveRecovery(self);

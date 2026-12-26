@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type {
   AppSnapshot,
   ReasoningEffort,
@@ -29,6 +29,29 @@ import {
   firstInsertableQueuedMessage,
   queuedMessages,
 } from "./message-queue.ts";
+
+/**
+ * How long a model or effort choice is under way before the composer says so:
+ * most are over sooner and pass unseen. Renderer tests shorten it.
+ */
+export const modelChangeTiming = { delayMs: 500 };
+
+/** Whether `taskId`'s choice has been under way long enough to be told. */
+function useModelChangeShown(taskId: string | null): boolean {
+  const [shown, setShown] = useState<string | null>(null);
+  useEffect(() => {
+    if (taskId === null) return;
+    const timer = window.setTimeout(
+      () => setShown(taskId),
+      modelChangeTiming.delayMs,
+    );
+    return () => {
+      window.clearTimeout(timer);
+      setShown(null);
+    };
+  }, [taskId]);
+  return taskId !== null && shown === taskId;
+}
 
 function modelInputBlockerMessageId(
   blocker: (typeof modelInputBlockers)[number],
@@ -134,6 +157,7 @@ export function TaskComposer({
     composerModelTrigger,
     taskCanCompose,
     taskOperationInFlight,
+    choosingModel,
     attachmentView,
     attachmentRemoving,
     attachmentBusy,
@@ -175,9 +199,18 @@ export function TaskComposer({
     handoff: handoffState,
   } = state;
   const modelMenu = useModelMenu(modelOptions, snapshot.account.accountId);
+  const shownTaskId = newTaskDraftActive ? null : (activeTask?.id ?? null);
+  // Under the Task's key: a choice made for another Task is not this one's.
+  const taskCommandPending = useHostCommandPending(`task:${shownTaskId ?? ""}`);
+  const modelChanging = useModelChangeShown(
+    taskCommandPending && (choosingModel || reasoningEffort.pending)
+      ? shownTaskId
+      : null,
+  );
 
   function modelContextTitle(): string | undefined {
     if (modelSetup.title !== undefined) return modelSetup.title;
+    if (modelChanging) return t("task.model.changing");
     if (
       newTaskDraftActive &&
       newTaskRequestedModel !== null &&
@@ -513,7 +546,7 @@ export function TaskComposer({
           newTaskDraftActive
             ? modelOptions.length === 0 &&
               snapshot.models.operation === "refreshing_catalog"
-            : taskModelState.pending
+            : taskModelState.pending || modelChanging
         }
         modelContextTitle={modelContextTitle()}
         modelNotice={modelNotice}

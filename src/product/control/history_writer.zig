@@ -245,6 +245,17 @@ pub const Writer = struct {
         };
     }
 
+    /// When a model selection may be written, for one that would wait. The
+    /// writes in the way are those `blocked` names: one under way ends by
+    /// itself, one whose outcome is unknown may not.
+    pub fn modelIntentTurn(self: *const Writer) enum { now, after_write, selection_unknown, unknown } {
+        if (!self.blocked()) return .now;
+        const tasks = &self.controlConst().task_runtime;
+        if (tasks.modelIntentPending()) return .selection_unknown;
+        if (self.ordinary_unknown != null or self.background_unknown != null or tasks.approvalHistoryUnknown()) return .unknown;
+        return .after_write;
+    }
+
     /// An ordinary write, or a handoff that waits on it, has no known outcome.
     fn ordinaryPending(self: *const Writer) bool {
         return self.ordinary_unknown != null or self.pending_handoff != null;

@@ -3278,6 +3278,10 @@ export type TaskModelSelectionReason =
   | "model_selection_changed"
   | "task_unavailable"
   | "task_busy"
+  /** The history was still being saved when the choice had waited its limit. */
+  | "history_busy"
+  | "history_unconfirmed"
+  | "approval_mode_changing"
   | "shutting_down"
   | "capacity_reached";
 export type TaskModelSelectionResult =

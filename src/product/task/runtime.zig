@@ -3062,6 +3062,19 @@ pub const Runtime = struct {
         return model_binding.committedModelRef(self, task_id);
     }
 
+    /// Whether a model choice that waits for the history holds the Task's
+    /// messages back: the next Run is to use what was chosen.
+    pub fn holdInputsForModel(self: *Runtime, task_id: u64, held: bool) void {
+        if (self.find(task_id)) |task| task.model_choice_waits = held;
+    }
+
+    /// Whether this Task's approval mode is being changed: its model is not
+    /// changed under that.
+    pub fn approvalModeChanging(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        return task.approval_change != null;
+    }
+
     pub fn modelIntentPending(self: *const Runtime) @typeInfo(@TypeOf(model_binding.modelIntentPending)).@"fn".return_type.? {
         return model_binding.modelIntentPending(self);
     }
@@ -11415,6 +11428,10 @@ test "Task queue logs a message's waits as they change and nothing after its Run
     task.model_intent_prepared = false;
     harness.authority.metask_gate = .catalog_loading;
     try Check.logged(&harness, &records, leaves, "models_catalog_loading");
+    // A model chosen meanwhile, not written yet, is waited for the same way.
+    runtime.holdInputsForModel(1, true);
+    try Check.logged(&harness, &records, leaves, "model_selection_preparing");
+    runtime.holdInputsForModel(1, false);
     harness.authority.metask_gate = .{ .account_wait = 4 };
     try Check.logged(&harness, &records, leaves, "metask_authorization_recovering");
     harness.authority.metask_gate = null;

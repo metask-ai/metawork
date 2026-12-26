@@ -27,7 +27,7 @@ const notification_text = @import("notification_text.zig");
 const web_page = @import("web_page.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 37;
+const async_product_handler_count = 39;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -430,6 +430,19 @@ const PendingReply = struct {
     }
 };
 
+const ModelChoiceCommand = enum {
+    select,
+    effort,
+
+    fn name(self: ModelChoiceCommand) commands.Name {
+        return switch (self) {
+            .select => @field(commands.Name, commands.select_task_model),
+            .effort => @field(commands.Name, commands.set_task_reasoning_effort),
+        };
+    }
+};
+const PendingModelChoice = struct { ticket: u64, task_id: u64, command: ModelChoiceCommand, reply: PendingReply };
+
 const MenuReadState = enum { ready, superseded, unavailable };
 
 /// A read for the model menu the Renderer is waiting on.
@@ -559,6 +572,8 @@ pub const Dispatcher = struct {
     mcp_management_host: ?McpManagementHost = null,
     mcp_draft_probe: ?PendingReply = null,
     mcp_draft_add: ?PendingReply = null,
+    /// The Renderer waits for these; Product Control has the choices.
+    model_choices: std.ArrayList(PendingModelChoice) = .empty,
     models_host: ?ModelsHost = null,
     menu_reads: struct {
         load: ?PendingMenuRead(.load) = null,
@@ -642,6 +657,7 @@ pub const Dispatcher = struct {
         self.window_chrome_connected = false;
         self.control = null;
         self.delivery.deinitOwnedBuffers();
+        self.model_choices.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -833,8 +849,6 @@ pub const Dispatcher = struct {
             .{ .name = commands.finish_attachment_receive, .function = finishAttachmentReceive },
             .{ .name = commands.cancel_attachment_receive, .function = cancelAttachmentReceive },
             .{ .name = commands.set_approval_mode, .function = setApprovalMode },
-            .{ .name = commands.select_task_model, .function = selectTaskModel },
-            .{ .name = commands.set_task_reasoning_effort, .function = setTaskReasoningEffort },
             .{ .name = commands.restore_task, .function = restoreTask },
             .{ .name = commands.retry_session_close, .function = retrySessionClose },
             .{ .name = commands.compact, .function = compactTask },
@@ -915,6 +929,8 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[34] = self.asyncHandler(commands.models_read_ratios, MenuReader(.ratio).begin, "Model ratios are unavailable");
         self.registered_async_handlers[35] = self.asyncHandler(commands.web_page_open_file, openFilePage, "File page rejected");
         self.registered_async_handlers[36] = self.asyncHandler(commands.read_shared_messages, respondSharedMessages, "Shared messages are unavailable");
+        self.registered_async_handlers[37] = self.asyncHandler(commands.select_task_model, selectTaskModel, null);
+        self.registered_async_handlers[38] = self.asyncHandler(commands.set_task_reasoning_effort, setTaskReasoningEffort, null);
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -930,6 +946,7 @@ pub const Dispatcher = struct {
         }
         self.finishMcpHttpDraft("unavailable");
         self.cancelMcpDraftAdd();
+        self.settleModelChoices();
         self.settleMenuReads();
         self.settleDialogs();
     }
@@ -944,6 +961,7 @@ pub const Dispatcher = struct {
     pub fn assertQuiescent(self: *Dispatcher) void {
         self.callbacks.assertQuiescent();
         std.debug.assert(self.mcp_draft_probe == null and self.mcp_draft_add == null and self.menu_reads.load == null and self.menu_reads.ratio == null);
+        std.debug.assert(self.model_choices.items.len == 0);
         for (self.dialogs) |entry| std.debug.assert(!entry.active);
     }
 
@@ -982,6 +1000,7 @@ pub const Dispatcher = struct {
         self.finishMcpHttpDraft("unavailable");
         self.cancelMcpDraftAdd();
         self.closeWebPages();
+        self.settleModelChoices();
         self.settleMenuReads();
         self.settleDialogs();
         if (self.inbox_host) |host| host.cancel_fn(host.context);
@@ -5583,12 +5602,9 @@ pub const Dispatcher = struct {
         return encodeTaskApprovalModeResult(output, task_id, revision, null);
     }
 
-    fn selectTaskModel(
-        context: *anyopaque,
-        invocation: native_sdk.bridge.Invocation,
-        output: []u8,
-    ) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
+    /// One of a Task's own model or effort, answered once it counts. While the
+    /// history is being written that is a moment later (`deliverModelChoices`).
+    fn selectTaskModel(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
         try self.requireWindow(invocation.source.window_id);
@@ -5617,46 +5633,18 @@ pub const Dispatcher = struct {
         if (task_id == 0 or source_generation == 0 or
             catalog_generation == 0)
             return error.InvalidBridgePayload;
-        const revision = (try self.requireProductControl()).selectTaskModel(
-            task_id,
-            .{
-                .expected_selection_revision = selection_revision,
-                .target = .{
-                    .source_id = parsed.value.targetModelRef.sourceId,
-                    .model_id = parsed.value.targetModelRef.modelId,
-                },
-                .expected_source_generation = source_generation,
-                .expected_catalog_generation = catalog_generation,
+        return self.chooseTaskModel(.select, .init(responder, invocation.request.id), task_id, .{ .model = .{
+            .expected_selection_revision = selection_revision,
+            .target = .{
+                .source_id = parsed.value.targetModelRef.sourceId,
+                .model_id = parsed.value.targetModelRef.modelId,
             },
-        ) catch |err| {
-            if (product_control.taskModelSelectionRejection(err)) |reason| {
-                self.notifyCommitted();
-                return encodeTaskModelSelectionResult(
-                    output,
-                    false,
-                    task_id,
-                    null,
-                    reason,
-                );
-            }
-            return err;
-        };
-        self.notifyCommitted();
-        return encodeTaskModelSelectionResult(
-            output,
-            true,
-            task_id,
-            revision,
-            null,
-        );
+            .expected_source_generation = source_generation,
+            .expected_catalog_generation = catalog_generation,
+        } });
     }
 
-    fn setTaskReasoningEffort(
-        context: *anyopaque,
-        invocation: native_sdk.bridge.Invocation,
-        output: []u8,
-    ) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
+    fn setTaskReasoningEffort(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
         try self.requireWindow(invocation.source.window_id);
@@ -5668,17 +5656,61 @@ pub const Dispatcher = struct {
             .model_id = parsed.value.modelRef.modelId.value,
         };
         if (task_id == 0 or !target.valid()) return error.InvalidBridgePayload;
-        const refused: ?[]const u8 = refused: {
-            (try self.requireProductControl()).selectTaskReasoningEffort(task_id, target, parsed.value.reasoningEffort) catch |err|
-                break :refused product_control.taskModelSelectionRejection(err) orelse return err;
+        return self.chooseTaskModel(.effort, .init(responder, invocation.request.id), task_id, .{ .effort = .{ .target = target, .effort = parsed.value.reasoningEffort } });
+    }
+
+    fn chooseTaskModel(self: *Dispatcher, command: ModelChoiceCommand, reply: PendingReply, task_id: u64, choice: product_control.ModelChoice) !void {
+        const control = try self.requireProductControl();
+        // Room first: nobody else can be told of a choice that waits.
+        try self.model_choices.ensureUnusedCapacity(self.allocator, 1);
+        const outcome = control.chooseTaskModel(task_id, choice) catch |err|
+            return self.answerModelChoice(command, &reply, task_id, err);
+        switch (outcome) {
+            .done => |revision| try self.answerModelChoice(command, &reply, task_id, revision),
+            .waiting => |ticket| self.model_choices.appendAssumeCapacity(.{ .ticket = ticket, .task_id = task_id, .command = command, .reply = reply }),
+        }
+    }
+
+    fn answerModelChoice(self: *Dispatcher, command: ModelChoiceCommand, reply: *const PendingReply, task_id: u64, result: product_control.Error!u64) !void {
+        const revision: ?u64 = result catch |err| refused: {
+            if (product_control.taskModelSelectionRejection(err) == null) return err;
             break :refused null;
         };
+        const reason = if (result) |_| null else |err| product_control.taskModelSelectionRejection(err).?;
         self.notifyCommitted();
-        var writer = std.Io.Writer.fixed(output);
-        writer.print("{{\"accepted\":{},\"taskId\":\"{d}\",\"reason\":", .{ refused == null, task_id }) catch return error.NoSpaceLeft;
-        std.json.Stringify.value(refused, .{}, &writer) catch return error.NoSpaceLeft;
-        writer.writeByte('}') catch return error.NoSpaceLeft;
-        return writer.buffered();
+        var output: [512]u8 = undefined;
+        reply.success(switch (command) {
+            .select => try encodeTaskModelSelectionResult(&output, reason == null, task_id, revision, reason),
+            .effort => effort: {
+                var writer = std.Io.Writer.fixed(&output);
+                writer.print("{{\"accepted\":{},\"taskId\":\"{d}\",\"reason\":", .{ reason == null, task_id }) catch return error.NoSpaceLeft;
+                std.json.Stringify.value(reason, .{}, &writer) catch return error.NoSpaceLeft;
+                writer.writeByte('}') catch return error.NoSpaceLeft;
+                break :effort writer.buffered();
+            },
+        });
+    }
+
+    /// Answers what waited and is over now. After Product Control's pass.
+    pub fn deliverModelChoices(self: *Dispatcher) void {
+        const control = self.control orelse return;
+        while (control.takeModelChoiceAnswer()) |answer| {
+            // Nobody waits for it any more: the view tells it.
+            const index = for (self.model_choices.items, 0..) |*pending, index| {
+                if (pending.ticket == answer.ticket) break index;
+            } else continue;
+            const pending = self.model_choices.orderedRemove(index);
+            self.answerModelChoice(pending.command, &pending.reply, answer.task_id, answer.result) catch |err|
+                self.failAsync(pending.command.name(), pending.reply.responder, pending.reply.request_id[0..pending.reply.request_len], err, null);
+        }
+    }
+
+    /// Whoever asked goes away. The choices go on: a view that comes back shows
+    /// what became of them.
+    fn settleModelChoices(self: *Dispatcher) void {
+        for (self.model_choices.items) |*pending|
+            self.answerModelChoice(pending.command, &pending.reply, pending.task_id, error.ExecutorShuttingDown) catch {};
+        self.model_choices.clearRetainingCapacity();
     }
 
     fn compactTask(
@@ -9811,6 +9843,146 @@ const DialogTestDispatch = struct {
     }
 };
 
+test "a model or an effort chosen while the history is being written is answered once it counts, or when the connection ends" {
+    const fixture = @import("lifecycle_fixture");
+    const Lane = struct {
+        released: std.Io.Event = .unset,
+        main_thread: std.Thread.Id,
+
+        fn commit(_: ?*anyopaque, _: *fixture.product_task.history.Candidate) fixture.product_task.history.Commit {
+            return .committed;
+        }
+        /// What the approval lane writes does not come back before `released`.
+        fn confirm(context: ?*anyopaque, _: *fixture.product_task.history.Candidate) fixture.product_task.history.Commit {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (std.Thread.getCurrentId() != self.main_thread) self.released.waitUncancelable(std.testing.io);
+            return .committed;
+        }
+    };
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn random(_: ?*anyopaque, out: []u8) bool {
+            @memset(out, 7);
+            return true;
+        }
+    };
+    // The Renderer's end of one command.
+    const Asked = struct {
+        bytes: [1024]u8 = undefined,
+        len: usize = 0,
+        answers: usize = 0,
+
+        fn receive(raw: *anyopaque, _: native_sdk.bridge.Source, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (bytes.len > self.bytes.len) return error.NoSpaceLeft;
+            @memcpy(self.bytes[0..bytes.len], bytes);
+            self.len = bytes.len;
+            self.answers += 1;
+        }
+        fn ask(self: *@This(), native: native_sdk.bridge.Dispatcher, command: []const u8, payload: []const u8) !void {
+            const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+            const handler = native.async_registry.find(command).?;
+            try handler.invoke_fn(handler.context, .{ .request = .{ .id = "choose", .command = command, .payload = payload }, .source = source }, .{ .context = self, .source = source, .respond_fn = receive });
+        }
+        fn expect(self: *const @This(), expected: []const u8) !void {
+            try std.testing.expectEqual(@as(usize, 1), self.answers);
+            errdefer std.debug.print("answered: {s}\n", .{self.bytes[0..self.len]});
+            try std.testing.expect(std.mem.indexOf(u8, self.bytes[0..self.len], expected) != null);
+        }
+    };
+    for ([_]bool{ false, true }) |connection_ends| {
+        errdefer std.debug.print("the connection ends: {}\n", .{connection_ends});
+        fixture.fake_core.reset();
+        const runtime = try fixture.createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        defer {
+            fixture.shutdownTestComposition(runtime) catch unreachable;
+            fixture.deinitTestComposition(runtime);
+        }
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, fixture.productControlConfiguration());
+        defer control.deinit();
+        var lane: Lane = .{ .main_thread = std.Thread.getCurrentId() };
+        defer lane.released.set(std.testing.io);
+        try fixture.installProductControlExecution(&control);
+        try product_control.TestSupport.replaceMetaskCatalog(&control, &.{
+            .{ .id = "fixture-model", .display_name = "Fixture model" },
+            .{ .id = "fixture-model-2", .display_name = "Fixture model 2" },
+        }, "fixture-model");
+        const task_id = try control.createTask(fixture.productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+        var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
+            .context = null,
+            .wake_fn = Host.wake,
+            .emit_fn = Host.emit,
+            .start_timer_fn = Host.timer,
+            .cancel_timer_fn = Host.cancel,
+            .random_fn = Host.random,
+            .now_fn = Host.now,
+            .on_main_thread_fn = Host.main,
+            .canonicalize_directory_fn = undefined,
+            .window_chrome_connect_fn = undefined,
+            .window_chrome_refresh_fn = undefined,
+            .window_chrome_control_fn = undefined,
+        }, .{}, 3);
+        defer dispatcher.deinit();
+        const native = dispatcher.register(@import("policy.zig").product(.release));
+        var output: [4096]u8 = undefined;
+        _ = native.dispatch("{\"id\":\"connect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", .{ .origin = "zero://app", .window_id = 3 }, &output);
+
+        var wait = fixture.beginControlWait(&control);
+        while (control.task_runtime.approvalHistoryWorkerActive()) : (try wait.next()) control.syncLifecycle();
+        control.task_persistence = .{ .context = &lane, .enabled = true, .commit_fn = Lane.commit, .confirmed_commit_fn = Lane.confirm };
+        control.history_writer.health = .ready;
+        control.history_writer.noteDurableChange();
+        control.syncLifecycle();
+        try std.testing.expect(control.task_runtime.approvalHistoryWorkerActive());
+
+        const provider = control.modelsView().providers[0];
+        var payload_storage: [512]u8 = undefined;
+        var first: Asked = .{};
+        const payload = try std.fmt.bufPrint(&payload_storage, "{{\"taskId\":\"{d}\",\"expectedSelectionRevision\":\"1\",\"targetModelRef\":{{\"sourceId\":\"metask\",\"modelId\":\"fixture-model-2\"}},\"expectedSourceGeneration\":\"{d}\",\"expectedCatalogGeneration\":\"{d}\"}}", .{ task_id, provider.source_generation, provider.catalog_generation });
+        try first.ask(native, commands.select_task_model, payload);
+        dispatcher.deliverModelChoices();
+        try std.testing.expectEqual(@as(usize, 0), first.answers);
+        if (connection_ends) {
+            dispatcher.breakConnection();
+            try first.expect("\"accepted\":false");
+            try first.expect("\"reason\":\"shutting_down\"");
+            try std.testing.expectEqual(@as(usize, 0), dispatcher.model_choices.items.len);
+        }
+        lane.released.set(std.testing.io);
+        wait = fixture.beginControlWait(&control);
+        while (std.mem.eql(u8, control.testTask(task_id).?.durable.model_intent.?.model_id, "fixture-model")) : (try wait.next()) control.syncLifecycle();
+        dispatcher.deliverModelChoices();
+        if (connection_ends) {
+            // The choice went on. Nobody is told a second time.
+            try std.testing.expectEqual(@as(usize, 1), first.answers);
+            try std.testing.expect(control.takeModelChoiceAnswer() == null);
+            continue;
+        }
+        try first.expect("\"accepted\":true");
+        try first.expect("\"selectionRevision\":\"2\"");
+        // The effort goes the same way. The model just left has none to set.
+        var effort: Asked = .{};
+        try effort.ask(native, commands.set_task_reasoning_effort, try std.fmt.bufPrint(&payload_storage, "{{\"taskId\":\"{d}\",\"modelRef\":{{\"sourceId\":\"metask\",\"modelId\":\"fixture-model\"}},\"reasoningEffort\":\"high\"}}", .{task_id}));
+        wait = fixture.beginControlWait(&control);
+        while (effort.answers == 0) : (try wait.next()) {
+            control.syncLifecycle();
+            dispatcher.deliverModelChoices();
+        }
+        try effort.expect("\"accepted\":false");
+        try effort.expect("\"reason\":\"model_changed\"");
+        try std.testing.expectEqual(@as(usize, 0), dispatcher.model_choices.items.len);
+    }
+}
+
 test "global instructions cross the Bridge only as the editor's own load and revision-bound save" {
     const fixture = @import("lifecycle_fixture");
     const Harness = struct {
@@ -11285,7 +11457,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
     }) |case| {
         var request_storage: [256]u8 = undefined;
         const request = try std.fmt.bufPrint(&request_storage, "{{\"id\":\"task-effort\",\"command\":\"metawork.tasks.setReasoningEffort\",\"payload\":{s}}}", .{case.payload});
-        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(request, source, &response), case.answer) != null);
+        try std.testing.expect(std.mem.indexOf(u8, try DialogTestDispatch.run(&harness, native_dispatcher, request, source, &response), case.answer) != null);
     }
     harness.on_main_thread = false;
     _ = native_dispatcher.dispatch(

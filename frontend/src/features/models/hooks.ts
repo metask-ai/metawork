@@ -239,6 +239,12 @@ function effortRefusal(
       return "model_picker.effort_unconfirmed";
     case "task_unavailable":
       return "mutation.reason.task_unavailable";
+    case "history_busy":
+      return "model_picker.effort_history_busy";
+    case "history_unconfirmed":
+      return "model_picker.effort_history_unconfirmed";
+    case "approval_mode_changing":
+      return "model_picker.effort_approval_changing";
     default:
       return "model_picker.effort_not_saved";
   }

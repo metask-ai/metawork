@@ -47,7 +47,18 @@ import {
 import { object } from "../../contracts/wire-codec.ts";
 
 /** Sends one Host command through the client's transport and timeout. */
-type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
+type HostInvoke = (
+  command: string,
+  payload: NativeSdkJson,
+  /** Waits this long for the answer where a command's usual limit is less. */
+  atLeastMs?: number,
+) => Promise<unknown>;
+
+/**
+ * Host keeps a model or effort choice for up to 10 seconds until the history can
+ * take it (src/product/control/model_choices.zig), and answers it then.
+ */
+const modelChoiceTimeoutMs = 20_000;
 
 /**
  * The identity of a Run process page request: this connection's generation
@@ -321,13 +332,17 @@ export class TaskRequests {
     expectedCatalogGeneration: string,
   ) {
     return decodeTaskModelSelectionResult(
-      await this.#invoke(commands.selectTaskModel, {
-        taskId,
-        expectedSelectionRevision,
-        targetModelRef,
-        expectedSourceGeneration,
-        expectedCatalogGeneration,
-      }),
+      await this.#invoke(
+        commands.selectTaskModel,
+        {
+          taskId,
+          expectedSelectionRevision,
+          targetModelRef,
+          expectedSourceGeneration,
+          expectedCatalogGeneration,
+        },
+        modelChoiceTimeoutMs,
+      ),
       taskId,
     );
   }
@@ -341,11 +356,15 @@ export class TaskRequests {
     reasoningEffort: ReasoningEffort,
   ) {
     return decodeTaskReasoningEffortResult(
-      await this.#invoke(commands.setTaskReasoningEffort, {
-        taskId,
-        modelRef,
-        reasoningEffort,
-      }),
+      await this.#invoke(
+        commands.setTaskReasoningEffort,
+        {
+          taskId,
+          modelRef,
+          reasoningEffort,
+        },
+        modelChoiceTimeoutMs,
+      ),
       taskId,
     );
   }

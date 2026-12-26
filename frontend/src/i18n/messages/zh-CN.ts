@@ -50,6 +50,12 @@ export const zhCN: Record<MessageId, string> = {
   "model_picker.effort_not_saved": "推理强度没有保存，仍按原来的设置。",
   "model_picker.effort_unconfirmed":
     "推理强度的保存结果尚未确认，请恢复任务历史后再发送。",
+  "model_picker.effort_history_busy":
+    "任务历史还在保存，推理强度没有改，请再试一次。",
+  "model_picker.effort_history_unconfirmed":
+    "上一次保存任务历史的结果还没有确认，推理强度没有改。请先恢复任务历史。",
+  "model_picker.effort_approval_changing":
+    "正在切换审批模式，推理强度没有改，请等切换完成后再试。",
   "model_picker.effort_read_failed":
     "暂时无法读取已保存的推理强度，这次不能更改。原文件没有改动，请重启 MetaWork 再试。",
   "task.project_change_body": "更改所属项目会保留这条会话的工作目录。",
@@ -2564,6 +2570,13 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.persistence_outcome_unknown":
     "模型选择的保存结果尚未确认，请恢复任务历史后再发送。",
   "mutation.reason.task_busy": "该任务正在执行中。",
+  "mutation.reason.history_busy":
+    "任务历史还在保存，模型没有换成，请再试一次。",
+  "mutation.reason.history_unconfirmed":
+    "上一次保存任务历史的结果还没有确认，模型没有换成。请先恢复任务历史。",
+  "mutation.reason.approval_mode_changing":
+    "正在切换审批模式，模型没有换成，请等切换完成后再试。",
+  "task.model.changing": "正在换模型…",
   "mutation.reason.no_history": "请先运行一次任务，再压缩上下文。",
   "mutation.reason.catalog_loading": "相关能力目录正在刷新，请稍后重试。",
   "mutation.reason.catalog_unavailable": "当前工作区或任务无法使用技能。",

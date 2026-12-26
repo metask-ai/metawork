@@ -592,6 +592,9 @@ const taskModelSelectionReasons = [
   "model_selection_changed",
   "task_unavailable",
   "task_busy",
+  "history_busy",
+  "history_unconfirmed",
+  "approval_mode_changing",
   "shutting_down",
   "capacity_reached",
 ] as const;

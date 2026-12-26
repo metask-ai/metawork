@@ -1702,18 +1702,33 @@ const Rig = struct {
 
     /// Changes the Task to a model `too_long` does not fit.
     fn chooseNarrowModel(self: *Rig, task_id: u64) !void {
-        // While the history is being written the user is told to try again.
-        try self.untilQuiet(task_id);
         const control = &self.host.control;
         try addModel(control, 0, .{ .id = narrow_model, .metadata = .{ .max_input_tokens = 60_000, .max_output_tokens = 4_096 } });
         const provider = control.modelsView().custom_providers[0];
+        _ = try self.chooseModel(task_id, .{ .source_id = provider.id, .model_id = narrow_model }, provider.source_generation, provider.catalog_generation);
+    }
+
+    /// Chooses as the user does, whatever is being read or written just then:
+    /// once is enough. Whether the choice had to wait.
+    fn chooseModel(self: *Rig, task_id: u64, target: f.models_contract.ModelRef, source_generation: u64, catalog_generation: u64) !bool {
+        const control = &self.host.control;
         const intent = self.task(task_id).durable.model_intent;
-        _ = try control.selectTaskModel(task_id, .{
+        const ticket = switch (try control.chooseTaskModel(task_id, .{ .model = .{
             .expected_selection_revision = if (intent) |value| value.revision else 0,
-            .target = .{ .source_id = provider.id, .model_id = narrow_model },
-            .expected_source_generation = provider.source_generation,
-            .expected_catalog_generation = provider.catalog_generation,
-        });
+            .target = target,
+            .expected_source_generation = source_generation,
+            .expected_catalog_generation = catalog_generation,
+        } })) {
+            .done => return false,
+            .waiting => |ticket| ticket,
+        };
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (true) : (try self.passSince(began, task_id, "the model to be changed")) {
+            const answer = control.takeModelChoiceAnswer() orelse continue;
+            try std.testing.expectEqual(ticket, answer.ticket);
+            _ = try answer.result;
+            return true;
+        }
     }
 
     /// The Run that follows `before`, once it failed and nothing works any more.
@@ -2595,17 +2610,8 @@ const Rig = struct {
 
     /// Changes the Task to the model of the source configured last.
     fn chooseLastSource(self: *Rig, task_id: u64) !void {
-        // As in `chooseNarrowModel`.
-        try self.untilQuiet(task_id);
-        const control = &self.host.control;
-        const chosen = try control_api.TestSupport.fixtureModelSelection(control);
-        const intent = self.task(task_id).durable.model_intent;
-        _ = try control.selectTaskModel(task_id, .{
-            .expected_selection_revision = if (intent) |value| value.revision else 0,
-            .target = chosen.target,
-            .expected_source_generation = chosen.expected_source_generation,
-            .expected_catalog_generation = chosen.expected_catalog_generation,
-        });
+        const chosen = try control_api.TestSupport.fixtureModelSelection(&self.host.control);
+        _ = try self.chooseModel(task_id, chosen.target, chosen.expected_source_generation, chosen.expected_catalog_generation);
     }
 
     fn changeMode(self: *Rig, task_id: u64, mode: control_api.ApprovalMode) !void {
@@ -2918,6 +2924,7 @@ const Interface = struct {
         control.syncLifecycle();
         control.drainFilePreviewCompletions(self.dispatcher.filePreviewSink());
         control.drainAttachmentStagingCompletions(self.dispatcher.attachmentStagingSink());
+        self.dispatcher.deliverModelChoices();
         if (self.dispatcher.connectedWindow() != null) try self.dispatcher.emitProductChanged();
     }
 
@@ -3285,6 +3292,27 @@ test "the next messages do not wait for a last message that is not read, and no 
     try std.testing.expectEqual(4, rig.binding(other).?.own.?.count);
     try std.testing.expectEqual(asked + 2, stuck.last_reads.load(.acquire));
     try rig.untilTitled(task_id);
+}
+
+test "a model is changed at once while a last message is still being read" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    defer stuck.last_goes.set(io);
+    const task_id = try rig.create();
+    try rig.say(task_id, "Turn 01");
+    stuck.hold_last.store(.unread, .release);
+    try rig.say(task_id, "Turn 02");
+    try std.testing.expect(stuck.last_waiting.load(.acquire));
+    // The turn itself is in the history. Only the reading goes on, and may for
+    // long: it keeps nothing from being written.
+    try rig.untilWritten();
+    const control = &rig.host.control;
+    try addModel(control, 0, .{ .id = narrow_model, .metadata = .{ .max_input_tokens = 60_000, .max_output_tokens = 4_096 } });
+    const provider = control.modelsView().custom_providers[0];
+    try std.testing.expect(!try rig.chooseModel(task_id, .{ .source_id = provider.id, .model_id = narrow_model }, provider.source_generation, provider.catalog_generation));
+    try std.testing.expect(stuck.last_waiting.load(.acquire));
+    try std.testing.expectEqualStrings(narrow_model, rig.task(task_id).durable.model_intent.?.model_id);
 }
 
 test "a message added to a turn is part of that turn, also where neither was counted yet" {

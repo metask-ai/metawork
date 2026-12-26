@@ -462,7 +462,7 @@ pub fn queueStep(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts,
 /// then the restore or the admission it needs.
 fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const protocol.TaskFacts, leaves: Leaves, out: *run_admission.Out) ?protocol.Step {
     const task = find(self, task_id) orelse return .idle;
-    if (task.model_intent_prepared) return waitStep(self, task_id, index, .model_selection_preparing);
+    if (task.model_intent_prepared or task.model_choice_waits) return waitStep(self, task_id, index, .model_selection_preparing);
     if (task.approval_change != null) return waitStep(self, task_id, index, .approval_mode_change);
     if (facts.history_blocked) return waitStep(self, task_id, index, .history_blocked);
     // `sharing` opens the conversation and gives the message back if it has to.

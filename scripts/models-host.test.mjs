@@ -164,6 +164,13 @@ function hostHarness(ctx) {
         },
       ]),
     ),
+    tasks: {
+      setReasoningEffort(...values) {
+        const reply = deferred();
+        sent.push({ name: "tasks.setReasoningEffort", values, reply });
+        return reply.promise;
+      },
+    },
   };
   const wrapper = ({ children }) =>
     createElement(
@@ -258,6 +265,28 @@ const kimi = {
   modelRef: { sourceId: "metask", modelId: "kimi" },
   reasoningEffort: { efforts: ["low", "high"], selected: "high" },
 };
+
+test("a Task's effort that could not be set while its history or its approval mode was in the way says which", async (ctx) => {
+  const app = await renderModels(ctx);
+  for (const [reason, told] of [
+    ["history_busy", "model_picker.effort_history_busy"],
+    ["history_unconfirmed", "model_picker.effort_history_unconfirmed"],
+    ["approval_mode_changing", "model_picker.effort_approval_changing"],
+  ]) {
+    await act(async () => {
+      void app.view.result.current.effort.select(kimi, "low", "3");
+    });
+    const { name, reply } = app.sent.at(-1);
+    assert.equal(name, "tasks.setReasoningEffort");
+    assert.equal(app.view.result.current.effort.pending, true);
+    await act(async () =>
+      reply.resolve({ accepted: false, taskId: "3", reason }),
+    );
+    await act(async () => app.refreshes.at(-1).resolve());
+    assert.equal(feedbackEntry("task-model:3")?.id, told);
+    assert.equal(app.view.result.current.effort.pending, false);
+  }
+});
 
 test("a configuration command holds models.configuration, not account, and one runs at a time", async (ctx) => {
   const app = await renderModels(ctx);
