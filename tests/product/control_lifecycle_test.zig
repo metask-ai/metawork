@@ -11228,6 +11228,34 @@ test "messages that wait behind a Run are given back where the model chosen for 
     }
 }
 
+test "a message to be inserted that the Run in flight has not taken in begins none of its own where its model was not changed" {
+    // This Run takes no message in.
+    const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 3, .controlled, false, .manual, "\"currentRunPhase\":\"running\"");
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const control = &scenario.control;
+    const id = scenario.task_id;
+    const task = control.testTask(id).?;
+    const run_id = task.runtime.active_run_id;
+    try std.testing.expectEqual(.accepted, (try control.sendInput("inserted", id, .{ .text = "inserted" })).outcome);
+    try insertQueued(control, id, "inserted");
+    for (0..3) |_| {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+    }
+    const record = findSubmission(task, "inserted").?;
+    try std.testing.expect(record.state == .waiting and record.delivery.insertsInto(run_id));
+    control.task_runtime.returnInputsForModel(id);
+    try expectReturnedForModel(task, &.{"inserted"});
+
+    fake_core.setSessionPlan(.immediate);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try expectReturnedForModel(task, &.{"inserted"});
+    try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+    try std.testing.expect(task_state.findRun(task.durable.runs, run_id).?.additional_inputs[0] == null);
+}
+
 test "an effort chosen while the history is being written is the Task's as soon as that is over" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });

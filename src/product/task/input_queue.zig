@@ -1180,17 +1180,16 @@ pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: Inp
     self.releaseSubmissionPayload(record);
 }
 
-/// The model or the effort the user chose was not taken. What waits for a Run of
-/// its own is given back, all of it and in its order: it would go out with the
-/// model the user meant to leave, and that may cost more. One the user inserted
-/// goes into the Run in flight, which has its model. While nobody can tell
-/// whether the choice was saved they wait on.
+/// The model or the effort the user chose was not taken. What waits is given
+/// back, all of it and in its order: it would go out with the model the user
+/// meant to leave, and that may cost more. So is one the user asked to insert and
+/// the Run in flight has not taken in: should that end before, it would begin a
+/// Run of its own. While nobody can tell whether the choice was saved they wait
+/// on.
 pub fn returnInputsForModel(self: *Runtime, task_id: u64) void {
     const task = find(self, task_id) orelse return;
     if (task.model_intent_prepared) return;
-    for (0..task.input_submissions.items.len) |index| {
-        if (task.input_submissions.items[index].delivery == .next_run) failWaitingInput(self, task_id, index, .{ .reason = .model_not_changed });
-    }
+    for (0..task.input_submissions.items.len) |index| failWaitingInput(self, task_id, index, .{ .reason = .model_not_changed });
 }
 
 pub fn takeInputFailureChanges(self: *Runtime) bool {

@@ -11693,7 +11693,7 @@ test "a Run makes way for a queued message only while it is the Run the user saw
     try std.testing.expectEqualStrings("A", task.input_submissions.items[0].submission.operationId());
 }
 
-test "what waits for a Run of its own is given back where the model chosen for it was not taken, once that is known" {
+test "what waits is given back where the model chosen for it was not taken, once that is known" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
     var task_fixture = testModelIntentTask();
@@ -11702,17 +11702,18 @@ test "what waits for a Run of its own is given back where the model chosen for i
     defer projection.clear(&runtime);
     const task = runtime.find(1).?;
     for ([_][]const u8{ "A", "B", "C" }) |message| _ = try runtime.receiveInput(1, message, .{ .text = message }, projection.effects());
-    // The user inserted it into the Run in flight, which has its model.
+    // The user asked to insert it, and the Run in flight has not taken it in.
     task.input_submissions.items[1].delivery = .{ .current_run = 9 };
     task.model_intent_prepared = true;
     runtime.returnInputsForModel(1);
     for (task.input_submissions.items) |record| try std.testing.expectEqual(.waiting, record.state);
     task.model_intent_prepared = false;
     runtime.returnInputsForModel(1);
-    for (task.input_submissions.items, [_][]const u8{ "A", "B", "C" }, [_]bool{ true, false, true }) |*record, message, returned| {
+    for (task.input_submissions.items, [_][]const u8{ "A", "B", "C" }) |*record, message| {
         try std.testing.expectEqualStrings(message, record.submission.operationId());
-        try std.testing.expectEqual(returned, record.state == .failed and record.reason == .model_not_changed and record.retry_payload != null);
-        try std.testing.expectEqual(!returned, record.state == .waiting);
+        try std.testing.expectEqual(.failed, record.state);
+        try std.testing.expectEqual(SendInputReason.model_not_changed, record.reason.?);
+        try std.testing.expect(record.delivery == .next_run and record.retry_payload != null);
     }
     // Once the input has its text, the copy here can go.
     try std.testing.expectEqual(.deleted, runtime.deleteStoppedInput(1, "A", projection.effects().release));
