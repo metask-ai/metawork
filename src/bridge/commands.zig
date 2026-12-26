@@ -97,9 +97,6 @@ pub const read_run_process = "metawork.tasks.process";
 pub const preview_file = "metawork.files.preview";
 pub const describe_file = "metawork.files.describe";
 pub const list_directory = "metawork.files.listDirectory";
-pub const read_preview_image = "metawork.files.preview.readImageChunk";
-pub const read_preview_video = "metawork.files.preview.readVideoChunk";
-pub const read_preview_audio = "metawork.files.preview.readAudioChunk";
 pub const release_preview = "metawork.files.preview.release";
 pub const media_thumbnail = "metawork.media.thumbnail";
 pub const media_preview = "metawork.media.preview";
@@ -268,9 +265,6 @@ pub const product = [_][]const u8{
     preview_file,
     describe_file,
     list_directory,
-    read_preview_image,
-    read_preview_video,
-    read_preview_audio,
     release_preview,
     media_thumbnail,
     media_preview,

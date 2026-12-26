@@ -49,7 +49,6 @@ const MediaThumbnailResult = runtime_module.MediaThumbnailResult;
 const MessageAttachment = runtime_module.MessageAttachment;
 const fileActionAuthorityState = runtime_module.fileActionAuthorityState;
 const filePreviewAuthorityState = runtime_module.filePreviewAuthorityState;
-const file_preview_chunk_bytes = runtime_module.file_preview_chunk_bytes;
 const file_preview_scan_bytes = runtime_module.file_preview_scan_bytes;
 const max_attachment_thumbnail_bytes = runtime_module.max_attachment_thumbnail_bytes;
 const projection_step_bytes = runtime_module.projection_step_bytes;
@@ -267,6 +266,7 @@ fn fileFailureOrigin(err: ?anyerror, unbound: bool) product_log.Origin {
         error.UnsupportedService,
         error.DialogFailed,
         error.OutputCleanupFailed,
+        error.NoCopyDirectory,
         => .environment,
         else => product_log.storageFailureOrigin(value),
     };
@@ -961,8 +961,8 @@ pub fn attachmentReferenceCurrent(self: *const Runtime, attachment_id: u64) bool
 }
 
 /// The draft still has to own this exact staged original, at delivery and
-/// again at every chunk. A batch that was borrowed for a Task in the
-/// meantime stops resolving, so the grant is released instead of reading a
+/// again at every load. A batch that was borrowed for a Task in the
+/// meantime stops resolving, so the copy is released instead of showing a
 /// file that now belongs to Task ownership.
 pub fn attachmentOriginalAuthority(self: *Runtime, attachment_id: u64, location: file_target.Location) FilePreviewState {
     if (!attachmentReferenceCurrent(self, attachment_id)) return .restricted;
@@ -988,7 +988,7 @@ pub fn attachmentOriginalAuthority(self: *Runtime, attachment_id: u64, location:
 /// still readable. The record that names it is immutable history. A scrub
 /// that rewrites what is shown, or an unknown credential learned since,
 /// advances the projection security epoch, which the existing delivery and
-/// chunk checks already refuse on. A file that is gone fails the read as
+/// load checks already refuse on. A file that is gone fails the read as
 /// `missing` without this having to predict it.
 pub fn taskAttachmentOriginalAuthority(self: *Runtime, task_id: u64) FilePreviewState {
     return if (self.task_runtime.mediaReadable(task_id)) .ready else .missing;
@@ -1218,7 +1218,7 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
                     if (slot.* == null) break slot;
                 } else unreachable;
                 const timestamp: std.Io.Timestamp = .now(self.io, .awake);
-                vacant.* = .{ .taken = taken, .security_epoch = self.projection_security_epoch, .overlap = overlap, .created_at = timestamp, .touched_at = timestamp };
+                vacant.* = .{ .taken = taken, .security_epoch = self.projection_security_epoch, .overlap = overlap, .created_at = timestamp };
                 continue;
             }
         }
@@ -1280,7 +1280,6 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
         const timestamp: std.Io.Timestamp = .now(self.io, .awake);
         // A file handed over to be played has no deadline: it may be paused.
         if (!image.settled and image.created_at.durationTo(timestamp).nanoseconds >= 30 * std.time.ns_per_s) failure = .failed;
-        if (!raw.copied and image.touched_at.durationTo(timestamp).nanoseconds >= 15 * std.time.ns_per_s) failure = .failed;
         if (failure == .ready and raw.state != .ready) {
             failure = raw.state;
             recordFilePreviewFailure(self, raw.mode, raw.subject, raw.location, raw.completion_id, raw.state, raw.failure);
@@ -1311,34 +1310,30 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
             _ = self.change_notifier.notify();
             continue;
         }
-        if (self.preview_lane.copies == null) {
-            announcePreviewMedia(self, sink, image);
-            continue;
-        }
         // Only what passed the check reaches the disk.
         if (self.preview_lane.copy(image.taken)) |_| {
             image.copying = true;
         } else |err| {
             const id = raw.completion_id;
+            const refusal: FilePreviewState = if (err == error.Capacity) .capacity else .failed;
+            recordFilePreviewFailure(self, raw.mode, raw.subject, raw.location, id, refusal, .{ .stage = .copy, .err = err });
             self.preview_lane.release(image.taken);
             slot.* = null;
-            sink.complete_fn(sink.context, .{ .completion_id = id, .state = switch (err) {
-                error.Capacity => .capacity,
-                error.ShuttingDown => .failed,
-            }, .content = "", .truncated = false, .redacted = false });
+            sink.complete_fn(sink.context, .{ .completion_id = id, .state = refusal, .content = "", .truncated = false, .redacted = false });
         }
     }
 }
 
-/// Hands a checked image, video or audio file over: what was read, or its copy.
+/// Hands the copy of a checked image, video or audio file over.
 fn announcePreviewMedia(self: *Runtime, sink: FilePreviewSink, image: *runtime_module.PreviewMediaSlot) void {
     const raw = image.taken.completion;
+    const copy = raw.copy.?;
     var media: FilePreviewMedia = .{
         .id = raw.completion_id,
-        .size_bytes = if (raw.copy) |copy| copy.size_bytes else raw.content.len,
+        .size_bytes = copy.size_bytes,
         .media_type = if (raw.audio) |format| format.mediaType() else "video/mp4",
         .security_epoch = image.security_epoch,
-        .version = if (raw.copy) |copy| copy.version else null,
+        .version = copy.version,
     };
     if (raw.derived) |derived| {
         media.media_type = derived.format.mediaType();
@@ -1352,7 +1347,7 @@ fn announcePreviewMedia(self: *Runtime, sink: FilePreviewSink, image: *runtime_m
     }
     image.announced = true;
     image.media_type = media.media_type;
-    if (raw.copied and (raw.video or raw.audio != null)) {
+    if (raw.video or raw.audio != null) {
         image.settled = true;
         self.preview_lane.settle(image.taken);
     }
@@ -1391,33 +1386,6 @@ pub fn releaseFilePreview(self: *Runtime, id: u64) bool {
     const pending = self.preview_lane.cancelRequest(id);
     if (pending) _ = self.change_notifier.notify();
     return !pending;
-}
-
-pub fn readFilePreviewMedia(self: *Runtime, id: u64, offset: usize) error{ MissingPreview, StaleSecurityEpoch, RestrictedPreview, InvalidOffset }![]const u8 {
-    for (&self.preview_media) |*slot| if (slot.*) |*image| {
-        if (image.taken.completion.completion_id != id) continue;
-        if (image.security_epoch != self.projection_security_epoch) {
-            _ = releaseFilePreview(self, id);
-            return error.StaleSecurityEpoch;
-        }
-        const timestamp: std.Io.Timestamp = .now(self.io, .awake);
-        if (image.created_at.durationTo(timestamp).nanoseconds >= 30 * std.time.ns_per_s or
-            image.touched_at.durationTo(timestamp).nanoseconds >= 15 * std.time.ns_per_s)
-        {
-            _ = releaseFilePreview(self, id);
-            return error.MissingPreview;
-        }
-        if (self.shutting_down or filePreviewAuthority(self, image.taken.completion) != .ready) {
-            _ = releaseFilePreview(self, id);
-            return error.RestrictedPreview;
-        }
-        if (!image.announced or image.cancelled or offset != image.next_offset or offset >= image.taken.completion.content.len) return error.InvalidOffset;
-        const end = offset + @min(file_preview_chunk_bytes, image.taken.completion.content.len - offset);
-        image.next_offset = end;
-        image.touched_at = .now(self.io, .awake);
-        return image.taken.completion.content[offset..end];
-    };
-    return error.MissingPreview;
 }
 
 /// The copy a preview handed over, for one load of it. Everything that let the

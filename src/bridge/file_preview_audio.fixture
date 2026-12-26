@@ -1,1 +1,1 @@
-{"state":"ready","content":"","audio":{"token":"000000000000000000000000000000000000000000000000","mediaType":"audio/mpeg","sizeBytes":"417","chunkBytes":"262143","securityEpoch":"1"},"truncated":false,"redacted":false}
+{"state":"ready","content":"","audio":{"address":"https://native-sdk-app.localhost/preview/000000000000000000000000000000000000000000000000","mediaType":"audio/mpeg","sizeBytes":"417","version":"00000000000000a4","securityEpoch":"1"},"truncated":false,"redacted":false}

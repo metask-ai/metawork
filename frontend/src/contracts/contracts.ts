@@ -408,18 +408,16 @@ export type FilePreviewImage = {
   subscribe: (changed: () => void) => () => void;
   beginDecode: (signal: AbortSignal) => Promise<() => void>;
 };
-/// A video or an audio file to be played from this window: read whole, or at
-/// the address the Host serves it from until its release.
+/// A video or an audio file to be played from this window, at the address the
+/// Host serves it from until its release.
 export type FilePreviewPlayback = {
   readonly src: string;
   /** Of the content: the same content has the same one. */
-  readonly version?: string;
-  /** What was read, until its release. */
-  readonly bytes: Blob | null;
+  readonly version: string;
   valid: () => boolean;
   subscribe: (changed: () => void) => () => void;
 };
-/// Both a file's limit and that of all a window holds at once.
+/// The largest video or audio file the Host hands over.
 export const maxPreviewPlaybackBytes = 64 * 1024 * 1024;
 export const audioMediaTypes = [
   "audio/mpeg",
@@ -474,10 +472,8 @@ type PlaybackDescriptor<MediaType extends string> = HandedOver & {
   sizeBytes: number;
   securityEpoch: string;
 };
-/// How the content is had: loaded from an address, or read in chunks.
-type HandedOver =
-  | { address: string; version: string }
-  | { address?: undefined; token: string; chunkBytes: number };
+/// Where the content is loaded from. The same content has the same version.
+type HandedOver = { address: string; version: string };
 /// One Workspace file, in the shape its kind declares: a file a Run already
 /// refers to, a delivered output, or a path in the Task's Workspace. The Host
 /// alone decides which file that is; no kind carries an absolute path.

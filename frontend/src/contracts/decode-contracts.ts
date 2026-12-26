@@ -2322,29 +2322,13 @@ function sourceSide(value: unknown, path: string): number {
 const previewAddress =
   /^(?:https:\/\/native-sdk-app\.localhost|zero:\/\/app)\/preview\/[a-f0-9]{48}$/;
 
-/** The keys and the values of how a preview hands its content over. */
-const handedOver = {
-  keys: (value: unknown) =>
-    Object.hasOwn(record(value, "$"), "address")
-      ? ["address", "version"]
-      : ["token", "chunkBytes"],
-  decode(entry: Record<string, unknown>, path: string) {
-    if (Object.hasOwn(entry, "address")) {
-      const address = stringValue(entry.address, `${path}.address`);
-      const version = stringValue(entry.version, `${path}.version`);
-      if (!previewAddress.test(address) || !/^[a-f0-9]{16}$/.test(version))
-        fail(path, "invalid preview address");
-      return { address, version };
-    }
-    const token = stringValue(entry.token, `${path}.token`);
-    const chunkBytes = Number(
-      positiveU64WireId(entry.chunkBytes, `${path}.chunkBytes`),
-    );
-    if (!/^[a-f0-9]{48}$/.test(token) || chunkBytes !== 262143)
-      fail(path, "invalid preview grant");
-    return { token, chunkBytes };
-  },
-};
+function handedOver(entry: Record<string, unknown>, path: string) {
+  const address = stringValue(entry.address, `${path}.address`);
+  const version = stringValue(entry.version, `${path}.version`);
+  if (!previewAddress.test(address) || !/^[a-f0-9]{16}$/.test(version))
+    fail(path, "invalid preview address");
+  return { address, version };
+}
 
 export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const raw = record(value, "$");
@@ -2395,7 +2379,8 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   ) {
     const path = `$.${kind}`;
     const entry = object(item[kind], path, [
-      ...handedOver.keys(item[kind]),
+      "address",
+      "version",
       "mediaType",
       "sizeBytes",
       "securityEpoch",
@@ -2421,7 +2406,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     )
       fail(path, `invalid ${kind} preview descriptor`);
     return {
-      ...handedOver.decode(entry, path),
+      ...handedOver(entry, path),
       mediaType,
       sizeBytes,
       securityEpoch,
@@ -2434,7 +2419,8 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   let image: FilePreviewResponse["image"];
   if (hasImage) {
     const entry = object(item.image, "$.image", [
-      ...handedOver.keys(item.image),
+      "address",
+      "version",
       "mediaType",
       "sizeBytes",
       "width",
@@ -2488,7 +2474,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     )
       fail("$.image", "invalid bounded original-image descriptor");
     image = {
-      ...handedOver.decode(entry, "$.image"),
+      ...handedOver(entry, "$.image"),
       mediaType,
       sizeBytes,
       width,
@@ -2602,40 +2588,6 @@ export function decodeMediaThumbnail(value: unknown): MediaThumbnailResponse {
       dataBase64,
     },
   };
-}
-export function decodePreviewChunk(value: unknown) {
-  const raw = record(value, "$");
-  const state = enumValue(raw.state, "$.state", [
-    "ready",
-    "stale_security",
-    "restricted",
-    "expired",
-    "error",
-  ] as const);
-  if (state !== "ready") {
-    object(value, "$", ["state"]);
-    return { state };
-  }
-  const item = object(value, "$", [
-    "state",
-    "token",
-    "offset",
-    "bytes",
-    "dataBase64",
-  ]);
-  const token = stringValue(item.token, "$.token");
-  const offset = Number(wireId(item.offset, "$.offset"));
-  const bytes = Number(positiveU64WireId(item.bytes, "$.bytes"));
-  const dataBase64 = stringValue(item.dataBase64, "$.dataBase64");
-  if (
-    !/^[a-f0-9]{48}$/.test(token) ||
-    !Number.isSafeInteger(offset) ||
-    bytes > 262143 ||
-    dataBase64.length !== Math.ceil(bytes / 3) * 4 ||
-    !/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64)
-  )
-    fail("$", "invalid preview image chunk");
-  return { state, token, offset, bytes, dataBase64 };
 }
 export function decodePreviewRelease(
   value: unknown,

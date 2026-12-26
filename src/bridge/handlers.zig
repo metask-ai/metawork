@@ -912,7 +912,6 @@ pub const ThumbnailTarget = union(enum) {
 };
 pub const MediaThumbnailRequest = struct { generation: []const u8, previewId: []const u8, target: ThumbnailTarget };
 pub const MediaPreviewRequest = struct { generation: []const u8, previewId: []const u8, target: MediaTarget };
-pub const FilePreviewChunkRequest = struct { generation: []const u8, previewId: []const u8, token: []const u8, offset: []const u8, securityEpoch: []const u8 };
 pub const RunProcessRequest = struct {
     generation: []const u8,
     requestId: []const u8,

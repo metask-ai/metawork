@@ -738,9 +738,6 @@ pub const Dispatcher = struct {
             .{ .name = commands.window_chrome_refresh, .function = refreshWindowChrome },
             .{ .name = commands.window_chrome_control, .function = controlWindowChrome },
             .{ .name = commands.window_chrome_disconnect, .function = disconnectWindowChrome },
-            .{ .name = commands.read_preview_image, .function = readPreviewImage },
-            .{ .name = commands.read_preview_video, .function = readPreviewVideo },
-            .{ .name = commands.read_preview_audio, .function = readPreviewAudio },
             .{ .name = commands.open_external_link, .function = openExternalLink },
             .{ .name = commands.web_page_open, .function = openWebPage },
             .{ .name = commands.web_page_place, .function = placeWebPage },
@@ -2766,21 +2763,7 @@ pub const Dispatcher = struct {
         }
     }
 
-    fn readPreviewImage(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.readPreviewMedia(invocation, output, .image);
-    }
-    fn readPreviewVideo(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.readPreviewMedia(invocation, output, .video);
-    }
-    fn readPreviewAudio(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.readPreviewMedia(invocation, output, .audio);
-    }
-
-    /// What a preview grant is for, which its answer and its chunk command
-    /// both name.
+    /// What a preview hands over, as its answer names it.
     const PreviewMediaKind = enum {
         image,
         video,
@@ -2792,43 +2775,6 @@ pub const Dispatcher = struct {
         }
     };
 
-    fn readPreviewMedia(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, kind: PreviewMediaKind) ![]const u8 {
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        var parsed = try handlers.parsePayload(handlers.FilePreviewChunkRequest, invocation.request.payload);
-        defer parsed.deinit();
-        const key = try self.requirePreviewKey(invocation, parsed.value.generation, parsed.value.previewId);
-        const offset = std.math.cast(usize, try handlers.parseWireId(parsed.value.offset)) orelse return error.InvalidBridgePayload;
-        const control = try self.requireProductControl();
-        if (try handlers.parseWireId(parsed.value.securityEpoch) != control.projectionSecurityEpoch())
-            return std.fmt.bufPrint(output, "{{\"state\":\"stale_security\"}}", .{});
-        for (&self.preview_grants) |*entry| if (entry.*) |*grant| {
-            if (grant.generation != key.generation or grant.preview_id != key.preview_id or grant.window_id != invocation.source.window_id or !std.mem.eql(u8, &grant.token, parsed.value.token)) continue;
-            if (kind != PreviewMediaKind.of(grant.media.media_type)) break;
-            if (grant.media.security_epoch != control.projectionSecurityEpoch()) {
-                _ = control.releaseFilePreview(grant.media.id);
-                entry.* = null;
-                return std.fmt.bufPrint(output, "{{\"state\":\"stale_security\"}}", .{});
-            }
-            const bytes = control.readFilePreviewMedia(grant.media.id, offset) catch |err| {
-                _ = control.releaseFilePreview(grant.media.id);
-                entry.* = null;
-                return std.fmt.bufPrint(output, "{{\"state\":\"{s}\"}}", .{switch (err) {
-                    error.StaleSecurityEpoch => "stale_security",
-                    error.RestrictedPreview => "restricted",
-                    error.MissingPreview => "expired",
-                    else => "error",
-                }});
-            };
-            var writer = std.Io.Writer.fixed(output);
-            try writer.print("{{\"state\":\"ready\",\"token\":\"{s}\",\"offset\":\"{d}\",\"bytes\":\"{d}\",\"dataBase64\":\"", .{ grant.token, offset, bytes.len });
-            const encoded = try writer.writableSlice(std.base64.standard.Encoder.calcSize(bytes.len));
-            _ = std.base64.standard.Encoder.encode(encoded, bytes);
-            try writer.writeAll("\"}");
-            return writer.buffered();
-        };
-        return std.fmt.bufPrint(output, "{{\"state\":\"expired\"}}", .{});
-    }
     fn updatePreviewTimer(self: *Dispatcher) void {
         const active = if (self.control) |control| control.hasFilePreviews() else false;
         if (active and !self.preview_timer_armed) {
@@ -2962,10 +2908,8 @@ pub const Dispatcher = struct {
     fn writePreviewMedia(address_base: ?[]const u8, writer: *std.Io.Writer, descriptor: PreviewMedia) !void {
         const info = descriptor.media;
         const kind = PreviewMediaKind.of(info.media_type);
-        if (info.version) |version| {
-            const base = address_base orelse return error.PreviewAddressUnavailable;
-            try writer.print(",\"{s}\":{{\"address\":\"{s}{s}\",\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"version\":\"{x:0>16}\",\"securityEpoch\":\"{d}\"", .{ @tagName(kind), base, descriptor.token, info.media_type, info.size_bytes, version, info.security_epoch });
-        } else try writer.print(",\"{s}\":{{\"token\":\"{s}\",\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"chunkBytes\":\"{d}\",\"securityEpoch\":\"{d}\"", .{ @tagName(kind), descriptor.token, info.media_type, info.size_bytes, product_control.file_preview_chunk_bytes, info.security_epoch });
+        const base = address_base orelse return error.PreviewAddressUnavailable;
+        try writer.print(",\"{s}\":{{\"address\":\"{s}{s}\",\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"version\":\"{x:0>16}\",\"securityEpoch\":\"{d}\"", .{ @tagName(kind), base, descriptor.token, info.media_type, info.size_bytes, info.version, info.security_epoch });
         if (kind == .image) {
             try writer.print(",\"width\":{d},\"height\":{d},\"original\":", .{ info.width, info.height });
             if (info.original) |original|
@@ -8386,10 +8330,14 @@ test "attachment media commands bind the draft grant to this connection and wind
     defer std.testing.allocator.free(root);
     var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, root);
     defer store.deinit();
+    var copies: product_control.TestSupport.PreviewCopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(product_control.Runtime);
     defer std.testing.allocator.destroy(control);
     try product_control.TestSupport.attachmentMediaFixture(control, &store);
     defer control.deinit();
+    product_control.TestSupport.setPreviewCopies(control, copies.copies());
     var boundary = try Dispatcher.init(std.testing.allocator, control, undefined, undefined, .{
         .context = null,
         .wake_fn = Host.wake,
@@ -8405,6 +8353,7 @@ test "attachment media commands bind the draft grant to this connection and wind
         .window_chrome_control_fn = undefined,
     }, .{}, 3);
     defer boundary.deinit();
+    boundary.setPreviewAddresses("https://native-sdk-app.localhost/preview/");
     _ = try boundary.delivery.connect(3, boundary.transport());
     const native = boundary.register(@import("policy.zig").product(.release));
 
@@ -8418,8 +8367,6 @@ test "attachment media commands bind the draft grant to this connection and wind
     @memcpy(&token_storage, grants[0].token);
     const token: []const u8 = &token_storage;
 
-    const output = try std.testing.allocator.alloc(u8, native_sdk.bridge.max_result_bytes);
-    defer std.testing.allocator.free(output);
     // The thumbnail tier is asynchronous like the viewer tier and shares its
     // preview ids; an attachment's chip is answered within the request.
     var thumbs: Capture = .{ .control = control };
@@ -8496,7 +8443,7 @@ test "attachment media commands bind the draft grant to this connection and wind
     try Answer.foreign(native, &thumbs, "{\"generation\":\"1\",\"previewId\":\"31\",\"target\":{\"kind\":\"messageAttachment\",\"taskId\":\"3\",\"message\":{\"kind\":\"run\",\"runId\":\"7\"},\"index\":0}}");
     try std.testing.expectEqualStrings("rejected", try Answer.state(&thumbs));
 
-    // The viewer tier shares the File Preview grant, chunk reader and release.
+    // The viewer tier shares the File Preview address and release.
     var opened: Capture = .{ .control = control };
     defer opened.deinit();
     const preview_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"40\",\"target\":{{\"kind\":\"draftAttachment\",\"token\":\"{s}\"}}}}", .{token});
@@ -8509,18 +8456,12 @@ test "attachment media commands bind the draft grant to this connection and wind
     try std.testing.expectEqualStrings("image/jpeg", image.get("mediaType").?.string);
     // Within the WebView limits the viewer gets the original itself.
     try std.testing.expect(image.get("original").? == .null);
-    const chunk_payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"40\",\"token\":\"{s}\",\"offset\":\"0\",\"securityEpoch\":\"{s}\"}}", .{ image.get("token").?.string, image.get("securityEpoch").?.string });
-    defer std.testing.allocator.free(chunk_payload);
-    const reader = native.registry.find(commands.read_preview_image).?;
-    const chunk_result = try reader.invoke_fn(reader.context, .{
-        .request = .{ .id = "read", .command = commands.read_preview_image, .payload = chunk_payload },
-        .source = .{ .origin = "zero://app", .window_id = 3 },
-    }, output);
-    var chunk = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, chunk_result, .{});
-    defer chunk.deinit();
-    const original = try std.testing.allocator.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(chunk.value.object.get("dataBase64").?.string));
+    const address = image.get("address").?.string;
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const copy = boundary.previewCopy(3, address[address.len - 48 ..], &path).?;
+    try std.testing.expectEqualStrings("image/jpeg", copy.media_type);
+    const original = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, copy.path, std.testing.allocator, .limited(4096));
     defer std.testing.allocator.free(original);
-    try std.base64.standard.Decoder.decode(original, chunk.value.object.get("dataBase64").?.string);
     try std.testing.expectEqualStrings(jpeg, original);
     var released: Capture = .{ .control = control };
     defer released.deinit();
@@ -8629,7 +8570,6 @@ test "file preview addresses name one copy for the window that asked, until it i
     var answer = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, opened.response.?, .{});
     defer answer.deinit();
     const image = answer.value.object.get("result").?.object.get("image").?.object;
-    try std.testing.expect(image.get("token") == null and image.get("chunkBytes") == null);
     try std.testing.expectEqual(@as(usize, 16), image.get("version").?.string.len);
     const address = image.get("address").?.string;
     try std.testing.expect(std.mem.startsWith(u8, address, "zero://app/preview/"));
@@ -8708,16 +8648,16 @@ test "file preview native grants bind authority and cancellation and expire with
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    const bytes = try std.testing.allocator.alloc(u8, product_control.file_preview_chunk_bytes + 17);
-    defer std.testing.allocator.free(bytes);
-    @memset(bytes, 'a');
     const jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00" ++ "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9";
-    @memcpy(bytes[0..jpeg.len], jpeg);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = bytes });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = jpeg });
+    var copies: product_control.TestSupport.PreviewCopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(product_control.Runtime);
     defer std.testing.allocator.destroy(control);
     try product_control.TestSupport.filePreviewFixture(control, root);
     defer control.deinit();
+    product_control.TestSupport.setPreviewCopies(control, copies.copies());
     var boundary = try Dispatcher.init(std.testing.allocator, control, undefined, undefined, .{
         .context = null,
         .wake_fn = Host.wake,
@@ -8733,6 +8673,7 @@ test "file preview native grants bind authority and cancellation and expire with
         .window_chrome_control_fn = undefined,
     }, .{}, 3);
     defer boundary.deinit();
+    boundary.setPreviewAddresses("https://native-sdk-app.localhost/preview/");
     _ = try boundary.delivery.connect(3, boundary.transport());
     const native = boundary.register(@import("policy.zig").product(.release));
     var opened: Capture = .{ .control = control };
@@ -8756,27 +8697,7 @@ test "file preview native grants bind authority and cancellation and expire with
     try std.testing.expect(!control.hasFilePreviews());
     try opened.invoke(native, commands.preview_file, "{\"generation\":\"1\",\"previewId\":\"2\",\"target\":{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"7\",\"fileReferenceId\":\"file-3-1-1-1\"}}");
     try opened.wait(&boundary, 2);
-    var descriptor = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, opened.response.?, .{});
-    defer descriptor.deinit();
-    const image = descriptor.value.object.get("result").?.object.get("image").?.object;
-    const payload = try std.fmt.allocPrint(std.testing.allocator, "{{\"generation\":\"1\",\"previewId\":\"2\",\"token\":\"{s}\",\"offset\":\"0\",\"securityEpoch\":\"{s}\"}}", .{ image.get("token").?.string, image.get("securityEpoch").?.string });
-    defer std.testing.allocator.free(payload);
-    const output = try std.testing.allocator.alloc(u8, native_sdk.bridge.max_result_bytes);
-    defer std.testing.allocator.free(output);
-    const reader = native.registry.find(commands.read_preview_image).?;
-    if (reader.invoke_fn(reader.context, .{ .request = .{ .id = "read", .command = commands.read_preview_image, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = 4 } }, output)) |_| return error.ForeignWindowReadAllowed else |_| {}
-    const result = try reader.invoke_fn(reader.context, .{ .request = .{ .id = "read", .command = commands.read_preview_image, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = 3 } }, output);
-    var chunk = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result, .{});
-    defer chunk.deinit();
-    const encoded = chunk.value.object.get("dataBase64").?.string;
-    const decoded = try std.testing.allocator.alloc(u8, product_control.file_preview_chunk_bytes);
-    defer std.testing.allocator.free(decoded);
-    try std.base64.standard.Decoder.decode(decoded, encoded);
-    try std.testing.expectEqualSlices(u8, bytes[0..decoded.len], decoded);
-    try std.testing.expect(result.len < native_sdk.bridge.max_result_bytes);
-    product_control.TestSupport.invalidatePreviewSecurity(control);
-    const stale = try reader.invoke_fn(reader.context, .{ .request = .{ .id = "read", .command = commands.read_preview_image, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = 3 } }, output);
-    try std.testing.expectEqualStrings("{\"state\":\"stale_security\"}", stale);
+    try std.testing.expect(std.mem.indexOf(u8, opened.response.?, "\"image\"") != null);
     try released.invoke(native, commands.release_preview, "{\"generation\":\"1\",\"previewId\":\"2\"}");
     try std.testing.expect(!control.hasFilePreviews());
     try opened.invoke(native, commands.preview_file, "{\"generation\":\"1\",\"previewId\":\"3\",\"target\":{\"kind\":\"reference\",\"taskId\":\"3\",\"runId\":\"7\",\"fileReferenceId\":\"file-3-1-1-1\"}}");
@@ -9031,9 +8952,10 @@ test "file preview async response preserves the exact bounded wire shape" {
     );
     try std.testing.expect(!restricted_result.get("truncated").?.bool);
     try std.testing.expect(!restricted_result.get("redacted").?.bool);
-    const descriptor: Dispatcher.PreviewMedia = .{ .token = "000000000000000000000000000000000000000000000000", .media = .{ .id = 1, .size_bytes = 10 * 1024 * 1024, .width = 1600, .height = 1600, .media_type = "image/png", .security_epoch = 1 } };
+    const preview_base = "https://native-sdk-app.localhost/preview/";
+    const descriptor: Dispatcher.PreviewMedia = .{ .token = "000000000000000000000000000000000000000000000000", .media = .{ .id = 1, .size_bytes = 10 * 1024 * 1024, .width = 1600, .height = 1600, .media_type = "image/png", .security_epoch = 1, .version = 0xa1 } };
     capture.reset();
-    _ = Dispatcher.respondFilePreview(null, responder, "preview-image", .ready, "", false, false, descriptor);
+    _ = Dispatcher.respondFilePreview(preview_base, responder, "preview-image", .ready, "", false, false, descriptor);
     var image = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
     defer image.deinit();
     const result = image.value.object.get("result").?.object;
@@ -9049,8 +8971,8 @@ test "file preview async response preserves the exact bounded wire shape" {
     // it, and says the original's size.
     capture.reset();
     var fitted_descriptor = descriptor;
-    fitted_descriptor.media = .{ .id = 3, .size_bytes = 1024 * 1024, .width = 2880, .height = 2880, .media_type = "image/jpeg", .security_epoch = 1, .original = .{ .width = 6016, .height = 6016 } };
-    _ = Dispatcher.respondFilePreview(null, responder, "preview-fitted", .ready, "", false, false, fitted_descriptor);
+    fitted_descriptor.media = .{ .id = 3, .size_bytes = 1024 * 1024, .width = 2880, .height = 2880, .media_type = "image/jpeg", .security_epoch = 1, .version = 0xa2, .original = .{ .width = 6016, .height = 6016 } };
+    _ = Dispatcher.respondFilePreview(preview_base, responder, "preview-fitted", .ready, "", false, false, fitted_descriptor);
     var fitted = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
     defer fitted.deinit();
     const fitted_encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, fitted.value.object.get("result").?, .{});
@@ -9072,15 +8994,15 @@ test "file preview async response preserves the exact bounded wire shape" {
     try std.testing.expect(busy_result.get("image") == null);
     try std.testing.expectEqualStrings("", busy_result.get("content").?.string);
     capture.reset();
-    const video_descriptor: Dispatcher.PreviewMedia = .{ .token = descriptor.token, .media = .{ .id = 2, .size_bytes = 1546, .media_type = "video/mp4", .security_epoch = 1 } };
-    _ = Dispatcher.respondFilePreview(null, responder, "preview-video", .ready, "", false, false, video_descriptor);
+    const video_descriptor: Dispatcher.PreviewMedia = .{ .token = descriptor.token, .media = .{ .id = 2, .size_bytes = 1546, .media_type = "video/mp4", .security_epoch = 1, .version = 0xa3 } };
+    _ = Dispatcher.respondFilePreview(preview_base, responder, "preview-video", .ready, "", false, false, video_descriptor);
     var video = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
     defer video.deinit();
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, video.value.object.get("result").?, .{});
     defer std.testing.allocator.free(encoded);
     try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_video.fixture"), "\r\n"), encoded);
     capture.reset();
-    _ = Dispatcher.respondFilePreview(null, responder, "preview-audio", .ready, "", false, false, .{ .token = descriptor.token, .media = .{ .id = 4, .size_bytes = 417, .media_type = "audio/mpeg", .security_epoch = 1 } });
+    _ = Dispatcher.respondFilePreview(preview_base, responder, "preview-audio", .ready, "", false, false, .{ .token = descriptor.token, .media = .{ .id = 4, .size_bytes = 417, .media_type = "audio/mpeg", .security_epoch = 1, .version = 0xa4 } });
     var audio = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
     defer audio.deinit();
     const audio_encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, audio.value.object.get("result").?, .{});

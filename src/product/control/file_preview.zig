@@ -54,7 +54,6 @@ comptime {
 pub const min_video_bytes: u64 = 16;
 pub const max_video_bytes: u64 = 64 * 1024 * 1024;
 pub const max_audio_bytes: u64 = 64 * 1024 * 1024;
-pub const media_chunk_bytes: usize = 262143;
 /// Video and audio files handed over to be played at once.
 pub const max_playbacks: usize = 4;
 pub const max_media_slots: usize = max_image_slots + 1 + max_playbacks;
@@ -856,7 +855,8 @@ pub const Lane = struct {
     /// One video or audio file is held whole at a time.
     playback_reserved: bool = false,
     held_playbacks: usize = 0,
-    /// Null where there is none: nothing is handed over then.
+    /// Null where it could not be opened: no image, video or audio is handed
+    /// over then.
     copies: ?Copies = null,
     /// The platform decoder, called on the lane's workers.
     decoder: image_pixels.Decoder,
@@ -1012,9 +1012,10 @@ pub const Lane = struct {
     /// written as a copy. The same job comes back through `take`, and is
     /// released like any other. Until then it belongs to a worker: cancelling
     /// it is all its owner may do.
-    pub fn copy(self: *Lane, taken: Taken) error{ Capacity, ShuttingDown }!void {
+    pub fn copy(self: *Lane, taken: Taken) error{ Capacity, ShuttingDown, NoCopyDirectory }!void {
         const job: *Job = @ptrCast(@alignCast(taken.job));
         std.debug.assert(job.mode == .deliver and !job.copying and job.staged == null);
+        if (self.copies == null) return error.NoCopyDirectory;
         if (job.video or job.audio != null) {
             self.lock();
             defer self.unlock();

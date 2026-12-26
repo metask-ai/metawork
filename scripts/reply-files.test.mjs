@@ -3009,7 +3009,7 @@ test("the video viewer shows the cover until the player has a frame of its own",
   const waiting = [];
   const playback = (id) => ({
     src: `blob:${id}`,
-    bytes: null,
+    version: id,
     valid: () => true,
     subscribe: () => () => {},
   });

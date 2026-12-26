@@ -1704,7 +1704,6 @@ pub const FileChangesPage = task_runtime.FileChangesPage;
 /// carries a remaining record, so this bounds the work, not the history.
 pub const tool_page_source_bytes: usize = 256 * 1024;
 pub const DirectoryEntry = file_preview.DirectoryEntry;
-pub const file_preview_chunk_bytes = file_preview.media_chunk_bytes;
 pub const max_file_preview_media = file_preview.max_media_slots;
 pub const file_preview_scan_bytes = 256 * 1024;
 
@@ -1721,9 +1720,8 @@ pub const FilePreviewMedia = struct {
     /// The original's upright size when this image is the Host's fit of an
     /// original past the WebView limits; null when it is the original.
     original: ?@import("metawork_image_pixels").Size = null,
-    /// Of the content, when a copy of it is handed over: the same content has
-    /// the same one.
-    version: ?u64 = null,
+    /// Of the content: the same content has the same one.
+    version: u64,
 };
 /// One image, video or audio file between its read and its release.
 pub const PreviewMediaSlot = struct {
@@ -1731,7 +1729,6 @@ pub const PreviewMediaSlot = struct {
     security_epoch: u64,
     overlap: usize,
     scanned: usize = 0,
-    next_offset: usize = 0,
     /// A worker is writing its copy.
     copying: bool = false,
     announced: bool = false,
@@ -1740,7 +1737,6 @@ pub const PreviewMediaSlot = struct {
     cancelled: bool = false,
     media_type: []const u8 = "",
     created_at: std.Io.Timestamp,
-    touched_at: std.Io.Timestamp,
 };
 pub const FilePreviewCopies = file_preview.Copies;
 /// Where one load of a preview's copy finds it.
@@ -2531,7 +2527,6 @@ pub const Runtime = struct {
     pub const drainFilePreviewCompletions = control_files.drainFilePreviewCompletions;
     const filePreviewCredentialOverlap = control_files.filePreviewCredentialOverlap;
     pub const releaseFilePreview = control_files.releaseFilePreview;
-    pub const readFilePreviewMedia = control_files.readFilePreviewMedia;
     pub const filePreviewCopy = control_files.filePreviewCopy;
     pub const hasFilePreviews = control_files.hasFilePreviews;
     pub const hasFilePreviewMedia = control_files.hasFilePreviewMedia;
@@ -10335,7 +10330,7 @@ pub const TestSupport = if (builtin.is_test) struct {
     }
     pub fn expirePreview(control: *Runtime, id: u64) void {
         for (&control.preview_media) |*entry| if (entry.*) |*image| {
-            if (image.taken.completion.completion_id == id) image.touched_at = image.touched_at.subDuration(.fromMilliseconds(16000));
+            if (image.taken.completion.completion_id == id) image.created_at = image.created_at.subDuration(.fromMilliseconds(31_000));
         };
     }
     pub const maximumFixture = maximumProjectionFixture;
@@ -22739,15 +22734,19 @@ test "file preview plays a generated MP4 output by its content and rejects malfo
     defer std.testing.allocator.free(root);
     const io = std.testing.io;
     const path = "clip.mp4";
-    const bytes = try std.testing.allocator.alloc(u8, file_preview_chunk_bytes + 17);
+    const bytes = try std.testing.allocator.alloc(u8, file_preview_scan_bytes + 17);
     defer std.testing.allocator.free(bytes);
     @memset(bytes, 'a');
     @memcpy(bytes[0..16], "\x00\x00\x00\x10ftypisom\x00\x00\x00\x00");
     try tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testImagePreviewRuntime(control, root);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"generated-video\",\"name\":\"GenerateVideo\",\"input\":\"{}\",\"content\":\"{}\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
     try attachTestReceipts(&envelope, &.{try testOutputReceipt(5, path, bytes.len, .video)});
@@ -22760,10 +22759,7 @@ test "file preview plays a generated MP4 output by its content and rejects malfo
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.ready, capture.state);
     try std.testing.expectEqualStrings("video/mp4", capture.image.?.media_type);
-    const first = try control.readFilePreviewMedia(2, 0);
-    try std.testing.expectEqualSlices(u8, bytes[0..file_preview_chunk_bytes], first);
-    const rest = try control.readFilePreviewMedia(2, first.len);
-    try std.testing.expectEqualSlices(u8, bytes[first.len..], rest);
+    try expectPreviewCopy(control, 2, "video/mp4", bytes);
     try std.testing.expect(control.releaseFilePreview(2));
 
     bytes[4] = 'b';
@@ -22841,10 +22837,14 @@ test "file preview describes and delivers a delivered video in place and leaves 
     defer std.testing.allocator.free(root);
     const bytes = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2 SECRET-KEY is never read to describe";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "clip.mp4", .data = bytes });
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testImagePreviewRuntime(control, root);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     try recordTestOutput(control, @splat(3), "clip.mp4");
     const output: FileTarget = .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(3) } };
     var capture: PreviewTestCapture = .{};
@@ -22885,10 +22885,14 @@ test "file preview describes and delivers audio in its own type, as an output an
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testImagePreviewRuntime(control, root);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     try recordTestOutput(control, @splat(3), "speech.bin");
     const targets = [_]FileTarget{
         .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(3) } },
@@ -22913,7 +22917,7 @@ test "file preview describes and delivers audio in its own type, as an output an
         try capture.wait(control);
         try std.testing.expectEqual(FilePreviewState.ready, capture.state);
         try std.testing.expectEqualStrings(sample[0], capture.image.?.media_type);
-        try std.testing.expectEqualStrings(sample[1], try control.readFilePreviewMedia(id, 0));
+        try expectPreviewCopy(control, id, sample[0], sample[1]);
         try std.testing.expect(control.releaseFilePreview(id));
     };
     // Delivering it scans every byte it holds.
@@ -23029,10 +23033,14 @@ test "file preview derives a thumbnail and fits an original past the limits, sca
     std.mem.writeInt(u16, jpeg[7..9], 6016, .big);
     std.mem.writeInt(u16, jpeg[9..11], 6016, .big);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = &jpeg ++ "trailer SECRET-KEY" });
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try initTestRuntimeWithLimits(control, testLimits(), .{ .attachment_images = .{ .decode_fn = Decoder.decode } });
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     try bindTestImageWorkspace(control, root);
 
     var thumbnail: PreviewTestCapture = .{};
@@ -23057,8 +23065,11 @@ test "file preview derives a thumbnail and fits an original past the limits, sca
     try std.testing.expectEqual(@as(u32, 2880), fit.height);
     try std.testing.expectEqual(@as(u32, 6016), fit.original.?.width);
     try std.testing.expectEqualStrings("image/jpeg", fit.media_type);
-    const first = try control.readFilePreviewMedia(fit.id, 0);
-    try std.testing.expect(std.mem.startsWith(u8, first, "\xff\xd8\xff"));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const encoded = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, (try control.filePreviewCopy(fit.id, &path)).path, std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expectEqual(fit.size_bytes, encoded.len);
+    try std.testing.expect(std.mem.startsWith(u8, encoded, "\xff\xd8\xff"));
     try std.testing.expect(control.releaseFilePreview(fit.id));
 
     // Text has no thumbnail.
@@ -23068,44 +23079,6 @@ test "file preview derives a thumbnail and fits an original past the limits, sca
     try text.wait(control);
     try std.testing.expectEqual(FilePreviewState.unsupported, text.state);
     try std.testing.expect(text.thumbnail == null);
-}
-
-test "file preview immutable original transfer is sequential and revoked by security epoch" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(root);
-    const bytes = try std.testing.allocator.alloc(u8, file_preview_chunk_bytes + 17);
-    defer std.testing.allocator.free(bytes);
-    @memset(bytes, 'a');
-    const jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00" ++ "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9";
-    @memcpy(bytes[0..jpeg.len], jpeg);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = bytes });
-    const control = try std.testing.allocator.create(Runtime);
-    defer std.testing.allocator.destroy(control);
-    try testImagePreviewRuntime(control, root);
-    defer control.deinit();
-    var capture: PreviewTestCapture = .{};
-    _ = control.beginFilePreview(72, testReference(7, "file-3-1-1-1"));
-    for (0..5000) |_| {
-        control.drainFilePreviewCompletions(capture.sink());
-        if (capture.calls != 0) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expectEqual(@as(usize, 1), capture.calls);
-    try std.testing.expectEqual(FilePreviewState.ready, capture.state);
-    const image = capture.image.?;
-    try std.testing.expectEqual(bytes.len, image.size_bytes);
-    try std.testing.expectEqualStrings("image/jpeg", image.media_type);
-    try std.testing.expectError(error.InvalidOffset, control.readFilePreviewMedia(image.id, 1));
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = "replaced on disk" });
-    const first = try control.readFilePreviewMedia(image.id, 0);
-    try std.testing.expectEqualSlices(u8, bytes[0..file_preview_chunk_bytes], first);
-    try std.testing.expectError(error.InvalidOffset, control.readFilePreviewMedia(image.id, 0));
-    control.invalidateProjectionSecurity();
-    try std.testing.expectError(error.StaleSecurityEpoch, control.readFilePreviewMedia(image.id, file_preview_chunk_bytes));
-    try std.testing.expect(!control.hasFilePreviews());
-    try std.testing.expect(control.releaseFilePreview(image.id));
 }
 
 /// A Workspace with `image.jpg` and the MP4 output `clip.mp4`, whose previews
@@ -23173,9 +23146,9 @@ fn expectPreviewCopy(control: *Runtime, id: u64, media_type: []const u8, bytes: 
     const copy = try control.filePreviewCopy(id, &buffer);
     try std.testing.expectEqualStrings(media_type, copy.media_type);
     try std.testing.expect(std.fs.path.isAbsolute(copy.path));
-    const read = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, copy.path, std.testing.allocator, .limited(4096));
+    const read = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, copy.path, std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(read);
-    try std.testing.expectEqualStrings(bytes, read);
+    try std.testing.expectEqualSlices(u8, bytes, read);
 }
 
 test "file preview hands over a copy of what was checked until it is released" {
@@ -23188,7 +23161,7 @@ test "file preview hands over a copy of what was checked until it is released" {
     try std.testing.expectEqual(staged_jpeg.len, picture.image.?.size_bytes);
     const clip = try fixture.open(2, PreviewCopyFixture.clip);
     try std.testing.expectEqual(FilePreviewState.ready, clip.state);
-    try std.testing.expect(clip.image.?.version.? != picture.image.?.version.?);
+    try std.testing.expect(clip.image.?.version != picture.image.?.version);
     // The files themselves may change meanwhile.
     try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = "other" });
     try fixture.tmp.dir.deleteFile(std.testing.io, "clip.mp4");
@@ -23207,7 +23180,7 @@ test "file preview hands over a copy of what was checked until it is released" {
     // The same content again is known by its version.
     try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = staged_jpeg });
     const again = try fixture.open(3, PreviewCopyFixture.image);
-    try std.testing.expectEqual(picture.image.?.version.?, again.image.?.version.?);
+    try std.testing.expectEqual(picture.image.?.version, again.image.?.version);
     try std.testing.expect(control.releaseFilePreview(3));
 }
 
@@ -23267,7 +23240,6 @@ test "file preview keeps what is played past every deadline and ends an image th
     _ = try fixture.open(2, PreviewCopyFixture.clip);
     for (&control.preview_media) |*slot| if (slot.*) |*held| {
         held.created_at = held.created_at.subDuration(.fromMilliseconds(31_000));
-        held.touched_at = held.created_at;
     };
     var capture: PreviewTestCapture = .{};
     control.drainFilePreviewCompletions(capture.sink());
@@ -23311,6 +23283,14 @@ test "file preview answers once when its copy fails, is cancelled or is too many
     try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(111, PreviewCopyFixture.image)).state);
     try std.testing.expect(control.releaseFilePreview(100));
     try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(112, PreviewCopyFixture.clip)).state);
+    // Where the directory for them could not be opened each says so.
+    control.preview_lane.copies = null;
+    for ([_]FileTarget{ PreviewCopyFixture.image, PreviewCopyFixture.clip }, 0..) |target, index| {
+        const before = records.count;
+        try std.testing.expectEqual(FilePreviewState.failed, (try fixture.open(120 + index, target)).state);
+        try std.testing.expectEqual(before + 1, records.count);
+    }
+    control.preview_lane.copies = fixture.copies.copies();
 }
 
 test "file preview leaves no copy behind when Product Control ends with some handed over and one being written" {
@@ -24704,10 +24684,14 @@ test "Tool slots grow while a snapshot read and a file preview are in flight" {
     const jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00" ++ "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9";
     @memcpy(bytes[0..jpeg.len], jpeg);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = &bytes });
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testImagePreviewRuntime(control, root);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     // The preview fixture's Workspace also needs a catalog to be projected.
     try control.skill.registerWorkspaceOwned(.{
         .id = 2,

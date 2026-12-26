@@ -96,7 +96,7 @@ const control_fields = [_]Field{
     .{ .name = "attachment_lane", .type_name = "*staging.Lane", .category = .lane },
     .{ .name = "preview_executor", .type_name = "*executor.Executor", .category = .lane },
     .{ .name = "preview_lane", .type_name = "*file_preview.Lane", .category = .lane },
-    .{ .name = "preview_media", .type_name = "[3]?runtime.Runtime__struct_#", .category = .lane },
+    .{ .name = "preview_media", .type_name = "[7]?runtime.PreviewMediaSlot", .category = .lane },
     .{ .name = "file_change_store", .type_name = "?*file_change_store.FileStore", .category = .component },
     .{ .name = "file_change_executor", .type_name = "?*executor.Executor", .category = .lane },
     .{ .name = "file_change_lane", .type_name = "?*file_change_io.Lane", .category = .lane },

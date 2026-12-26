@@ -4,7 +4,6 @@ import {
   PreviewImageSecurityError as StaleSecurity,
 } from "./preview-image-pool.ts";
 import type { NativeSdkJson } from "@native-sdk/cli";
-import { maxPreviewPlaybackBytes } from "../contracts/contracts.ts";
 import type {
   FileDescriptionResult,
   FilePreview,
@@ -22,7 +21,6 @@ import {
   decodeMediaThumbnail,
   decodeFileDescription,
   decodeFilePreview,
-  decodePreviewChunk,
   decodePreviewRelease,
   decodeWorkspaceDirectory,
 } from "../contracts/decode-contracts.ts";
@@ -49,10 +47,7 @@ function delay(ms: number, signal: AbortSignal) {
 }
 
 type Invoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
-type MediaDescriptor = Extract<
-  NonNullable<FilePreviewResponse["video" | "audio" | "image"]>,
-  { token: string }
->;
+type PlaybackDescriptor = NonNullable<FilePreviewResponse["video" | "audio"]>;
 /** Loads what an address the Host gave stands for, whole. */
 type LoadAddress = (address: string, signal: AbortSignal) => Promise<Blob>;
 const loadAddress: LoadAddress = async (address, signal) => {
@@ -60,7 +55,6 @@ const loadAddress: LoadAddress = async (address, signal) => {
   if (!response.ok) throw Error("The preview address is not answered");
   return response.blob();
 };
-type PreviewKey = { generation: string; previewId: string };
 /// A stable per-window key for one target's decoded resource. Its parts are
 /// already the identity the Host resolves, so no two targets collide.
 function mediaKey(target: ThumbnailTarget): string {
@@ -106,7 +100,6 @@ export class FilePreviewLoader {
   private readonly generation: () => string | undefined;
   private readonly images: PreviewImagePool;
   private readonly playbacks = new Map<() => void, string>();
-  private playbackBytes = 0;
   private readonly loadAddress: LoadAddress;
   constructor(
     invoke: Invoke,
@@ -166,7 +159,7 @@ export class FilePreviewLoader {
     return this.loadTarget(commands.previewFile, target, options);
   }
   /// The viewer tier for a registered image: the original, under the same
-  /// grant, chunk transfer, capacity and security rules as any other preview.
+  /// address, capacity and security rules as any other preview.
   loadAttachment(
     target: MediaTarget,
     options: FilePreviewLoadOptions = {},
@@ -456,59 +449,21 @@ export class FilePreviewLoader {
           if (this.epoch === null) this.epoch = descriptor.securityEpoch;
           if (this.epoch !== descriptor.securityEpoch)
             throw new StaleSecurity();
-          if (played?.address !== undefined) {
-            const { address, version } = played;
-            const reservation = this.reservePlayback(
-              0,
-              played.securityEpoch,
+          if (played) {
+            const { playback, release } = this.holdPlayback(
+              played,
               // Nothing else tells the Host, so it is told again if need be.
               () =>
                 void releaseHost().catch(() => releaseHost().catch(() => {})),
             );
             handedOn = true;
-            reservation.setAddress(address, version);
             return {
               state: "ready",
               content: "",
               truncated: false,
               redacted: false,
-              [response.video ? "video" : "audio"]: reservation.playback,
-              release: reservation.release,
-            };
-          }
-          if (played) {
-            const reservation = this.reservePlayback(
-              played.sizeBytes,
-              played.securityEpoch,
-            );
-            disposeReservation = reservation.release;
-            const parts: Uint8Array<ArrayBuffer>[] = [];
-            const error = await this.readMedia(
-              key,
-              played,
-              signal,
-              reservation.playback.valid,
-              (base64) => {
-                const binary = atob(base64);
-                const bytes = new Uint8Array(binary.length);
-                for (let index = 0; index < binary.length; index++)
-                  bytes[index] = binary.charCodeAt(index);
-                parts.push(bytes);
-              },
-            );
-            if (error) return { ...failed(), state: error };
-            await releaseHost();
-            check(signal);
-            if (!reservation.playback.valid()) throw new StaleSecurity();
-            reservation.setSource(new Blob(parts, { type: played.mediaType }));
-            disposeReservation = undefined;
-            return {
-              state: "ready",
-              content: "",
-              truncated: false,
-              redacted: false,
-              [response.video ? "video" : "audio"]: reservation.playback,
-              release: reservation.release,
+              [response.video ? "video" : "audio"]: playback,
+              release,
             };
           }
           const imageDescriptor = response.image!;
@@ -525,48 +480,17 @@ export class FilePreviewLoader {
           disposeReservation = dispose;
           const releaseReceipt = await this.images.receive(signal, priority);
           try {
-            if (imageDescriptor.address !== undefined) {
-              const bytes = await this.loadAddress(
-                imageDescriptor.address,
-                signal,
-              ).catch(() => null);
-              check(signal);
-              await releaseHost();
-              check(signal);
-              if (
-                !image.valid() ||
-                this.epoch !== imageDescriptor.securityEpoch
-              )
-                throw new StaleSecurity();
-              if (bytes?.size !== imageDescriptor.sizeBytes) return failed();
-              reservation.setSource(bytes);
-              disposeReservation = undefined;
-              return {
-                state: "ready",
-                content: "",
-                truncated: false,
-                redacted: false,
-                image,
-                release: dispose,
-              };
-            }
-            const parts: string[] = [];
-            const error = await this.readMedia(
-              key,
-              imageDescriptor,
+            const bytes = await this.loadAddress(
+              imageDescriptor.address,
               signal,
-              image.valid,
-              (data) => parts.push(data),
-            );
-            if (error) return { ...failed(), state: error };
+            ).catch(() => null);
+            check(signal);
             await releaseHost();
             check(signal);
-            if (!image.valid() || this.epoch !== descriptor.securityEpoch)
+            if (!image.valid() || this.epoch !== imageDescriptor.securityEpoch)
               throw new StaleSecurity();
-            reservation.setSource(
-              `data:${imageDescriptor.mediaType};base64,${parts.join("")}`,
-            );
-            parts.length = 0;
+            if (bytes?.size !== imageDescriptor.sizeBytes) return failed();
+            reservation.setSource(bytes);
           } finally {
             releaseReceipt();
           }
@@ -605,90 +529,29 @@ export class FilePreviewLoader {
     }
   }
 
-  private async readMedia(
-    key: PreviewKey,
-    descriptor: MediaDescriptor,
-    signal: AbortSignal,
-    valid: () => boolean,
-    append: (base64: string) => void,
-  ): Promise<"restricted" | "error" | undefined> {
-    const command = descriptor.mediaType.startsWith("video/")
-      ? commands.readPreviewVideo
-      : descriptor.mediaType.startsWith("audio/")
-        ? commands.readPreviewAudio
-        : commands.readPreviewImage;
-    for (let offset = 0; offset < descriptor.sizeBytes;) {
-      check(signal);
-      if (!valid() || this.epoch !== descriptor.securityEpoch)
-        throw new StaleSecurity();
-      const chunk = decodePreviewChunk(
-        await this.invoke(command, {
-          ...key,
-          token: descriptor.token,
-          securityEpoch: descriptor.securityEpoch,
-          offset: String(offset),
-        }),
-      );
-      check(signal);
-      if (chunk.state === "stale_security") throw new StaleSecurity();
-      if (chunk.state !== "ready")
-        return chunk.state === "restricted" ? "restricted" : "error";
-      const count = Math.min(
-        descriptor.chunkBytes,
-        descriptor.sizeBytes - offset,
-      );
-      if (
-        chunk.token !== descriptor.token ||
-        chunk.offset !== offset ||
-        chunk.bytes !== count ||
-        (offset + count < descriptor.sizeBytes &&
-          chunk.dataBase64.includes("="))
-      )
-        throw Error("Invalid preview chunk identity");
-      append(chunk.dataBase64);
-      offset += count;
-    }
-  }
-
-  private reservePlayback(
-    sizeBytes: number,
-    securityEpoch: string,
-    onRelease?: () => void,
+  /// One of the few files that may be played at once: its address, until it
+  /// is let go.
+  private holdPlayback(
+    { address, version, securityEpoch }: PlaybackDescriptor,
+    onRelease: () => void,
   ) {
-    if (
-      this.playbacks.size >= 4 ||
-      this.playbackBytes + sizeBytes > maxPreviewPlaybackBytes
-    )
-      throw new Capacity();
-    this.playbackBytes += sizeBytes;
+    if (this.playbacks.size >= 4) throw new Capacity();
     let valid = true;
-    let source = "";
-    let bytes: Blob | null = null;
-    let version: string | undefined;
     const listeners = new Set<() => void>();
     const release = () => {
       if (!valid) return;
       valid = false;
       this.playbacks.delete(release);
-      this.playbackBytes -= sizeBytes;
-      if (bytes) URL.revokeObjectURL(source);
-      onRelease?.();
-      source = "";
-      bytes = null;
+      onRelease();
       for (const notify of listeners) notify();
       listeners.clear();
     };
     this.playbacks.set(release, securityEpoch);
     const playback: FilePreviewPlayback = {
       get src() {
-        return source;
+        return valid ? address : "";
       },
-      get bytes() {
-        return bytes;
-      },
-      get version() {
-        return version;
-      },
+      version,
       valid: () => valid,
       subscribe: (listener) => {
         listeners.add(listener);
@@ -697,18 +560,6 @@ export class FilePreviewLoader {
         };
       },
     };
-    return {
-      playback,
-      release,
-      setAddress: (address: string, of: string) => {
-        source = address;
-        version = of;
-      },
-      setSource: (blob: Blob) => {
-        if (!valid) return;
-        source = URL.createObjectURL(blob);
-        bytes = blob;
-      },
-    };
+    return { playback, release };
   }
 }
