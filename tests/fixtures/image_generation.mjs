@@ -64,6 +64,7 @@ let active = 0;
 let imageCalls = 0;
 let dialogueCalls = 0;
 let videoPolls = 0;
+let videosCreated = 0;
 let pictureDownloads = 0;
 // Where a "picture" mode's answer says its picture is: the test's transport
 // brings the made-up HTTPS origin here.
@@ -77,6 +78,31 @@ function gatewayError(response, status, type, message) {
   return response.end(
     JSON.stringify({ error: { message, type, code: null } }) + "\n",
   );
+}
+// An Anthropic answer that asks for one tool call, asking for `calls` of the
+// same side by side.
+function withParallelCalls(body, calls) {
+  const events = body
+    .trim()
+    .split("\n\n")
+    .map((line) => JSON.parse(line.slice(6)));
+  const call = events.slice(1, 4);
+  for (let index = 1; index < calls; index++)
+    events.splice(
+      1 + 3 * index,
+      0,
+      ...call.map((event) => ({
+        ...event,
+        index,
+        ...(event.content_block && {
+          content_block: {
+            ...event.content_block,
+            id: `parallel_${index + 1}`,
+          },
+        }),
+      })),
+    );
+  return events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
 }
 // The whole create request, byte for byte: seedance-2.0-fast's parameters,
 // lowercase resolution, no audio field.
@@ -239,12 +265,14 @@ const server = createServer(async (request, response) => {
     if (request.url === "/v1/videos" || request.url.startsWith("/v1/videos/")) {
       const videoAcceptEncoding = request.headersDistinct["accept-encoding"];
       const videoToken =
-        mode === "video-product" && request.method === "GET"
+        mode.startsWith("video-product") && request.method === "GET"
           ? "synthetic-image-key-b"
           : "synthetic-image-key";
       if (!mp4 || request.headers.authorization !== `Bearer ${videoToken}`)
         throw Error("video credential or fixture mode");
-      const id = "video_fixture";
+      const [, second = ""] =
+        /^\/v1\/videos\/video_fixture(_2)?(?:\/|$)/.exec(request.url) ?? [];
+      const id = `video_fixture${second}`;
       if (request.method === "POST" && request.url === "/v1/videos") {
         const video = Buffer.concat(chunks).toString();
         if (video !== videoCreateBody) throw Error(`video payload ${video}`);
@@ -255,7 +283,11 @@ const server = createServer(async (request, response) => {
         }
         if (mode === "video-repeat") return request.socket.destroy();
         response.writeHead(200, { "content-type": "application/json" });
-        return response.end(JSON.stringify({ task_id: id, status: "queued" }));
+        const created =
+          mode === "video-product-pair" && videosCreated++ ? `${id}_2` : id;
+        return response.end(
+          JSON.stringify({ task_id: created, status: "queued" }),
+        );
       }
       if (request.method !== "GET" || chunks.length)
         throw Error("video read method");
@@ -279,6 +311,9 @@ const server = createServer(async (request, response) => {
           return response.end();
         }
         response.writeHead(200, { "content-type": "application/json" });
+        // The second of two is not made before the test says so.
+        if (second && !existsSync(join(dirname(tracePath), "second-video")))
+          return response.end(JSON.stringify({ id, status: "in_progress" }));
         return response.end(
           JSON.stringify({
             id,
@@ -1223,11 +1258,14 @@ const server = createServer(async (request, response) => {
       return response.end(
         results.length && !requestAgain
           ? protocolTextSse("anthropic", "video fixture completed")
-          : protocolToolSse(
-              "anthropic",
-              payload.messages.length,
-              "GenerateVideo",
-              { prompt: "A black screen" },
+          : withParallelCalls(
+              protocolToolSse(
+                "anthropic",
+                payload.messages.length,
+                "GenerateVideo",
+                { prompt: "A black screen" },
+              ),
+              mode === "video-product-pair" ? 2 : 1,
             ),
       );
     }
@@ -1428,38 +1466,7 @@ const server = createServer(async (request, response) => {
           mode,
         )
       ) {
-        const events = body
-          .trim()
-          .split("\n\n")
-          .map((line) => JSON.parse(line.slice(6)));
-        const second = events.slice(1, 4).map((e) => ({
-          ...e,
-          index: 1,
-          ...(e.content_block
-            ? {
-                content_block: { ...e.content_block, id: "image_parallel_2" },
-              }
-            : {}),
-        }));
-        events.splice(4, 0, ...second);
-        if (mode === "concurrent-quota")
-          events.splice(
-            7,
-            0,
-            ...second.map((e) => ({
-              ...e,
-              index: 2,
-              ...(e.content_block
-                ? {
-                    content_block: {
-                      ...e.content_block,
-                      id: "image_parallel_3",
-                    },
-                  }
-                : {}),
-            })),
-          );
-        body = events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("");
+        body = withParallelCalls(body, mode === "concurrent-quota" ? 3 : 2);
       }
     } else if (mode === "read-large" && seen === 1) {
       const text =

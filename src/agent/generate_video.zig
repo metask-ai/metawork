@@ -77,7 +77,7 @@ test "GenerateVideo submits again after a concurrency refusal and names what a r
             @memcpy(out[0..13], "synthetic-key");
             return 13;
         }
-        fn commit(_: *anyopaque, _: *std.Io.Reader, _: ?u64, _: *const http.Cancellation) media_job.Outcome {
+        fn commit(_: *anyopaque, _: *const media_job.Id, _: ?*std.Io.Reader, _: ?u64, _: *const http.Cancellation) media_job.Outcome {
             @panic("no video arrives");
         }
     };

@@ -5,6 +5,7 @@
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const agent = @import("metawork_agent_contract");
+const media_jobs = @import("media_jobs.zig");
 const std = @import("std");
 const task_policy = @import("product_task_policy");
 const task_state = @import("product_task_state");
@@ -238,6 +239,16 @@ pub fn admitEventOutput(
 /// path: shown again, the path keeps its identity and takes the new facts and
 /// the new place. An output takes the place the Run's reply has reached.
 pub fn admitOutput(
+    context: *EventContext,
+    task: *task_state.Task,
+    run: *task_state.RunRecord,
+    receipt: *const agent.OutputReceipt,
+) task_state.EventProjectionError!void {
+    try recordOutput(context, task, run, receipt);
+    media_jobs.delivered(context.runtime, run, receipt.pathView());
+}
+
+fn recordOutput(
     context: *EventContext,
     task: *task_state.Task,
     run: *task_state.RunRecord,

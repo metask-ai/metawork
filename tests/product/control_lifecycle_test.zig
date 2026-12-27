@@ -19614,7 +19614,7 @@ const JobAdmissionProbe = struct {
         const self: *@This() = @ptrCast(@alignCast(context));
         self.released += 1;
     }
-    fn output(_: *anyopaque, _: *std.Io.Reader, _: ?u64, _: *const lifecycle.CompletionCancellation) lifecycle.MediaJobOutcome {
+    fn output(_: *anyopaque, _: *const lifecycle.MediaJobId, _: ?*std.Io.Reader, _: ?u64, _: *const lifecycle.CompletionCancellation) lifecycle.MediaJobOutcome {
         @panic("this Product lifecycle scenario must not execute media effects");
     }
 };

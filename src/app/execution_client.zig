@@ -1920,9 +1920,11 @@ fn performCallback(
             var cancellation: contract.http_transport.Cancellation = .{};
             callback.watchHttp(&cancellation);
             defer callback.unwatchHttp();
-            var reader = std.Io.Reader.fixed(request.bytes);
+            const id = contract.MediaJobId.init(request.job_id) catch
+                return encodeAnswer(generation, method, .{ .failed = .{ .output_failed = .resource } });
+            var reader = std.Io.Reader.fixed(request.bytes orelse "");
             const output = job.output;
-            return encodeAnswer(generation, method, output.commit_fn(output.context, &reader, request.length, &cancellation));
+            return encodeAnswer(generation, method, output.commit_fn(output.context, &id, if (request.bytes != null) &reader else null, request.length, &cancellation));
         },
         .mcp_release => {
             generation.calls_mutex.lockUncancelable(io);

@@ -41,6 +41,7 @@ const shared_holder = @import("shared_holder.zig");
 const shared_page = @import("shared_page.zig");
 const title_job = @import("title_job.zig");
 const shared_change_job = @import("shared_change_job.zig");
+const media_fetch = @import("media_fetch.zig");
 const permission_review = @import("product_permission_review");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const attachment_staging = @import("product_attachment_staging");
@@ -1032,6 +1033,8 @@ pub const Configuration = struct {
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// The history writer's readback backoff (history_writer.zig).
     history_readback_timer: history_writer.ReadbackTimer = .{},
+    /// Runs while an ended Run has a file to fetch (media_fetch.zig).
+    media_fetch_timer: media_fetch.Timer = .{},
     /// Once a second while a Task has a shared Session (shared_holder.zig).
     shared_session_timer: shared_holder.Timer = .{},
     /// For quitting while a call about a shared conversation does not end.
@@ -2183,6 +2186,7 @@ pub const Runtime = struct {
     image_run_preparation: ?control_ports.ImageRunPreparation = null,
     video_run_preparation: ?control_ports.MediaJobPreparation = null,
     audio_run_preparation: ?control_ports.MediaJobPreparation = null,
+    media_fetch_preparation: ?control_ports.MediaFetchPreparation = null,
     account_authorization: ?account_contract.AuthorizationQuery = null,
     /// Lends the signed-in account's picture to the thumbnail tier.
     account_avatar: ?account_contract.AvatarSource = null,
@@ -2197,6 +2201,7 @@ pub const Runtime = struct {
     permission_jobs: permission_job.Jobs = .{},
     automatic_title_jobs: title_job.Jobs = .{},
     shared_change_jobs: shared_change_job.Jobs = .{},
+    media_fetch: media_fetch.Lane = .{},
     mcp: ?mcp_runtime.Runtime = null,
 
     pub fn init(
@@ -2466,6 +2471,7 @@ pub const Runtime = struct {
             .unattended_wait_timer = configuration.unattended_wait_timer,
             .history_writer = .{ .timer = configuration.history_readback_timer, .health = task_persistence_health },
             .shared_holder = .{ .timer = configuration.shared_session_timer, .end_execution = configuration.end_execution },
+            .media_fetch = .{ .timer = configuration.media_fetch_timer },
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
             .inbox = .init(allocator),
@@ -4149,6 +4155,7 @@ pub const Runtime = struct {
         // Workspace's files outlives it, even if closing its Sessions fails
         // below and the Workspace stays.
         if (self.workspace_revocation) |revocation| revocation.revoke_fn(revocation.context, workspace.canonical_root);
+        media_fetch.cancelUnwanted(self);
         self.updateBoundSkillWorkspace(workspace);
         self.bumpRevision();
         defer self.reapTaskInputResources();
@@ -6145,6 +6152,11 @@ pub const Runtime = struct {
         self.syncLifecycle();
     }
 
+    /// The timer behind fetching what ended Runs were not given fired.
+    pub fn onMediaFetchTimer(self: *Runtime) void {
+        media_fetch.onTimer(self);
+    }
+
     /// The history writer's readback timer fired.
     pub fn onHistoryReadbackTimer(self: *Runtime) void {
         self.history_writer.onTimer();
@@ -6236,6 +6248,7 @@ pub const Runtime = struct {
         }
 
         const deletion = task_driver.driveDeletions(self);
+        media_fetch.cancelUnwanted(self);
         const shared = self.syncSharedChanges();
         if (requested or shared or deletion.changed) self.bumpRevision();
         if (deletion.failed) |failure| if (failure.task_id == task_id) {
@@ -7742,6 +7755,7 @@ pub const Runtime = struct {
         self.beginShutdown();
         self.shutdownPermissionReviews();
         self.shutdownAutomaticTitleJobs();
+        media_fetch.shutdown(self);
         self.shutdownAttachmentStagingExecutor();
         self.shutdownFilePreviewExecutor();
         self.shutdownFileChangeExecutor();
@@ -10166,6 +10180,10 @@ pub const Runtime = struct {
 
     pub fn setAudioRunPreparation(self: *Runtime, preparation: ?control_ports.MediaJobPreparation) void {
         self.audio_run_preparation = preparation;
+    }
+
+    pub fn setMediaFetchPreparation(self: *Runtime, preparation: ?control_ports.MediaFetchPreparation) void {
+        self.media_fetch_preparation = preparation;
     }
 
     pub fn setFileDeliveryPreparation(self: *Runtime, preparation: ?control_ports.FileDeliveryPreparation) void {
@@ -29019,6 +29037,553 @@ test "Output registration waits for terminal receipt drain, deduplicates, and pe
     try std.testing.expectEqualStrings("results/年度报告.docx", output.locator);
     try std.testing.expectEqual(@as(u64, 51), output.size_bytes.?);
     try std.testing.expectEqual(@as([32]u8, @splat(9)), output.sha256.?);
+}
+
+/// A Run's callbacks and the gateway behind Task 3, Run 7: what the Run noted
+/// of its videos, and what looking at one from outside the Run comes to.
+const MediaFetchHarness = struct {
+    const Answer = enum { pending, done, unreachable_gateway, unknown_job, failed, refused_file, unwritable, held, held_file };
+
+    main_thread_id: std.Thread.Id,
+    answer: Answer = .pending,
+    now_ms: u64 = 1_000,
+    unix_ms: u64 = 1_800_000_000_000,
+    signed_in: bool = true,
+    generation: u64 = 1,
+    notes: std.ArrayList(product_task.MediaJobNote) = .empty,
+    notes_taken: usize = 0,
+    submissions: std.atomic.Value(usize) = .init(0),
+    queries: std.atomic.Value(usize) = .init(0),
+    downloads: std.atomic.Value(usize) = .init(0),
+    last_job: [32]u8 = @splat(0),
+    cancelled: std.atomic.Value(bool) = .init(false),
+    entered: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+    released: usize = 0,
+    armed: usize = 0,
+    /// The user deleted what the Run saved.
+    file_gone: bool = false,
+
+    fn deinit(self: *MediaFetchHarness) void {
+        self.notes.deinit(std.testing.allocator);
+    }
+
+    fn configuration(self: *MediaFetchHarness, history: *TestTaskPersistence, restored: ?[]const u8) Configuration {
+        return .{
+            .change_notifier = test_control_wakes.notifier(),
+            .task_persistence = history.capability(restored),
+            .run_clock = .{ .context = self, .now_ms_fn = now, .now_unix_ms_fn = unixNow },
+            .media_fetch_timer = .{ .context = self, .enabled = true, .arm_after = arm },
+        };
+    }
+
+    fn bind(self: *MediaFetchHarness, control: *Runtime) void {
+        control.setMediaFetchPreparation(.{ .context = self, .prepare_fn = prepare });
+        control.setFileDeliveryPreparation(.{ .context = self, .prepare_fn = prepareDelivery });
+    }
+
+    /// Gives the Run the capability its callbacks note its videos on.
+    fn start(self: *MediaFetchHarness, control: *Runtime) !void {
+        self.bind(control);
+        const run = &control.testTask(3).?.durable.runs[0].?;
+        run.video_execution = .{
+            .candidate = try .copy(std.testing.allocator, .video, "video-model", "synthetic-video-key", 1),
+            .transport = self.transport(),
+            .output = .{ .context = self, .commit_fn = save },
+            .release_output_fn = releaseNothing,
+            .take_note_fn = takeNote,
+        };
+        try run.video_execution.?.authorization.enable(std.testing.allocator, std.testing.io, "synthetic-video-key", 1);
+    }
+
+    fn submitted(self: *MediaFetchHarness, id: []const u8) !void {
+        try self.notes.append(std.testing.allocator, .{ .submitted = .{ .kind = .video, .id = try .init(id), .submitted_at_unix_ms = self.unix_ms } });
+    }
+
+    fn saved(self: *MediaFetchHarness, id: []const u8, path: []const u8) !void {
+        try self.notes.append(std.testing.allocator, .{ .saved = .{ .id = try .init(id), .file = try .init(path, 28) } });
+    }
+
+    fn ended(self: *MediaFetchHarness, id: []const u8) !void {
+        try self.notes.append(std.testing.allocator, .{ .ended = try .init(id) });
+    }
+
+    fn finish(_: *MediaFetchHarness, control: *Runtime) !void {
+        const run = &control.testTask(3).?.durable.runs[0].?;
+        try std.testing.expect(commitTerminal(run, .stopped, .stopped, .user_cancel, .reusable, "", false));
+        finalizeTestTerminalEvents(control);
+    }
+
+    /// Passes until no look is under way.
+    fn settle(_: *MediaFetchHarness, control: *Runtime) !void {
+        var wait = beginTestControlWait(control);
+        while (true) : (try wait.next()) {
+            control.syncLifecycle();
+            if (std.mem.allEqual(?*media_fetch.Jobs.Job, &control.media_fetch.jobs.jobs, null)) return;
+        }
+    }
+
+    /// The timer, `after_ms` later.
+    fn tick(self: *MediaFetchHarness, control: *Runtime, after_ms: u64) !void {
+        self.now_ms += after_ms;
+        self.unix_ms += after_ms;
+        control.onMediaFetchTimer();
+        try self.settle(control);
+    }
+
+    fn requests(self: *const MediaFetchHarness) [3]usize {
+        return .{ self.submissions.load(.acquire), self.queries.load(.acquire), self.downloads.load(.acquire) };
+    }
+
+    fn now(context: ?*anyopaque) ?u64 {
+        return @as(*MediaFetchHarness, @ptrCast(@alignCast(context.?))).now_ms;
+    }
+
+    fn unixNow(context: ?*anyopaque) ?u64 {
+        return @as(*MediaFetchHarness, @ptrCast(@alignCast(context.?))).unix_ms;
+    }
+
+    fn arm(context: ?*anyopaque, delay_ms: u64) bool {
+        const self: *MediaFetchHarness = @ptrCast(@alignCast(context.?));
+        std.debug.assert(delay_ms == 30_000);
+        self.armed += 1;
+        return true;
+    }
+
+    fn takeNote(context: *anyopaque) ?product_task.MediaJobNote {
+        const self: *MediaFetchHarness = @ptrCast(@alignCast(context));
+        if (self.notes_taken == self.notes.items.len) return null;
+        defer self.notes_taken += 1;
+        return self.notes.items[self.notes_taken];
+    }
+
+    fn prepare(context: *anyopaque, kind: lifecycle.MediaJobKind, authority: product_workspace.TaskAuthority) ?control_ports.MediaFetch {
+        const self: *MediaFetchHarness = @ptrCast(@alignCast(context));
+        std.debug.assert(std.Thread.getCurrentId() == self.main_thread_id and kind == .video and authority.id == 1);
+        if (!self.signed_in) return null;
+        return .{
+            .input = .{
+                .endpoint = "https://video.example.test/v1/videos",
+                .source = "fixture-source",
+                .credential = .{ .context = self, .read_fn = readCredential },
+                .transport = self.transport(),
+                .output = .{ .context = self, .commit_fn = save },
+            },
+            .credential_generation = self.generation,
+            .context = self,
+            .release_fn = releaseFetch,
+        };
+    }
+
+    fn releaseNothing(_: *anyopaque) void {}
+
+    fn releaseFetch(context: *anyopaque) void {
+        @as(*MediaFetchHarness, @ptrCast(@alignCast(context))).released += 1;
+    }
+
+    fn readCredential(_: *anyopaque, buffer: []u8) ?usize {
+        const token = "synthetic-video-key";
+        @memcpy(buffer[0..token.len], token);
+        return token.len;
+    }
+
+    fn transport(self: *MediaFetchHarness) lifecycle.http_transport.Transport {
+        return .{ .context = self, .perform_fn = perform };
+    }
+
+    fn hold(self: *MediaFetchHarness, cancellation: *const lifecycle.http_transport.Cancellation) lifecycle.http_transport.Error {
+        self.entered.set(std.testing.io);
+        cancellation.wait(std.testing.io);
+        self.cancelled.store(true, .release);
+        return error.Cancelled;
+    }
+
+    fn perform(context: ?*anyopaque, request: lifecycle.http_transport.HttpRequest, cancellation: *const lifecycle.http_transport.Cancellation, buffer: []u8) lifecycle.http_transport.Error!lifecycle.http_transport.Response {
+        const self: *MediaFetchHarness = @ptrCast(@alignCast(context.?));
+        std.debug.assert(std.Thread.getCurrentId() != self.main_thread_id);
+        if (request.method == .post) {
+            _ = self.submissions.fetchAdd(1, .acq_rel);
+            return error.Unexpected;
+        }
+        const stream = request.stream orelse {
+            _ = self.queries.fetchAdd(1, .acq_rel);
+            const id = request.url["https://video.example.test/v1/videos/".len..];
+            @memcpy(self.last_job[0..id.len], id);
+            const status: []const u8 = switch (self.answer) {
+                .unreachable_gateway => return error.ConnectFailed,
+                .unknown_job => return .{ .status = 404, .body = "" },
+                .held => return self.hold(cancellation),
+                .pending => "in_progress",
+                .failed => "failed",
+                .done, .refused_file, .unwritable, .held_file => "completed",
+            };
+            const body = std.fmt.bufPrint(buffer, "{{\"id\":\"{s}\",\"status\":\"{s}\"}}", .{ id, status }) catch return error.ResponseTooLarge;
+            return .{ .status = 200, .body = body };
+        };
+        std.debug.assert(std.mem.endsWith(u8, request.url, "/content"));
+        _ = self.downloads.fetchAdd(1, .acq_rel);
+        var reader: std.Io.Reader = .fixed(if (self.answer == .refused_file) "<html>not a video</html>" else "\x00\x00\x00\x18ftypisom rest of the video");
+        stream.receive_fn(stream.context, "video/mp4", null, &reader);
+        return .{ .status = 200, .body = "" };
+    }
+
+    fn save(context: *anyopaque, _: *const lifecycle.MediaJobId, _: ?*std.Io.Reader, _: ?u64, _: *const lifecycle.http_transport.Cancellation) lifecycle.MediaJobOutcome {
+        const self: *MediaFetchHarness = @ptrCast(@alignCast(context));
+        if (self.answer == .unwritable) return .{ .failed = .{ .output_failed = .filesystem } };
+        if (self.answer == .held_file) {
+            // Saved already when its Run stops wanting it.
+            self.entered.set(std.testing.io);
+            self.release.waitUncancelable(std.testing.io);
+        }
+        var path: [64]u8 = undefined;
+        const name = std.fmt.bufPrint(&path, "generated-videos/video-{d}.mp4", .{self.downloads.load(.acquire)}) catch unreachable;
+        return .{ .saved = lifecycle.MediaJobReceipt.init(name, 28) catch unreachable };
+    }
+
+    fn prepareDelivery(context: *anyopaque, _: product_workspace.TaskAuthority) ?product_task.OwnedFileDelivery {
+        return .{ .input = .{ .context = context, .inspect_fn = inspect }, .release_fn = releaseNothing };
+    }
+
+    fn inspect(context: *anyopaque, path: []const u8, _: *const std.atomic.Value(bool)) lifecycle.FileDeliveryInspection {
+        std.debug.assert(std.mem.startsWith(u8, path, "generated-videos/video-"));
+        if (@as(*MediaFetchHarness, @ptrCast(@alignCast(context))).file_gone) return .{ .failed = .missing };
+        return .{ .verified = .{ .size_bytes = 28, .sha256 = @splat(8), .kind = .video, .modified_ns = 0 } };
+    }
+
+    fn expectView(control: *Runtime, expected: ?[]const u8) !void {
+        var storage: [64 * 1024]u8 = undefined;
+        const snapshot = try control.writeAggregateFixture(&storage);
+        for ([_][]const u8{ "video_one", "video_two" }) |id| try std.testing.expect(std.mem.indexOf(u8, snapshot, id) == null);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, expected orelse return std.testing.expect(std.mem.indexOf(u8, snapshot, "mediaJobs") == null)) != null);
+    }
+};
+
+const making_one_video = "\"mediaJobs\":{\"video\":{\"making\":1,\"lost\":0},\"audio\":{\"making\":0,\"lost\":0}}";
+const lost_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"lost\":1},\"audio\":{\"making\":0,\"lost\":0}}";
+
+test "media fetch: a Run that ended without one of its videos gets it later, once, at the end of its reply" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    try harness.submitted("video_one");
+    try harness.submitted("video_two");
+    control.syncLifecycle();
+    // The Run still follows them itself: kept, not asked about, not shown.
+    try std.testing.expectEqual(@as(usize, 2), run.media_jobs.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_two") != null);
+    try std.testing.expectEqual(@as(usize, 0), harness.armed);
+    try MediaFetchHarness.expectView(&control, null);
+    // Nothing comes of the first; the user stopped the Run before the second.
+    try harness.ended("video_one");
+    try harness.finish(&control);
+    try harness.settle(&control);
+    try std.testing.expectEqual([3]usize{ 0, 1, 0 }, harness.requests());
+    try std.testing.expectEqualStrings("video_two", std.mem.sliceTo(&harness.last_job, 0));
+    try std.testing.expectEqual(@as(usize, 1), harness.armed);
+    try MediaFetchHarness.expectView(&control, making_one_video);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_one") == null);
+
+    // However often a pass runs, 30 seconds lie between two looks.
+    harness.answer = .done;
+    harness.now_ms += 29_999;
+    for (0..3) |_| try harness.settle(&control);
+    try std.testing.expectEqual([3]usize{ 0, 1, 0 }, harness.requests());
+    try harness.tick(&control, 1);
+    try std.testing.expectEqual([3]usize{ 0, 2, 1 }, harness.requests());
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    try std.testing.expectEqualStrings("generated-videos/video-1.mp4", run.outputs.items[0].locator);
+    try std.testing.expectEqual(lifecycle.OutputKind.video, run.outputs.items[0].kind.?);
+    try std.testing.expectEqual(run.outputPartCount(), run.outputs.items[0].anchor.?.after_output_count);
+    try std.testing.expectEqual(@as(usize, 0), run.media_jobs.items.len);
+    try MediaFetchHarness.expectView(&control, null);
+    // One commit holds the output and lets go of the job.
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_two") == null);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "generated-videos/video-1.mp4") != null);
+
+    // Nothing waits: the timer that was armed finds nothing and is not armed again.
+    const armed = harness.armed;
+    try harness.tick(&control, 30_000);
+    try std.testing.expectEqual(armed, harness.armed);
+    try std.testing.expectEqual([3]usize{ 0, 2, 1 }, harness.requests());
+    try std.testing.expectEqual(harness.requests()[1], harness.released);
+}
+
+test "media fetch: a saved video's job is kept until its receipt comes, and goes with it" {
+    const Receipt = enum {
+        /// Its event is applied before a pass took the note of the file.
+        before_the_pass,
+        after_the_pass,
+        /// The path names a credential, so the output does not say it.
+        redacted,
+        /// Its event never came: it is in the tail the Run left.
+        with_the_end,
+    };
+    for (std.enums.values(Receipt)) |receipt| {
+        errdefer std.debug.print("receipt {t}\n", .{receipt});
+        var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+        defer harness.deinit();
+        var storage: [256 * 1024]u8 = undefined;
+        var history = TestTaskPersistence{ .storage = &storage };
+        var control = try testRuntimeWith(harness.configuration(&history, null));
+        defer control.deinit();
+        try harness.start(&control);
+        const run = &control.testTask(3).?.durable.runs[0].?;
+        try harness.submitted("video_one");
+        control.syncLifecycle();
+        const name = if (receipt == .redacted) "SECRET-KEY.mp4" else "video-7.mp4";
+        const path = try std.mem.concat(std.testing.allocator, u8, &.{ "generated-videos/", name });
+        defer std.testing.allocator.free(path);
+        try harness.saved("video_one", path);
+        if (receipt == .after_the_pass) {
+            control.syncLifecycle();
+            try std.testing.expectEqual(@as(usize, 1), run.media_jobs.items.len);
+            try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_one") != null);
+        }
+        if (receipt == .with_the_end)
+            try run.execution.?.terminal_receipts.unsent.append(run.execution.?.allocator, try testOutputReceipt(1, path, 28, .video))
+        else {
+            try applyTestGeneratedMedia(&control, 1, name, .video);
+            try std.testing.expectEqual(@as(usize, 0), run.media_jobs.items.len);
+        }
+        control.syncLifecycle();
+        try harness.finish(&control);
+        for (0..2) |_| try harness.tick(&control, 30_000);
+        try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+        try std.testing.expectEqual(receipt == .redacted, run.outputs.items[0].redacted);
+        try std.testing.expectEqual(@as(usize, 0), run.media_jobs.items.len);
+        try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+        try std.testing.expectEqual(@as(usize, 0), harness.armed);
+        try MediaFetchHarness.expectView(&control, null);
+        try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_one") == null);
+    }
+}
+
+test "media fetch: a video the Run saved and never showed is taken from its file, asking nobody" {
+    for ([_]bool{ false, true }) |file_gone| {
+        errdefer std.debug.print("file gone {}\n", .{file_gone});
+        var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .signed_in = false, .file_gone = file_gone };
+        defer harness.deinit();
+        var storage: [256 * 1024]u8 = undefined;
+        var history = TestTaskPersistence{ .storage = &storage };
+        var control = try testRuntimeWith(harness.configuration(&history, null));
+        defer control.deinit();
+        try harness.start(&control);
+        const run = &control.testTask(3).?.durable.runs[0].?;
+        try harness.submitted("video_one");
+        try harness.saved("video_one", "generated-videos/video-7.mp4");
+        // The computer slept a day before the Run was found cut off.
+        harness.unix_ms += 24 * std.time.ms_per_hour;
+        try harness.finish(&control);
+        try harness.settle(&control);
+        try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+        const page = storage[0..history.len];
+        if (file_gone) {
+            try std.testing.expectEqual(@as(usize, 0), run.outputs.items.len);
+            try MediaFetchHarness.expectView(&control, lost_one_video);
+            try std.testing.expect(std.mem.indexOf(u8, page, "\"lost\":true") != null);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+            try std.testing.expectEqualStrings("generated-videos/video-7.mp4", run.outputs.items[0].locator);
+            try std.testing.expectEqual(run.outputPartCount(), run.outputs.items[0].anchor.?.after_output_count);
+            try MediaFetchHarness.expectView(&control, null);
+            // One commit holds the output and lets go of the job.
+            try std.testing.expect(std.mem.indexOf(u8, page, "video_one") == null);
+            try std.testing.expect(std.mem.indexOf(u8, page, "generated-videos/video-7.mp4") != null);
+        }
+        const armed = harness.armed;
+        for (0..2) |_| try harness.tick(&control, 30_000);
+        try std.testing.expectEqual(armed, harness.armed);
+        try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    }
+}
+
+test "media fetch: a video submitted before MetaWork stopped or crashed is fetched after the next start" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    {
+        var control = try testRuntimeWith(harness.configuration(&history, null));
+        defer control.deinit();
+        try harness.start(&control);
+        try harness.submitted("video_one");
+        control.syncLifecycle();
+        // The process goes here: the Run never ends in what was saved.
+    }
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    const saved = try std.testing.allocator.dupe(u8, storage[0..history.len]);
+    defer std.testing.allocator.free(saved);
+    var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), harness.configuration(&history, saved));
+    defer restored.deinit();
+    product_workspace.testing.setAuthorization(&restored.workspace, 1, .available);
+    const run = &restored.testTask(3).?.durable.runs[0].?;
+    try std.testing.expectEqual(@as(usize, 1), run.media_jobs.items.len);
+    // Nobody is signed in yet: no request, and the next look comes by itself.
+    harness.signed_in = false;
+    harness.bind(&restored);
+    try harness.settle(&restored);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    try std.testing.expectEqual(@as(usize, 1), harness.armed);
+    harness.signed_in = true;
+    try harness.tick(&restored, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 1, 1 }, harness.requests());
+    try std.testing.expectEqualStrings("generated-videos/video-1.mp4", run.outputs.items[0].locator);
+    try std.testing.expectEqual(@as(usize, 0), run.media_jobs.items.len);
+}
+
+test "media fetch: looks go on until the gateway, the file or a day says there is no point" {
+    const Case = struct {
+        answer: MediaFetchHarness.Answer,
+        /// After the first look, then after ten more turns of the timer.
+        queries: [2]usize,
+        downloads: usize = 0,
+        lost: bool,
+    };
+    for ([_]Case{
+        .{ .answer = .pending, .queries = .{ 1, 11 }, .lost = false },
+        .{ .answer = .unreachable_gateway, .queries = .{ 1, 11 }, .lost = false },
+        .{ .answer = .unknown_job, .queries = .{ 1, 1 }, .lost = false },
+        .{ .answer = .failed, .queries = .{ 1, 1 }, .lost = true },
+        .{ .answer = .refused_file, .queries = .{ 1, 1 }, .downloads = 1, .lost = true },
+        .{ .answer = .unwritable, .queries = .{ 1, 1 }, .downloads = 1, .lost = true },
+    }) |case| {
+        errdefer std.debug.print("answer {t}\n", .{case.answer});
+        var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = case.answer };
+        defer harness.deinit();
+        var storage: [256 * 1024]u8 = undefined;
+        var history = TestTaskPersistence{ .storage = &storage };
+        var control = try testRuntimeWith(harness.configuration(&history, null));
+        defer control.deinit();
+        try harness.start(&control);
+        try harness.submitted("video_one");
+        try harness.finish(&control);
+        try harness.settle(&control);
+        try std.testing.expectEqual([3]usize{ 0, case.queries[0], case.downloads }, harness.requests());
+        for (0..10) |_| try harness.tick(&control, 30_000);
+        try std.testing.expectEqual([3]usize{ 0, case.queries[1], case.downloads }, harness.requests());
+        try MediaFetchHarness.expectView(&control, if (case.lost) lost_one_video else making_one_video);
+        const run = &control.testTask(3).?.durable.runs[0].?;
+        if (case.lost) {
+            // Kept as what the reply says, and never armed for again.
+            try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "\"lost\":true") != null);
+            try std.testing.expectEqual(@as(usize, 1), harness.armed);
+            continue;
+        }
+        if (case.answer == .unknown_job) {
+            // Another sign-in, or a renewed credential, may know it.
+            harness.generation = 2;
+            for (0..3) |_| try harness.tick(&control, 30_000);
+            try std.testing.expectEqual([3]usize{ 0, 2, 0 }, harness.requests());
+        }
+        // After a day it is no longer asked about.
+        const queries = harness.requests()[1];
+        try harness.tick(&control, 24 * std.time.ms_per_hour);
+        try std.testing.expectEqual(queries, harness.requests()[1]);
+        try std.testing.expect(run.media_jobs.items[0].lost);
+        try MediaFetchHarness.expectView(&control, lost_one_video);
+        const armed = harness.armed;
+        try harness.tick(&control, 30_000);
+        try std.testing.expectEqual(armed, harness.armed);
+    }
+}
+
+test "media fetch: nothing is fetched for a turn that no longer shows, a deleted Task or a removed Workspace" {
+    const Gone = enum { edited, deleted, workspace_removed };
+    const Change = struct {
+        fn make(control: *Runtime, gone: Gone) !void {
+            switch (gone) {
+                .edited => control.testTask(3).?.durable.runs[0].?.superseded_by_run_id = 99,
+                .deleted => {
+                    detachTaskForTest(control, control.testTask(3).?);
+                    return control.deleteTask(3);
+                },
+                .workspace_removed => product_workspace.testing.setAuthorization(&control.workspace, 1, .removing),
+            }
+            media_fetch.cancelUnwanted(control);
+        }
+        fn undo(control: *Runtime) void {
+            if (control.testTask(3)) |task| task.durable.runs[0].?.superseded_by_run_id = null;
+            product_workspace.testing.setAuthorization(&control.workspace, 1, .available);
+        }
+    };
+    const When = enum { before, while_asked, as_it_is_saved };
+    for (std.enums.values(Gone)) |gone| for (std.enums.values(When)) |when| {
+        errdefer std.debug.print("{t} {t}\n", .{ gone, when });
+        var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = switch (when) {
+            .before => .done,
+            .while_asked => .held,
+            .as_it_is_saved => .held_file,
+        } };
+        defer harness.deinit();
+        var storage: [256 * 1024]u8 = undefined;
+        var history = TestTaskPersistence{ .storage = &storage };
+        var control = try testRuntimeWith(harness.configuration(&history, null));
+        defer control.deinit();
+        defer Change.undo(&control);
+        try harness.start(&control);
+        try harness.submitted("video_one");
+        // Signed out, a job waits before anything is asked of it.
+        harness.signed_in = when != .before;
+        try harness.finish(&control);
+        if (when != .before) harness.entered.waitUncancelable(std.testing.io);
+        try Change.make(&control, gone);
+        harness.signed_in = true;
+        harness.release.set(std.testing.io);
+        for (0..2) |_| try harness.tick(&control, 30_000);
+        try std.testing.expectEqual(when == .while_asked, harness.cancelled.load(.acquire));
+        try std.testing.expectEqual([3]usize{ 0, @intFromBool(when != .before), @intFromBool(when == .as_it_is_saved) }, harness.requests());
+        const task = control.testTask(3) orelse {
+            try std.testing.expectEqual(Gone.deleted, gone);
+            continue;
+        };
+        try std.testing.expectEqual(@as(usize, 0), task.durable.runs[0].?.outputs.items.len);
+    };
+}
+
+test "media fetch: quitting cuts a look short at once and keeps the job for the next start" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .held };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    // The gateway never answers this one.
+    harness.entered.waitUncancelable(std.testing.io);
+    control.shutdownExecutor();
+    try std.testing.expect(harness.cancelled.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), harness.released);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_one") != null);
+    try std.testing.expect(!control.testTask(3).?.durable.runs[0].?.media_jobs.items[0].lost);
+}
+
+test "media fetch: a file that was just fetched as MetaWork quits is in the last history written" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .held_file };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    // The file is saved, and no pass has taken it in before the quit begins.
+    harness.entered.waitUncancelable(std.testing.io);
+    harness.release.set(std.testing.io);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "generated-videos/video-1.mp4") == null);
+    control.shutdownExecutor();
+    try std.testing.expectEqual(@as(usize, 1), control.testTask(3).?.durable.runs[0].?.outputs.items.len);
+    // Otherwise the next start would fetch and save it a second time.
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "generated-videos/video-1.mp4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_one") == null);
+    try std.testing.expectEqual([3]usize{ 0, 1, 1 }, harness.requests());
 }
 
 test "Output check cancellation bounds active and queued work without retaining effects" {

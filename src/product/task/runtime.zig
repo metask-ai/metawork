@@ -18,6 +18,7 @@ pub const holding = @import("holding.zig");
 const credential_retirement = @import("credential_retirement.zig");
 const automatic_title = @import("automatic_title.zig");
 const shared_changes = @import("shared_changes.zig");
+pub const media_jobs = @import("media_jobs.zig");
 const initial_catalog = @import("initial_catalog.zig");
 pub const protocol = @import("protocol.zig");
 pub const CommandResult = run_admission.CommandResult;
@@ -1380,6 +1381,8 @@ pub const Runtime = struct {
     automatic_title_serial: u64 = 0,
     /// Names each change AgentCore is asked for on a shared copy.
     shared_change_serial: u64 = 0,
+    /// What is kept of a Run's jobs changed since `syncMediaJobs`.
+    media_jobs_changed: bool = false,
     approval_cleanup_leases: worker_lease.WorkerLeaseSet = .{},
     approval_jobs: [approval_job.max_operations]?struct { recipient: ApprovalJobRecipient, job: *approval_job.Job } = @splat(null),
     pending_model_intent: ?PreparedModelIntent = null,
@@ -3799,6 +3802,22 @@ pub const Runtime = struct {
 
     pub fn abandonSharedChange(self: *Runtime, prepared: *const PreparedSharedChange) void {
         shared_changes.abandon(self, prepared);
+    }
+
+    pub fn syncMediaJobs(self: *Runtime, now_unix_ms: ?u64) media_jobs.Sync {
+        return media_jobs.sync(self, now_unix_ms);
+    }
+
+    pub fn nextMediaJob(self: *Runtime, now_ms: u64, interval_ms: u64) ?media_jobs.Due {
+        return media_jobs.next(self, now_ms, interval_ms);
+    }
+
+    pub fn mediaJobWanted(self: *const Runtime, due: *const media_jobs.Due) bool {
+        return media_jobs.wanted(self, due);
+    }
+
+    pub fn settleMediaJob(self: *Runtime, due: *const media_jobs.Due, found: media_jobs.Found, effects: EventEffects) void {
+        media_jobs.settle(self, due, found, effects);
     }
 
     /// Whether an archive mark waits for the Task's Session to be let go of.
@@ -7569,6 +7588,7 @@ fn prepareMediaCredentialRelease(effects: ReleaseEffects, candidate: *const mode
 }
 
 fn releaseRunEffects(self: *Runtime, run: *task_state.RunRecord, effects: ReleaseEffects) void {
+    media_jobs.takeNotes(self, run);
     if (run.image_execution) |*image| {
         self.retireCredential(effects, image.candidate.input().bearer);
         for (image.authorization.versions.items) |value| self.retireCredential(effects, value);
@@ -8523,6 +8543,7 @@ pub fn deinitRun(
     for (run.outputs.items) |output| releaseProjectedSlice(self, effects, output.locator);
     run.outputs.deinit(self.allocator);
     self.allocator.free(run.updated_outputs);
+    run.media_jobs.deinit(self.allocator);
     self.allocator.free(run.commentary_ends);
     deinitRunInput(self, effects, &run.input);
     self.discardInputPayloads(run);

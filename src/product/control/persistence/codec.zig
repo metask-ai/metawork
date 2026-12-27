@@ -892,6 +892,7 @@ fn writeRun(batch: *Batch, v: wire.RunWire, task_id: u64, position: usize) !void
         .outputs_json = try batch.json(v.outputs),
         .updated_output_ids_json = try batch.json(try updatedOutputIds(batch.allocator, v.updated_outputs)),
         .updated_output_contents_json = try batch.ojson(try updatedOutputContents(batch.allocator, v.updated_outputs)),
+        .media_jobs_json = if (v.media_jobs.len == 0) sql.Value.null_value else try batch.json(v.media_jobs),
         .input_json = try batch.json(v.input),
         .submission_json = try batch.ojson(v.submission),
         .commentary_ends_json = try batch.json(v.commentary_ends),
@@ -986,6 +987,7 @@ fn readRun(row: Record) !wire.RunWire {
         try row.json([]const [32]u8, "updated_output_ids_json"),
         try row.ojson([]const wire.UpdatedOutput.Content, "updated_output_contents_json"),
     );
+    v.media_jobs = try row.ojson([]const wire.MediaJobWire, "media_jobs_json") orelse &.{};
     return v;
 }
 
@@ -1119,8 +1121,9 @@ comptime {
     // and written with their Run; recovery_source_run_id, execution_loss,
     // core_received_input and the unfinished tool names are their own
     // columns (migration 31), and so are context_compacted (migration 38) and
-    // shared_copy (migration 42).
-    if (std.meta.fields(wire.RunWire).len != 44) @compileError("Review every history SQL field mapping after RunWire changes");
+    // shared_copy (migration 42). media_jobs is one column of typed JSON
+    // (migration 43).
+    if (std.meta.fields(wire.RunWire).len != 45) @compileError("Review every history SQL field mapping after RunWire changes");
     // batch.json/row.json preserve the full typed input, including its reading anchor.
     if (std.meta.fields(wire.AdditionalInputWire).len != 12) @compileError("Review history input JSON mapping after AdditionalInputWire changes");
     if (std.meta.fields(wire.ToolWire).len != 16) @compileError("Review every history SQL field mapping after ToolWire changes");

@@ -329,6 +329,8 @@ Windows 的审批专用真实 Core/桌面链路入口为设置 `METAWORK_APPROVA
 
 同一入口通过真实 Account、Models、Application coordinator 和 Product Control 接纳交互 Run。确认生成成功后即可发布带锚点的可信视频引用，覆盖其历史持久化、独立的 `DeliverFile` 登记及执行资源释放。该入口纳入标准 Native graph。真实服务验收须使用实际 Metask 模型和账号授权，观察生成终态、`/content` 字节及生成引用。
 
+提交后没等到的视频：同一入口在提交后停止 Run、经执行进程停止 Run，以及结束执行进程，断言创建请求只有一次、续期后的凭据取到文件、成果只有一份且在原 Run。`zig build test-product-control` 用脚本化网关和可控时钟覆盖重启后接着取、未登录、断网、404 与凭据换代、满 24 小时、同一 Run 只取没等到的、两次查询的间隔、没有任务时不设定时器和不发请求，以及删除、编辑重发、移除 Workspace 和退出发生在查询与下载途中；`zig build test-generate-audio-unit` 覆盖单次查询和下载的每一种结果，`zig build test-models-coordinator` 覆盖任务的记录与了结。真实服务验收另须在提交后停止一次，确认文件回到原来那一轮、只扣一次费。
+
 ### GenerateAudio 验证
 
 `zig build test-generate-audio` 用同样的组成和 Metask 音频 HTTP fixture 验证 `GenerateAudio`；`zig build test-generate-audio-unit` 用脚本化 transport 覆盖每一种失败的唯一结果。fixture 只接受合同规定的四个请求字段，文件由另一个服务器提供，并断言下载请求不带任何凭据。覆盖提交、查询（含瞬时失败）、下载、读到一半断开后重新下载、网址过期、内容不是 MP3、超过大小上限、写入目录不可用、查询和下载期间停止、结果未知后同 Run 的重复调用，每种情况都断言工作区只有一个完整文件或没有文件，日志和工具结果不出现文件网址；文件名覆盖本机时间、读不到时区时用 UTC、名字已被文件或文件夹占用、同一秒多个和并发保存，已有文件内容不变，视频仍是随机名；另覆盖停止和超限经执行进程的路径，以及旧 Host Tool 集合 checkpoint 有或无 Write grant 的恢复。Product 入口在人工审批模式下接纳 Run，断言不出审批卡、成果类型是音频、历史里没有执行配置。

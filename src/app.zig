@@ -568,6 +568,7 @@ const App = struct {
         control_storage.setMetaskCredentials(models_management.metaskCredentials());
         control_storage.setVideoRunPreparation(models_management.videoRunPreparation());
         control_storage.setAudioRunPreparation(models_management.audioRunPreparation());
+        control_storage.setMediaFetchPreparation(models_management.mediaFetchPreparation());
         control_storage.setAccountAuthorization(account.authorizationQuery());
         // The thumbnail tier shows the picture Account holds; its bytes are
         // lent for each answer and never leave Account otherwise.
@@ -1447,6 +1448,14 @@ const App = struct {
                     }
                     return;
                 }
+                if (timer.id == app_platform.media_fetch_timer_id) {
+                    if (self.control) |control| {
+                        control.onMediaFetchTimer();
+                        if (self.dispatcher) |dispatcher|
+                            try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
                 if (timer.id == app_platform.history_readback_timer_id) {
                     if (self.control) |control| {
                         control.onHistoryReadbackTimer();
@@ -2205,6 +2214,12 @@ pub fn run(init: std.process.Init) !void {
             .enabled = true,
             .arm_after = app_platform.Adapter.armHistoryReadbackTimer,
             .cancel = app_platform.Adapter.cancelHistoryReadbackTimer,
+        },
+        .media_fetch_timer = .{
+            .context = &app.platform,
+            .enabled = true,
+            .arm_after = app_platform.Adapter.armMediaFetchTimer,
+            .cancel = app_platform.Adapter.cancelMediaFetchTimer,
         },
         .end_execution = .{ .context = &app, .end_fn = App.endExecution },
         .shared_session_timer = .{

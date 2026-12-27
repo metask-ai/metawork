@@ -2850,8 +2850,10 @@ const RecordingEffects = struct {
         return .{ .saved = agent.ImageGenerationReceipt.init("images/a.png", bytes.len, format) catch unreachable };
     }
 
-    fn commitVideo(context: *anyopaque, reader: *std.Io.Reader, _: ?u64, _: *const agent.ImageGenerationCancellation) agent.MediaJobOutcome {
+    fn commitVideo(context: *anyopaque, id: *const agent.MediaJobId, file: ?*std.Io.Reader, _: ?u64, _: *const agent.ImageGenerationCancellation) agent.MediaJobOutcome {
         const self = of(context);
+        std.debug.assert(std.mem.eql(u8, id.view(), "vid_1"));
+        const reader = file orelse return .{ .failed = .unavailable };
         self.video_len = reader.readSliceShort(&self.video_bytes) catch 0;
         return .{ .saved = agent.MediaJobReceipt.init("videos/a.mp4", 1024) catch unreachable };
     }
@@ -2927,7 +2929,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
     // What the execution half got back from each effect, as it reported it.
     try std.testing.expectEqualStrings(
         "office=ready:/managed/python:2026.12.12;vision=vision:true:jpeg:ffd8ff;inspect=verified:42;image_credential=renewed-key;image_http=200:{\"ok\":1};image_saved=images/a.png;" ++
-            "video_credential=renewed-key;video_stream=MP4BYTES;video_saved=videos/a.mp4:1024;",
+            "video_credential=renewed-key;video_stream=MP4BYTES;video_saved=videos/a.mp4:1024;video_failed=unavailable;",
         effects.report[0..effects.report_len],
     );
     // And what reached the Host's: the Office answer is for the Run itself.

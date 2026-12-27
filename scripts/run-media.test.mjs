@@ -6,6 +6,7 @@ import { createElement } from "react";
 import { createServer } from "vite";
 import { deriveTaskReadingPlan } from "../frontend/src/features/tasks/assistant-output.ts";
 import {
+  leftMedia,
   mediaCall,
   mediaCallFailure,
   mediaTiles,
@@ -251,6 +252,30 @@ test("a failed or stopped generation says why while the turn works, and leaves n
   assert.deepEqual(mediaTiles([], calls.slice(1), true), []);
 });
 
+test("a file the turn ended without reads after the files it has, in two plain words of each language", () => {
+  const ended = mediaTiles([generated(2, 6), generated(3, 7)], null, true);
+  assert.deepEqual(
+    tileLabels([...ended, ...leftMedia({ making: 2, lost: 1 })]),
+    [
+      "output:out-2=out-2",
+      "output:out-3=out-3",
+      "making:0=making",
+      "making:1=making",
+      "lost:0=lost",
+    ],
+  );
+  assert.deepEqual(leftMedia(undefined), []);
+  assert.deepEqual(leftMedia({ making: 0, lost: 0 }), []);
+  const zh = (id) => translate("zh-CN", id);
+  assert.equal(
+    zh("media.making"),
+    "还在生成。提交后停不了，做完会放在这里，照常扣费",
+  );
+  assert.equal(zh("media.lost"), "没能取回");
+  assert.match(en("media.making"), /^Still generating\. .*charged as usual$/);
+  assert.equal(en("media.lost"), "Couldn't be retrieved");
+});
+
 test("a generation's failure reads as the reason its result names, and as a plain failure without one", () => {
   const says = (result) =>
     [en, (id) => translate("zh-CN", id)].map((t) =>
@@ -409,6 +434,35 @@ test("a turn's images read after its content from the first generation on, and s
       false,
       phase,
     );
+});
+
+test("a turn that ended with no file at all still shows what it ended without, by kind", () => {
+  const ended = (mediaJobs) =>
+    labels(
+      flowOf(
+        turn({
+          phase: "stopped",
+          output: output({ commentary: ["Drawing"] }),
+          tools: [failedWith(2, { status: "outcome_unknown" })],
+          mediaJobs,
+        }),
+      ),
+    );
+  const none = { making: 0, lost: 0 };
+  assert.deepEqual(ended({ video: { making: 1, lost: 0 }, audio: none }), [
+    [0],
+    "group",
+    "7:media:video[]",
+    "supplement",
+  ]);
+  assert.deepEqual(
+    ended({ video: { making: 0, lost: 1 }, audio: { making: 2, lost: 0 } }),
+    [[0], "group", "7:media:video[]", "7:media:audio[]", "supplement"],
+  );
+  assert.equal(
+    ended(undefined).some((entry) => String(entry).includes("media")),
+    false,
+  );
 });
 
 test("after an interjection the model's reply reads above the images, which move down once", () => {

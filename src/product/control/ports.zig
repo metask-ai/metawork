@@ -202,6 +202,30 @@ pub const MediaJobPreparation = struct {
     }
 };
 
+/// What fetching the file of a job a Run left behind goes through, with the
+/// credential of the moment it was prepared.
+pub const MediaFetch = struct {
+    input: agent.MediaJobInput,
+    credential_generation: u64,
+    context: *anyopaque,
+    release_fn: *const fn (*anyopaque) void,
+
+    pub fn deinit(self: *MediaFetch) void {
+        self.release_fn(self.context);
+        self.* = undefined;
+    }
+};
+
+/// Main-thread preparation of one such fetch. Null while nobody is signed in.
+pub const MediaFetchPreparation = struct {
+    context: *anyopaque,
+    prepare_fn: *const fn (*anyopaque, agent.MediaJobKind, workspace.TaskAuthority) ?MediaFetch,
+
+    pub fn prepare(self: MediaFetchPreparation, kind: agent.MediaJobKind, authority: workspace.TaskAuthority) ?MediaFetch {
+        return self.prepare_fn(self.context, kind, authority);
+    }
+};
+
 /// Main-thread preparation only; the result retains one frozen file effect.
 pub const FileDeliveryPreparation = struct {
     context: *anyopaque,

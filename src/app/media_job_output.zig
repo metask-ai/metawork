@@ -103,8 +103,9 @@ pub const Output = struct {
         self.* = undefined;
     }
 
-    fn commit(context: *anyopaque, reader: *std.Io.Reader, _: ?u64, cancellation: *const agent.CompletionCancellation) agent.MediaJobOutcome {
+    fn commit(context: *anyopaque, _: *const agent.MediaJobId, file: ?*std.Io.Reader, _: ?u64, cancellation: *const agent.CompletionCancellation) agent.MediaJobOutcome {
         const self: *Output = @ptrCast(@alignCast(context));
+        const reader = file orelse return .{ .failed = .unavailable };
         if (std.Thread.getCurrentId() == self.main_thread_id) return .{ .failed = .unavailable };
         const receipt = self.save(reader, cancellation) catch |err| return .{ .failed = switch (err) {
             error.CleanupIncomplete => .cleanup_incomplete,
