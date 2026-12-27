@@ -29924,6 +29924,112 @@ test "media fetch: a Run that ended without one of its videos gets it later, onc
     try std.testing.expectEqual(harness.requests()[1], harness.released);
 }
 
+test "media fetch: a file and what was read of a shared conversation are both in the history, whichever comes back first" {
+    const Reading = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        const vtable: lifecycle.RuntimePort.VTable = vtable: {
+            var copy = lifecycle.RuntimePort.quiet.vtable.*;
+            copy.read_shared = read;
+            break :vtable copy;
+        };
+        const Port = @typeInfo(@typeInfo(@FieldType(lifecycle.RuntimePort.VTable, "read_shared")).pointer.child).@"fn";
+        const messages = [_]lifecycle.shared_access.Message{.{ .index = 3, .role = .assistant, .digest = @splat(9), .starts_turn = false, .parts = &.{}, .truncated = false }};
+
+        fn read(context: ?*anyopaque, _: std.mem.Allocator, _: Port.params[2].type.?) Port.return_type.? {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.entered.set(std.testing.io);
+            self.release.waitUncancelable(std.testing.io);
+            return .{ .page = .{ .content_id = "240:cd:ef", .total = 4, .next_offset = null, .compact_boundary = 0, .messages = &messages } };
+        }
+    };
+    const file = "generated-videos/video-1.mp4";
+    const read_digest = "09" ** 32;
+    for ([_]enum { file_first, reading_first, same_pass }{ .file_first, .reading_first, .same_pass }) |order| {
+        errdefer std.debug.print("{t}\n", .{order});
+        var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .held_file };
+        defer harness.deinit();
+        var storage: [256 * 1024]u8 = undefined;
+        var history = TestTaskPersistence{ .storage = &storage };
+        var reading: Reading = .{};
+        var control = try testRuntimeWith(harness.configuration(&history, null));
+        defer control.deinit();
+        defer reading.release.set(std.testing.io);
+        defer harness.release.set(std.testing.io);
+        control.agent_runtime.* = .{ .context = &reading, .vtable = &Reading.vtable };
+        try harness.start(&control);
+        const task = control.testTask(3).?;
+        const run = &task.durable.runs[0].?;
+        try harness.submitted("video_one");
+        control.syncLifecycle();
+        try harness.finish(&control);
+        // The turn is in the shared copy, and of that nothing was read yet.
+        task.durable.shared = .{ .shared = try .init(control.allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+        const binding = task.durable.shared.binding().?;
+        binding.published = true;
+        try binding.setOwn(control.allocator, "120:ab:cd", 2, @splat(1));
+        var saved = task_test_state.SharedCopyReading.from(control.allocator, "240:cd:ef", 4).?;
+        defer saved.deinit(control.allocator);
+        task.shared_tail = task_test_state.SharedTail.of(binding, &saved, run.id).?;
+        // Both are under way, and all there was to write is written.
+        try settleTestHistoryWriter(&control);
+        harness.entered.waitUncancelable(std.testing.io);
+        reading.entered.waitUncancelable(std.testing.io);
+        const Stored = struct {
+            fn expect(kept: *const TestTaskPersistence, has_file: bool, has_reading: bool) !void {
+                const bytes = kept.storage[0..kept.len];
+                try std.testing.expectEqual(has_file, std.mem.indexOf(u8, bytes, file) != null);
+                try std.testing.expectEqual(has_reading, std.mem.indexOf(u8, bytes, read_digest) != null);
+            }
+        };
+        try Stored.expect(&history, false, false);
+        switch (order) {
+            .file_first => {
+                harness.release.set(std.testing.io);
+                try harness.settle(&control);
+                try settleTestHistoryWriter(&control);
+                try Stored.expect(&history, true, false);
+            },
+            .reading_first => {
+                reading.release.set(std.testing.io);
+                var wait = beginTestControlWait(&control);
+                while (true) : (try wait.next()) {
+                    control.syncLifecycle();
+                    if (!task.shared_tail_reading) break;
+                }
+                try settleTestHistoryWriter(&control);
+                try Stored.expect(&history, false, true);
+            },
+            // Nobody passes before both are back.
+            .same_pass => {
+                harness.release.set(std.testing.io);
+                reading.release.set(std.testing.io);
+                const looked = for (&control.media_fetch.jobs.jobs) |entry| {
+                    if (entry) |job| break job;
+                } else return error.NothingIsFetched;
+                const read = control.shared_tails.jobs.items[0];
+                for (0..5_000) |_| {
+                    if (looked.done.load(.acquire) and read.done.load(.acquire)) break;
+                    try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+                } else return error.TestTimeout;
+                control.syncLifecycle();
+                try std.testing.expect(!task.shared_tail_reading and run.media_jobs.items.len == 0);
+            },
+        }
+        harness.release.set(std.testing.io);
+        reading.release.set(std.testing.io);
+        var wait = beginTestControlWait(&control);
+        while (true) : (try wait.next()) {
+            control.syncLifecycle();
+            if (!task.shared_tail_reading and run.media_jobs.items.len == 0) break;
+        }
+        try settleTestHistoryWriter(&control);
+        try Stored.expect(&history, true, true);
+        try std.testing.expectEqual(4, task.durable.shared.bindingConst().?.own.?.count);
+    }
+}
+
 test "media fetch: a saved video's job is kept until its receipt comes, and goes with it" {
     const Receipt = enum {
         /// Its event is applied before a pass took the note of the file.
