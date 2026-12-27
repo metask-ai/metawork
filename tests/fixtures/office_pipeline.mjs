@@ -10,9 +10,19 @@ const skillResources = mode.startsWith("skill-resource-");
 const trace = (value) =>
   appendFileSync(tracePath, JSON.stringify(value) + "\n");
 let requests = 0;
+let commands = 0;
+let lastCommandRequest = 0;
+let commandIssuedAt;
+let backgroundIssuedAt;
+let backgroundJobId;
+const backgroundWaitMs = mode === "auto-background-timeout" ? 1000 : 60000;
+const logWait = (phase, startedAt, status) =>
+  console.error(
+    `Office Bash timing mode=${mode} phase=${phase} elapsed_ms=${Math.round(performance.now() - startedAt)} status=${status}`,
+  );
 const send = (event) =>
   `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
-function start() {
+function start(text = "Checking the requested operation. ") {
   return [
     {
       type: "message_start",
@@ -31,7 +41,7 @@ function start() {
     {
       type: "content_block_delta",
       index: 0,
-      delta: { type: "text_delta", text: "Checking the requested operation. " },
+      delta: { type: "text_delta", text },
     },
   ];
 }
@@ -43,10 +53,22 @@ function command() {
   if (mode === "bash-write")
     return "echo updated > existing.txt; echo created > created.txt";
   if (mode === "bash-background") return "echo done > background.txt";
+  if (mode === "auto-background-slow" || mode === "auto-background-timeout") {
+    const timedOut = mode === "auto-background-timeout";
+    if (process.platform === "win32")
+      return windowsPowerShell(
+        `Start-Sleep -Seconds 16; ${timedOut
+          ? "while (-not [IO.File]::Exists('stop-background')) { Start-Sleep -Milliseconds 100 }"
+          : "[IO.File]::WriteAllText('operation.txt', 'controlled-office-tool'); [Console]::Write([IO.File]::ReadAllText('operation.txt'))"}`,
+      );
+    return `sleep 16; ${timedOut
+      ? "while [ ! -f stop-background ]; do sleep 0.1; done"
+      : "printf 'controlled-office-tool' > operation.txt; cat operation.txt"}`;
+  }
   if (mode === "slow-stop")
     return process.platform === "win32"
-      ? windowsPowerShell(`[Console]::Write('round-${requests}')`)
-      : `printf 'round-${requests}'`;
+      ? windowsPowerShell(`[Console]::Write('round-${lastCommandRequest}')`)
+      : `printf 'round-${lastCommandRequest}'`;
   if (mode === "nonzero")
     return process.platform === "win32"
       ? windowsPowerShell("[IO.File]::WriteAllText('operation.txt', 'controlled-exit-7'); [Console]::Write([IO.File]::ReadAllText('operation.txt')); exit 7")
@@ -202,44 +224,107 @@ const server = createServer(async (request, response) => {
       response.on("close", () => clearTimeout(timer));
       return;
     }
+    let bash;
+    let backgroundResult = false;
+    if (results.length && mode !== "deny" && mode !== "bash-background" && !managed) {
+      const result = results.at(-1);
+      const value = JSON.parse(result.content);
+      if (backgroundJobId) {
+        logWait("background", backgroundIssuedAt, value.status ?? "invalid");
+        trace({
+          kind: "bash-background-wait", status: value.status ?? "invalid",
+          is_error: !!result.is_error, returned_on: value.returned_on ?? "missing",
+          waited_ms: value.waited_ms ?? -1,
+        });
+        if (mode === "auto-background-timeout" && value.status !== "exited")
+          writeFileSync(join(workspace, "stop-background"), "");
+        if (result.is_error)
+          throw Error(`BashOutput tool error: status=${value.status ?? "invalid"}`);
+        if (value.job_id !== backgroundJobId)
+          throw Error("BashOutput returned a different job_id");
+        if (value.stdout_truncated !== false || value.stderr_truncated !== false)
+          throw Error("BashOutput returned truncated output");
+        if (value.status === "running") {
+          if (value.returned_on !== "deadline" || !Number.isInteger(value.waited_ms) ||
+              value.waited_ms < backgroundWaitMs - 100)
+            throw Error(`BashOutput returned before wait deadline: returned_on=${value.returned_on ?? "missing"}, waited_ms=${value.waited_ms ?? "missing"}`);
+          throw Error(`BashOutput did not exit within ${backgroundWaitMs} ms`);
+        }
+        if (value.status !== "exited")
+          throw Error(`BashOutput did not exit: status=${value.status ?? "invalid"}`);
+        backgroundJobId = undefined;
+        bash = value;
+        backgroundResult = true;
+      } else {
+        logWait("command", commandIssuedAt,
+          value.auto_backgrounded === true ? "auto_backgrounded" : result.is_error ? "error" : "exited");
+        if (value.auto_backgrounded === true) {
+          if (result.is_error || typeof value.job_id !== "string" || !value.job_id)
+            throw Error("Bash auto background result has no valid job_id");
+          backgroundJobId = value.job_id;
+          trace({ kind: "bash-auto-backgrounded" });
+          const events = [
+            ...start(""),
+            { type: "content_block_stop", index: 0 },
+            {
+              type: "content_block_start", index: 1,
+              content_block: { type: "tool_use", id: "bash-output-" + requests, name: "BashOutput", input: {} },
+            },
+            {
+              type: "content_block_delta", index: 1,
+              delta: { type: "input_json_delta", partial_json: JSON.stringify({ job_id: backgroundJobId, wait_ms: backgroundWaitMs }) },
+            },
+            { type: "content_block_stop", index: 1 },
+            { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 1 } },
+            { type: "message_stop" },
+          ];
+          response.writeHead(200, { "content-type": "text/event-stream" });
+          backgroundIssuedAt = performance.now();
+          return response.end(events.map(send).join(""));
+        }
+        bash = value;
+      }
+    }
     if (mode === "slow-stop") {
       if (requests > 1) {
         if (results.length !== 1 || results[0].is_error)
           throw Error("missing long-run tool result");
-        const result = JSON.parse(results[0].content);
-        if (result.exit_code !== 0 || result.stdout !== `round-${requests - 1}`)
+        if (bash.exit_code !== 0 || bash.stdout !== `round-${lastCommandRequest}`)
           throw Error("long-run tool result mismatch");
       }
-      const lastRequest = 501;
-      if (requests === lastRequest) {
+      const lastCommand = 500;
+      if (commands === lastCommand) {
         response.writeHead(200, { "content-type": "text/event-stream" });
         return response.end(protocolTextSse("anthropic", "Long run completed."));
       }
-      if (requests > lastRequest) throw Error("unexpected long-run replay");
+      if (commands > lastCommand) throw Error("unexpected long-run replay");
     }
     if (results.length && mode !== "slow-stop") {
       const failed = ["nonzero", "deny"].includes(mode);
       const result = results.at(-1);
       if (mode === "deny") {
+        logWait("command", commandIssuedAt, result.is_error ? "denied" : "unexpected");
         if (!result.is_error) throw Error("denied operation was not refused");
       } else if (mode === "bash-background" || managed) {
+        logWait("command", commandIssuedAt, result.is_error ? "error" : "started");
         if (result.is_error || JSON.parse(result.content).status !== "started")
           throw Error("background Bash command did not start");
         if (managed) trace({ kind: "generation-restart", ...await managed.verify() });
       } else {
         // Bash invocation success and the child process exit are distinct.
         // A nonzero process exit remains a structured Bash result.
-        const bash = JSON.parse(result.content);
         const expectedExit = mode === "nonzero" ? 7 : 0;
         if (
           result.is_error ||
-          bash.schema_version !== "metacodes.bash-result.v2" ||
+          (backgroundResult
+            ? bash.status !== "exited"
+            : bash.schema_version !== "metacodes.bash-result.v2") ||
           bash.exit_code !== expectedExit
         )
-          throw Error(`unexpected process exit classification: expected ${expectedExit}, got ${bash.exit_code}, is_error=${!!result.is_error}, stderr=${bash.stderr?.slice(0, 1024)}, content=${String(result.content).slice(0, 1024)}`);
+          throw Error(`unexpected process exit classification: expected ${expectedExit}, got ${bash.exit_code}, is_error=${!!result.is_error}, status=${bash.status ?? "direct"}, stderr=${bash.stderr?.slice(0, 1024)}, content=${String(result.content).slice(0, 1024)}`);
         if (mode === "bash-search" && bash.stdout.trim() !== "1:needle")
           throw Error("Bash search missed the workspace fixture");
-        if (["success", "nonzero", "retry", "multi-run"].includes(mode)) {
+        if (["success", "nonzero", "retry", "multi-run", "auto-background-slow"].includes(mode)) {
           const expectedOutput = mode === "nonzero"
             ? "controlled-exit-7"
             : "controlled-office-tool";
@@ -260,6 +345,8 @@ const server = createServer(async (request, response) => {
         ),
       );
     }
+    commands++;
+    lastCommandRequest = requests;
     const events = [
       ...start(),
       { type: "content_block_stop", index: 0 },
@@ -299,6 +386,7 @@ const server = createServer(async (request, response) => {
       { type: "message_stop" },
     ];
     response.writeHead(200, { "content-type": "text/event-stream" });
+    commandIssuedAt = performance.now();
     response.end(events.map(send).join(""));
   } catch (error) {
     trace({ kind: "fixture_error", type: error.name, reason: error.message });

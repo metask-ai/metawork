@@ -202,8 +202,20 @@ const SlowHistory = struct {
 fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8) !void {
     const task = control.testTask(task_id).?;
     var answered: ?u64 = null;
+    var approval_count: usize = 0;
     var cancelled = false;
-    const attempts: usize = if (std.mem.eql(u8, mode, "managed-interpreter")) 90000 else 15000;
+    // Bash may report an automatic background job after its first 15 seconds;
+    // BashOutput then has its own bounded wait before Product can finish.
+    const attempts: usize = if (std.mem.eql(u8, mode, "managed-interpreter") or
+        std.mem.eql(u8, mode, "auto-background-slow") or
+        std.mem.eql(u8, mode, "auto-background-timeout") or
+        std.mem.eql(u8, mode, "success") or
+        std.mem.eql(u8, mode, "nonzero") or
+        std.mem.eql(u8, mode, "multi-run") or
+        std.mem.eql(u8, mode, "retry") or
+        std.mem.eql(u8, mode, "bash-search") or
+        std.mem.eql(u8, mode, "bash-write") or
+        std.mem.eql(u8, mode, "slow-stop")) 90000 else 15000;
     for (0..attempts) |_| {
         try control.drainAgentEvents();
         const run = state.findRun(task.durable.runs, id).?;
@@ -213,6 +225,34 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
         }
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) {
             const terminal = state.productTerminalFacts(run) orelse return error.MissingProductTerminal;
+            if (std.mem.startsWith(u8, mode, "auto-background-")) {
+                try std.testing.expectEqual(@as(usize, 1), approval_count);
+                try std.testing.expectEqual(@as(u32, 1), run.permission_asks);
+                var approval_records: usize = 0;
+                for (task.durable.ui_history) |slot| {
+                    const record = slot orelse continue;
+                    if (record.run_id != id) continue;
+                    approval_records += 1;
+                    const permission = record.permission orelse return error.MissingBashPermission;
+                    try std.testing.expectEqualStrings("Bash", permission.toolName());
+                }
+                try std.testing.expectEqual(@as(usize, 1), approval_records);
+                var bash_calls: usize = 0;
+                var bash_output_calls: usize = 0;
+                var total_calls: usize = 0;
+                for (run.tools) |slot| {
+                    const tool = slot orelse continue;
+                    total_calls += 1;
+                    if (std.mem.eql(u8, tool.name, "Bash")) {
+                        bash_calls += 1;
+                    } else if (std.mem.eql(u8, tool.name, "BashOutput")) {
+                        bash_output_calls += 1;
+                    } else return error.UnexpectedOfficeTool;
+                }
+                try std.testing.expectEqual(@as(usize, 2), total_calls);
+                try std.testing.expectEqual(@as(usize, 1), bash_calls);
+                try std.testing.expectEqual(@as(usize, 1), bash_output_calls);
+            }
             if (std.mem.eql(u8, mode, "callback-budget")) {
                 try std.testing.expect(terminal.phase == .failed);
                 try std.testing.expectEqual(task_api.RunOutcome.failed, terminal.outcome);
@@ -240,7 +280,7 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
                 try std.testing.expectEqual(agent.SessionDisposition.reusable, state.terminalPayload(run).?.session_disposition_at_completion);
                 return;
             }
-            if (std.mem.eql(u8, mode, "fixture-error")) {
+            if (std.mem.eql(u8, mode, "fixture-error") or std.mem.eql(u8, mode, "auto-background-timeout")) {
                 try std.testing.expectEqual(task_api.RunOutcome.failed, terminal.outcome);
                 try std.testing.expect(terminal.cause == .provider_failure);
                 try std.testing.expect(run.event_stream_finalized);
@@ -278,6 +318,7 @@ fn finish(control: *control_api.Runtime, task_id: u64, id: u64, mode: []const u8
         if (request_id != 0 and answered != request_id) {
             try control.respondUi(task_id, id, request_id, .{ .permission = if (std.mem.eql(u8, mode, "deny")) .deny_once else .allow_once });
             answered = request_id;
+            approval_count += 1;
         }
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
@@ -457,7 +498,32 @@ fn qualify(mode: []const u8) !void {
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"kind\":\"request\""));
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"kind\":\"fixture_error\""));
             try std.testing.expect(std.mem.indexOf(u8, trace, "Controlled fixture assertion") != null);
+        } else if (std.mem.eql(u8, mode, "auto-background-timeout")) {
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "\"kind\":\"fixture_error\""));
+            try std.testing.expect(std.mem.indexOf(u8, trace, "BashOutput did not exit within 1000 ms") != null);
         } else try std.testing.expect(std.mem.indexOf(u8, trace, "fixture_error") == null);
+        if (std.mem.startsWith(u8, mode, "auto-background-")) {
+            try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "\"kind\":\"request\""));
+            try std.testing.expect(std.mem.indexOf(u8, trace, "\"kind\":\"bash-auto-backgrounded\"") != null);
+            const wait_prefix = "{\"kind\":\"bash-background-wait\"";
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, wait_prefix));
+            const wait_start = std.mem.indexOf(u8, trace, wait_prefix) orelse return error.MissingBashOutputWait;
+            const waited = try std.json.parseFromSlice(struct {
+                kind: []const u8,
+                status: []const u8,
+                is_error: bool,
+                returned_on: []const u8,
+                waited_ms: i64,
+            }, std.testing.allocator, std.mem.sliceTo(trace[wait_start..], '\n'), .{});
+            defer waited.deinit();
+            try std.testing.expect(!waited.value.is_error);
+            if (std.mem.eql(u8, mode, "auto-background-timeout")) {
+                try std.testing.expectEqualStrings("running", waited.value.status);
+                try std.testing.expectEqualStrings("deadline", waited.value.returned_on);
+                try std.testing.expect(waited.value.waited_ms >= 900);
+                try std.testing.expect(waited.value.waited_ms <= 20_000);
+            } else try std.testing.expectEqualStrings("exited", waited.value.status);
+        }
         if (std.mem.eql(u8, mode, "managed-interpreter")) {
             const start = std.mem.indexOf(u8, trace, "{\"kind\":\"generation-restart\"") orelse return error.MissingRestartEvidence;
             std.debug.print("{s}\n", .{std.mem.sliceTo(trace[start..], '\n')});
@@ -487,6 +553,14 @@ test "Bash file changes and approvals reach their owning Product Run" {
 
 test "Office canonical Product pipeline tools, legitimate failures, denial and multi-run" {
     for ([_][]const u8{ "success", "nonzero", "deny", "multi-run" }) |mode| try qualify(mode);
+}
+
+test "Office Bash automatic backgrounding waits for the original command to exit" {
+    try qualify("auto-background-slow");
+}
+
+test "Office Bash automatic backgrounding fails when the bounded wait expires" {
+    try qualify("auto-background-timeout");
 }
 
 test "Office canonical Product pipeline retries and closes streaming cancellation" {
