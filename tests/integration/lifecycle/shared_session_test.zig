@@ -664,6 +664,8 @@ const History = struct {
     goes: std.Io.Semaphore = .{},
     /// A write has begun, held or not.
     writing: std.atomic.Value(bool) = .init(false),
+    /// How many are there.
+    written: std.atomic.Value(u32) = .init(0),
 
     const unread_token: task_api.history.CommitToken = @splat(0xee);
 
@@ -707,7 +709,9 @@ const History = struct {
             return .failed;
         }
         if (self.busy_for) |task| if (adopting(task)) return .outcome_unknown;
-        return self.inner.commit_fn(self.inner.context, candidate);
+        const outcome = self.inner.commit_fn(self.inner.context, candidate);
+        if (outcome == .committed) _ = self.written.fetchAdd(1, .acq_rel);
+        return outcome;
     }
     fn resolve(context: ?*anyopaque, token: task_api.history.CommitToken) task_api.history.Commit {
         const self = of(context);
@@ -781,6 +785,251 @@ const Trouble = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         std.debug.print("{s}", .{self.text[0..self.len]});
+    }
+};
+
+/// The calls to AgentCore that may take long, each with when it began and how
+/// long it took, for a wait that is over its time or was close to it.
+const Calls = struct {
+    mutex: std.Io.Mutex = .init,
+    kept: [256]Call = undefined,
+    count: usize = 0,
+
+    const What = enum { open, confirm, turns, read_shared, bounds, query_skills, refresh_skills, prepare_run, export_checkpoint, answer_handoff };
+    const Call = struct {
+        what: What,
+        began: std.Io.Timestamp,
+        took_ms: ?i64 = null,
+        /// How often it read the whole shared copy.
+        reads: u64 = 0,
+    };
+
+    fn begin(self: *Calls, what: What) usize {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        defer self.count += 1;
+        self.kept[self.count % self.kept.len] = .{ .what = what, .began = .now(io, .awake) };
+        return self.count;
+    }
+
+    fn end(self: *Calls, at: usize, reads: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.count - at > self.kept.len) return;
+        const call = &self.kept[at % self.kept.len];
+        call.took_ms = call.began.durationTo(.now(io, .awake)).toMilliseconds();
+        call.reads = reads;
+    }
+
+    const Whole = struct { reads: u64 = 0, ms: i64 = 0 };
+
+    /// What reading the whole shared copy came to from `since` until `limit_ms`
+    /// later. One under way counts as far as it is.
+    fn whole(self: *Calls, since: std.Io.Timestamp, limit_ms: i64) Whole {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var sum: Whole = .{};
+        for (self.kept[0..@min(self.count, self.kept.len)]) |*call| {
+            const at = since.durationTo(call.began).toMilliseconds();
+            if (at < 0 or at > limit_ms) continue;
+            const under_way = call.took_ms == null and (call.what == .open or call.what == .turns or call.what == .read_shared);
+            if (call.reads == 0 and !under_way) continue;
+            sum.reads += call.reads;
+            sum.ms += call.took_ms orelse call.began.durationTo(.now(io, .awake)).toMilliseconds();
+        }
+        return sum;
+    }
+
+    /// Those since `since`, and whatever is still under way.
+    fn tell(self: *Calls, since: std.Io.Timestamp) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const first = self.count -| self.kept.len;
+        for (first..self.count) |at| {
+            const call = &self.kept[at % self.kept.len];
+            const after = since.durationTo(call.began).toMilliseconds();
+            if (after < 0 and call.took_ms != null) continue;
+            if (call.took_ms) |took| {
+                if (call.reads != 0 or took >= 100) std.debug.print("  {d} ms  {t} took {d} ms, {d} whole reads\n", .{ after, call.what, took, call.reads });
+            } else std.debug.print("  {d} ms  {t} is under way, for {d} ms\n", .{ after, call.what, call.began.durationTo(.now(io, .awake)).toMilliseconds() });
+        }
+    }
+};
+
+/// Outlives every Rig, as `stuck` does.
+var calls: Calls = .{};
+
+/// How far a turn got: every change of what the app knows of it, and when. It
+/// says nothing of what was said, and names no path.
+const Progress = struct {
+    began: std.Io.Timestamp,
+    operation_id: []const u8,
+    run_before: u64,
+    seen: ?Seen = null,
+    /// When it was last looked at, and when anything was last different.
+    looked_ms: i64 = 0,
+    changed_ms: i64 = 0,
+    passes: u32 = 0,
+    longest_pass_ms: i64 = 0,
+    steps: std.EnumArray(Step, ?i64) = .initFill(null),
+    waited: std.EnumArray(state.InputWaitReason, i64) = .initFill(0),
+    storage: [6 * 1024]u8 = undefined,
+    len: usize = 0,
+    left_out: u32 = 0,
+
+    /// The model is asked once AgentCore says that it generates, and has
+    /// answered once that is over. As the app is told of it.
+    const Step = enum { opened, confirmed, recorded, begun, asked, answered, run_done, checkpoint_settled, history_written, ended };
+
+    const Seen = struct {
+        conversation: []const u8,
+        operation: std.meta.Tag(@FieldType(@FieldType(state.Task, "runtime"), "active_operation")),
+        /// What the message still waits for.
+        waits_for: ?state.InputWaitReason,
+        /// The call on the shared Session that is under way.
+        asks: ?std.meta.Tag(@FieldType(@typeInfo(@typeInfo(@FieldType(state.Task, "sharing_job")).optional.child).pointer.child, "work")),
+        workers: usize,
+        run: ?u64,
+        phase: @FieldType(state.RunRecord, "agent_phase"),
+        run_done: bool,
+        events_taken: bool,
+        checkpoint: ?@TypeOf(@as(state.RunRecord, undefined).checkpoint.state.raw),
+        shared_copy: ?shared_session.RunCopy,
+        last_message: enum { read, wanted, reading },
+        history_writes: u32,
+        history_unknown: bool,
+    };
+
+    fn start(task: *const state.Task, operation_id: []const u8) Progress {
+        return .{ .began = .now(io, .awake), .operation_id = operation_id, .run_before = Rig.latestRun(task) };
+    }
+
+    fn sinceBegan(self: *const Progress) i64 {
+        return self.began.durationTo(.now(io, .awake)).toMilliseconds();
+    }
+
+    fn conversationOf(task: *const state.Task) []const u8 {
+        return switch (task.sharing) {
+            .closed => "closed",
+            .viewer => |*viewer| if (viewer.opening != null) "being opened" else "watched",
+            .writer => |*writer| switch (writer.*) {
+                .syncing => |*syncing| @tagName(syncing.stage),
+                .busy => |reason| @tagName(reason),
+                .idle => "idle",
+                .yielding => "let go of",
+            },
+        };
+    }
+
+    fn look(self: *const Progress, rig: *Rig, task_id: u64) Seen {
+        const task = rig.task(task_id);
+        const id = Rig.latestRun(task);
+        const run = if (id == self.run_before) null else state.findRun(task.durable.runs, id);
+        return .{
+            .conversation = conversationOf(task),
+            .operation = task.runtime.active_operation,
+            .waits_for = for (task.input_submissions.items) |*submission| {
+                if (submission.state == .waiting and std.mem.eql(u8, submission.submission.operationId(), self.operation_id)) break submission.waiting_reason;
+            } else null,
+            .asks = if (task.sharing_job) |job| job.work else null,
+            .workers = task.runtime.worker_leases.liveCount(),
+            .run = if (run != null) id else null,
+            .phase = if (run) |one| one.agent_phase else null,
+            .run_done = if (run) |one| state.terminalPayload(one) != null else false,
+            .events_taken = if (run) |one| one.event_stream_finalized else false,
+            .checkpoint = if (run) |one| one.checkpoint.state.load(.acquire) else null,
+            .shared_copy = if (run) |one| one.shared_copy else null,
+            .last_message = if (task.shared_tail_reading) .reading else if (task.shared_tail != null) .wanted else .read,
+            .history_writes = rig.host.refusing.written.load(.acquire),
+            .history_unknown = rig.host.control.history_writer.blocked(),
+        };
+    }
+
+    /// After each pass.
+    fn note(self: *Progress, rig: *Rig, task_id: u64) void {
+        const now = self.sinceBegan();
+        self.passes += 1;
+        self.longest_pass_ms = @max(self.longest_pass_ms, now - self.looked_ms);
+        if (self.seen) |*seen| if (seen.waits_for) |reason| {
+            self.waited.getPtr(reason).* += now - self.looked_ms;
+        };
+        self.looked_ms = now;
+        const seen = self.look(rig, task_id);
+        defer self.seen = seen;
+        inline for (std.meta.fields(Seen)) |field| {
+            const value = @field(seen, field.name);
+            const same = if (self.seen) |*before| if (field.type == []const u8) std.mem.eql(u8, @field(before, field.name), value) else std.meta.eql(@field(before, field.name), value) else false;
+            if (!same) {
+                self.changed_ms = now;
+                const line = switch (@typeInfo(field.type)) {
+                    .pointer => std.fmt.bufPrint(self.storage[self.len..], "  {d} ms  {s}: {s}\n", .{ now, field.name, value }),
+                    .@"enum" => std.fmt.bufPrint(self.storage[self.len..], "  {d} ms  {s}: {t}\n", .{ now, field.name, value }),
+                    .optional => |optional| std.fmt.bufPrint(self.storage[self.len..], if (@typeInfo(optional.child) == .@"enum") "  {d} ms  {s}: {?t}\n" else "  {d} ms  {s}: {?d}\n", .{ now, field.name, value }),
+                    else => std.fmt.bufPrint(self.storage[self.len..], "  {d} ms  {s}: {any}\n", .{ now, field.name, value }),
+                } catch "";
+                self.len += line.len;
+                if (line.len == 0) self.left_out += 1;
+            }
+        }
+        const writer = rig.task(task_id).sharing == .writer;
+        const syncing = writer and rig.task(task_id).sharing.writer == .syncing;
+        self.reach(.opened, writer);
+        self.reach(.confirmed, writer and (!syncing or rig.task(task_id).sharing.writer.syncing.stage == .adopting));
+        self.reach(.recorded, writer and !syncing);
+        self.reach(.begun, seen.run != null);
+        self.reach(.asked, if (seen.phase) |phase| phase != .starting and phase != .waiting else false);
+        self.reach(.answered, seen.run_done or if (seen.phase) |phase| phase == .finalizing or phase == .completed else false);
+        self.reach(.run_done, seen.run_done);
+        self.reach(.checkpoint_settled, seen.checkpoint == .settled);
+        // The first write that ends after the Run did is not told from one that
+        // was under way: `history_writes` has them all.
+        self.reach(.history_written, seen.events_taken and self.seen != null and self.seen.?.events_taken and self.seen.?.history_writes != seen.history_writes);
+    }
+
+    fn reach(self: *Progress, step: Step, reached: bool) void {
+        if (reached and self.steps.get(step) == null) self.steps.set(step, self.looked_ms);
+    }
+
+    /// One line: when each step was seen, what the message waited for, and what
+    /// reading the whole shared copy took before the Run began and after.
+    fn tellSteps(self: *Progress) void {
+        const print = std.debug.print;
+        print("{d} ms;", .{self.looked_ms});
+        for (std.enums.values(Step)) |step| if (self.steps.get(step)) |at| print(" {t} {d}", .{ step, at });
+        print("; waited for:", .{});
+        for (std.enums.values(state.InputWaitReason)) |reason| if (self.waited.get(reason) != 0) print(" {t} {d}", .{ reason, self.waited.get(reason) });
+        const before = calls.whole(self.began, self.steps.get(.begun) orelse std.math.maxInt(i64));
+        const all = calls.whole(self.began, std.math.maxInt(i64));
+        print("; whole reads before the Run {d} in {d} ms, after it {d} in {d} ms; {d} passes, the longest {d} ms; last change at {d}\n", .{ before.reads, before.ms, all.reads - before.reads, all.ms - before.ms, self.passes, self.longest_pass_ms, self.changed_ms });
+    }
+
+    /// A turn that took long, though it ended: how near it came to its limit,
+    /// and with what.
+    fn tellIfSlow(self: *Progress) void {
+        self.reach(.ended, true);
+        if (self.looked_ms < 10_000) return;
+        std.debug.print("slow turn: ", .{});
+        self.tellSteps();
+    }
+
+    /// All that is known of a turn that did not end in time.
+    fn tell(self: *Progress, rig: *Rig, task_id: u64) void {
+        const print = std.debug.print;
+        const control = &rig.host.control;
+        const task = rig.task(task_id);
+        print("how far it got: ", .{});
+        self.tellSteps();
+        print("{s}", .{self.storage[0..self.len]});
+        if (self.left_out != 0) print("  and {d} more changes\n", .{self.left_out});
+        print("calls to AgentCore since then, those that read the whole copy or took 100 ms:\n", .{});
+        calls.tell(self.began);
+        print("workers that have the Task: {d}, a restore {}, shared call {}, letting go {?t}; events waiting: {d}\n", .{ task.runtime.worker_leases.liveCount(), task.runtime.restore_job != null, task.sharing_job != null, task.runtime.let_go, control.agent_runtime.pendingEventCount(task.runtime.routeId()) });
+        for (control.skill.workspaces) |*entry| if (entry.*) |*workspace|
+            print("skills of workspace {d}: job {?t}, asked {d}, done {d}, to be asked again {}\n", .{ workspace.id, if (workspace.job) |job| job.state.load(.acquire) else null, workspace.control.request_generation, workspace.control.completed_generation, workspace.reschedule_pending });
+        const writer = &control.history_writer;
+        print("history: {t}, blocked {}, being read back {?t}, again after {d} ms, dirty {}, a write under way {}\n", .{ writer.health, writer.blocked(), writer.readback, writer.readback_backoff_ms, writer.dirty, rig.host.refusing.writing.load(.acquire) });
+        rig.tellCopy(task_id);
+        rig.trouble.print();
     }
 };
 
@@ -867,6 +1116,7 @@ const Stuck = struct {
         self.ports.look_at_shared = look;
         self.ports.read_shared = readShared;
         self.ports.poll_handoffs = poll;
+        self.ports.query_skill_catalog = querySkills;
         self.ports.request_shared_handoff = askHolder;
         return .{ .context = port.context, .vtable = &self.ports };
     }
@@ -881,6 +1131,8 @@ const Stuck = struct {
             self.sessions.prepare_run_with_tools = prepare;
             self.sessions.rewind_to_user_message = rewind;
             self.sessions.export_checkpoint = exportCheckpoint;
+            self.sessions.conversation_bounds = bounds;
+            self.sessions.refresh_skill_catalog = refreshSkills;
         }
         return .{ .context = port.context, .vtable = &self.sessions };
     }
@@ -897,8 +1149,32 @@ const Stuck = struct {
         stuck.last_goes.set(io);
     }
 
+    fn querySkills(context: ?*anyopaque, query: Parameter(RuntimePort, "query_skill_catalog", 1)) Return(RuntimePort, "query_skill_catalog") {
+        const call = calls.begin(.query_skills);
+        defer calls.end(call, 0);
+        return stuck.port.vtable.query_skill_catalog(context, query);
+    }
+
+    fn refreshSkills(context: ?*anyopaque, lease: Parameter(SessionPort, "refresh_skill_catalog", 1), given: Parameter(SessionPort, "refresh_skill_catalog", 2)) Return(SessionPort, "refresh_skill_catalog") {
+        const call = calls.begin(.refresh_skills);
+        defer calls.end(call, 0);
+        return stuck.session.?.refresh_skill_catalog(context, lease, given);
+    }
+
+    fn bounds(context: ?*anyopaque) Return(SessionPort, "conversation_bounds") {
+        const call = calls.begin(.bounds);
+        defer calls.end(call, 0);
+        return stuck.session.?.conversation_bounds(context);
+    }
+
+    fn readCopy(context: ?*anyopaque, arena: std.mem.Allocator, request: Parameter(RuntimePort, "read_shared", 2)) Return(RuntimePort, "read_shared") {
+        const call = calls.begin(.read_shared);
+        defer calls.end(call, 1);
+        return stuck.port.vtable.read_shared(context, arena, request);
+    }
+
     fn readShared(context: ?*anyopaque, arena: std.mem.Allocator, request: Parameter(RuntimePort, "read_shared", 2)) Return(RuntimePort, "read_shared") {
-        const read = stuck.port.vtable.read_shared;
+        const read = readCopy;
         if (request.limit != 1) return read(context, arena, request);
         _ = stuck.last_reads.fetchAdd(1, .acq_rel);
         const held = stuck.hold_last.swap(.no, .acq_rel);
@@ -940,6 +1216,9 @@ const Stuck = struct {
         try stuck.pass(.open);
         errdefer |err| stuck.not_opened = err;
         try stuck.opening();
+        const call = calls.begin(.open);
+        // A new one has nothing to read.
+        defer calls.end(call, @intFromBool(given.saved_session == .open));
         var route = try stuck.port.vtable.create_session_route(context, given);
         _ = stuck.opened.fetchAdd(1, .acq_rel);
         route.session = stuck.sessionAround(route.session);
@@ -949,6 +1228,8 @@ const Stuck = struct {
         try stuck.pass(.open);
         errdefer |err| stuck.not_opened = err;
         try stuck.opening();
+        const call = calls.begin(.open);
+        defer calls.end(call, @intFromBool(given.session.saved_session == .open));
         var route = try stuck.port.vtable.restore_session_route(context, given);
         _ = stuck.opened.fetchAdd(1, .acq_rel);
         route.session = stuck.sessionAround(route.session);
@@ -991,11 +1272,18 @@ const Stuck = struct {
     }
     fn confirm(context: ?*anyopaque, content_id: []const u8) Return(SessionPort, "confirm_synced") {
         try stuck.pass(.confirm);
+        const call = calls.begin(.confirm);
+        defer calls.end(call, 0);
         return stuck.session.?.confirm_synced(context, content_id);
     }
     fn turns(context: ?*anyopaque, memory: std.mem.Allocator, session_id: []const u8, from: u64) Return(SessionPort, "saved_turns") {
         try stuck.pass(.turns);
+        const call = calls.begin(.turns);
+        var pages: u64 = 1;
+        defer calls.end(call, pages);
         var found = try stuck.session.?.saved_turns(context, memory, session_id, from);
+        // AgentCore reads all of it again for each page of 500.
+        if (found) |*read| pages = @max(1, std.math.divCeil(u64, read.count -| (from -| 1), 500) catch unreachable);
         if (stuck.turns_answer) |wrong| if (wrong.from == from) if (found) |*read| switch (wrong.how) {
             .none => {
                 read.deinit(memory);
@@ -1008,6 +1296,8 @@ const Stuck = struct {
     fn answer(context: ?*anyopaque, given: Parameter(SessionPort, "answer_handoff", 1)) Return(SessionPort, "answer_handoff") {
         if (given == .prepare_yield) _ = stuck.yields.fetchAdd(1, .acq_rel);
         try stuck.pass(.yield);
+        const call = calls.begin(.answer_handoff);
+        defer calls.end(call, 0);
         return stuck.session.?.answer_handoff(context, given);
     }
 
@@ -1029,6 +1319,8 @@ const Stuck = struct {
             stuck.fault = null;
             return error.InvalidRunInput;
         };
+        const call = calls.begin(.prepare_run);
+        defer calls.end(call, 0);
         return stuck.session.?.prepare_run_with_tools(context, input, image, delivery, mcp, video, audio, vision, office, scheduled, memory);
     }
     fn exportCheckpoint(
@@ -1043,6 +1335,8 @@ const Stuck = struct {
             stuck.export_waiting.store(true, .release);
             stuck.export_goes.waitUncancelable(io);
         }
+        const call = calls.begin(.export_checkpoint);
+        defer calls.end(call, 0);
         return stuck.session.?.export_checkpoint(context, limits, sink, last_run_id, last_compact_id, model);
     }
     fn rewind(context: ?*anyopaque, position: u64, prepared: u64) Return(SessionPort, "rewind_to_user_message") {
@@ -1549,19 +1843,21 @@ const Rig = struct {
         const before = latestRun(self.task(task_id));
         var operation: [48]u8 = undefined;
         const operation_id = try std.fmt.bufPrint(&operation, "send-{d}-{x}", .{ task_id, std.hash.Wyhash.hash(0, text) });
+        var progress: Progress = .start(self.task(task_id), operation_id);
         const sent = try self.host.control.sendInput(operation_id, task_id, .{ .text = text });
         try std.testing.expectEqual(.accepted, sent.outcome);
-        const began = std.Io.Timestamp.now(io, .awake);
         while (true) : (try self.nextPass()) {
             try self.host.control.drainAgentEvents();
             self.host.control.syncLifecycle();
+            progress.note(self, task_id);
             const current = self.task(task_id);
             for (current.input_submissions.items) |*submission| if (submission.state == .failed and std.mem.eql(u8, submission.submission.operationId(), operation_id)) {
                 std.debug.print("the message was given back: {?t}, last restore {?t}; the conversation: {any}\n", .{ submission.reason, current.runtime.last_restore_failure, current.sharing });
                 return error.MessageNotSent;
             };
-            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) {
+            if (progress.sinceBegan() > 30_000) {
                 std.debug.print("the turn did not end: operation {any}, last restore {?t}; the conversation: {any}\n", .{ current.runtime.active_operation, current.runtime.last_restore_failure, current.sharing });
+                progress.tell(self, task_id);
                 return error.TurnNotSettled;
             }
             const run_id = latestRun(current);
@@ -1572,6 +1868,7 @@ const Rig = struct {
             const checkpointed = run.coverage != .pending or run.checkpoint.state.load(.acquire) == .settled;
             if (!run.event_stream_finalized or !checkpointed or current.runtime.active_operation != .none or current.runtime.worker_leases.hasLive()) continue;
             if (reads(current)) continue;
+            progress.tellIfSlow();
             return std.testing.expectEqual(task_api.RunOutcome.completed, facts.outcome);
         }
     }
@@ -1696,6 +1993,22 @@ const Rig = struct {
         self.trouble.print();
     }
 
+    /// How large the shared copy is, and whether that changes. Only for a test
+    /// that fails: it looks at the file AgentCore may be about to replace.
+    fn tellCopy(self: *Rig, task_id: u64) void {
+        const bound = self.binding(task_id) orelse return std.debug.print("the shared copy: none\n", .{});
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const directory = self.sessionDirectory(arena, &bound.session_id) catch |err| return std.debug.print("the shared copy: {t}\n", .{err});
+        const path = std.fs.path.join(arena, &.{ directory, "transcript.jsonl" }) catch return;
+        for (0..2) |again| {
+            if (again != 0) io.sleep(.fromMilliseconds(1_000), .awake) catch return;
+            const now = self.dir.statFile(io, path, .{}) catch |err| return std.debug.print("the shared copy: {t}\n", .{err});
+            std.debug.print("the shared copy{s}: {d} bytes, changed {d} ms ago\n", .{ if (again == 0) "" else " a second later", now.size, now.mtime.durationTo(.now(io, .real)).toMilliseconds() });
+        }
+    }
+
     fn runOf(self: *Rig, task_id: u64, run_id: u64) *state.RunRecord {
         return state.findRun(self.task(task_id).durable.runs, run_id).?;
     }
@@ -1805,8 +2118,9 @@ const Rig = struct {
         }
     }
 
-    /// Waits for what makes the app look again: a wake, or the timer that runs
-    /// each second while a shared Task is open.
+    /// Waits for what makes the app look again: a wake, or a second later the
+    /// timers it has by then, the one that runs while a shared Task is open and
+    /// the one that has the history read back.
     fn nextPass(self: *Rig) !void {
         const count = &self.host.wakes.count;
         const seen = self.passed;
@@ -1814,6 +2128,11 @@ const Rig = struct {
             self.passed = count.load(.seq_cst);
             if (self.passed != seen) return;
             try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        // As the application's own timer does, a second after it was asked for.
+        if (self.reads_back) {
+            self.reads_back = false;
+            self.host.control.onHistoryReadbackTimer();
         }
         self.host.control.onSharedWatchTimer();
     }
@@ -1985,6 +2304,7 @@ const Rig = struct {
             const current = self.task(task_id);
             const entry = self.host.control.shared_watch.entries.getPtr(task_id);
             std.debug.print("still waiting for {s}: a look under way {any}, asked to change the copy {any}; the conversation: {any}\n", .{ what, if (entry) |value| value.looking else null, current.shared_progress.asking, current.sharing });
+            calls.tell(began);
             return error.WaitedTooLong;
         }
         try self.pass();
@@ -2400,7 +2720,12 @@ const Rig = struct {
         while (current.sharing == .writer) {
             if (current.sharing.writer == .idle) current.sharing.writer.idle.since_ms -= machine.idle_release_ms;
             try self.pass();
-            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.NotLetGo;
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) {
+                std.debug.print("the conversation was not let go of: {any}\n", .{current.sharing});
+                calls.tell(began);
+                self.tellCopy(task_id);
+                return error.NotLetGo;
+            }
         }
     }
 
@@ -2726,6 +3051,7 @@ const Rig = struct {
             if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) {
                 self.trouble.print();
                 std.debug.print("the view stayed at {any}; last restore {?t}\n", .{ self.task(task_id).shared_shown, self.task(task_id).runtime.last_restore_failure });
+                calls.tell(began);
                 return error.ViewNotReached;
             }
             try io.sleep(.fromMilliseconds(10), .awake);
