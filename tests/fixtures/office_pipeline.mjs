@@ -15,6 +15,7 @@ let lastCommandRequest = 0;
 let commandIssuedAt;
 let backgroundIssuedAt;
 let backgroundJobId;
+let backgroundPrefix;
 const backgroundWaitMs = mode === "auto-background-timeout" ? 1000 : 60000;
 const logWait = (phase, startedAt, status) =>
   console.error(
@@ -57,8 +58,8 @@ function command() {
     const timedOut = mode === "auto-background-timeout";
     if (process.platform === "win32")
       return windowsPowerShell(
-        `Start-Sleep -Seconds 16; ${timedOut
-          ? "while (-not [IO.File]::Exists('stop-background')) { Start-Sleep -Milliseconds 100 }"
+        `[Threading.Thread]::Sleep(16000); ${timedOut
+          ? "while (-not [IO.File]::Exists('stop-background')) { [Threading.Thread]::Sleep(100) }"
           : "[IO.File]::WriteAllText('operation.txt', 'controlled-office-tool'); [Console]::Write([IO.File]::ReadAllText('operation.txt'))"}`,
       );
     return `sleep 16; ${timedOut
@@ -226,6 +227,7 @@ const server = createServer(async (request, response) => {
     }
     let bash;
     let backgroundResult = false;
+    let backgroundSegments;
     if (results.length && mode !== "deny" && mode !== "bash-background" && !managed) {
       const result = results.at(-1);
       const value = JSON.parse(result.content);
@@ -252,8 +254,21 @@ const server = createServer(async (request, response) => {
         }
         if (value.status !== "exited")
           throw Error(`BashOutput did not exit: status=${value.status ?? "invalid"}`);
+        if (typeof value.stdout !== "string" || typeof value.stderr !== "string")
+          throw Error("BashOutput exited without output channels");
         backgroundJobId = undefined;
-        bash = value;
+        backgroundSegments = {
+          prefixStdout: backgroundPrefix.stdout,
+          prefixStderr: backgroundPrefix.stderr,
+          suffixStdout: value.stdout,
+          suffixStderr: value.stderr,
+        };
+        backgroundPrefix = undefined;
+        bash = {
+          ...value,
+          stdout: backgroundSegments.prefixStdout + backgroundSegments.suffixStdout,
+          stderr: backgroundSegments.prefixStderr + backgroundSegments.suffixStderr,
+        };
         backgroundResult = true;
       } else {
         logWait("command", commandIssuedAt,
@@ -261,7 +276,17 @@ const server = createServer(async (request, response) => {
         if (value.auto_backgrounded === true) {
           if (result.is_error || typeof value.job_id !== "string" || !value.job_id)
             throw Error("Bash auto background result has no valid job_id");
+          if (typeof value.partial_stdout !== "string" || typeof value.partial_stderr !== "string")
+            throw Error("Bash auto background result has no valid output prefix");
+          const truncatedMarker = /\n\.\.\. \[\d+ lines truncated\] \.\.\.\n$/;
+          if (
+            (value.partial_stdout_truncated !== undefined && value.partial_stdout_truncated !== false) ||
+            (value.partial_stderr_truncated !== undefined && value.partial_stderr_truncated !== false) ||
+            truncatedMarker.test(value.partial_stdout) || truncatedMarker.test(value.partial_stderr)
+          )
+            throw Error("Bash auto background result has truncated output prefix");
           backgroundJobId = value.job_id;
+          backgroundPrefix = { stdout: value.partial_stdout, stderr: value.partial_stderr };
           trace({ kind: "bash-auto-backgrounded" });
           const events = [
             ...start(""),
@@ -328,9 +353,15 @@ const server = createServer(async (request, response) => {
           const expectedOutput = mode === "nonzero"
             ? "controlled-exit-7"
             : "controlled-office-tool";
-          if (bash.stdout !== expectedOutput || bash.stderr !== "" ||
-              readFileSync(join(workspace, "operation.txt"), "utf8") !== expectedOutput)
-            throw Error("unexpected controlled process output");
+          const outputFile = join(workspace, "operation.txt");
+          const fileOutput = existsSync(outputFile) ? readFileSync(outputFile, "utf8") : null;
+          const mismatches = [
+            ...(bash.stdout === expectedOutput ? [] : ["stdout"]),
+            ...(bash.stderr === "" ? [] : ["stderr"]),
+            ...(fileOutput === expectedOutput ? [] : ["file"]),
+          ];
+          if (mismatches.length)
+            throw Error(`unexpected controlled process output: mismatch=${mismatches.join(",")}, expected_len=${expectedOutput.length}, stdout_len=${typeof bash.stdout === "string" ? bash.stdout.length : "missing"}, stderr_len=${typeof bash.stderr === "string" ? bash.stderr.length : "missing"}, file_len=${fileOutput?.length ?? "missing"}${backgroundSegments ? `, prefix_stdout_len=${backgroundSegments.prefixStdout.length}, suffix_stdout_len=${typeof backgroundSegments.suffixStdout === "string" ? backgroundSegments.suffixStdout.length : "missing"}, prefix_stderr_len=${backgroundSegments.prefixStderr.length}, suffix_stderr_len=${typeof backgroundSegments.suffixStderr === "string" ? backgroundSegments.suffixStderr.length : "missing"}` : ""}, stderr=${String(bash.stderr ?? "").slice(0, 1024)}`);
         }
       }
       if (mode === "deny" && existsSync(join(workspace, "denied.txt")))
