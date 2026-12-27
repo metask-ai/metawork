@@ -797,12 +797,15 @@ const Calls = struct {
     mutex: std.Io.Mutex = .init,
     kept: [256]Call = undefined,
     count: usize = 0,
-    /// When the turn that is waited for began, how often it was brought further
-    /// since, when last, and the longest time between two such moments.
+    /// When the turn that is waited for began, and how often it was brought
+    /// further since.
     turn_began: std.Io.Timestamp = .fromNanoseconds(0),
     moved_on: u64 = 0,
-    moved_at: std.Io.Timestamp = .fromNanoseconds(0),
-    longest_still_ms: i64 = 0,
+    /// When that was, each at its place in time and the beginning first. Of
+    /// those that no longer fit only the longest time between two is kept.
+    moves: [256]std.Io.Timestamp = undefined,
+    move_count: usize = 0,
+    longest_before_ms: i64 = 0,
     /// The whole reads that did since its last step.
     whole_reads: [128]u64 = undefined,
     whole_read_count: usize = 0,
@@ -840,19 +843,27 @@ const Calls = struct {
         defer self.mutex.unlock(io);
         self.turn_began = at;
         self.moved_on = 0;
-        self.moved_at = at;
-        self.longest_still_ms = 0;
+        self.moves[0] = at;
+        self.move_count = 1;
+        self.longest_before_ms = 0;
         self.whole_read_count = 0;
     }
 
-    /// Brought further at `at`, which is when it happened. Whoever asks for the
-    /// pace may do so much later.
+    /// Brought further at `at`, which is when it happened: whoever asks for the
+    /// pace may do so much later, and of two threads the one that was first may
+    /// be here last. What was over before the turn began is none of it.
     fn move(self: *Calls, at: std.Io.Timestamp) void {
+        if (self.move_count == 0 or self.moves[0].durationTo(at).toNanoseconds() < 0) return;
+        if (self.move_count == self.moves.len) {
+            self.longest_before_ms = @max(self.longest_before_ms, self.moves[0].durationTo(self.moves[1]).toMilliseconds());
+            std.mem.copyForwards(std.Io.Timestamp, self.moves[0 .. self.moves.len - 1], self.moves[1..]);
+            self.move_count -= 1;
+        }
+        var place = self.move_count;
+        while (place > 1 and self.moves[place - 1].durationTo(at).toNanoseconds() < 0) : (place -= 1) self.moves[place] = self.moves[place - 1];
+        self.moves[place] = at;
+        self.move_count += 1;
         self.moved_on += 1;
-        const still_ms = self.moved_at.durationTo(at).toMilliseconds();
-        if (still_ms < 0) return;
-        self.longest_still_ms = @max(self.longest_still_ms, still_ms);
-        self.moved_at = at;
     }
 
     /// The turn reached a step it had not been at.
@@ -895,11 +906,17 @@ const Calls = struct {
     fn pace(self: *Calls, now: std.Io.Timestamp) Pace {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        const moves = self.moves[0..self.move_count];
+        const last = if (moves.len == 0) self.turn_began else moves[moves.len - 1];
+        var longest = @max(self.longest_before_ms, last.durationTo(now).toMilliseconds());
+        if (moves.len != 0) for (moves[0 .. moves.len - 1], moves[1..]) |one, next| {
+            longest = @max(longest, one.durationTo(next).toMilliseconds());
+        };
         return .{
             .now_ms = self.turn_began.durationTo(now).toMilliseconds(),
             .moved_on = self.moved_on,
-            .moved_on_ms = self.turn_began.durationTo(self.moved_at).toMilliseconds(),
-            .longest_still_ms = @max(self.longest_still_ms, self.moved_at.durationTo(now).toMilliseconds()),
+            .moved_on_ms = self.turn_began.durationTo(last).toMilliseconds(),
+            .longest_still_ms = longest,
         };
     }
 
@@ -1029,7 +1046,12 @@ var scans: Scans = .{};
 const WholeReads = struct {
     var api: wire.ApiV1 = undefined;
     var transcript: wire.TranscriptApiV1 = undefined;
-    var read_messages: wire.JsonRequestFnV1 = undefined;
+    var read_messages: wire.JsonRequestFnV1 = notWatched;
+
+    /// Until `watch` there is nothing to ask.
+    fn notWatched(_: ?*wire.RuntimeHandle, _: wire.BytesViewV1, _: ?*wire.OwnedBytesV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        return wire.STATUS_INVALID_STATE;
+    }
 
     fn watch(runtime: *f.lifecycle.Runtime) void {
         api = runtime.api.raw.*;
@@ -1174,6 +1196,52 @@ test "a whole read or a write of the history that ends too late does not make up
         try std.testing.expectEqual(1, pace.moved_on);
         try std.testing.expectEqual(case.over, Patience.heavy.over(pace));
     };
+}
+
+test "progress that is noted late counts from when it was made, whatever was noted before it" {
+    const began: std.Io.Timestamp = .now(io, .awake);
+    const Noted = struct { ms: []const i64, now_ms: i64, longest_ms: i64, last_ms: i64, over: ?Patience.Over };
+    for ([_]Noted{
+        // Each was made in time, and the second is noted first.
+        .{ .ms = &.{ 30_001, 29_999 }, .now_ms = 30_002, .longest_ms = 29_999, .last_ms = 30_001, .over = null },
+        .{ .ms = &.{ 50_000, 25_000, 40_000, 10_000 }, .now_ms = 50_001, .longest_ms = 15_000, .last_ms = 50_000, .over = null },
+        // That does not make up for a time in which there was none.
+        .{ .ms = &.{ 45_000, 10_000 }, .now_ms = 45_001, .longest_ms = 35_000, .last_ms = 45_000, .over = .no_progress },
+    }) |case| {
+        var made: Calls = .{};
+        made.turnBegins(began);
+        for (case.ms) |ms| made.wrote(began.addDuration(.fromMilliseconds(ms)));
+        const pace = made.pace(began.addDuration(.fromMilliseconds(case.now_ms)));
+        try std.testing.expectEqual(case.ms.len, pace.moved_on);
+        try std.testing.expectEqual(case.longest_ms, pace.longest_still_ms);
+        try std.testing.expectEqual(case.last_ms, pace.moved_on_ms);
+        try std.testing.expectEqual(case.over, Patience.heavy.over(pace));
+    }
+
+    // More of them than are kept: the longest time without any is known still.
+    var made: Calls = .{};
+    made.turnBegins(began);
+    const count = 3 * made.moves.len;
+    for (0..count) |at| made.wrote(began.addDuration(.fromMilliseconds(35_000 + @as(i64, @intCast(at)))));
+    const pace = made.pace(began.addDuration(.fromMilliseconds(40_000)));
+    try std.testing.expectEqual(count, pace.moved_on);
+    try std.testing.expectEqual(35_000, pace.longest_still_ms);
+}
+
+test "the timer that has the history read back runs out when it was asked to, and not once it is called off" {
+    var rig: Rig = undefined;
+    rig.reads_back = false;
+    try std.testing.expect(!rig.readsBackBy(.now(io, .awake)));
+    for ([_]u64{ 1_000, 4_000 }) |delay_ms| {
+        const before: std.Io.Timestamp = .now(io, .awake);
+        try std.testing.expect(Rig.readBackLater(&rig, delay_ms));
+        const after: std.Io.Timestamp = .now(io, .awake);
+        // The second time it is put off: what it was asked for first is over.
+        try std.testing.expect(!rig.readsBackBy(before.addDuration(.fromMilliseconds(@intCast(delay_ms - 1)))));
+        try std.testing.expect(rig.readsBackBy(after.addDuration(.fromMilliseconds(@intCast(delay_ms)))));
+    }
+    Rig.readBackNever(&rig);
+    try std.testing.expect(!rig.readsBackBy(std.Io.Timestamp.now(io, .awake).addDuration(.fromSeconds(60))));
 }
 
 test "only a whole read that succeeded, and once, and a write that is there bring a turn further" {
@@ -2075,6 +2143,10 @@ const Rig = struct {
         return true;
     }
 
+    fn readsBackBy(self: *const Rig, now: std.Io.Timestamp) bool {
+        return self.reads_back and self.reads_back_at.durationTo(now).toNanoseconds() >= 0;
+    }
+
     fn readBackNever(context: ?*anyopaque) void {
         const self: *Rig = @ptrCast(@alignCast(context.?));
         self.reads_back = false;
@@ -2255,7 +2327,12 @@ const Rig = struct {
                 std.debug.print("the message was given back: {?t}, last restore {?t}; the conversation: {any}\n", .{ submission.reason, current.runtime.last_restore_failure, current.sharing });
                 return error.MessageNotSent;
             };
-            const pace = calls.pace(.now(io, .awake));
+            var pace = calls.pace(.now(io, .awake));
+            // Something may have been made in time and be about to be noted.
+            if (patience.over(pace) == .no_progress) {
+                try io.sleep(.fromMilliseconds(100), .awake);
+                pace = calls.pace(.now(io, .awake));
+            }
             if (patience.over(pace)) |over| {
                 switch (over) {
                     .no_progress => std.debug.print("no progress for {d} ms, the last of it at {d} ms; ", .{ pace.longest_still_ms, pace.moved_on_ms }),
@@ -2531,7 +2608,7 @@ const Rig = struct {
         const seen = self.passed;
         for (0..200) |_| {
             // First of all: wakes that follow one another do not put it off.
-            if (self.reads_back and self.reads_back_at.durationTo(.now(io, .awake)).toNanoseconds() >= 0) {
+            if (self.readsBackBy(.now(io, .awake))) {
                 self.reads_back = false;
                 return self.host.control.onHistoryReadbackTimer();
             }
