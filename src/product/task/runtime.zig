@@ -16631,6 +16631,67 @@ test "the last message of a shared copy is read once nothing follows for a momen
     }
 }
 
+test "a file fetched for an ended turn puts off no reading of the shared copy, nor does that keep a file from its turn" {
+    const allocator = std.testing.allocator;
+    const Order = enum { file_while_quiet, file_while_read, both_come_back };
+    for (std.enums.values(Order)) |order| {
+        errdefer std.debug.print("{t}\n", .{order});
+        var runtime = try Runtime.init(allocator, 1);
+        defer runtime.deinitStorage();
+        var projection = InputTestProjection{ .allocator = allocator };
+        var saved: JustSaved = undefined;
+        try saved.init(&runtime);
+        defer saved.deinit(&runtime);
+        const task = &saved.task;
+        const run = &saved.runs[1].?;
+        defer {
+            for (run.outputs.items) |output| InputTestProjection.discard(&projection, output.locator);
+            run.outputs.deinit(allocator);
+            run.media_jobs.deinit(allocator);
+        }
+        // The last turn is saved, nothing was read of it yet, and it left a
+        // video behind.
+        try run.media_jobs.append(allocator, .{ .kind = .video, .id = try .init("vid_1"), .submitted_at_unix_ms = 1 });
+        task.sharing = .{ .writer = .{ .idle = .{ .since_ms = 0 } } };
+        var reading = task_state.SharedCopyReading.from(allocator, "240:cd:ef", 4).?;
+        defer reading.deinit(allocator);
+        task.shared_tail = task_state.SharedTail.of(task.durable.shared.bindingConst().?, &reading, run.id).?;
+        runtime.passSharedTails(0);
+        try std.testing.expect(runtime.syncMediaJobs(2).waiting);
+        const job = runtime.nextMediaJob(0, 30_000) orelse return error.NothingToFetch;
+        try std.testing.expect(runtime.takeWantedSharedTail(false) == null);
+
+        const receipt = try agent.OutputReceipt.init(@splat(1), "generated-videos/one.mp4", .{ .size_bytes = 28, .sha256 = @splat(2), .kind = .video, .modified_ns = 0 });
+        const effects: EventEffects = .{ .text = projection.effects().text, .file_change_diff = undefined, .max_assistant_message_bytes = 1024, .max_commentary_segments_per_run = 256, .max_tool_field_bytes = 1024, .max_file_refs_per_tool = 2, .max_file_ref_field_bytes = 1024 };
+        const quiet = runtime.shared_tail_quiet_ms;
+        if (order == .file_while_quiet) {
+            runtime.passSharedTails(quiet - 1);
+            runtime.settleMediaJob(&job, .{ .saved = &receipt }, effects);
+            try std.testing.expect(runtime.syncMediaJobs(3).changed);
+            try std.testing.expect(runtime.takeWantedSharedTail(false) == null);
+        }
+        // As soon as it would be without the file.
+        runtime.passSharedTails(quiet);
+        const wanted = runtime.takeWantedSharedTail(false) orelse return error.NotReadInTime;
+        if (order == .file_while_read) {
+            runtime.settleMediaJob(&job, .{ .saved = &receipt }, effects);
+            try std.testing.expect(runtime.syncMediaJobs(3).changed);
+            try std.testing.expect(task.shared_tail_reading);
+        }
+        // Each says by itself that the history has something to write.
+        try std.testing.expect(runtime.noteSharedTail(task.durable.id, &wanted.tail, @splat(9)));
+        if (order == .both_come_back) {
+            runtime.settleMediaJob(&job, .{ .saved = &receipt }, effects);
+            try std.testing.expect(runtime.syncMediaJobs(3).changed);
+        }
+        try saved.expectOwn("240:cd:ef", 4, @splat(9));
+        try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+        try std.testing.expectEqualStrings("generated-videos/one.mp4", run.outputs.items[0].locator);
+        try std.testing.expectEqual(@as(usize, 0), run.media_jobs.items.len);
+        try std.testing.expect(!runtime.syncMediaJobs(4).changed);
+    }
+}
+
 test "whoever wants a shared conversation, and an edit, wait a moment for a reading and no longer" {
     const allocator = std.testing.allocator;
     var runtime = try Runtime.init(allocator, 1);
