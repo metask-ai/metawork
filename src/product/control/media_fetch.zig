@@ -1,8 +1,9 @@
 //! Fetching the video and audio files ended Runs were not given
 //! (docs/product-architecture.md, "已提交的生成"). Task keeps the jobs and says
 //! which is due; each look at one is an auxiliary job here that only reads:
-//! it asks the gateway once and downloads a finished file. A one-shot timer
-//! runs only while Task has a job that waits.
+//! it asks the gateway once and downloads a finished file, or checks the file
+//! the Run had saved. A one-shot timer runs only while Task has a job that
+//! waits.
 const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const task = @import("metawork_product_task");
@@ -21,14 +22,15 @@ pub const Work = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     due: task.MediaJobDue,
-    fetch: ports.MediaFetch,
+    /// Null when the Run had saved the file.
+    fetch: ?ports.MediaFetch,
     delivery: task.OwnedFileDelivery,
     found: Found = .later,
 
     const Found = union(enum) { saved: agent.OutputReceipt, lost: agent.MediaJobFailure, unknown_job, later };
 
     pub fn run(self: *Work, cancellation: *agent.http_transport.Cancellation) void {
-        self.found = switch (agent.fetchMediaJob(self.due.kind, self.allocator, self.fetch.input, &self.due.id, cancellation)) {
+        self.found = if (self.due.saved) |*file| self.inspect(file.pathView()) else switch (agent.fetchMediaJob(self.due.kind, self.allocator, self.fetch.?.input, &self.due.id, cancellation)) {
             .saved => |receipt| self.inspect(receipt.pathView()),
             .lost => |failure| .{ .lost = failure },
             .unknown_job => .unknown_job,
@@ -51,7 +53,7 @@ pub const Work = struct {
     }
 
     pub fn deinit(self: *Work) void {
-        self.fetch.deinit();
+        if (self.fetch) |*fetch| fetch.deinit();
         self.delivery.deinit();
     }
 };
@@ -95,10 +97,10 @@ pub fn sync(self: *Runtime) bool {
 
 fn start(self: *Runtime, due: task.MediaJobDue) !void {
     const authority = try self.workspace.taskRunAuthority(due.workspace_id, due.workspace_epoch);
-    var fetch = (self.media_fetch_preparation orelse return error.Unavailable).prepare(due.kind, authority) orelse return error.SignedOut;
-    errdefer fetch.deinit();
+    var fetch: ?ports.MediaFetch = if (due.saved != null) null else (self.media_fetch_preparation orelse return error.Unavailable).prepare(due.kind, authority) orelse return error.SignedOut;
+    errdefer if (fetch) |*owned| owned.deinit();
     // Asked under the same credential, the gateway would answer the same.
-    if (due.refused_generation == fetch.credential_generation) return error.UnknownJob;
+    if (fetch) |*owned| if (due.refused_generation == owned.credential_generation) return error.UnknownJob;
     var delivery = (self.file_delivery_preparation orelse return error.Unavailable).prepare(authority) orelse return error.Unavailable;
     errdefer delivery.deinit();
     _ = try self.media_fetch.jobs.start(self.allocator, .{
@@ -107,7 +109,7 @@ fn start(self: *Runtime, due: task.MediaJobDue) !void {
         .due = due,
         .fetch = fetch,
         .delivery = delivery,
-    }, agent.http_transport.Cancellation.init(fetch.input.transport), .{ .context = self.change_notifier.context, .wake_fn = self.change_notifier.wake });
+    }, if (fetch) |*owned| .init(owned.input.transport) else .{}, .{ .context = self.change_notifier.context, .wake_fn = self.change_notifier.wake });
 }
 
 fn settle(self: *Runtime, job: *Jobs.Job) void {
@@ -118,7 +120,7 @@ fn settle(self: *Runtime, job: *Jobs.Job) void {
     self.task_runtime.settleMediaJob(due, switch (found) {
         .saved => |*receipt| .{ .saved = receipt },
         .lost => .lost,
-        .unknown_job => .{ .unknown_job = work.fetch.credential_generation },
+        .unknown_job => .{ .unknown_job = work.fetch.?.credential_generation },
         .later => .later,
     }, self.taskEventEffects());
     if (found == .lost) if (self.log_sink) |sink| switch (due.kind) {

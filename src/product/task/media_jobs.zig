@@ -22,6 +22,8 @@ pub const Due = struct {
     run_id: u64,
     kind: agent.MediaJobKind,
     id: agent.MediaJobId,
+    /// The file the Run saved: only that is looked at, and nothing is asked.
+    saved: ?agent.MediaJobReceipt,
     workspace_id: u64,
     workspace_epoch: u64,
     /// The credential the gateway did not know the job under.
@@ -60,10 +62,27 @@ pub fn takeNotes(self: *Runtime, run: *task_state.RunRecord) void {
                     if (run.media_jobs.items.len >= agent.max_outputs_per_run or indexOf(run, &job.id) != null) continue;
                     run.media_jobs.append(self.allocator, job.*) catch continue;
                 },
+                .saved => |*saved| {
+                    run.media_jobs.items[indexOf(run, &saved.id) orelse continue].saved = saved.file;
+                    // Neither history nor the Run's view says so.
+                    continue;
+                },
                 .ended => |*id| _ = run.media_jobs.orderedRemove(indexOf(run, id) orelse continue),
             }
             changed(self, run);
         }
+    };
+}
+
+/// A file became an output of its Run: the job that made it leaves the record
+/// in the same step, so one commit holds both. A file is noted before its
+/// receipt is made, so with the notes taken first the order in which this
+/// thread meets the two does not matter.
+pub fn delivered(self: *Runtime, run: *task_state.RunRecord, path: []const u8) void {
+    takeNotes(self, run);
+    for (run.media_jobs.items, 0..) |*job, index| if (job.saved) |*file| if (std.mem.eql(u8, file.pathView(), path)) {
+        _ = run.media_jobs.orderedRemove(index);
+        return changed(self, run);
     };
 }
 
@@ -84,7 +103,7 @@ pub fn sync(self: *Runtime, now_unix_ms: ?u64) Sync {
         takeNotes(self, run);
         if (!fetchable(task, run)) continue;
         for (run.media_jobs.items) |*job| if (!job.lost) {
-            if (!job.fetching and (now_unix_ms orelse 0) -| job.submitted_at_unix_ms >= asked_about_ms) {
+            if (!job.fetching and job.saved == null and (now_unix_ms orelse 0) -| job.submitted_at_unix_ms >= asked_about_ms) {
                 job.lost = true;
                 changed(self, run);
             } else waiting = true;
@@ -109,6 +128,7 @@ pub fn next(self: *Runtime, now_ms: u64, interval_ms: u64) ?Due {
                 .run_id = run.id,
                 .kind = job.kind,
                 .id = job.id,
+                .saved = job.saved,
                 .workspace_id = task.durable.workspace_id,
                 .workspace_epoch = task.durable.workspace_epoch,
                 .refused_generation = job.refused_generation,
@@ -125,13 +145,11 @@ pub fn wanted(self: *const Runtime, due: *const Due) bool {
     return fetchable(task, run) and indexOf(run, &due.id) != null;
 }
 
-/// A file joins the end of its Run's reply as its job leaves the record, so
-/// one commit holds both.
+/// A file joins the end of its Run's reply as its job leaves the record.
 pub fn settle(self: *Runtime, due: *const Due, found: Found, effects: runtime_module.EventEffects) void {
     const task = runtime_module.findTask(self, due.task_id) orelse return;
     const run = task_state.findRun(task.durable.runs, due.run_id) orelse return;
-    const index = indexOf(run, &due.id) orelse return;
-    const job = &run.media_jobs.items[index];
+    const job = &run.media_jobs.items[indexOf(run, &due.id) orelse return];
     job.fetching = false;
     switch (found) {
         .later => return,
@@ -142,9 +160,13 @@ pub fn settle(self: *Runtime, due: *const Due, found: Found, effects: runtime_mo
         .lost => job.lost = true,
         .saved => |receipt| {
             var context: runtime_module.EventContext = .{ .runtime = self, .effects = effects, .credential_views = run.redactionSecrets() };
-            if (task_events.admitOutput(&context, task, run, receipt)) |_| {
-                _ = run.media_jobs.orderedRemove(index);
-            } else |_| job.lost = true;
+            const admitted = task_events.admitOutput(&context, task, run, receipt);
+            // The record of a file the Run had saved went with its output.
+            if (indexOf(run, &due.id)) |left| if (admitted) |_| {
+                _ = run.media_jobs.orderedRemove(left);
+            } else |_| {
+                run.media_jobs.items[left].lost = true;
+            };
         },
     }
     changed(self, run);

@@ -568,17 +568,19 @@ pub const Coordinator = struct {
                 return .{ .context = self, .commit_fn = commitJob };
             }
 
-            /// Whatever decides about the job's file for good ends the job:
-            /// the Run is told, and nothing is left to fetch later.
+            /// Notes whatever decides about the job's file for good: where it
+            /// was saved, or that there will be none.
             fn commitJob(context: *anyopaque, id: *const agent.MediaJobId, file: ?*std.Io.Reader, length: ?u64, cancellation: *const agent.CompletionCancellation) agent.MediaJobOutcome {
                 const self: *Owner = @ptrCast(@alignCast(context));
                 const output = self.output.port();
                 const outcome = output.commit_fn(output.context, id, file, length, cancellation);
-                const ended = file == null or outcome == .saved or switch (outcome.failed) {
-                    .cancelled, .download_failed, .unavailable => false,
-                    else => true,
+                if (self.jobs) |*jobs| switch (outcome) {
+                    .saved => |saved| jobs.note(.{ .saved = .{ .id = id.*, .file = saved } }),
+                    .failed => |failure| if (file == null or switch (failure) {
+                        .cancelled, .download_failed, .unavailable => false,
+                        else => true,
+                    }) jobs.note(.{ .ended = id.* }),
                 };
-                if (ended) if (self.jobs) |*jobs| jobs.note(.{ .ended = id.* });
                 return outcome;
             }
 
@@ -1691,8 +1693,8 @@ test "a video Run's jobs are noted as the gateway takes and ends them, and one i
     try std.testing.expectEqualStrings("vid_1", submitted.id.view());
     try std.testing.expect(submitted.kind == .video and !submitted.lost and submitted.submitted_at_unix_ms > 1_700_000_000_000);
     try std.testing.expect(run.takeNote() == null);
-    // The job ends with its file saved, refused or not to be written; a stop,
-    // or a connection that broke, ends nothing.
+    // A saved file is noted with its path, one refused or not to be written
+    // as the job's end; a stop, or a connection that broke, decides nothing.
     owner.output.main_thread_id = 0;
     cancellation.request();
     var stopped: std.Io.Reader = .fixed("sixteen bytes or more");
@@ -1700,8 +1702,10 @@ test "a video Run's jobs are noted as the gateway takes and ends them, and one i
     try std.testing.expect(run.takeNote() == null);
     var going: agent.CompletionCancellation = .{};
     var file: std.Io.Reader = .fixed("sixteen bytes or more");
-    try std.testing.expect(run.output.commit_fn(run.output.context, &submitted.id, &file, null, &going) == .saved);
-    try std.testing.expectEqualStrings("vid_1", run.takeNote().?.ended.view());
+    const written = run.output.commit_fn(run.output.context, &submitted.id, &file, null, &going).saved;
+    const noted = run.takeNote().?.saved;
+    try std.testing.expectEqualStrings("vid_1", noted.id.view());
+    try std.testing.expectEqualStrings(written.pathView(), noted.file.pathView());
     var short: std.Io.Reader = .fixed("short");
     try std.testing.expect(run.output.commit_fn(run.output.context, &submitted.id, &short, null, &going).failed == .invalid_response);
     try std.testing.expectEqualStrings("vid_1", run.takeNote().?.ended.view());

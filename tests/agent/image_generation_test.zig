@@ -5056,6 +5056,8 @@ const MediaProduct = struct {
     history: image_product.task_api.history.FileStore,
     typed_history: image_product.History,
     checkpoints: image_product.task_api.checkpoint_store.FileStore,
+    /// What `restart` found in the history, which the store lends.
+    restored: ?[]u8,
     wake: std.Io.Event,
     execution: ?@import("app_execution_client").Owner,
     control: image_product.control_api.Runtime,
@@ -5075,16 +5077,10 @@ const MediaProduct = struct {
         self.history = try image_product.task_api.history.FileStore.init(std.testing.io, h.root);
         self.typed_history = .{ .file_store = &self.history };
         self.checkpoints = try image_product.task_api.checkpoint_store.FileStore.init(std.testing.io, h.root);
-        var configuration = image_product.fixture_api.productControlConfiguration();
-        configuration.task_persistence = self.typed_history.capability();
-        configuration.checkpoint_store = .{ .file_store = &self.checkpoints };
-        configuration.directories.canonical_user_home = h.root;
-        var limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 4 };
+        self.restored = null;
         self.wake = .unset;
         self.execution = null;
-        const port = if (over_link) remote: {
-            limits.max_events_per_drain = 1;
-            limits.max_event_drain_ns = std.math.maxInt(u64);
+        if (over_link) {
             self.execution = undefined;
             try self.execution.?.init(std.testing.io, std.testing.allocator, .{
                 .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
@@ -5094,9 +5090,8 @@ const MediaProduct = struct {
                 // The test drives the window event loop itself.
                 .wake = .{ .context = &self.wake, .notify_fn = notifyVideoTest },
             });
-            break :remote self.execution.?.runtimePort();
-        } else h.runtime.runtimePort();
-        self.control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, port, limits, configuration);
+        }
+        try self.openControl(h);
         const control = &self.control;
         try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), self.effects.vault());
         try image_product.configureDialogue(control, h.fixture.provider_endpoint, false);
@@ -5127,8 +5122,42 @@ const MediaProduct = struct {
         } else return error.TestUnexpectedResult;
         control.setVideoRunPreparation(coordinator.videoRunPreparation());
         control.setAudioRunPreparation(coordinator.audioRunPreparation());
-        control.setMediaFetchPreparation(coordinator.mediaFetchPreparation());
-        control.setFileDeliveryPreparation(.{ .context = &self.delivery, .prepare_fn = ProductDeliveryEffect.prepare });
+        self.bindFetching();
+    }
+
+    fn openControl(self: *MediaProduct, h: *Harness) !void {
+        var configuration = image_product.fixture_api.productControlConfiguration();
+        configuration.task_persistence = self.typed_history.capability();
+        configuration.checkpoint_store = .{ .file_store = &self.checkpoints };
+        configuration.directories.canonical_user_home = h.root;
+        var limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 4 };
+        if (self.execution != null) {
+            limits.max_events_per_drain = 1;
+            limits.max_event_drain_ns = std.math.maxInt(u64);
+        }
+        const port = if (self.execution) |*execution| execution.runtimePort() else h.runtime.runtimePort();
+        self.control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, port, limits, configuration);
+    }
+
+    fn bindFetching(self: *MediaProduct) void {
+        self.control.setMediaFetchPreparation(self.coordinator.mediaFetchPreparation());
+        self.control.setFileDeliveryPreparation(.{ .context = &self.delivery, .prepare_fn = ProductDeliveryEffect.prepare });
+    }
+
+    /// Quits, and starts again from what the history holds with the account
+    /// still signed in.
+    fn restart(self: *MediaProduct, h: *Harness) !void {
+        self.control.setVideoRunPreparation(null);
+        self.control.setAudioRunPreparation(null);
+        self.control.stopCustomProviders();
+        self.control.shutdownExecutor();
+        self.control.deinit();
+        // There is no Control left for `deinit` to end.
+        errdefer @panic("MetaWork did not start again");
+        self.restored = (try self.history.loadAlloc(std.testing.allocator)).?;
+        self.typed_history.fixture_restore = self.restored;
+        try self.openControl(h);
+        self.bindFetching();
     }
 
     fn deinit(self: *MediaProduct) void {
@@ -5143,6 +5172,7 @@ const MediaProduct = struct {
         self.checkpoints.deinit();
         self.typed_history.deinit();
         self.history.deinit();
+        if (self.restored) |bytes| std.testing.allocator.free(bytes);
         image_product.account_api.TestSupport.detachPlatform(&self.account);
         self.account.deinit();
     }
@@ -5219,8 +5249,10 @@ fn expectProductMediaJob(comptime tool: enum { video, audio }, over_link: bool) 
     try std.testing.expectEqual(@as(usize, 1), delivery.released);
 
     const media_path = saved_path orelse return error.TestUnexpectedResult;
-    // Saved by the tool and then presented: one record for the path.
+    // Saved by the tool and then presented: one record for the path, and
+    // nothing left to fetch.
     try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), run.media_jobs.items.len);
     const output = run.outputs.items[0];
     try std.testing.expectEqualStrings(media_path, output.locator);
     try std.testing.expectEqual(@field(agent.OutputKind, @tagName(tool)), output.kind.?);
@@ -5258,14 +5290,17 @@ fn expectProductMediaJob(comptime tool: enum { video, audio }, over_link: bool) 
     try std.testing.expectEqual(@as(usize, 0), h.runtime.delivery_results_outstanding.load(.acquire));
 }
 
-/// What cuts a Run off from a video it submitted.
-const CutOff = enum { stopped, process_lost };
+/// What cuts a Run off from the videos it submitted.
+const CutOff = enum { stopped, process_lost, quit };
 
-/// The gateway took the video and charges it; the Run ends without it. It
-/// comes afterwards from the one submission, into the turn that asked for it.
-fn expectLateVideo(cut_off: CutOff, over_link: bool) !void {
+/// The gateway took the Run's videos and charges them; the Run ends without
+/// the last of them. Each comes from its one submission and one download into
+/// the turn that asked for it: the last one afterwards, and of two the first,
+/// whose file was saved while the Run still waited for the other.
+fn expectLateVideo(cut_off: CutOff, over_link: bool, comptime videos: enum(u8) { one = 1, two = 2 }) !void {
+    const submitted = @intFromEnum(videos);
     var h: Harness = undefined;
-    try h.init("video-product", .{});
+    try h.init(if (videos == .one) "video-product" else "video-product-pair", .{});
     defer h.deinit();
     var gateway: VideoGateway = .{ .harness = &h };
     var product: MediaProduct = undefined;
@@ -5274,60 +5309,99 @@ fn expectLateVideo(cut_off: CutOff, over_link: bool) !void {
     const control = &product.control;
     const task_id = try control.createTask(.{ .workspace_root = h.root, .trust = .{ .explicitly_trusted = {} }, .approval_mode = .manual }, try image_product.control_api.TestSupport.fixtureModelSelection(control));
     const run_id = try image_product.fixture_api.runPreparedTask(control, task_id, .{ .text = video_prompt });
-    const task = control.testTask(task_id).?;
-    const run = &task.durable.runs[0].?;
-    var cut = false;
-    for (0..20_000) |_| {
+    var answered: u64 = 0;
+    var phase: enum { submitting, waiting, cut } = .submitting;
+    const run = for (0..20_000) |_| {
         try control.drainAgentEvents();
         if (over_link) if (product.execution.?.takeLoss()) |range| control.abandonSessionsInRouteRange(range.first, range.end, .unexpected);
-        const request_id = task.runtime.pending_ui_request_id;
-        if (!cut and request_id != 0) {
-            try control.respondUi(task_id, run_id, request_id, .{ .permission = .allow_once });
-            try gateway.created.waitTimeout(std.testing.io, video_test_timeout);
-            // Its own call asks first after five seconds, and never gets to.
-            while (run.media_jobs.items.len == 0) {
-                try control.drainAgentEvents();
-                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-            }
-            try product.rotateCredential();
-            switch (cut_off) {
-                .stopped => try control.stopTask(task_id),
-                .process_lost => @import("app_execution_client").TestSupport.killCurrent(&product.execution.?),
-            }
-            cut = true;
+        const task = control.testTask(task_id).?;
+        const run = &task.durable.runs[0].?;
+        switch (phase) {
+            .submitting => {
+                const request_id = task.runtime.pending_ui_request_id;
+                if (request_id != 0 and request_id != answered) {
+                    try control.respondUi(task_id, run_id, request_id, .{ .permission = .allow_once });
+                    answered = request_id;
+                }
+                // The Run's own calls ask first after five seconds.
+                if (run.media_jobs.items.len == submitted) {
+                    try product.rotateCredential();
+                    phase = .waiting;
+                }
+            },
+            .waiting => if (try finishedVideos(&h) == submitted - 1) {
+                // A result comes only with those of the calls beside it.
+                try std.testing.expectEqual(@as(usize, 0), run.outputs.items.len);
+                switch (cut_off) {
+                    .stopped => try control.stopTask(task_id),
+                    .process_lost => @import("app_execution_client").TestSupport.killCurrent(&product.execution.?),
+                    .quit => try product.restart(&h),
+                }
+                try h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "second-video", .data = "" });
+                phase = .cut;
+            },
+            .cut => if (run.event_stream_finalized and run.media_jobs.items.len == 0) break run,
         }
-        if (cut and run.outputs.items.len != 0) break;
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     } else return error.TestUnexpectedResult;
     const terminal = image_product.task_api.testing.state_module.productTerminalFacts(run) orelse return error.TestUnexpectedResult;
     try std.testing.expect(terminal.outcome != .completed);
-    try std.testing.expectEqual(@as(usize, 0), run.media_jobs.items.len);
-    const path = try onlyVideoPath(&h);
-    defer std.testing.allocator.free(path);
-    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
-    try std.testing.expectEqualStrings(path, run.outputs.items[0].locator);
-    try std.testing.expectEqual(agent.OutputKind.video, run.outputs.items[0].kind.?);
-    // The model was never told of it, and neither the page nor history names the job.
+    // The model was never told of them, and history does not name the jobs.
     const saved = (try product.history.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(saved);
-    try std.testing.expect(std.mem.indexOf(u8, saved, path) != null);
     try std.testing.expect(std.mem.indexOf(u8, saved, "video_fixture") == null);
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
-    for ([_]struct { []const u8, usize }{ .{ "video_create", 1 }, .{ "video_poll", 1 }, .{ "video_download", 1 }, .{ path, 0 } }) |expected|
-        try std.testing.expectEqual(expected[1], count(trace, expected[0]));
+    try std.testing.expectEqual(submitted, run.outputs.items.len);
+    for (run.outputs.items, 0..) |*output, index| {
+        for (run.outputs.items[0..index]) |*other| try std.testing.expect(!std.mem.eql(u8, other.locator, output.locator));
+        try std.testing.expectEqual(agent.OutputKind.video, output.kind.?);
+        try h.tmp.dir.access(std.testing.io, output.locator, .{});
+        try std.testing.expect(std.mem.indexOf(u8, saved, output.locator) != null);
+        try std.testing.expectEqual(@as(usize, 0), count(trace, output.locator));
+    }
+    try std.testing.expectEqual(submitted, try savedFiles(&h, "generated-videos", ".mp4", null));
+    for ([_][]const u8{ "video_create", "video_download" }) |request| try std.testing.expectEqual(submitted, count(trace, request));
+    if (videos == .one) try std.testing.expectEqual(@as(usize, 1), count(trace, "video_poll"));
+}
+
+/// The videos saved so far. One that is still written has another name.
+fn finishedVideos(h: *Harness) !usize {
+    var directory = h.tmp.dir.openDir(std.testing.io, "generated-videos", .{ .iterate = true }) catch |err|
+        return if (err == error.FileNotFound) 0 else err;
+    defer directory.close(std.testing.io);
+    var entries = directory.iterate();
+    var found: usize = 0;
+    while (try entries.next(std.testing.io)) |entry| found += @intFromBool(std.mem.endsWith(u8, entry.name, ".mp4"));
+    return found;
 }
 
 test "GenerateVideo a stopped Run gets its video afterwards from one submission" {
-    try expectLateVideo(.stopped, false);
+    try expectLateVideo(.stopped, false, .one);
 }
 
 test "GenerateVideo a Run stopped in the execution process gets its video afterwards" {
-    try expectLateVideo(.stopped, true);
+    try expectLateVideo(.stopped, true, .one);
 }
 
 test "GenerateVideo a Run whose execution process died gets its video afterwards" {
-    try expectLateVideo(.process_lost, true);
+    try expectLateVideo(.process_lost, true, .one);
+}
+
+test "GenerateVideo a Run stopped between two videos gets both, each once" {
+    try expectLateVideo(.stopped, false, .two);
+}
+
+test "GenerateVideo a Run stopped in the execution process between two videos gets both, each once" {
+    try expectLateVideo(.stopped, true, .two);
+}
+
+test "GenerateVideo a Run whose execution process died between two videos gets both, each once" {
+    try expectLateVideo(.process_lost, true, .two);
+}
+
+test "GenerateVideo a Run that MetaWork quit between two videos gets both, each once" {
+    try expectLateVideo(.quit, true, .two);
 }
 
 const CheckedXlsxReport = struct {

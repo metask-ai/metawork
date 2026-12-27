@@ -1605,6 +1605,8 @@ pub const MediaJob = struct {
     submitted_at_unix_ms: u64,
     /// Nothing will come of it any more.
     lost: bool = false,
+    /// Runtime-only: the file the Run's own call saved, which is no output yet.
+    saved: ?agent.MediaJobReceipt = null,
     /// Runtime-only: when it was last looked at, on the run clock, whether it
     /// is now, and the credential the gateway did not know it under.
     looked_at_ms: ?u64 = null,
@@ -1614,7 +1616,11 @@ pub const MediaJob = struct {
 
 pub const MediaJobNote = union(enum) {
     submitted: MediaJob,
-    /// Its file was saved, or there will be none; the Run was told.
+    /// Its file is in the Workspace. The receipt that makes it an output
+    /// comes with the results of every call made beside this one, if the Run
+    /// gets that far.
+    saved: struct { id: agent.MediaJobId, file: agent.MediaJobReceipt },
+    /// There will be no file; the Run was told.
     ended: agent.MediaJobId,
 };
 
