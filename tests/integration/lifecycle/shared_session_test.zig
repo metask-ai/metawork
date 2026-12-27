@@ -1926,6 +1926,9 @@ const Rig = struct {
     /// Whether a last message is read once nothing follows for a moment, as in
     /// the app, or at once. Set by `waitsToRead`.
     tail_waits: bool = false,
+    /// What `readsNoneByItself` found.
+    usual_quiet_ms: i64 = 0,
+    usual_limit_ms: i64 = 0,
     max_runs: usize = 8,
     /// Whether the app has Skills, from its next start on.
     skills: bool = false,
@@ -2401,6 +2404,25 @@ const Rig = struct {
     fn waitsToRead(self: *Rig) !void {
         self.tail_waits = true;
         try self.restart();
+    }
+
+    /// Longer than any case takes, however slow the machine is.
+    const long_ms = 10 * std.time.ms_per_min;
+
+    /// No last message is read because a moment has gone by without another one,
+    /// before `readsAsUsual`. For a case that is about what is not read yet.
+    fn readsNoneByItself(self: *Rig) void {
+        const tasks = &self.host.control.task_runtime;
+        self.usual_quiet_ms = tasks.shared_tail_quiet_ms;
+        self.usual_limit_ms = tasks.shared_tail_limit_ms;
+        tasks.shared_tail_quiet_ms = long_ms;
+        tasks.shared_tail_limit_ms = long_ms;
+    }
+
+    fn readsAsUsual(self: *Rig) void {
+        const tasks = &self.host.control.task_runtime;
+        tasks.shared_tail_quiet_ms = self.usual_quiet_ms;
+        tasks.shared_tail_limit_ms = self.usual_limit_ms;
     }
 
     /// Passes until what was read of the Task's shared copy is taken in.
@@ -4177,6 +4199,9 @@ test "what was said just before others get the conversation is known as MetaWork
         const task_id = try rig.create();
         const id = rig.binding(task_id).?.session_id;
         if (!answers) stuck.hold_last.store(.unread, .release);
+        rig.readsNoneByItself();
+        // Only a disk that does not answer is to be waited for in vain.
+        if (answers) rig.host.control.task_runtime.shared_tail_wait_ms = Rig.long_ms;
         try rig.say(task_id, "Turn 01");
         try std.testing.expectEqual(0, stuck.last_reads.load(.acquire));
         try std.testing.expect(rig.binding(task_id).?.own == null);
@@ -4216,6 +4241,7 @@ test "a turn nothing was read of yet is MetaWork's own after quitting, a crash, 
         try rig.waitsToRead();
         const task_id = try rig.create();
         const id = rig.binding(task_id).?.session_id;
+        rig.readsNoneByItself();
         for ([_][]const u8{ "Turn 01", "Turn 02" }) |text| try rig.say(task_id, text);
         try std.testing.expectEqual(0, stuck.last_reads.load(.acquire));
         try rig.untilWritten();
@@ -4237,6 +4263,7 @@ test "a turn nothing was read of yet is MetaWork's own after quitting, a crash, 
             .renamed => {
                 try rig.nameAndWait(task_id, "A name of my own");
                 try std.testing.expectEqual(0, stuck.last_reads.load(.acquire));
+                rig.readsAsUsual();
                 try rig.untilRead(task_id);
                 try rig.expectAllOwn(task_id);
             },
@@ -4244,17 +4271,16 @@ test "a turn nothing was read of yet is MetaWork's own after quitting, a crash, 
                 stuck.hold_last.store(.unread, .release);
                 rig.host.control.shared_tails.slept_ms += 8 * std.time.ms_per_hour;
                 try rig.pass();
+                // While awake nothing would ask for it for ten minutes.
                 const began = std.Io.Timestamp.now(io, .awake);
-                while (!stuck.last_waiting.load(.acquire)) {
-                    try rig.passSince(began, task_id, "the last message to be asked for");
-                    if (began.durationTo(.now(io, .awake)).toMilliseconds() > 1_000) return error.WaitedForAMoment;
-                }
+                while (!stuck.last_waiting.load(.acquire)) try rig.passSince(began, task_id, "the last message to be asked for");
                 // The next message does not wait for a disk that is not back.
                 try rig.say(task_id, "Turn 03");
                 try std.testing.expect(stuck.last_waiting.load(.acquire));
                 stuck.last_goes.set(io);
             },
         }
+        rig.readsAsUsual();
         try rig.say(task_id, "Turn 04");
         const others = rig.task(task_id).durable.foreign_segments.items;
         try std.testing.expectEqual(@as(usize, if (next == .crashes_and_others_go_on) 1 else 0), others.len);
@@ -4270,6 +4296,7 @@ test "a turn nothing was read of yet is read on quitting, also where no time was
     defer rig.deinit();
     try rig.waitsToRead();
     const tasks = [_]u64{ try rig.create(), try rig.create() };
+    rig.readsNoneByItself();
     for (tasks, [_][]const u8{ "Turn 01", "Turn 11" }) |task_id, text| try rig.say(task_id, text);
     for (tasks) |task_id| try std.testing.expect(rig.binding(task_id).?.own == null);
     // All of it goes to the first one (`shared_holder.quit_limit_ms`).
@@ -4291,6 +4318,11 @@ test "an edit begins no reading, waits a moment for one under way, and is not he
         try rig.waitsToRead();
         const task_id = try rig.create();
         const id = rig.binding(task_id).?.session_id;
+        const tasks = &rig.host.control.task_runtime;
+        if (reading == .not_begun) rig.readsNoneByItself();
+        // How long an edit waits is the app's own where the reading never ends.
+        // Where it does the case says when, and no edit gives up before.
+        if (reading == .ends) tasks.shared_tail_wait_ms = Rig.long_ms;
         for ([_][]const u8{ "Turn 01", "Turn 02" }) |text| try rig.say(task_id, text);
         const edited = Rig.latestRun(rig.task(task_id));
         if (reading != .not_begun) {
@@ -4300,19 +4332,30 @@ test "an edit begins no reading, waits a moment for one under way, and is not he
         }
         const asked = std.Io.Timestamp.now(io, .awake);
         try std.testing.expectEqual(.accepted, (try rig.host.control.editTaskInput("edit", task_id, edited, .{ .text = "Turn 03" })).outcome);
-        if (reading != .not_begun) {
-            for (0..20) |_| try rig.pass();
-            try std.testing.expectEqual(edited, Rig.latestRun(rig.task(task_id)));
-            if (reading == .ends) stuck.last_goes.set(io);
+        switch (reading) {
+            .not_begun => {},
+            .ends => {
+                for (0..20) |_| try rig.pass();
+                try std.testing.expectEqual(edited, Rig.latestRun(rig.task(task_id)));
+                stuck.last_goes.set(io);
+            },
+            // Not before its time, by the clock the app goes by.
+            .never_ends => {
+                while (Rig.latestRun(rig.task(task_id)) == edited) try rig.passSince(asked, task_id, "the edit to begin");
+                const waited = tasks.shared_tail_ms - rig.task(task_id).shared_tail_began_ms;
+                errdefer std.debug.print("it began {d} ms after the reading\n", .{waited});
+                try std.testing.expect(waited >= tasks.shared_tail_wait_ms and stuck.last_waiting.load(.acquire));
+            },
         }
         try std.testing.expect(try rig.settled(task_id, "edit", edited));
         const took = asked.durationTo(.now(io, .awake)).toMilliseconds();
         errdefer std.debug.print("it took {d} ms\n", .{took});
         try std.testing.expect(took < 5_000);
-        if (reading == .never_ends) try std.testing.expect(took >= 700 and stuck.last_waiting.load(.acquire));
+        if (reading == .never_ends) try std.testing.expect(stuck.last_waiting.load(.acquire));
         if (reading == .not_begun) try std.testing.expectEqual(0, stuck.last_reads.load(.acquire));
         try rig.expectLastTurns("Turn 01,Turn 03");
         stuck.last_goes.set(io);
+        if (reading == .not_begun) rig.readsAsUsual();
         try rig.untilRead(task_id);
         try rig.expectConversation(&id, &.{ "Turn 01", "Turn 03" });
         try rig.expectAllOwn(task_id);
