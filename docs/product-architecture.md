@@ -195,11 +195,22 @@ Manual、Scheduled 首次创建及后续 Run、自动 follow-up 共用图片准�
 
 Product 的每 Run owned 图片 candidate 与输出 effect 在准备失败、回滚或执行结束后按所有权释放。Agent 的执行副本在 callback/I/O 静止后清零；Product 的独立投影清理副本须等该 Task 的 worker 静止且该 Run canonical event drain 已完成，先清洗已知产品投影再清零释放。增量文本、工具字段、权限记录、review、标题及终态诊断同时覆盖对话和图片 credential；未决文本后缀不能因新增凭据类型而提前公开。上述图片配置、secret 和 effect owner 都是临时执行数据，不进入历史或 checkpoint；恢复后的新 Run 重新取得当前配置。
 
-交互 Task 在相同 Run 接纳边界准备视频配置，并与图片、文件交付一同交给 Agent。视频配置、下载 effect 和凭据遵守同一冻结、续期、脱敏和释放规则。成片在 owning Workspace 内限量暂存并排他发布，保存成功后经与呈现相同的 Workspace 文件检查成为所属 Run 的成果；`DeliverFile` 的可信回执进入同一种成果记录。远端任务由 Metask 网关持有，本地等待和下载归当次 Run。音频使用同一种执行配置和落盘方式，固定目录是 `generated-audio/`。音频按保存时的本机时间命名为 `audio-YYYYMMDD-HHMMSS.mp3`，时区用系统当前的 IANA 时区，读不到时用 UTC；名字已被占用（包括用户自己的文件和并发保存）时依次加 `-2`、`-3`，从不替换已有文件。视频沿用随机名。它与图片一样不需要有人审批，所以每个 Run 都准备，包括定时任务；视频要先问人，只在交互 Task 准备。
+交互 Task 在相同 Run 接纳边界准备视频配置，并与图片、文件交付一同交给 Agent。视频配置、下载 effect 和凭据遵守同一冻结、续期、脱敏和释放规则。成片在 owning Workspace 内限量暂存并排他发布，保存成功后经与呈现相同的 Workspace 文件检查成为所属 Run 的成果；`DeliverFile` 的可信回执进入同一种成果记录。远端任务由 Metask 网关持有，本地等待和下载归当次 Run，Run 结束后按[已提交的生成](#已提交的生成)接着取。音频使用同一种执行配置和落盘方式，固定目录是 `generated-audio/`。音频按保存时的本机时间命名为 `audio-YYYYMMDD-HHMMSS.mp3`，时区用系统当前的 IANA 时区，读不到时用 UTC；名字已被占用（包括用户自己的文件和并发保存）时依次加 `-2`、`-3`，从不替换已有文件。视频沿用随机名。它与图片一样不需要有人审批，所以每个 Run 都准备，包括定时任务；视频要先问人，只在交互 Task 准备。
 
 图片输出的 Workspace authority 由 Product 在 Run admission 校验并冻结，Application 文件 effect 只复制执行所需的 Workspace identity、epoch 与有界 canonical root，不保存可变 Task/Workspace 指针。捕获不打开目录或预创建文件；Agent 只借用窄 output port，Application 对象必须存活到全部调用与文件 I/O 静止。实际效果在 worker 上按 §4.3 的方式打开 Workspace 根目录，再以 no-follow 打开固定子目录并检查句柄类型，拒绝 symlink/reparse 跳转；Host 在固定 `generated-images/` 内以随机名称独占创建文件，不覆盖既存文件，名称冲突只在同一次落盘中有界换名。文件名和 receipt 在写入前准备，完整写入、同步、命名文件及目录身份复核均在关闭前完成，关闭后返回 committed receipt。该结果不承诺崩溃持久性或对任意 Workspace 写入者的完整原子隔离。
 
 已提交文件保留，后续取消不能撤销 saved 事实；未提交失败仅尝试删除本次创建且当前身份仍一致的文件。文件移动、替换或清理 I/O 失败时保留现场，以本次返回值报告 `cleanup_incomplete` 和 Host 生成的 attempted path；它不是文件仍位于该路径或已被删除的证明。不建立共享 last-error、持久 cleanup debt、启动扫描或自动重生成。取消通过现有可取消 I/O 会合，返回前必须等待文件操作及清理静止；不能把受控会合的关闭证据扩展为任意阻塞系统调用均有严格时限。Manual 文件属于用户 Workspace，Automatic 目录继续遵循既有移除合同。
+
+#### 已提交的生成
+
+网关接下的视频或音频任务归提交它的 Run：拿到任务 ID，就负责把文件取回来，不管这个 Run 怎样结束。
+
+- 提交请求由应用进程发出，回答先到这里。Application 为 Run 准备的执行 effect 在成功的回答里认出任务 ID，记进自己的清单并唤醒主线程；文件已保存、不合格、写不进 Workspace，或 Agent 报告任务不会再有文件时，再记一笔了结。回调线程只交出副本，不等主线程。Task 在 lifecycle 同步和释放执行 effect 之前取走这些记录，随 Run 历史提交：种类、任务 ID、提交时间、是否没能取回。停止和断线不算了结。提交成功后、历史保存前应用崩溃，这条记录会丢。
+- Run 结束且事件收口后，由 Product Control 的后台作业接着取，同时至多 4 个。每个作业只查询一次，做完就下载并做与其他成果相同的文件检查，从不提交；地址是工具固定的媒体地址，凭据是当时登录的账号，不选模型，也不需要目录。同一任务两次查询至少隔 30 秒，由一次性定时器驱动，没有在等的任务就不设定时器、不发请求。
+- 断网、服务繁忙、没有登录：下次再查。404：同一代凭据不再查，凭据换代或重启后再试一次。网关报告失败、文件不合格、写不进 Workspace、成果已满，或从提交起满 24 小时：记为没能取回，不再查；失败原因记 `host_tool.failed`。
+- Task 正在删除、Run 因编辑重发不再显示、Workspace 不再可用时立即取消作业，接纳前再核对一次。应用退出时取消全部作业并等它们静止，没取完的留在历史里，下次启动接着取。
+- 取到的文件经同一个接纳函数记在原 Run 回复的末尾，记录在同一次历史提交里去掉。文件已落盘而这次提交之前崩溃，下次会再取一份，不覆盖已有文件。
+- 任务 ID 和下载地址不进日志、模型输入或产品视图；视图只有数量。
 
 Workspace owner 以 `<MetaWork data dir>/settings/workspace-location.json` 作为唯一 canonical 配置。文件只接受 schema 1 的 `{ mode: system_default, custom_root: null } | { mode: custom, custom_root: canonical absolute path }`，不持久 revision、effective root、Workspace identity 或 Task 引用，也不读取旧格式、不迁移、不静默 fallback。进程内非零 `generation` 只服务于 command CAS；Host 重启后由新 connection/snapshot 建立新的 freshness 边界，没有 durable object 引用该 generation。Application 只提供 Native SDK 解析的 system-default path、该文件 capability 和 Host 原生 picker；路径模式、健康、交易和是否可分配均由 Workspace owner 决定。
 
@@ -929,6 +940,8 @@ DDL 负责关系列的非空、存储类型、局部唯一性与父子关系；J
 迁移 0040（`requested_calls`）不改 DDL，也不改写任何行，作为 `task_ui_history.payload` 增加可空 `tool_order` 的 migration identity：它是这条请求所问的那次调用在本轮里的活动序号。AgentCore 在权限请求里给出调用编号，Host 只在内存里用它认出上报的调用，认出后记下序号，那一刻随调用的开始一起提交；记录本身在回答时已经保存过一次。序号必须大于记录自己的 `order`。同一次调用被问过两次时，以最后一次回答为准。之前写下的记录没有这个键，读成 null，不推断；旧版本在解码前拒绝这个库。
 
 迁移 0041（`skipped_requests`）不改 DDL，也不改写任何行，作为 ui_history 状态 `skipped_for_input` 的 migration identity：用户插入的消息已被 Core 收下、模型还没看到，这一步因此没有执行（`answered_by` 为 null，任何 Run 都可以有）。旧版本在解码前拒绝这个库。
+
+迁移 0043（`run_media_jobs`）给 `runs` 加一列 `media_jobs_json`：这一轮提交后还没拿到文件的视频和音频任务，每项是 `{ kind, id, submitted_at_unix_ms, lost }`，没有时为 NULL。旧行为 NULL：此前没有记录。未知种类、不合法或重复的 `id`、超过 128 项是损坏。旧版本在解码前拒绝这个库。
 
 未执行输入的失败原因使用独立的历史枚举。仅记录已确认失败的安全类别。目录刷新中的等待、Metask 连接恢复中的等待及其续期失败、Run 接收竞态及接续状态，都不得写入此字段；旧记录缺少原因时保留为未知。
 

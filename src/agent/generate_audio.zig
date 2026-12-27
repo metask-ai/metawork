@@ -108,6 +108,8 @@ const Fixture = struct {
     downloaded: usize = 0,
     saved: std.ArrayList(u8) = .empty,
     commits: usize = 0,
+    /// Whether the output was told that the job ended without a file.
+    ended: bool = false,
 
     const completed =
         \\{"id":"aud_1","status":"completed","duration_ms":1500,"files":[{"type":"text","role":"transcript","url":"https://files.example.test/t"},{"type":"audio","role":"audio","url":"https:\/\/files.example.test\/out\/a.mp3?signature=s%2Bg\u0026expires=1","duration_ms":1500}]}
@@ -190,12 +192,30 @@ const Fixture = struct {
         return 13;
     }
 
-    fn commit(context: *anyopaque, reader: *std.Io.Reader, _: ?u64, _: *const http.Cancellation) media_job.Outcome {
+    fn commit(context: *anyopaque, id: *const media_job.Id, file: ?*std.Io.Reader, _: ?u64, _: *const http.Cancellation) media_job.Outcome {
         const self: *Fixture = @ptrCast(@alignCast(context));
+        std.debug.assert(std.mem.eql(u8, id.view(), "aud_1"));
+        const reader = file orelse {
+            self.ended = true;
+            return .{ .failed = .unavailable };
+        };
         self.commits += 1;
         self.saved.clearRetainingCapacity();
         reader.appendRemaining(std.testing.allocator, &self.saved, .limited(1024)) catch return .{ .failed = .download_failed };
         return .{ .saved = media_job.Receipt.init("generated-audio/a.mp3", self.saved.items.len) catch unreachable };
+    }
+
+    /// One look from outside the call.
+    fn look(self: *Fixture) !media_job.Fetched {
+        const transport: http.Transport = .{ .context = self, .perform_fn = perform };
+        var cancellation: http.Cancellation = .init(transport);
+        return media_job.fetch(.audio, std.testing.allocator, .{
+            .endpoint = endpoint,
+            .source = "fixture-source",
+            .credential = .{ .context = self, .read_fn = read },
+            .transport = transport,
+            .output = .{ .context = self, .commit_fn = commit },
+        }, &try media_job.Id.init("aud_1"), &cancellation);
     }
 
     fn run(self: *Fixture, deadline_ms: u32, evidence: *media_job.DownloadEvidence, buffer: []u8) !struct { outcome: media_job.Outcome, sent: bool, text: []const u8 } {
@@ -306,6 +326,9 @@ test "every way GenerateAudio fails has one result, and none names the file's ad
         try std.testing.expectEqual(case.downloaded, fixture.downloaded);
         try std.testing.expectEqual(@as(u8, @intCast(case.downloaded)), evidence.attempts);
         try std.testing.expectEqual(case.sent, done.sent);
+        // Only a job that can bring no file any more is let go of.
+        const taken = case.created == null;
+        try std.testing.expectEqual(taken and (done.outcome.failed == .provider_rejected or done.outcome.failed == .invalid_response), fixture.ended);
     }
 }
 
@@ -321,4 +344,49 @@ test "a file's download has its own time once a slow job is done, and running ou
     var expired: Fixture = .{ .stop_at_download = 0, .expires = true };
     const cut_off = try expired.run(60_000, &evidence, &buffer);
     try std.testing.expectEqualStrings("{\"status\":\"download_failed\",\"reason\":\"timeout\"}", cut_off.text);
+}
+
+test "a look from outside the call asks once, only reads, and says what came of the job" {
+    const invalid: media_job.Fetched = .{ .lost = .invalid_response };
+    const Case = struct {
+        query: Fixture.Answer = .{ .json = .{ 200, Fixture.completed } },
+        download: Fixture.Download = .{ .body = Fixture.mp3 },
+        found: media_job.Fetched,
+        downloaded: usize = 0,
+    };
+    for ([_]Case{
+        .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"processing\"}" } }, .found = .later },
+        .{ .query = .{ .failure = error.ConnectFailed }, .found = .later },
+        .{ .query = .{ .json = .{ 401, "{}" } }, .found = .later },
+        .{ .query = .{ .json = .{ 429, "{}" } }, .found = .later },
+        .{ .query = .{ .json = .{ 503, "bad gateway" } }, .found = .later },
+        .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_2\",\"status\":\"completed\"}" } }, .found = .later },
+        .{ .query = .{ .json = .{ 404, "{}" } }, .found = .unknown_job },
+        .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"failed\"}" } }, .found = .{ .lost = .provider_rejected } },
+        .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"completed\"}" } }, .found = invalid },
+        // Downloaded once: whatever may pass waits for the next look.
+        .{ .download = .{ .status = 503 }, .found = .later, .downloaded = 1 },
+        .{ .download = .{ .status = 403 }, .found = .later, .downloaded = 1 },
+        .{ .download = .{ .broken = Fixture.mp3 }, .found = .later, .downloaded = 1 },
+        .{ .download = .{ .failure = error.ResponseTooLarge }, .found = invalid, .downloaded = 1 },
+        .{ .download = .{ .body = "<html>not found</html>" }, .found = invalid, .downloaded = 1 },
+        .{ .found = .{ .saved = try .init("generated-audio/a.mp3", Fixture.mp3.len) }, .downloaded = 1 },
+    }) |case| {
+        errdefer std.debug.print("expected {any}\n", .{case.found});
+        var fixture: Fixture = .{ .queries = &.{case.query}, .downloads = &.{case.download} };
+        defer fixture.saved.deinit(std.testing.allocator);
+        try std.testing.expectEqualDeep(case.found, try fixture.look());
+        try std.testing.expectEqual([3]usize{ 0, 1, case.downloaded }, [3]usize{ fixture.creates, fixture.queried, fixture.downloaded });
+    }
+}
+
+test "the Host knows the job an accepted submission names, and no other answer names one" {
+    const id = media_job.submitted(.audio, std.testing.allocator, .{ .status = 202, .body = "{\"id\":\"aud_1\",\"status\":\"queued\"}" }).?;
+    try std.testing.expectEqualStrings("aud_1", id.view());
+    for ([_]http.Response{
+        .{ .status = 429, .body = "{\"id\":\"aud_1\",\"status\":\"queued\"}" },
+        .{ .status = 200, .body = "{\"id\":\"aud_1\",\"status\":\"failed\"}" },
+        .{ .status = 200, .body = "{\"id\":\"aud/1\",\"status\":\"queued\"}" },
+        .{ .status = 200, .body = "<html>" },
+    }) |answer| try std.testing.expect(media_job.submitted(.audio, std.testing.allocator, answer) == null);
 }

@@ -102,6 +102,7 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "requested_calls", "22045f0c84bb88259b130ac248c4f00e81c16e7dee731d24b23cba4464587e66" },
     .{ "skipped_requests", "7d7e57a4ac3c246048c4ccedd14084938f09e63a0f3d66c500ad36576d8cb131" },
     .{ "task_shared_session", "4c069cb86676fb58773b70635e294f2648817466eb92c19d03e7f3be669c95f3" },
+    .{ "run_media_jobs", "9564a0b24cc08270b22a933ed5e6b926c3d1931c4349c28a293e9e5cbbb953c9" },
 };
 
 test "a merged history migration never changes" {
@@ -3400,6 +3401,56 @@ test "Runs written by 0.3.11, at 0035, and at 0037 never say they compacted, and
         }
         // The version before refuses the store and leaves it as it is.
         try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]));
+    }
+}
+
+test "Runs written by 0.3.11, at 0035, and at 0042 left no job behind, and new ones keep theirs" {
+    try std.testing.expectEqualStrings("run_media_jobs", schema.migrations[42].name);
+    for ([_]usize{ 35, 42 }) |version| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        const state = try history.fixture(a);
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, version);
+        }
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer db.destroy() catch unreachable;
+        try expectSame(a, db.capability(), state);
+        for ((try history.load(a, db.capability())).tasks) |task| for (task.runs) |run| try std.testing.expectEqual(@as(usize, 0), run.media_jobs.len);
+
+        var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+        defer repo.deinit();
+        try repo.seed(state, .{});
+        const jobs = [_]history.wire.MediaJobWire{
+            .{ .kind = "video", .id = "vid_1", .submitted_at_unix_ms = 1_800_000_000_000, .lost = false },
+            .{ .kind = "audio", .id = "aud-2", .submitted_at_unix_ms = 1_800_000_001_000, .lost = true },
+        };
+        for ([_][]const history.wire.MediaJobWire{ &jobs, jobs[1..], &.{} }) |kept| {
+            state.tasks[0].runs[0].media_jobs = kept;
+            var tx = try repo.prepare(state, .{}, @splat(1));
+            defer tx.deinit();
+            try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+            try expectSame(a, db.capability(), state);
+            const loaded = (try history.load(a, db.capability())).tasks[0].runs[0].media_jobs;
+            try std.testing.expectEqualDeep(kept, loaded);
+        }
+        // What cannot name a job is not history.
+        for ([_]history.wire.MediaJobWire{
+            .{ .kind = "image", .id = "vid_1", .submitted_at_unix_ms = 1, .lost = false },
+            .{ .kind = "video", .id = "", .submitted_at_unix_ms = 1, .lost = false },
+            .{ .kind = "video", .id = "vid/1", .submitted_at_unix_ms = 1, .lost = false },
+        }) |job| {
+            state.tasks[0].runs[0].media_jobs = &.{job};
+            try std.testing.expect(try history.wire.validateCandidate(a, &state, history.limits) != null);
+        }
+        state.tasks[0].runs[0].media_jobs = &.{ jobs[0], jobs[0] };
+        try std.testing.expect(try history.wire.validateCandidate(a, &state, history.limits) != null);
     }
 }
 

@@ -502,6 +502,11 @@ pub const Coordinator = struct {
             inner: agent.CompletionTransport,
             unauthorized: ?account_contract.UnauthorizedReport,
             generation: ?product_task.MediaCredentialGeneration = null,
+            /// A Run's jobs, noted as they come and go. Null for an execution
+            /// that submits none.
+            jobs: ?JobNotes = null,
+            /// The credential of an execution no Run renews.
+            credentials: product_task.MediaCredentials = .{},
 
             const Owner = @This();
 
@@ -531,6 +536,8 @@ pub const Coordinator = struct {
             fn perform(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
                 const self: *Owner = @ptrCast(@alignCast(context.?));
                 const response = try self.inner.perform(request, cancellation, buffer);
+                if (request.method == .post) if (self.jobs) |*jobs| if (agent.submittedMediaJob(jobs.kind, std.heap.c_allocator, response)) |id|
+                    jobs.note(.{ .submitted = .{ .kind = jobs.kind, .id = id, .submitted_at_unix_ms = jobs.nowUnixMs() } });
                 if (response.status == 401 and carriesCredential(request)) if (self.unauthorized) |report| if (self.generation) |generation|
                     report.report(generation.current(), .other, .media);
                 return response;
@@ -551,17 +558,69 @@ pub const Coordinator = struct {
             fn release(context: *anyopaque) void {
                 const self: *Owner = @ptrCast(@alignCast(context));
                 if (self.generation) |*generation| generation.deinit();
+                if (self.jobs) |*jobs| jobs.deinit();
+                self.credentials.deinit();
                 self.output.deinit();
                 std.heap.c_allocator.destroy(self);
             }
 
-            /// For an execution that releases what its output port points at.
-            fn releaseOutput(context: *anyopaque) void {
-                const output: *Output = @ptrCast(@alignCast(context));
-                release(@as(*Owner, @fieldParentPtr("output", output)));
+            fn jobOutput(self: *Owner) agent.MediaJobOutput {
+                return .{ .context = self, .commit_fn = commitJob };
+            }
+
+            /// Whatever decides about the job's file for good ends the job:
+            /// the Run is told, and nothing is left to fetch later.
+            fn commitJob(context: *anyopaque, id: *const agent.MediaJobId, file: ?*std.Io.Reader, length: ?u64, cancellation: *const agent.CompletionCancellation) agent.MediaJobOutcome {
+                const self: *Owner = @ptrCast(@alignCast(context));
+                const output = self.output.port();
+                const outcome = output.commit_fn(output.context, id, file, length, cancellation);
+                const ended = file == null or outcome == .saved or switch (outcome.failed) {
+                    .cancelled, .download_failed, .unavailable => false,
+                    else => true,
+                };
+                if (ended) if (self.jobs) |*jobs| jobs.note(.{ .ended = id.* });
+                return outcome;
+            }
+
+            fn takeJobNote(context: *anyopaque) ?product_task.MediaJobNote {
+                const self: *Owner = @ptrCast(@alignCast(context));
+                return if (self.jobs) |*jobs| jobs.take() else null;
             }
         };
     }
+
+    /// What a Run's worker saw of its jobs, for the main thread to take. The
+    /// worker never waits for it.
+    const JobNotes = struct {
+        io: std.Io,
+        kind: agent.MediaJobKind,
+        notifier: ?ProbeNotifier,
+        mutex: std.Io.Mutex = .init,
+        notes: std.ArrayList(product_task.MediaJobNote) = .empty,
+
+        fn note(self: *JobNotes, value: product_task.MediaJobNote) void {
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                self.notes.append(std.heap.c_allocator, value) catch return;
+            }
+            if (self.notifier) |notifier| notifier.notify();
+        }
+
+        fn take(self: *JobNotes) ?product_task.MediaJobNote {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            return if (self.notes.items.len == 0) null else self.notes.orderedRemove(0);
+        }
+
+        fn nowUnixMs(self: *const JobNotes) u64 {
+            return Clock.unixSeconds(self.io) * std.time.ms_per_s;
+        }
+
+        fn deinit(self: *JobNotes) void {
+            self.notes.deinit(std.heap.c_allocator);
+        }
+    };
 
     const ImageOwner = MediaOwner(image_output.Output);
     const JobOwner = MediaOwner(media_job_output.Output);
@@ -604,11 +663,13 @@ pub const Coordinator = struct {
         const allocator = std.heap.c_allocator;
         const output = media_job_output.Output.init(allocator, self.io, self.main_thread_id, workspace, place, self.clock) catch return null;
         const owner = JobOwner.create(self, output, transport) orelse return null;
+        owner.jobs = .{ .io = self.io, .kind = if (kind == .video) .video else .audio, .notifier = self.probe_notifier };
         var result: product_task.OwnedMediaJobExecution = .{
             .candidate = prepared.candidate.take(),
             .transport = owner.transport(),
-            .output = owner.output.port(),
-            .release_output_fn = JobOwner.releaseOutput,
+            .output = owner.jobOutput(),
+            .release_output_fn = JobOwner.release,
+            .take_note_fn = JobOwner.takeJobNote,
         };
         result.authorization.enable(allocator, self.io, result.candidate.input().bearer, prepared.generation) catch {
             result.deinit();
@@ -616,6 +677,46 @@ pub const Coordinator = struct {
         };
         owner.follow(&result.authorization);
         return result;
+    }
+
+    pub fn mediaFetchPreparation(self: *Coordinator) control_ports.MediaFetchPreparation {
+        return .{ .context = self, .prepare_fn = prepareMediaFetch };
+    }
+
+    /// Fetching reads fixed addresses with the credential of this moment; no
+    /// model is chosen, so it needs no catalog.
+    fn prepareMediaFetch(context: *anyopaque, kind: agent.MediaJobKind, workspace: product_workspace.TaskAuthority) ?control_ports.MediaFetch {
+        const self: *Coordinator = @ptrCast(@alignCast(context));
+        self.assertMainThread();
+        const transport = self.completion_transport orelse return null;
+        var lease = (self.credentials.take() catch return null) orelse return null;
+        defer lease.deinit();
+        const allocator = std.heap.c_allocator;
+        const output = media_job_output.Output.init(allocator, self.io, self.main_thread_id, workspace, switch (kind) {
+            .video => media_job_output.videos,
+            .audio => media_job_output.audio,
+        }, self.clock) catch return null;
+        const owner = JobOwner.create(self, output, transport) orelse return null;
+        owner.credentials.enable(allocator, self.io, lease.access_token, lease.authorization_generation) catch {
+            JobOwner.release(owner);
+            return null;
+        };
+        owner.follow(&owner.credentials);
+        return .{
+            .input = .{
+                .endpoint = switch (kind) {
+                    .video => models_contract.metask_videos_url,
+                    .audio => models_contract.metask_audio_generations_url,
+                },
+                .source = models_contract.metask_source_id,
+                .credential = owner.credentials.reader().?,
+                .transport = owner.transport(),
+                .output = owner.jobOutput(),
+            },
+            .credential_generation = lease.authorization_generation,
+            .context = owner,
+            .release_fn = JobOwner.release,
+        };
     }
 
     fn submitCommand(
@@ -1518,6 +1619,108 @@ test "image Run preparation renews from the candidate's own generation and freez
     fixture.available = false;
     try std.testing.expect(port.prepare(authority) == null);
     try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+}
+
+test "a video Run's jobs are noted as the gateway takes and ends them, and one is fetched without a catalog" {
+    const Fixture = struct {
+        signed_in: bool = true,
+        status: u16 = 200,
+        body: []const u8 = "",
+        wakes: usize = 0,
+        sent: [96]u8 = undefined,
+        sent_len: usize = 0,
+
+        fn take(context: *anyopaque) std.mem.Allocator.Error!?account_contract.OwnedAuthorizationLease {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (!self.signed_in) return null;
+            return account_contract.OwnedAuthorizationLease.init(std.testing.allocator, "account-a", "access-now", 5) catch unreachable;
+        }
+        fn prepare(_: *anyopaque, kind: models_contract.MediaKind) models_contract.MediaPreparation {
+            std.debug.assert(kind == .video);
+            var candidate = models_contract.OwnedMediaCandidate.copy(std.testing.allocator, .video, "video-model", "access-then", 7) catch unreachable;
+            candidate.credential_generation = 4;
+            return .{ .ready = candidate };
+        }
+        fn modelsHttp(_: *anyopaque, _: metask_transport.Request, _: []u8) metask_transport.TransportError!metask_transport.Response {
+            @panic("no catalog is read");
+        }
+        fn media(context: ?*anyopaque, request: agent.CompletionHttpRequest, _: *const agent.CompletionCancellation, _: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.sent_len = (std.fmt.bufPrint(&self.sent, "{t} {s}", .{ request.method, request.url }) catch unreachable).len;
+            return .{ .status = self.status, .body = self.body };
+        }
+        fn wake(context: *anyopaque) void {
+            @as(*@This(), @ptrCast(@alignCast(context))).wakes += 1;
+        }
+    };
+    const io = std.testing.io;
+    var fixture: Fixture = .{};
+    var management: control_ports.ModelsManagement = undefined;
+    management.context = &fixture;
+    management.prepare_media_candidate_fn = Fixture.prepare;
+    // Another thread's id: what a worker does here runs on this one.
+    var coordinator = Coordinator.init(.{ .context = &fixture, .take_fn = Fixture.take }, .{ .context = &fixture, .perform_fn = Fixture.modelsHttp }, management, std.Thread.getCurrentId(), io);
+    coordinator.setCompletionTransport(.{ .context = &fixture, .perform_fn = Fixture.media });
+    coordinator.setProbeNotifier(.{ .context = &fixture, .notify_fn = Fixture.wake });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const authority: product_workspace.TaskAuthority = .{ .id = 5, .epoch = 2, .kind = .manual, .canonical_root = root[0..try tmp.dir.realPath(io, &root)], .trust = .explicitly_trusted };
+    var run = coordinator.videoRunPreparation().prepare(authority).?;
+    defer run.deinit();
+    const owner: *Coordinator.JobOwner = @ptrCast(@alignCast(run.output.context));
+    var cancellation: agent.CompletionCancellation = .{};
+    const request: agent.CompletionHttpRequest = .{ .url = models_contract.metask_videos_url, .headers = &.{}, .body = "{}", .connect_timeout_ms = 1, .idle_timeout_ms = 1, .source = "metask" };
+    var query = request;
+    query.method = .get;
+    query.body = "";
+    // Only an accepted submission is a job of the Run's.
+    for ([_]struct { u16, []const u8, agent.CompletionHttpRequest }{
+        .{ 429, "{\"id\":\"vid_0\",\"status\":\"queued\"}", request },
+        .{ 200, "{\"id\":\"vid_0\",\"status\":\"failed\"}", request },
+        .{ 200, "{\"id\":\"vid_1\",\"status\":\"queued\"}", query },
+    }) |answer| {
+        fixture.status, fixture.body = .{ answer[0], answer[1] };
+        _ = try run.transport.perform(answer[2], &cancellation, &.{});
+        try std.testing.expect(run.takeNote() == null and fixture.wakes == 0);
+    }
+    fixture.body = "{\"id\":\"vid_1\",\"status\":\"queued\"}";
+    _ = try run.transport.perform(request, &cancellation, &.{});
+    try std.testing.expectEqual(@as(usize, 1), fixture.wakes);
+    const submitted = run.takeNote().?.submitted;
+    try std.testing.expectEqualStrings("vid_1", submitted.id.view());
+    try std.testing.expect(submitted.kind == .video and !submitted.lost and submitted.submitted_at_unix_ms > 1_700_000_000_000);
+    try std.testing.expect(run.takeNote() == null);
+    // The job ends with its file saved, refused or not to be written; a stop,
+    // or a connection that broke, ends nothing.
+    owner.output.main_thread_id = 0;
+    cancellation.request();
+    var stopped: std.Io.Reader = .fixed("sixteen bytes or more");
+    try std.testing.expect(run.output.commit_fn(run.output.context, &submitted.id, &stopped, null, &cancellation).failed == .cancelled);
+    try std.testing.expect(run.takeNote() == null);
+    var going: agent.CompletionCancellation = .{};
+    var file: std.Io.Reader = .fixed("sixteen bytes or more");
+    try std.testing.expect(run.output.commit_fn(run.output.context, &submitted.id, &file, null, &going) == .saved);
+    try std.testing.expectEqualStrings("vid_1", run.takeNote().?.ended.view());
+    var short: std.Io.Reader = .fixed("short");
+    try std.testing.expect(run.output.commit_fn(run.output.context, &submitted.id, &short, null, &going).failed == .invalid_response);
+    try std.testing.expectEqualStrings("vid_1", run.takeNote().?.ended.view());
+    _ = run.output.commit_fn(run.output.context, &submitted.id, null, null, &going);
+    try std.testing.expectEqualStrings("vid_1", run.takeNote().?.ended.view());
+
+    // A fetch goes to the tool's own address with the credential of now.
+    const preparation = coordinator.mediaFetchPreparation();
+    var fetch = preparation.prepare(.audio, authority).?;
+    try std.testing.expectEqual(@as(u64, 5), fetch.credential_generation);
+    try std.testing.expectEqualStrings(models_contract.metask_audio_generations_url, fetch.input.endpoint);
+    var token: [32]u8 = undefined;
+    const len = fetch.input.credential.read_fn(fetch.input.credential.context, &token).?;
+    try std.testing.expectEqualStrings("access-now", token[0..len]);
+    _ = try fetch.input.transport.perform(query, &going, &.{});
+    try std.testing.expectEqualStrings("get " ++ models_contract.metask_videos_url, fixture.sent[0..fixture.sent_len]);
+    fetch.deinit();
+    fixture.signed_in = false;
+    try std.testing.expect(preparation.prepare(.video, authority) == null);
 }
 
 test "a probe outcome reaches Models with what the Provider answered" {

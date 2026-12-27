@@ -3056,6 +3056,9 @@ const VideoGateway = struct {
     }
 };
 
+/// The job an output is asked to save the file of, which it never reads.
+const fixture_job = agent.MediaJobId.init("fixture-job") catch unreachable;
+
 fn initVideoOutput(h: *Harness) !media_job_output.Output {
     return mediaJobOutput(std.Thread.getCurrentId(), h.root, media_job_output.videos);
 }
@@ -3518,7 +3521,7 @@ test "GenerateVideo reports a filesystem output failure when its destination dir
     var bytes = std.Io.Reader.fixed("video");
     var cancel: agent.CompletionCancellation = .{};
     const port = output.port();
-    const failure = port.commit_fn(port.context, &bytes, 5, &cancel).failed;
+    const failure = port.commit_fn(port.context, &fixture_job, &bytes, 5, &cancel).failed;
     try std.testing.expect(failure == .output_failed);
     try std.testing.expectEqual(.environment, failure.origin());
 }
@@ -3539,7 +3542,7 @@ test "GenerateVideo saves without opening the folders above the Workspace" {
     var bytes = std.Io.Reader.fixed(video);
     var cancel: agent.CompletionCancellation = .{};
     const port = output.port();
-    const outcome = port.commit_fn(port.context, &bytes, video.len, &cancel);
+    const outcome = port.commit_fn(port.context, &fixture_job, &bytes, video.len, &cancel);
     try std.testing.expect(outcome == .saved);
 }
 
@@ -4251,7 +4254,7 @@ test "GenerateAudio reports a filesystem output failure when its destination dir
     var bytes = std.Io.Reader.fixed("ID3 and the rest of it");
     var cancel: agent.CompletionCancellation = .{};
     const port = output.port();
-    const failure = port.commit_fn(port.context, &bytes, null, &cancel).failed;
+    const failure = port.commit_fn(port.context, &fixture_job, &bytes, null, &cancel).failed;
     try std.testing.expect(failure == .output_failed);
     try std.testing.expectEqual(.environment, failure.origin());
 }
@@ -4344,7 +4347,7 @@ test "GenerateAudio and GenerateVideo leave nothing behind and say so, whenever 
             output.io = StoppedIo.start(at, &cancel);
             var bytes = std.Io.Reader.fixed("ID3 and the rest of it");
             const port = output.port();
-            const outcome = port.commit_fn(port.context, &bytes, null, &cancel);
+            const outcome = port.commit_fn(port.context, &fixture_job, &bytes, null, &cancel);
             var left: usize = 0;
             var partial = false;
             if (tmp.dir.openDir(io, place.directory, .{ .iterate = true })) |opened| {
@@ -4384,7 +4387,7 @@ const StoppedClock = struct {
         var bytes = std.Io.Reader.fixed(body);
         var cancel: agent.CompletionCancellation = .{};
         const port = output.port();
-        const outcome = port.commit_fn(port.context, &bytes, null, &cancel);
+        const outcome = port.commit_fn(port.context, &fixture_job, &bytes, null, &cancel);
         return if (outcome == .saved) outcome.saved else error.TestUnexpectedResult;
     }
 };
@@ -5042,94 +5045,127 @@ fn readMediaTaskPage(control: *image_product.control_api.Runtime, task_id: u64, 
     };
 }
 
+/// Product Control with a signed-in account whose catalog offers one model
+/// that generates `kind`, on the canonical Core in this process or in an
+/// execution process of its own.
+const MediaProduct = struct {
+    delivery: ProductDeliveryEffect,
+    effects: image_product.Effects,
+    account: image_product.account_api.Runtime,
+    platform: image_product.account_api.TestSupport.Platform,
+    history: image_product.task_api.history.FileStore,
+    typed_history: image_product.History,
+    checkpoints: image_product.task_api.checkpoint_store.FileStore,
+    wake: std.Io.Event,
+    execution: ?@import("app_execution_client").Owner,
+    control: image_product.control_api.Runtime,
+    accounts: image_product.account_coordinator.Coordinator,
+    coordinator: image_product.coordinator_api.Coordinator,
+
+    /// Leaves nothing to `deinit` when it fails: the test is over.
+    fn init(self: *MediaProduct, h: *Harness, kind: agent.MediaJobKind, over_link: bool, transport: agent.CompletionTransport) !void {
+        self.delivery = .{ .reader = .{ .root = h.root, .main_thread_id = std.Thread.getCurrentId() } };
+        self.effects = .{ .network = &h.network, .endpoint = h.fixture.endpoint, .trace_dir = h.tmp.dir, .job_catalog = switch (kind) {
+            .video => .video,
+            .audio => .audio,
+        } };
+        self.account = image_product.account_api.Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), .{ .context = &self.effects, .perform_fn = image_product.Effects.account, .retire_fn = image_product.account_api.retireNothing }, image_product.account_api.TestSupport.loopbackEndpoint(), .{ .context = &self.effects, .notify_fn = image_product.Effects.notify });
+        self.platform = .{};
+        image_product.account_api.TestSupport.attachPlatform(&self.account, &self.platform);
+        self.history = try image_product.task_api.history.FileStore.init(std.testing.io, h.root);
+        self.typed_history = .{ .file_store = &self.history };
+        self.checkpoints = try image_product.task_api.checkpoint_store.FileStore.init(std.testing.io, h.root);
+        var configuration = image_product.fixture_api.productControlConfiguration();
+        configuration.task_persistence = self.typed_history.capability();
+        configuration.checkpoint_store = .{ .file_store = &self.checkpoints };
+        configuration.directories.canonical_user_home = h.root;
+        var limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 4 };
+        self.wake = .unset;
+        self.execution = null;
+        const port = if (over_link) remote: {
+            limits.max_events_per_drain = 1;
+            limits.max_event_drain_ns = std.math.maxInt(u64);
+            self.execution = undefined;
+            try self.execution.?.init(std.testing.io, std.testing.allocator, .{
+                .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+                .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+                .queue_limits = .{},
+                .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
+                // The test drives the window event loop itself.
+                .wake = .{ .context = &self.wake, .notify_fn = notifyVideoTest },
+            });
+            break :remote self.execution.?.runtimePort();
+        } else h.runtime.runtimePort();
+        self.control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, port, limits, configuration);
+        const control = &self.control;
+        try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), self.effects.vault());
+        try image_product.configureDialogue(control, h.fixture.provider_endpoint, false);
+        // Reopen models.json with a pre-upgrade vault entry. The dialogue fixture
+        // accepts only the complete Authorization value "Bearer synthetic-dialogue-key".
+        control.stopCustomProviders();
+        const stored = " \tsynthetic-dialogue-key\t ";
+        @memcpy(self.effects.key[0..stored.len], stored);
+        self.effects.key_len = stored.len;
+        try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), self.effects.vault());
+        control.setAccountProjectionCredentials(self.account.accessTokenProjection());
+        self.accounts = image_product.account_coordinator.Coordinator.init(&self.account, control.accountCommitSink(), std.Thread.getCurrentId());
+        self.coordinator = image_product.coordinator_api.Coordinator.init(self.accounts.credentialSource(), .{ .context = &self.effects, .perform_fn = image_product.Effects.catalog }, control.modelsManagement(), std.Thread.getCurrentId(), std.testing.io);
+        const coordinator = &self.coordinator;
+        control.setMetaskCredentials(coordinator.metaskCredentials());
+        coordinator.setProbeNotifier(.{ .context = &self.effects, .notify_fn = image_product.Effects.notify });
+        coordinator.setCompletionTransport(transport);
+        control.setAccountAuthorization(self.accounts.authorizationQuery());
+        self.accounts.setCredentialRenewal(control.metaskCredentialRenewal());
+        self.accounts.setFollower(image_product.fixture_api.catalogFollower(coordinator));
+        try std.testing.expect(image_product.account_coordinator.TestSupport.commit(&self.accounts, try image_product.account_api.TestSupport.prepareAuthenticatedAndSchedule(&self.account, "image-account", "Media User", "synthetic-image-key", "synthetic-refresh-key", 1000)).accepted);
+        for (0..5000) |_| {
+            coordinator.drain();
+            const catalog = control.modelsView().providers[0];
+            if (catalog.catalog_state == .ready) break;
+            if (catalog.catalog_state != .loading) return error.TestUnexpectedResult;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        } else return error.TestUnexpectedResult;
+        control.setVideoRunPreparation(coordinator.videoRunPreparation());
+        control.setAudioRunPreparation(coordinator.audioRunPreparation());
+        control.setMediaFetchPreparation(coordinator.mediaFetchPreparation());
+        control.setFileDeliveryPreparation(.{ .context = &self.delivery, .prepare_fn = ProductDeliveryEffect.prepare });
+    }
+
+    fn deinit(self: *MediaProduct) void {
+        self.control.setVideoRunPreparation(null);
+        self.control.setAudioRunPreparation(null);
+        self.control.setMediaFetchPreparation(null);
+        self.coordinator.shutdown();
+        self.coordinator.drain();
+        self.control.stopCustomProviders();
+        self.control.deinit();
+        if (self.execution) |*execution| execution.deinit();
+        self.checkpoints.deinit();
+        self.typed_history.deinit();
+        self.history.deinit();
+        image_product.account_api.TestSupport.detachPlatform(&self.account);
+        self.account.deinit();
+    }
+
+    fn rotateCredential(self: *MediaProduct) !void {
+        try image_product.rotateCredential(&self.accounts, &self.platform, &self.coordinator);
+    }
+};
+
 fn expectProductMediaJob(comptime tool: enum { video, audio }, over_link: bool) !void {
     var h: Harness = undefined;
     try h.init(if (tool == .video) "video-product" else "audio", .{});
     defer h.deinit();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, if (tool == .video) options.mp4_path else options.mp3_path, std.testing.allocator, .limited(4096));
     defer std.testing.allocator.free(bytes);
-    var delivery: ProductDeliveryEffect = .{ .reader = .{ .root = h.root, .main_thread_id = std.Thread.getCurrentId() } };
-
-    var effects: image_product.Effects = .{ .network = &h.network, .endpoint = h.fixture.endpoint, .trace_dir = h.tmp.dir, .job_catalog = if (tool == .video) .video else .audio };
-    var account = image_product.account_api.Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), .{ .context = &effects, .perform_fn = image_product.Effects.account, .retire_fn = image_product.account_api.retireNothing }, image_product.account_api.TestSupport.loopbackEndpoint(), .{ .context = &effects, .notify_fn = image_product.Effects.notify });
-    var platform: image_product.account_api.TestSupport.Platform = .{};
-    image_product.account_api.TestSupport.attachPlatform(&account, &platform);
-    defer {
-        image_product.account_api.TestSupport.detachPlatform(&account);
-        account.deinit();
-    }
-    var history = try image_product.task_api.history.FileStore.init(std.testing.io, h.root);
-    defer history.deinit();
-    var typed_history: image_product.History = .{ .file_store = &history };
-    defer typed_history.deinit();
-    var checkpoints = try image_product.task_api.checkpoint_store.FileStore.init(std.testing.io, h.root);
-    defer checkpoints.deinit();
-    var configuration = image_product.fixture_api.productControlConfiguration();
-    configuration.task_persistence = typed_history.capability();
-    configuration.checkpoint_store = .{ .file_store = &checkpoints };
-    configuration.directories.canonical_user_home = h.root;
-    var limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 4 };
-    if (over_link) {
-        limits.max_events_per_drain = 1;
-        limits.max_event_drain_ns = std.math.maxInt(u64);
-    }
-    var wake: std.Io.Event = .unset;
-    var execution: @import("app_execution_client").Owner = undefined;
-    const port = if (over_link) remote: {
-        try execution.init(std.testing.io, std.testing.allocator, .{
-            .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
-            .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
-            .queue_limits = .{},
-            .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
-            // The test drives the window event loop below.
-            .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
-        });
-        break :remote execution.runtimePort();
-    } else h.runtime.runtimePort();
-    defer if (over_link) execution.deinit();
-    var control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, port, limits, configuration);
-    defer {
-        control.stopCustomProviders();
-        control.deinit();
-    }
-    try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), effects.vault());
-    try image_product.configureDialogue(&control, h.fixture.provider_endpoint, false);
-    // Reopen models.json with a pre-upgrade vault entry. The dialogue fixture
-    // accepts only the complete Authorization value "Bearer synthetic-dialogue-key".
-    control.stopCustomProviders();
-    const stored = " \tsynthetic-dialogue-key\t ";
-    @memcpy(effects.key[0..stored.len], stored);
-    effects.key_len = stored.len;
-    try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), effects.vault());
-    control.setAccountProjectionCredentials(account.accessTokenProjection());
     var gateway: if (tool == .video) VideoGateway else AudioGateway = .{ .harness = &h };
-    var accounts = image_product.account_coordinator.Coordinator.init(&account, control.accountCommitSink(), std.Thread.getCurrentId());
-    var coordinator = image_product.coordinator_api.Coordinator.init(accounts.credentialSource(), .{ .context = &effects, .perform_fn = image_product.Effects.catalog }, control.modelsManagement(), std.Thread.getCurrentId(), std.testing.io);
-    control.setMetaskCredentials(coordinator.metaskCredentials());
-    coordinator.setProbeNotifier(.{ .context = &effects, .notify_fn = image_product.Effects.notify });
-    coordinator.setCompletionTransport(gateway.transport());
-    control.setAccountAuthorization(accounts.authorizationQuery());
-    accounts.setCredentialRenewal(control.metaskCredentialRenewal());
-    accounts.setFollower(image_product.fixture_api.catalogFollower(&coordinator));
-    defer {
-        control.setVideoRunPreparation(null);
-        control.setAudioRunPreparation(null);
-        coordinator.shutdown();
-        coordinator.drain();
-    }
-    try std.testing.expect(image_product.account_coordinator.TestSupport.commit(&accounts, try image_product.account_api.TestSupport.prepareAuthenticatedAndSchedule(&account, "image-account", "Media User", "synthetic-image-key", "synthetic-refresh-key", 1000)).accepted);
-    for (0..5000) |_| {
-        coordinator.drain();
-        const catalog = control.modelsView().providers[0];
-        if (catalog.catalog_state == .ready) break;
-        if (catalog.catalog_state != .loading) return error.TestUnexpectedResult;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
-    control.setVideoRunPreparation(coordinator.videoRunPreparation());
-    control.setAudioRunPreparation(coordinator.audioRunPreparation());
-    control.setFileDeliveryPreparation(.{ .context = &delivery, .prepare_fn = ProductDeliveryEffect.prepare });
-    const task_id = try control.createTask(.{ .workspace_root = h.root, .trust = .{ .explicitly_trusted = {} }, .approval_mode = .manual }, try image_product.control_api.TestSupport.fixtureModelSelection(&control));
-    const run_id = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .text = if (tool == .video) video_prompt else audio_prompt });
+    var product: MediaProduct = undefined;
+    try product.init(&h, @field(agent.MediaJobKind, @tagName(tool)), over_link, gateway.transport());
+    defer product.deinit();
+    const control = &product.control;
+    const delivery = &product.delivery;
+    const task_id = try control.createTask(.{ .workspace_root = h.root, .trust = .{ .explicitly_trusted = {} }, .approval_mode = .manual }, try image_product.control_api.TestSupport.fixtureModelSelection(control));
+    const run_id = try image_product.fixture_api.runPreparedTask(control, task_id, .{ .text = if (tool == .video) video_prompt else audio_prompt });
     const task = control.testTask(task_id).?;
     const run = &task.durable.runs[0].?;
     try std.testing.expectEqual(run_id, run.id);
@@ -5161,7 +5197,7 @@ fn expectProductMediaJob(comptime tool: enum { video, audio }, over_link: bool) 
             previous_request = request_id;
             approvals += 1;
             try gateway.created.waitTimeout(std.testing.io, video_test_timeout);
-            try image_product.rotateCredential(&accounts, &platform, &coordinator);
+            try product.rotateCredential();
             try std.testing.expectEqual(@as(usize, 1), run.video_execution.?.authorization.versions.items.len);
             try std.testing.expectEqualStrings("synthetic-dialogue-key", task.runtime.executionConst().?.secret);
         };
@@ -5174,7 +5210,7 @@ fn expectProductMediaJob(comptime tool: enum { video, audio }, over_link: bool) 
         try std.testing.expect(namedByTime(saved_path.?));
     }
     try std.testing.expectEqual(bytes.len, (try h.tmp.dir.statFile(std.testing.io, saved_path.?, .{})).size);
-    const page = try readMediaTaskPage(&control, task_id, @tagName(tool));
+    const page = try readMediaTaskPage(control, task_id, @tagName(tool));
     try std.testing.expect(page.delivery_request == null);
     try std.testing.expect(page.anchored);
     const terminal = image_product.task_api.testing.state_module.productTerminalFacts(run) orelse return error.TestUnexpectedResult;
@@ -5201,13 +5237,13 @@ fn expectProductMediaJob(comptime tool: enum { video, audio }, over_link: bool) 
     try std.testing.expect(std.mem.indexOf(u8, snapshot, expected) != null);
     const content = try std.fmt.bufPrint(&expected_storage, "\"sizeBytes\":\"{d}\",\"contentVersion\":\"{s}\",\"redacted\":false}}]", .{ bytes.len, std.fmt.bytesToHex(digest[0..8], .lower) });
     try std.testing.expect(std.mem.indexOf(u8, snapshot, content) != null);
-    const saved = (try history.loadAlloc(std.testing.allocator)).?;
+    const saved = (try product.history.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(saved);
     try std.testing.expect(std.mem.indexOf(u8, saved, media_path) != null);
     try std.testing.expect(std.mem.indexOf(u8, saved, "\"kind\":\"" ++ @tagName(tool) ++ "\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, saved, "\"generated_video\":true") == null);
     try std.testing.expect(std.mem.indexOf(u8, saved, @tagName(tool) ++ "_execution") == null);
-    try std.testing.expectEqual(@as(usize, 1), effects.catalog_calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), product.effects.catalog_calls.load(.acquire));
     // The trace stores the result as an escaped JSON string. Saved audio is a
     // result by itself; the fixture also presents the video.
     try h.evidence(0, 0, if (tool == .video) "\\\"shown\\\":[\\\"" else "\\\"status\\\":");
@@ -5217,9 +5253,81 @@ fn expectProductMediaJob(comptime tool: enum { video, audio }, over_link: bool) 
         try expectVideoIdentityEncoding(trace)
     else
         try std.testing.expectEqual(@as(usize, 1), count(trace, "{\"kind\":\"audio_download\",\"method\":\"GET\",\"credentials\":false,"));
-    if (over_link) return std.testing.expect(execution.currentProcess() != null);
+    if (over_link) return std.testing.expect(product.execution.?.currentProcess() != null);
     try std.testing.expectEqual(@as(usize, 0), h.runtime.media_job_results_outstanding.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), h.runtime.delivery_results_outstanding.load(.acquire));
+}
+
+/// What cuts a Run off from a video it submitted.
+const CutOff = enum { stopped, process_lost };
+
+/// The gateway took the video and charges it; the Run ends without it. It
+/// comes afterwards from the one submission, into the turn that asked for it.
+fn expectLateVideo(cut_off: CutOff, over_link: bool) !void {
+    var h: Harness = undefined;
+    try h.init("video-product", .{});
+    defer h.deinit();
+    var gateway: VideoGateway = .{ .harness = &h };
+    var product: MediaProduct = undefined;
+    try product.init(&h, .video, over_link, gateway.transport());
+    defer product.deinit();
+    const control = &product.control;
+    const task_id = try control.createTask(.{ .workspace_root = h.root, .trust = .{ .explicitly_trusted = {} }, .approval_mode = .manual }, try image_product.control_api.TestSupport.fixtureModelSelection(control));
+    const run_id = try image_product.fixture_api.runPreparedTask(control, task_id, .{ .text = video_prompt });
+    const task = control.testTask(task_id).?;
+    const run = &task.durable.runs[0].?;
+    var cut = false;
+    for (0..20_000) |_| {
+        try control.drainAgentEvents();
+        if (over_link) if (product.execution.?.takeLoss()) |range| control.abandonSessionsInRouteRange(range.first, range.end, .unexpected);
+        const request_id = task.runtime.pending_ui_request_id;
+        if (!cut and request_id != 0) {
+            try control.respondUi(task_id, run_id, request_id, .{ .permission = .allow_once });
+            try gateway.created.waitTimeout(std.testing.io, video_test_timeout);
+            // Its own call asks first after five seconds, and never gets to.
+            while (run.media_jobs.items.len == 0) {
+                try control.drainAgentEvents();
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            try product.rotateCredential();
+            switch (cut_off) {
+                .stopped => try control.stopTask(task_id),
+                .process_lost => @import("app_execution_client").TestSupport.killCurrent(&product.execution.?),
+            }
+            cut = true;
+        }
+        if (cut and run.outputs.items.len != 0) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestUnexpectedResult;
+    const terminal = image_product.task_api.testing.state_module.productTerminalFacts(run) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(terminal.outcome != .completed);
+    try std.testing.expectEqual(@as(usize, 0), run.media_jobs.items.len);
+    const path = try onlyVideoPath(&h);
+    defer std.testing.allocator.free(path);
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    try std.testing.expectEqualStrings(path, run.outputs.items[0].locator);
+    try std.testing.expectEqual(agent.OutputKind.video, run.outputs.items[0].kind.?);
+    // The model was never told of it, and neither the page nor history names the job.
+    const saved = (try product.history.loadAlloc(std.testing.allocator)).?;
+    defer std.testing.allocator.free(saved);
+    try std.testing.expect(std.mem.indexOf(u8, saved, path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "video_fixture") == null);
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    for ([_]struct { []const u8, usize }{ .{ "video_create", 1 }, .{ "video_poll", 1 }, .{ "video_download", 1 }, .{ path, 0 } }) |expected|
+        try std.testing.expectEqual(expected[1], count(trace, expected[0]));
+}
+
+test "GenerateVideo a stopped Run gets its video afterwards from one submission" {
+    try expectLateVideo(.stopped, false);
+}
+
+test "GenerateVideo a Run stopped in the execution process gets its video afterwards" {
+    try expectLateVideo(.stopped, true);
+}
+
+test "GenerateVideo a Run whose execution process died gets its video afterwards" {
+    try expectLateVideo(.process_lost, true);
 }
 
 const CheckedXlsxReport = struct {
