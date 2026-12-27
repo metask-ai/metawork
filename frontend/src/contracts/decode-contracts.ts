@@ -1,5 +1,6 @@
 import type {
   ConversationOutputView,
+  LeftMediaCounts,
   ProjectPinResult,
   SearchCursor,
   TaskPinnedResult,
@@ -3979,7 +3980,9 @@ function decodeRun(value: unknown, path: string): RunView {
     record(value, path),
     "leftConversation",
   );
+  const mediaJobs = Object.hasOwn(record(value, path), "mediaJobs");
   const item = object(value, path, [
+    ...(mediaJobs ? ["mediaJobs"] : []),
     ...(leftConversation ? ["leftConversation"] : []),
     ...(refusedInput ? ["refusedInput"] : []),
     "elapsedMs",
@@ -4082,6 +4085,8 @@ function decodeRun(value: unknown, path: string): RunView {
       "expected a displayable non-zero Unix millisecond timestamp",
     );
   const isTerminal = terminal !== null;
+  if (!isTerminal && mediaJobs)
+    fail(`${path}.mediaJobs`, "a working turn still follows its own");
   if (!isTerminal && finishedAtUnixMs !== null)
     fail(path, "active Run cannot expose a finished time");
   if (isTerminal !== (activity === null))
@@ -4184,7 +4189,21 @@ function decodeRun(value: unknown, path: string): RunView {
       : {}),
     fileChanges: decodeRunFileChanges(item.fileChanges, `${path}.fileChanges`),
     outputs: decodeRunOutputs(item.outputs, `${path}.outputs`),
+    ...(mediaJobs
+      ? { mediaJobs: decodeMediaJobs(item.mediaJobs, `${path}.mediaJobs`) }
+      : {}),
   };
+}
+function decodeMediaJobs(value: unknown, path: string) {
+  const item = object(value, path, ["video", "audio"]);
+  const counts = (kind: "video" | "audio"): LeftMediaCounts => {
+    const left = object(item[kind], `${path}.${kind}`, ["making", "lost"]);
+    return {
+      making: countValue(left.making, `${path}.${kind}.making`),
+      lost: countValue(left.lost, `${path}.${kind}.lost`),
+    };
+  };
+  return { video: counts("video"), audio: counts("audio") };
 }
 /**
  * A Run's own outputs, at most the Host's bound, then any earlier output it

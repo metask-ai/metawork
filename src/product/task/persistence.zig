@@ -1090,6 +1090,7 @@ pub const RunWire = struct {
     file_changes: ?[]FileChangeWire = null,
     outputs: []OutputWire = &.{},
     updated_outputs: []const UpdatedOutput = &.{},
+    media_jobs: []const MediaJobWire = &.{},
     diagnostic: []const u8,
     diagnostic_truncated: bool,
     diagnostic_redacted: bool,
@@ -1227,6 +1228,42 @@ fn validateOutputs(outputs: []const OutputWire) error{Invalid}!void {
         for (outputs[0..index]) |previous| {
             if (std.mem.eql(u8, previous.id, output.id)) return error.Invalid;
         }
+    }
+}
+
+/// A job of the gateway's whose file the Run was not given.
+pub const MediaJobWire = struct {
+    kind: []const u8,
+    id: []const u8,
+    submitted_at_unix_ms: u64,
+    lost: bool,
+
+    fn toRecord(self: MediaJobWire) error{Invalid}!task_state.MediaJob {
+        return .{
+            .kind = parseEnum(agent.MediaJobKind, self.kind) orelse return error.Invalid,
+            .id = agent.MediaJobId.init(self.id) catch return error.Invalid,
+            .submitted_at_unix_ms = self.submitted_at_unix_ms,
+            .lost = self.lost,
+        };
+    }
+};
+
+fn projectMediaJobs(allocator: std.mem.Allocator, run: *const task_state.RunRecord) std.mem.Allocator.Error![]const MediaJobWire {
+    const jobs = try allocator.alloc(MediaJobWire, run.media_jobs.items.len);
+    for (jobs, run.media_jobs.items) |*saved, *job| saved.* = .{
+        .kind = @tagName(job.kind),
+        .id = job.id.view(),
+        .submitted_at_unix_ms = job.submitted_at_unix_ms,
+        .lost = job.lost,
+    };
+    return jobs;
+}
+
+fn validateMediaJobs(jobs: []const MediaJobWire) error{Invalid}!void {
+    if (jobs.len > agent.max_outputs_per_run) return error.Invalid;
+    for (jobs, 0..) |job, index| {
+        _ = try job.toRecord();
+        for (jobs[0..index]) |earlier| if (std.mem.eql(u8, earlier.id, job.id)) return error.Invalid;
     }
 }
 
@@ -1615,6 +1652,7 @@ pub fn deinitTaskWires(allocator: std.mem.Allocator, tasks: []TaskWire) void {
             allocator.free(run.thinking);
             allocator.free(run.tools);
             allocator.free(run.unfinished_tools);
+            allocator.free(run.media_jobs);
             if (run.file_changes) |changes| {
                 for (changes) |change| if (change.artifact) |artifact|
                     allocator.free(@constCast(artifact.digest));
@@ -1677,6 +1715,7 @@ pub fn projectTask(
         allocator.free(run.thinking);
         allocator.free(run.tools);
         allocator.free(run.unfinished_tools);
+        allocator.free(run.media_jobs);
         if (run.file_changes) |changes| {
             for (changes) |change| if (change.artifact) |artifact|
                 allocator.free(@constCast(artifact.digest));
@@ -2245,6 +2284,8 @@ fn projectRun(
             value
     else
         null;
+    const media_jobs = try projectMediaJobs(allocator, run);
+    errdefer allocator.free(media_jobs);
     // Allocated last: nothing after it can fail and leave it behind.
     const unfinished_tools = try allocator.alloc(UnfinishedToolName, run.unfinished_tool_names.len);
     for (unfinished_tools, run.unfinished_tool_names) |*saved, name| saved.* = .{ .value = name };
@@ -2296,6 +2337,7 @@ fn projectRun(
         .file_changes = file_changes,
         .outputs = outputs,
         .updated_outputs = run.updated_outputs,
+        .media_jobs = media_jobs,
         .diagnostic = if (terminal_payload) |payload|
             run.terminal_diagnostic[0..payload.diagnostic_len]
         else
@@ -2978,6 +3020,10 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
     validateUpdatedOutputs(wire.updated_outputs) catch return error.TaskStoreCorrupt;
     const updated_outputs = try projection.allocator.dupe(UpdatedOutput, wire.updated_outputs);
     errdefer projection.allocator.free(updated_outputs);
+    validateMediaJobs(wire.media_jobs) catch return error.TaskStoreCorrupt;
+    var media_jobs: std.ArrayList(task_state.MediaJob) = try .initCapacity(projection.allocator, wire.media_jobs.len);
+    errdefer media_jobs.deinit(projection.allocator);
+    for (wire.media_jobs) |job| media_jobs.appendAssumeCapacity(job.toRecord() catch return error.TaskStoreCorrupt);
     var outputs = try restoreOutputs(projection, task_id, wire);
     errdefer deinitRestoredOutputs(projection, &outputs);
     const model_error_storage: ?*task_state.RunModelError = if (wire.model_error) |value| saved: {
@@ -3090,6 +3136,7 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
         .file_changes = file_changes,
         .outputs = outputs,
         .updated_outputs = updated_outputs,
+        .media_jobs = media_jobs,
         .file_changes_known_loss = interrupted or
             (wire.file_change_observation != null and
                 std.mem.eql(u8, wire.file_change_observation.?, "incomplete")),
@@ -3760,6 +3807,7 @@ fn deinitRestoredRun(projection: RestoreProjection, run: *task_state.RunRecord) 
     projection.allocator.free(run.file_changes);
     deinitRestoredOutputs(projection, &run.outputs);
     projection.allocator.free(run.updated_outputs);
+    run.media_jobs.deinit(projection.allocator);
     projection.allocator.free(run.commentary_ends);
     deinitRestoredRunInput(projection, &run.input);
     for (run.additional_inputs) |entry| if (entry) |record| {
@@ -4967,6 +5015,7 @@ fn validateTask(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !v
         }
         try validateOutputs(run.outputs);
         try validateUpdatedOutputs(run.updated_outputs);
+        try validateMediaJobs(run.media_jobs);
         if ((run.file_change_observation == null) != (run.file_changes == null))
             return error.Invalid;
         if (run.file_change_observation) |observation| {

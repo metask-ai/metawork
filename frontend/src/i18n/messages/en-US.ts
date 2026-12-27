@@ -1769,6 +1769,9 @@ export const enUS = {
   "media.generating_audio": "Generating audio",
   "media.failed": "Generation failed",
   "media.stopped": "Stopped",
+  "media.making":
+    "Still generating. Once submitted it can't be stopped; it will appear here when done, charged as usual",
+  "media.lost": "Couldn't be retrieved",
   "media.reason.insufficient_balance": "Insufficient balance",
   "media.reason.quota_exhausted": "Authorized quota used up",
   "media.reason.content_rejected":

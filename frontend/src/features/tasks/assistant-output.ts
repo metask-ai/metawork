@@ -1,6 +1,7 @@
 import { sameSnapshotValue } from "../../stores/snapshot-value.ts";
 import type {
   AdditionalInputView,
+  LeftMediaCounts,
   OutputView,
   RunOutput,
   RunFileChanges,
@@ -128,6 +129,7 @@ export type RunReadingEntry =
       identity: string;
       media: MediaKind;
       outputs: OutputView[];
+      left?: LeftMediaCounts;
     }
   | { kind: "local"; identity: string; operationId: string }
   /** What a turn that ended without completing changed, after its work. */
@@ -280,7 +282,8 @@ function inMediaComponent(output: OutputView) {
 /**
  * A turn shows a component of a kind once it has an output of that kind,
  * or, while it works, once it started a generation of that kind. A turn
- * that ended with none to show has none.
+ * that ended has one too for a file it ended without, and none with nothing
+ * to show.
  */
 function runMedia(run: RunView, active: boolean) {
   return mediaKinds.flatMap((media): RunReadingEntry[] => {
@@ -294,13 +297,17 @@ function runMedia(run: RunView, active: boolean) {
         (segment) =>
           (segment.tools[tool] ?? 0) > 0 || segment.running?.kind === tool,
       );
-    return outputs.length > 0 || generating
+    const left = media === "image" ? undefined : run.mediaJobs?.[media];
+    return outputs.length > 0 ||
+      generating ||
+      (left && left.making + left.lost > 0)
       ? [
           {
             kind: "media",
             identity: `${run.id}:media:${media}`,
             media,
             outputs,
+            left,
           },
         ]
       : [];

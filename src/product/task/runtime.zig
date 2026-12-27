@@ -18,6 +18,7 @@ pub const holding = @import("holding.zig");
 const credential_retirement = @import("credential_retirement.zig");
 const automatic_title = @import("automatic_title.zig");
 const shared_changes = @import("shared_changes.zig");
+pub const media_jobs = @import("media_jobs.zig");
 const initial_catalog = @import("initial_catalog.zig");
 pub const protocol = @import("protocol.zig");
 pub const CommandResult = run_admission.CommandResult;
@@ -1397,6 +1398,8 @@ pub const Runtime = struct {
     /// disk that answers takes a fifth of that. A little less than the second
     /// between two looks at who waits, so that there is one at most.
     shared_tail_wait_ms: i64 = 900,
+    /// What is kept of a Run's jobs changed since `syncMediaJobs`.
+    media_jobs_changed: bool = false,
     approval_cleanup_leases: worker_lease.WorkerLeaseSet = .{},
     approval_jobs: [approval_job.max_operations]?struct { recipient: ApprovalJobRecipient, job: *approval_job.Job } = @splat(null),
     pending_model_intent: ?PreparedModelIntent = null,
@@ -4025,6 +4028,22 @@ pub const Runtime = struct {
 
     pub fn abandonSharedChange(self: *Runtime, prepared: *const PreparedSharedChange) void {
         shared_changes.abandon(self, prepared);
+    }
+
+    pub fn syncMediaJobs(self: *Runtime, now_unix_ms: ?u64) media_jobs.Sync {
+        return media_jobs.sync(self, now_unix_ms);
+    }
+
+    pub fn nextMediaJob(self: *Runtime, now_ms: u64, interval_ms: u64) ?media_jobs.Due {
+        return media_jobs.next(self, now_ms, interval_ms);
+    }
+
+    pub fn mediaJobWanted(self: *const Runtime, due: *const media_jobs.Due) bool {
+        return media_jobs.wanted(self, due);
+    }
+
+    pub fn settleMediaJob(self: *Runtime, due: *const media_jobs.Due, found: media_jobs.Found, effects: EventEffects) void {
+        media_jobs.settle(self, due, found, effects);
     }
 
     /// Whether an archive mark waits for the Task's Session to be let go of.
@@ -7824,6 +7843,7 @@ fn prepareMediaCredentialRelease(effects: ReleaseEffects, candidate: *const mode
 }
 
 fn releaseRunEffects(self: *Runtime, run: *task_state.RunRecord, effects: ReleaseEffects) void {
+    media_jobs.takeNotes(self, run);
     if (run.image_execution) |*image| {
         self.retireCredential(effects, image.candidate.input().bearer);
         for (image.authorization.versions.items) |value| self.retireCredential(effects, value);
@@ -8776,6 +8796,7 @@ pub fn deinitRun(
     for (run.outputs.items) |output| releaseProjectedSlice(self, effects, output.locator);
     run.outputs.deinit(self.allocator);
     self.allocator.free(run.updated_outputs);
+    run.media_jobs.deinit(self.allocator);
     self.allocator.free(run.commentary_ends);
     deinitRunInput(self, effects, &run.input);
     self.discardInputPayloads(run);
@@ -15098,6 +15119,67 @@ test "taking over a shared conversation records whose each part is, or changes n
         try std.testing.expectEqual(@as(?[32]u8, @splat(9)), binding.own.?.tail_digest);
         try std.testing.expect(binding.published);
         if (case.locked) for (&runs) |*run| try std.testing.expectEqual(task_policy.EditablePosition{ .unavailable = .continued_elsewhere }, task_policy.editablePosition(&task, &run.*.?));
+    }
+}
+
+test "a file fetched after the conversation went on elsewhere joins its own turn, and says nothing of the shared copy" {
+    const allocator = std.testing.allocator;
+    const theirs: task_state.shared_session.Segment = .{ .after_run_id = 2, .first_message = 4, .last_message = 5, .kind = .metacodes };
+    for ([_]enum { shared, only_here, being_deleted, edited }{ .shared, .only_here, .being_deleted, .edited }) |now| {
+        errdefer std.debug.print("{t}\n", .{now});
+        var runtime = try Runtime.init(allocator, 1);
+        defer runtime.deinitStorage();
+        var projection = InputTestProjection{ .allocator = allocator };
+        var saved: JustSaved = undefined;
+        try saved.init(&runtime);
+        defer saved.deinit(&runtime);
+        const task = &saved.task;
+        const run = &saved.runs[0].?;
+        defer {
+            for (run.outputs.items) |output| InputTestProjection.discard(&projection, output.locator);
+            run.outputs.deinit(allocator);
+            run.media_jobs.deinit(allocator);
+        }
+        // The first turn left a video behind. Another followed it, and then
+        // MetaCodes had the conversation and wrote in it.
+        try run.media_jobs.append(allocator, .{ .kind = .video, .id = try .init("vid_1"), .submitted_at_unix_ms = 1 });
+        try task.durable.foreign_segments.append(allocator, theirs);
+        task.sharing = .{ .viewer = .{ .remote = .{ .held = .{} } } };
+        task.sharing_last_writer = .metacodes;
+        switch (now) {
+            .shared => {},
+            .only_here => {
+                task.durable.shared.deinit(allocator);
+                task.durable.shared = .detached_copy;
+            },
+            // As a start finds a Task whose copy was still to be deleted.
+            .being_deleted => {
+                task.durable.shared.binding().?.deleting = true;
+                task.deletion = .deleting;
+            },
+            // The edit reached the copy, and the turn is out of it.
+            .edited => run.superseded_by_run_id = 2,
+        }
+        const wanted = now == .shared or now == .only_here;
+        try std.testing.expectEqual(wanted, runtime.syncMediaJobs(2).waiting);
+        const due = runtime.nextMediaJob(10, 30_000);
+        try std.testing.expectEqual(wanted, due != null);
+        if (due) |*job| {
+            try std.testing.expectEqual(@as(u64, 1), job.run_id);
+            const receipt = try agent.OutputReceipt.init(@splat(1), "generated-videos/one.mp4", .{ .size_bytes = 28, .sha256 = @splat(2), .kind = .video, .modified_ns = 0 });
+            runtime.settleMediaJob(job, .{ .saved = &receipt }, .{ .text = projection.effects().text, .file_change_diff = undefined, .max_assistant_message_bytes = 1024, .max_commentary_segments_per_run = 256, .max_tool_field_bytes = 1024, .max_file_refs_per_tool = 2, .max_file_ref_field_bytes = 1024 });
+            try std.testing.expect(runtime.syncMediaJobs(3).changed);
+            try std.testing.expectEqualStrings("generated-videos/one.mp4", run.outputs.items[0].locator);
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(wanted)), run.outputs.items.len);
+        try std.testing.expectEqual(@as(usize, @intFromBool(!wanted)), run.media_jobs.items.len);
+        try std.testing.expectEqual(@as(usize, 0), saved.runs[1].?.outputs.items.len);
+        // Whose each part is stays as it was: nothing of theirs becomes ours.
+        if (now != .only_here) try saved.expectOwn("120:ab:cd", 2, @splat(1));
+        try std.testing.expectEqualDeep(@as([]const task_state.shared_session.Segment, &.{theirs}), task.durable.foreign_segments.items);
+        for (saved.runs[0..2]) |entry| try std.testing.expectEqual(.saved, entry.?.shared_copy);
+        try std.testing.expectEqual(.metacodes, task.sharing_last_writer);
+        try std.testing.expect(task.shared_tail == null);
     }
 }
 

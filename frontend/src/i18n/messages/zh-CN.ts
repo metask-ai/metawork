@@ -1564,6 +1564,8 @@ export const zhCN: Record<MessageId, string> = {
   "media.generating_audio": "正在生成音频",
   "media.failed": "生成失败",
   "media.stopped": "已停止",
+  "media.making": "还在生成。提交后停不了，做完会放在这里，照常扣费",
+  "media.lost": "没能取回",
   "media.reason.insufficient_balance": "余额不足",
   "media.reason.quota_exhausted": "授权额度已用完",
   "media.reason.content_rejected": "内容不符合服务商要求",

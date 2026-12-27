@@ -513,10 +513,12 @@ const FakeRuntime = struct {
             };
             try summary.print("video_stream={s};", .{receiver.got[0..receiver.len]});
             var reader = std.Io.Reader.fixed(receiver.got[0..receiver.len]);
-            switch (value.output.commit_fn(value.output.context, &reader, receiver.len, &cancellation)) {
+            const id = try agent.MediaJobId.init("vid_1");
+            // Its file, then one that ended without any.
+            for ([_]?*std.Io.Reader{ &reader, null }) |file| switch (value.output.commit_fn(value.output.context, &id, file, receiver.len, &cancellation)) {
                 .saved => |receipt| try summary.print("video_saved={s}:{d};", .{ receipt.path[0..receipt.path_len], receipt.size_bytes }),
                 .failed => |failure| try summary.print("video_failed={s};", .{@tagName(failure)}),
-            }
+            };
         }
     }
 

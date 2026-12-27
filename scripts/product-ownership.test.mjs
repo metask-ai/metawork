@@ -225,6 +225,8 @@ const TASK_EXPORTS = [
   "mutationImpact",
   "OwnedImageExecution",
   "OwnedMediaJobExecution",
+  "MediaJobNote",
+  "MediaJobDue",
   "MediaCredentialGeneration",
   "MediaCredentials",
   "PendingInterruption",
