@@ -2373,8 +2373,9 @@ const JobGateway = struct {
         stream.receive_fn(stream.context, if (self.tool == .video) "video/mp4" else null, bytes.len, &reader);
         return .{ .status = 200, .body = &.{} };
     }
-    fn commit(context: *anyopaque, reader: *std.Io.Reader, _: ?u64, _: *const lifecycle.CompletionCancellation) lifecycle.MediaJobOutcome {
+    fn commit(context: *anyopaque, _: *const lifecycle.MediaJobId, file: ?*std.Io.Reader, _: ?u64, _: *const lifecycle.CompletionCancellation) lifecycle.MediaJobOutcome {
         const self: *@This() = @ptrCast(@alignCast(context));
+        const reader = file orelse return .{ .failed = .unavailable };
         const size = reader.discardRemaining() catch return .{ .failed = .{ .output_failed = .filesystem } };
         var name: [32]u8 = undefined;
         const index = self.saved.fetchAdd(1, .acq_rel);

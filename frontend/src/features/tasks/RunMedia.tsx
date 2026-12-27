@@ -1,9 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import type { OutputView, RunProcess } from "../../contracts/contracts.ts";
+import type {
+  LeftMediaCounts,
+  OutputView,
+  RunProcess,
+} from "../../contracts/contracts.ts";
 import { RunFiles } from "./RunFiles.tsx";
 import type { MediaSlot } from "./media-grid.ts";
 import {
   isMediaCall,
+  leftMedia,
   mediaCall,
   mediaTiles,
   mediaToolKinds,
@@ -37,7 +42,8 @@ function useNear(root: RefObject<HTMLElement | null>) {
  * A turn's one component of images, of videos or of audio. Each generation
  * holds a tile, of audio a row, from the moment it starts, in the order the
  * calls started; its file takes that place once saved. While the turn works a failed or stopped call
- * says why in its tile; once it ended only files remain.
+ * says why in its tile; once it ended only files remain, and after them the
+ * ones it ended without that still come, or never will.
  *
  * The calls come from the Tool records of the groups that ran them, read
  * like an open group's. A finished turn reads them only to order two or
@@ -48,6 +54,7 @@ export function RunMedia({
   taskId,
   runId,
   outputs,
+  left,
   segments,
   toolSource,
   active,
@@ -60,6 +67,7 @@ export function RunMedia({
   taskId: string;
   runId: string;
   outputs: readonly OutputView[];
+  left?: LeftMediaCounts;
   segments: RunProcess["segments"];
   toolSource: RunToolSource;
   active: boolean;
@@ -87,7 +95,7 @@ export function RunMedia({
       ) ?? null,
     [records, kind],
   );
-  const tiles = mediaTiles(outputs, calls, !active);
+  const tiles = [...mediaTiles(outputs, calls, !active), ...leftMedia(left)];
   const items: (ReplyImageItem & ReplyVideoItem)[] = [];
   const slots: MediaSlot[] = tiles.map((tile) => {
     if ("call" in tile) return tile;

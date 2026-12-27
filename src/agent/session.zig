@@ -92,6 +92,9 @@ pub const MediaJobInput = media_job.Input;
 pub const MediaJobOutcome = media_job.Outcome;
 pub const MediaJobReceipt = media_job.Receipt;
 pub const MediaJobOutput = media_job.Output;
+pub const MediaJobKind = media_job.Kind;
+pub const MediaJobId = media_job.Id;
+pub const submittedMediaJob = media_job.submitted;
 pub const max_media_job_file_bytes = media_job.max_file_bytes;
 
 const RunImage = struct {

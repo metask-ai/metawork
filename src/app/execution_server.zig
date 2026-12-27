@@ -1934,18 +1934,20 @@ const RunEffects = struct {
         return struct {
             fn commit(
                 context: *anyopaque,
-                reader: *std.Io.Reader,
+                id: *const contract.MediaJobId,
+                file: ?*std.Io.Reader,
                 length: ?u64,
                 cancellation: *const contract.http_transport.Cancellation,
             ) contract.MediaJobOutcome {
                 const self = sideOf(context).effects;
                 // Read whole, within the tool's own bound, and committed by the Host.
-                const bytes = reader.allocRemaining(self.server.allocator, .limited(contract.max_media_job_file_bytes + 1)) catch |err|
-                    return .{ .failed = if (err == error.StreamTooLong) .invalid_response else .download_failed };
-                defer self.server.allocator.free(bytes);
+                const bytes: ?[]const u8 = if (file) |reader| reader.allocRemaining(self.server.allocator, .limited(contract.max_media_job_file_bytes + 1)) catch |err|
+                    return .{ .failed = if (err == error.StreamTooLong) .invalid_response else .download_failed } else null;
+                defer if (bytes) |read| self.server.allocator.free(read);
                 var answer = callBackChecked(self.server, .media_job_commit, self.handle, .{
                     .run_id = self.run_id,
                     .tool = tool,
+                    .job_id = id.view(),
                     .bytes = bytes,
                     .length = length,
                 }, .http(cancellation)) catch |err| return .{ .failed = .{ .output_failed = switch (err) {
@@ -2250,7 +2252,7 @@ test "a generated file's output callback reports exhausted IDs and a closed link
     for ([_]bool{ false, true }) |closed| {
         if (closed) server_state.callbacks.close();
         var bytes = std.Io.Reader.fixed("audio");
-        const failure = RunEffects.CommitJob(.audio).commit(&effects.audio_side, &bytes, 5, &cancel).failed;
+        const failure = RunEffects.CommitJob(.audio).commit(&effects.audio_side, &(try .init("aud_1")), &bytes, 5, &cancel).failed;
         try std.testing.expect(failure == .output_failed);
         const Origin = @import("metawork_log_contract").Origin;
         try std.testing.expectEqual(if (closed) Origin.unknown else Origin.internal, failure.origin());

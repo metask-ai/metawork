@@ -1431,7 +1431,12 @@ export type RunView = {
   fileReferences?: RunFileReferences;
   fileChanges: RunFileChanges | null;
   outputs: OutputView[];
+  /** Only of a turn that ended without some of the files it had made. */
+  mediaJobs?: Record<"video" | "audio", LeftMediaCounts>;
 };
+/** How many files the gateway still makes for an ended turn, and how many
+ * will not come. */
+export type LeftMediaCounts = { making: number; lost: number };
 export type ConversationContext = {
   /** What the Conversation takes up of its model's window; null while no
    * reading holds for the Conversation and the model the Task has now. */

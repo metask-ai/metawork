@@ -1484,11 +1484,11 @@ pub const MediaCredentials = struct {
         return .{ .source = source.retain() };
     }
 
-    fn reader(self: *const MediaCredentials) ?agent.ImageGenerationCredentialReader {
+    pub fn reader(self: *const MediaCredentials) ?agent.ImageGenerationCredentialReader {
         return if (self.source) |source| .{ .context = source, .read_fn = readCredential } else null;
     }
 
-    fn deinit(self: *MediaCredentials) void {
+    pub fn deinit(self: *MediaCredentials) void {
         if (self.source) |source| {
             for (self.versions.items) |value| {
                 std.crypto.secureZero(u8, value);
@@ -1609,6 +1609,9 @@ pub const OwnedMediaJobExecution = struct {
     transport: agent.CompletionTransport,
     output: agent.MediaJobOutput,
     release_output_fn: *const fn (*anyopaque) void,
+    /// What the Run's callbacks saw of its jobs since it was last asked, one
+    /// at a time and in order. Read with the output's context.
+    take_note_fn: ?*const fn (*anyopaque) ?MediaJobNote = null,
     authorization: MediaCredentials = .{},
 
     pub fn input(self: *const OwnedMediaJobExecution) ?agent.MediaJobInput {
@@ -1623,12 +1626,45 @@ pub const OwnedMediaJobExecution = struct {
         };
     }
 
+    pub fn takeNote(self: *OwnedMediaJobExecution) ?MediaJobNote {
+        const take = self.take_note_fn orelse return null;
+        return take(self.output.context);
+    }
+
     pub fn deinit(self: *OwnedMediaJobExecution) void {
         self.release_output_fn(self.output.context);
         self.authorization.deinit();
         self.candidate.deinit();
         self.* = undefined;
     }
+};
+
+/// A video or an audio file the gateway took from a Run and the Run has not
+/// been given (task/media_jobs.zig).
+pub const MediaJob = struct {
+    kind: agent.MediaJobKind,
+    /// Never logged, shown or told to a model.
+    id: agent.MediaJobId,
+    submitted_at_unix_ms: u64,
+    /// Nothing will come of it any more.
+    lost: bool = false,
+    /// Runtime-only: the file the Run's own call saved, which is no output yet.
+    saved: ?agent.MediaJobReceipt = null,
+    /// Runtime-only: when it was last looked at, on the run clock, whether it
+    /// is now, and the credential the gateway did not know it under.
+    looked_at_ms: ?u64 = null,
+    fetching: bool = false,
+    refused_generation: ?u64 = null,
+};
+
+pub const MediaJobNote = union(enum) {
+    submitted: MediaJob,
+    /// Its file is in the Workspace. The receipt that makes it an output
+    /// comes with the results of every call made beside this one, if the Run
+    /// gets that far.
+    saved: struct { id: agent.MediaJobId, file: agent.MediaJobReceipt },
+    /// There will be no file; the Run was told.
+    ended: agent.MediaJobId,
 };
 
 /// Worker control and the automatic title's state exist only while a Run owns
@@ -1709,6 +1745,7 @@ pub const RunRecord = struct {
     file_readers: ?OwnedFileReaders = null,
     file_delivery: ?OwnedFileDelivery = null,
     updated_outputs: []const UpdatedOutput = &.{},
+    media_jobs: std.ArrayList(MediaJob) = .empty,
 
     /// Runtime-only monotonic admission time. Never restored from history.
     admitted_at_ms: ?u64 = null,
@@ -1959,6 +1996,11 @@ pub const RunRecord = struct {
     pub fn noteProjectionChange(self: *RunRecord) void {
         if (self.projection_content_version != 0)
             self.projection_content_version = std.math.add(u64, self.projection_content_version, 1) catch 0;
+    }
+
+    /// The jobs the Run ended without their files. None while it goes on.
+    pub fn leftMediaJobs(self: *const RunRecord) []const MediaJob {
+        return if (self.event_stream_finalized and productTerminalFacts(self) != null) self.media_jobs.items else &.{};
     }
 
     pub fn initialRedactionSecrets(self: *const RunRecord) [4][]const u8 {

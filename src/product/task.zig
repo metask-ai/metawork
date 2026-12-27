@@ -67,6 +67,8 @@ pub const mutationImpact = policy.mutationImpact;
 
 pub const OwnedImageExecution = state.OwnedImageExecution;
 pub const OwnedMediaJobExecution = state.OwnedMediaJobExecution;
+pub const MediaJobNote = state.MediaJobNote;
+pub const MediaJobDue = runtime.media_jobs.Due;
 pub const MediaCredentialGeneration = state.MediaCredentialGeneration;
 pub const MediaCredentials = state.MediaCredentials;
 /// Why Product stops a Run or a compaction.

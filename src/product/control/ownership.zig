@@ -131,6 +131,7 @@ const control_fields = [_]Field{
     .{ .name = "image_run_preparation", .type_name = "?ports.ImageRunPreparation", .category = .component },
     .{ .name = "video_run_preparation", .type_name = "?ports.MediaJobPreparation", .category = .component },
     .{ .name = "audio_run_preparation", .type_name = "?ports.MediaJobPreparation", .category = .component },
+    .{ .name = "media_fetch_preparation", .type_name = "?ports.MediaFetchPreparation", .category = .component },
     .{ .name = "account_authorization", .type_name = "?contract.AuthorizationQuery", .category = .component },
     .{ .name = "account_avatar", .type_name = "?contract.AvatarSource", .category = .component },
     .{ .name = "account_unauthorized", .type_name = "?contract.UnauthorizedReport", .category = .component },
@@ -143,6 +144,7 @@ const control_fields = [_]Field{
     .{ .name = "permission_jobs", .type_name = "completion.auxiliary.Jobs(permission_job.Work,8)", .category = .lane },
     .{ .name = "automatic_title_jobs", .type_name = "completion.auxiliary.Jobs(title_job.Work,8)", .category = .lane },
     .{ .name = "shared_change_jobs", .type_name = "completion.auxiliary.Jobs(shared_change_job.Work,4)", .category = .lane },
+    .{ .name = "media_fetch", .type_name = "media_fetch.Lane", .category = .lane },
     .{ .name = "mcp", .type_name = "?runtime.Runtime", .category = .facade },
 };
 
@@ -375,6 +377,10 @@ pub const task_port = [_]PortMethod{
     .{ .name = "abandonSharedChange", .category = .other },
     .{ .name = "prepareLastSharedTitle", .category = .other },
     .{ .name = "takeSharedTitle", .category = .command },
+    .{ .name = "syncMediaJobs", .category = .other },
+    .{ .name = "nextMediaJob", .category = .other },
+    .{ .name = "settleMediaJob", .category = .other },
+    .{ .name = "mediaJobWanted", .category = .query },
     .{ .name = "archiveWaitsForSession", .category = .query },
     .{ .name = "retrySharedDeletion", .category = .command },
     .{ .name = "followShared", .category = .command },

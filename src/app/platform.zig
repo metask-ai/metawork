@@ -21,6 +21,7 @@ pub const mcp_oauth_timer_id: u64 = 0x4d57_4d43_504f_4155;
 pub const mcp_catalog_timer_id: u64 = 0x4d57_4d43_5043_4154;
 pub const history_readback_timer_id: u64 = 0x4d57_4853_5452_4442;
 pub const shared_watch_timer_id: u64 = 0x4d57_5348_5754_4348;
+pub const media_fetch_timer_id: u64 = 0x4d57_4d45_4449_4146;
 pub const close_retry_timer_id: u64 = 0x4d57_434c_5352_5459;
 pub const shared_session_timer_id: u64 = 0x4d57_5348_5253_4e54;
 
@@ -610,6 +611,19 @@ pub const Adapter = struct {
     pub fn cancelSharedWatchTimer(context: ?*anyopaque) void {
         const self: *Adapter = @ptrCast(@alignCast(context orelse return));
         if (self.native_runtime) |runtime| runtime.cancelTimer(shared_watch_timer_id) catch {};
+    }
+
+    /// Arms the next look at what ended Runs were not given.
+    pub fn armMediaFetchTimer(context: ?*anyopaque, delay_ms: u64) bool {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return false));
+        const delay_ns = std.math.mul(u64, @max(delay_ms, 1), std.time.ns_per_ms) catch return false;
+        (self.native_runtime orelse return false).startTimer(media_fetch_timer_id, delay_ns, false) catch return false;
+        return true;
+    }
+
+    pub fn cancelMediaFetchTimer(context: ?*anyopaque) void {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return));
+        if (self.native_runtime) |runtime| runtime.cancelTimer(media_fetch_timer_id) catch {};
     }
 
     /// Arms the look at the shared Sessions, `delay_ms` from now.

@@ -1602,7 +1602,23 @@ pub fn writeRun(
     try writeFileChanges(writer, text_projection, task, run, output_path_validator);
     writer.writeAll(",\"outputs\":") catch return error.SnapshotTooLarge;
     try writeRunOutputs(writer, text_projection, task, run, file_open);
+    writeMediaJobs(writer, run.leftMediaJobs()) catch return error.SnapshotTooLarge;
     writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
+/// How many videos and audio files an ended Run was not given: still being
+/// made, and those nothing will come of. Absent when there is none.
+fn writeMediaJobs(writer: *std.Io.Writer, jobs: []const task_state.MediaJob) std.Io.Writer.Error!void {
+    if (jobs.len == 0) return;
+    for (std.enums.values(agent.MediaJobKind), 0..) |kind, index| {
+        var making: usize = 0;
+        var lost: usize = 0;
+        for (jobs) |*job| if (job.kind == kind) {
+            if (job.lost) lost += 1 else making += 1;
+        };
+        try writer.print("{s}\"{t}\":{{\"making\":{d},\"lost\":{d}}}", .{ if (index == 0) ",\"mediaJobs\":{" else ",", kind, making, lost });
+    }
+    try writer.writeByte('}');
 }
 
 /// A Run's outputs, each under the identity the conversation knows its path

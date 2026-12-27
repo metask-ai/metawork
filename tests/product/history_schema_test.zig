@@ -102,6 +102,7 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "requested_calls", "22045f0c84bb88259b130ac248c4f00e81c16e7dee731d24b23cba4464587e66" },
     .{ "skipped_requests", "7d7e57a4ac3c246048c4ccedd14084938f09e63a0f3d66c500ad36576d8cb131" },
     .{ "task_shared_session", "4c069cb86676fb58773b70635e294f2648817466eb92c19d03e7f3be669c95f3" },
+    .{ "run_media_jobs", "9564a0b24cc08270b22a933ed5e6b926c3d1931c4349c28a293e9e5cbbb953c9" },
     .{ "task_title_by_user", "32ce74acde6c6dd5bd8c203fe711965ca9bb08497cd25f73a2006b789f54d49a" },
 };
 
@@ -3406,6 +3407,56 @@ test "Runs written by 0.3.11, at 0035, and at 0037 never say they compacted, and
     }
 }
 
+test "Runs written by 0.3.11, at 0035, and at 0042 left no job behind, and new ones keep theirs" {
+    try std.testing.expectEqualStrings("run_media_jobs", schema.migrations[42].name);
+    for ([_]usize{ 35, 42 }) |version| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        const state = try history.fixture(a);
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, version);
+        }
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer db.destroy() catch unreachable;
+        try expectSame(a, db.capability(), state);
+        for ((try history.load(a, db.capability())).tasks) |task| for (task.runs) |run| try std.testing.expectEqual(@as(usize, 0), run.media_jobs.len);
+
+        var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+        defer repo.deinit();
+        try repo.seed(state, .{});
+        const jobs = [_]history.wire.MediaJobWire{
+            .{ .kind = "video", .id = "vid_1", .submitted_at_unix_ms = 1_800_000_000_000, .lost = false },
+            .{ .kind = "audio", .id = "aud-2", .submitted_at_unix_ms = 1_800_000_001_000, .lost = true },
+        };
+        for ([_][]const history.wire.MediaJobWire{ &jobs, jobs[1..], &.{} }) |kept| {
+            state.tasks[0].runs[0].media_jobs = kept;
+            var tx = try repo.prepare(state, .{}, @splat(1));
+            defer tx.deinit();
+            try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+            try expectSame(a, db.capability(), state);
+            const loaded = (try history.load(a, db.capability())).tasks[0].runs[0].media_jobs;
+            try std.testing.expectEqualDeep(kept, loaded);
+        }
+        // What cannot name a job is not history.
+        for ([_]history.wire.MediaJobWire{
+            .{ .kind = "image", .id = "vid_1", .submitted_at_unix_ms = 1, .lost = false },
+            .{ .kind = "video", .id = "", .submitted_at_unix_ms = 1, .lost = false },
+            .{ .kind = "video", .id = "vid/1", .submitted_at_unix_ms = 1, .lost = false },
+        }) |job| {
+            state.tasks[0].runs[0].media_jobs = &.{job};
+            try std.testing.expect(try history.wire.validateCandidate(a, &state, history.limits) != null);
+        }
+        state.tasks[0].runs[0].media_jobs = &.{ jobs[0], jobs[0] };
+        try std.testing.expect(try history.wire.validateCandidate(a, &state, history.limits) != null);
+    }
+}
+
 fn countWhere(database: sql.Database, text: []const u8) !?i64 {
     var count: Count = .{};
     try std.testing.expectEqual(sql.QueryOutcome.ok, database.query(text, &.{}, count.receiver()));
@@ -3450,16 +3501,20 @@ test "a Task written at 0038, or by 0.3.11, has no effort yet, and one written s
 }
 
 /// Trial builds had the migration that is 0042 now in the place of 0038, later
-/// of 0039, and then of 0041.
+/// of 0039, and then of 0041, and the one that is 0044 now in that of 0043.
 fn trialMigrations(comptime version: usize) ![version]sql.Migration {
-    var trial = schema.migrations[41];
-    try std.testing.expectEqualStrings("task_shared_session", trial.name);
+    var trial = schema.migrations[if (version == 43) 43 else 41];
+    try std.testing.expectEqualStrings(if (version == 43) "task_title_by_user" else "task_shared_session", trial.name);
     trial.version = version;
     return schema.migrations[0 .. version - 1].* ++ [_]sql.Migration{trial};
 }
 
 test "a history whose 0038, 0039 or 0041 is the one trial builds had for sharing is refused, and nothing of it changes" {
     inline for (.{ 38, 39, 41 }) |version| try expectTrialRefused(version);
+}
+
+test "a history whose 0043 is the one trial builds had for who gave a title is refused, and nothing of it changes" {
+    try expectTrialRefused(43);
 }
 
 fn expectTrialRefused(comptime version: usize) !void {
@@ -3670,9 +3725,9 @@ test "a history from before sharing upgrades with nothing shared, and a binding 
     try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{whole}));
 }
 
-test "a Task written by 0.3.11, by main at 0040 or 0041, or at 0042 does not say who gave its title, and one written since does" {
-    try std.testing.expectEqualStrings("task_title_by_user", schema.migrations[42].name);
-    for ([_]usize{ 35, 40, 41, 42 }) |version| {
+test "a Task written by 0.3.11, by main at 0040 or 0041, or at 0042 or 0043 does not say who gave its title, and one written since does" {
+    try std.testing.expectEqualStrings("task_title_by_user", schema.migrations[43].name);
+    for ([_]usize{ 35, 40, 41, 42, 43 }) |version| {
         errdefer std.debug.print("written at {d}\n", .{version});
         var temporary = std.testing.tmpDir(.{});
         defer temporary.cleanup();
@@ -3683,10 +3738,16 @@ test "a Task written by 0.3.11, by main at 0040 or 0041, or at 0042 does not say
         const state = try history.fixture(a);
         const task = &state.tasks[0];
         // Tasks are shared from 0042 on: what they share stays as it is.
-        if (version == 42) {
+        if (version >= 42) {
             task.share_state = "shared";
             task.shared = .{ .session_id = "0123456789abcdef01234567", .origin = "metawork", .root = "/shared", .published = true, .synced = .{ .title = "agreed", .archived = false }, .own = .{ .content_id = "120:ab:cd", .count = 2 } };
         }
+        // And from 0043 on a Run keeps the jobs it left behind.
+        const jobs: []const history.wire.MediaJobWire = if (version >= 43) &.{
+            .{ .kind = "video", .id = "vid_1", .submitted_at_unix_ms = 1_800_000_000_000, .lost = false },
+            .{ .kind = "audio", .id = "aud-2", .submitted_at_unix_ms = 1_800_000_001_000, .lost = true },
+        } else &.{};
+        task.runs[0].media_jobs = jobs;
         {
             const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]);
             defer old.destroy() catch unreachable;
@@ -3698,7 +3759,10 @@ test "a Task written by 0.3.11, by main at 0040 or 0041, or at 0042 does not say
             try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
             // Nothing else changed, and nobody is said to have given a title.
             try expectSame(a, db.capability(), state);
-            for ((try history.load(a, db.capability())).tasks) |upgraded| try std.testing.expectEqual(null, upgraded.title_by_user);
+            const upgraded = (try history.load(a, db.capability())).tasks;
+            for (upgraded) |one| try std.testing.expectEqual(null, one.title_by_user);
+            try std.testing.expectEqualDeep(task.shared, upgraded[0].shared);
+            try std.testing.expectEqualDeep(jobs, upgraded[0].runs[0].media_jobs);
             try std.testing.expectEqual(@as(?i64, 0), try countWhere(db.capability(), "SELECT COUNT(*) FROM tasks WHERE title_by_user IS NOT NULL"));
 
             var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);

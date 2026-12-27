@@ -103,6 +103,12 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     // Reconciled Task facts can in turn unblock an approval transition.
     changed = task_driver.driveApproval(self) or changed;
     var durable_changed = task_sync.durable_changed or recovery.durable_changed;
+    // What ended Runs were not given: Runs' callbacks noted it, and looks at it
+    // came back.
+    if (@import("media_fetch.zig").sync(self)) {
+        changed = true;
+        durable_changed = true;
+    }
     if (self.finalizeWorkspaceRemovalsNoFail()) {
         changed = true;
         durable_changed = true;
