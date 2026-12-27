@@ -14954,6 +14954,67 @@ test "taking over a shared conversation records whose each part is, or changes n
     }
 }
 
+test "a file fetched after the conversation went on elsewhere joins its own turn, and says nothing of the shared copy" {
+    const allocator = std.testing.allocator;
+    const theirs: task_state.shared_session.Segment = .{ .after_run_id = 2, .first_message = 4, .last_message = 5, .kind = .metacodes };
+    for ([_]enum { shared, only_here, being_deleted, edited }{ .shared, .only_here, .being_deleted, .edited }) |now| {
+        errdefer std.debug.print("{t}\n", .{now});
+        var runtime = try Runtime.init(allocator, 1);
+        defer runtime.deinitStorage();
+        var projection = InputTestProjection{ .allocator = allocator };
+        var saved: JustSaved = undefined;
+        try saved.init(&runtime);
+        defer saved.deinit(&runtime);
+        const task = &saved.task;
+        const run = &saved.runs[0].?;
+        defer {
+            for (run.outputs.items) |output| InputTestProjection.discard(&projection, output.locator);
+            run.outputs.deinit(allocator);
+            run.media_jobs.deinit(allocator);
+        }
+        // The first turn left a video behind. Another followed it, and then
+        // MetaCodes had the conversation and wrote in it.
+        try run.media_jobs.append(allocator, .{ .kind = .video, .id = try .init("vid_1"), .submitted_at_unix_ms = 1 });
+        try task.durable.foreign_segments.append(allocator, theirs);
+        task.sharing = .{ .viewer = .{ .remote = .{ .held = .{} } } };
+        task.sharing_last_writer = .metacodes;
+        switch (now) {
+            .shared => {},
+            .only_here => {
+                task.durable.shared.deinit(allocator);
+                task.durable.shared = .detached_copy;
+            },
+            // As a start finds a Task whose copy was still to be deleted.
+            .being_deleted => {
+                task.durable.shared.binding().?.deleting = true;
+                task.deletion = .deleting;
+            },
+            // The edit reached the copy, and the turn is out of it.
+            .edited => run.superseded_by_run_id = 2,
+        }
+        const wanted = now == .shared or now == .only_here;
+        try std.testing.expectEqual(wanted, runtime.syncMediaJobs(2).waiting);
+        const due = runtime.nextMediaJob(10, 30_000);
+        try std.testing.expectEqual(wanted, due != null);
+        if (due) |*job| {
+            try std.testing.expectEqual(@as(u64, 1), job.run_id);
+            const receipt = try agent.OutputReceipt.init(@splat(1), "generated-videos/one.mp4", .{ .size_bytes = 28, .sha256 = @splat(2), .kind = .video, .modified_ns = 0 });
+            runtime.settleMediaJob(job, .{ .saved = &receipt }, .{ .text = projection.effects().text, .file_change_diff = undefined, .max_assistant_message_bytes = 1024, .max_commentary_segments_per_run = 256, .max_tool_field_bytes = 1024, .max_file_refs_per_tool = 2, .max_file_ref_field_bytes = 1024 });
+            try std.testing.expect(runtime.syncMediaJobs(3).changed);
+            try std.testing.expectEqualStrings("generated-videos/one.mp4", run.outputs.items[0].locator);
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(wanted)), run.outputs.items.len);
+        try std.testing.expectEqual(@as(usize, @intFromBool(!wanted)), run.media_jobs.items.len);
+        try std.testing.expectEqual(@as(usize, 0), saved.runs[1].?.outputs.items.len);
+        // Whose each part is stays as it was: nothing of theirs becomes ours.
+        if (now != .only_here) try saved.expectOwn("120:ab:cd", 2, @splat(1));
+        try std.testing.expectEqualDeep(@as([]const task_state.shared_session.Segment, &.{theirs}), task.durable.foreign_segments.items);
+        for (saved.runs[0..2]) |entry| try std.testing.expectEqual(.saved, entry.?.shared_copy);
+        try std.testing.expectEqual(.metacodes, task.sharing_last_writer);
+        try std.testing.expect(task.shared_tail == null);
+    }
+}
+
 test "a shared Task whose only message was too long has said nothing yet, and stays shared" {
     const allocator = std.testing.allocator;
     var runtime = try Runtime.init(allocator, 1);
