@@ -2840,6 +2840,30 @@ test("a Run says how it left the shared conversation, and nothing when it did no
   }
 });
 
+test("an ended Run says how many files still come and how many will not, and nothing when there are none", () => {
+  const value = endedFixture("stopped", terminal("stopped"));
+  const run = value.tasks[0].runs[0];
+  assert.equal("mediaJobs" in decodeAppSnapshot(value).tasks[0].runs[0], false);
+  // As the Host writes it (src/product/control/runtime.zig, "media fetch").
+  const mediaJobs = JSON.parse(
+    '{"video":{"making":1,"lost":0},"audio":{"making":0,"lost":0}}',
+  );
+  run.mediaJobs = mediaJobs;
+  assert.deepEqual(
+    decodeAppSnapshot(value).tasks[0].runs[0].mediaJobs,
+    mediaJobs,
+  );
+  for (const invalid of [
+    null,
+    { video: mediaJobs.video },
+    { ...mediaJobs, audio: { making: -1, lost: 0 } },
+    { ...mediaJobs, audio: { making: 0, lost: 0, id: "vid_1" } },
+  ]) {
+    run.mediaJobs = invalid;
+    assert.throws(() => decodeAppSnapshot(value), /mediaJobs/);
+  }
+});
+
 test("the snapshot context says what starting the execution process meets now", () => {
   for (const availability of ["available", "held", "deferred", "paused"])
     for (const restartAvailable of availability === "available"

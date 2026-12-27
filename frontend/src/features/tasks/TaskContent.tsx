@@ -3138,6 +3138,7 @@ const RunExchange = memo(function RunExchange({
               taskId={taskId}
               runId={run.id}
               outputs={withCurrentContents(entry.outputs, outputContents)}
+              left={entry.left}
               segments={run.process.segments}
               toolSource={toolSource}
               active={presentation.active}

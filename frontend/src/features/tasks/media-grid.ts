@@ -1,12 +1,12 @@
 import type { KeyboardEvent } from "react";
-import type { MediaCall } from "./media-calls.ts";
+import type { MediaStatus } from "./media-calls.ts";
 
 /**
  * One tile of a reply's media grid, in reading order: one of the group's
  * files, or a generation that has none to show (yet).
  */
 export type MediaSlot =
-  { key: string; item: number } | { key: string; call: MediaCall };
+  { key: string; item: number } | { key: string; call: MediaStatus };
 
 /** A group with no generations of its own shows its files in their order. */
 export function itemSlots(ids: readonly string[]): MediaSlot[] {
