@@ -6,7 +6,7 @@
 //! of them are made on one thread of their own, one after another. What they
 //! find comes back to the main thread, which checks that the Task is still
 //! the same before it believes it. The thread starts with the first shared
-//! Task; with sharing off there is none, and no timer.
+//! Task; without one there is no thread, and no timer.
 
 const std = @import("std");
 const Runtime = @import("runtime.zig").Runtime;
@@ -127,7 +127,10 @@ pub const Content = struct {
     /// After somebody went back it is the whole conversation and begins before
     /// anything of MetaWork's, so there only another confirmation says so.
     fn takenIn(self: *const Content, own: ?reading.Known) bool {
-        if (self.rewritten) return !std.meta.eql(self.own, own);
+        if (self.rewritten) {
+            const before = self.own orelse return own != null;
+            return !before.eql(own orelse return true);
+        }
         return self.begins < if (own) |known| known.count else 0;
     }
 
@@ -328,7 +331,7 @@ const Seen = ?struct {
     writer: ?sharing.shown.Product = null,
     /// Of a session that is there: its title, when somebody chose one, and
     /// whether it is archived.
-    named: ?struct { title: ?[]const u8, archived: bool } = null,
+    named: ?struct { title: ?[]const u8, title_by_user: bool, archived: bool } = null,
 };
 
 /// How to open the Task's conversation. Null while a look has to say first
@@ -417,7 +420,7 @@ fn lookAt(
                     .folder = folder,
                     .place = place,
                     .writer = if (present.writer) |writer| productOf(writer) else null,
-                    .named = .{ .title = present.title, .archived = present.archived },
+                    .named = .{ .title = present.title, .title_by_user = present.title_by_user, .archived = present.archived },
                 };
                 continue;
             },
@@ -687,13 +690,26 @@ pub fn read(self: *Runtime, task_id: u64) bool {
         .plan = .{
             .workspace = copied[0],
             .session_id = copied[1],
-            .shown = if (entry.content) |*content| (if (content.rewritten or content.total == 0) null else .{ .count = content.total, .tail = content.tail }) else null,
-            .own = if (target.own_count) |count| .{ .count = count, .tail = target.own_tail, .last_turn = self.task_runtime.sharedLastTurn(task_id) } else null,
+            .shown = if (entry.content) |*content| (if (content.rewritten or content.total == 0) null else .{ .count = content.total, .tail = content.tail, .version = content.content_id, .compact_boundary = content.compact_boundary }) else null,
+            .own = knownOf(self, &target),
             .messages = entry.hint.messages,
         },
     } });
     if (queued) entry.reading = true;
     return queued;
+}
+
+/// What MetaWork has of the conversation itself. It reads through the Runs, so
+/// it is not for every pass.
+fn knownOf(self: *const Runtime, target: *const SharedTarget) ?reading.Known {
+    return .{
+        .count = target.own_count orelse return null,
+        .tail = target.own_tail,
+        .last_turn = self.task_runtime.sharedLastTurn(target.task_id),
+        .version = facts.ContentId.of(target.own_version.?),
+        .least = self.task_runtime.sharedLeast(target.task_id),
+        .compact_boundary = target.own_boundary,
+    };
 }
 
 /// The user asks again after a look or a reading that failed.
@@ -857,7 +873,7 @@ fn settle(self: *Runtime, job: *Job) bool {
                         publishRow(self, target.task_id, sharing.machine.remoteOf(found.observation));
                     } else _ = shared_tasks.send(self, target.task_id, .{ .observed = found.observation });
                     goOnOpening(self, target.task_id);
-                    if (found.named) |named| self.followShared(target.task_id, .{ .title = named.title, .archived = named.archived });
+                    if (found.named) |named| self.followShared(target.task_id, .{ .title = named.title, .title_by_user = named.title_by_user, .archived = named.archived });
                 };
                 if (again or (missed and !now.own_changes.going)) look(self, target.task_id);
             }
@@ -1017,11 +1033,9 @@ fn keepAdopted(self: *Runtime, adopted: *Adopted, arena: std.heap.ArenaAllocator
 fn followAdopted(self: *Runtime, entry: *Entry, target: *const SharedTarget) void {
     const watch = &self.shared_watch;
     const adopted = &entry.adopted;
-    const taken_in = if (entry.content) |*content| content.takenIn(if (target.own_count) |count| .{
-        .count = count,
-        .tail = target.own_tail,
-        .last_turn = if (content.rewritten) self.task_runtime.sharedLastTurn(target.task_id) else null,
-    } else null) else false;
+    const taken_in = if (entry.content) |*content| content.takenIn(if (content.rewritten)
+        knownOf(self, target)
+    else if (target.own_count) |count| .{ .count = count, .tail = target.own_tail } else null) else false;
     // Somebody went back: what was held is of another conversation, even when
     // its places are the same.
     const anew = if (adopted.places) |places| !places.goesOn(target.segments) or (taken_in and entry.content.?.rewritten) else false;
@@ -1112,6 +1126,12 @@ pub fn publish(self: *Runtime, task_id: u64) void {
         sharing.shown.of(target.state.*, now, content, loaded)
     else
         sharing.shown.behind(target.state.*, now, content, loaded);
+    // What is sent now would wait for the close, and may come back for what is
+    // there then. Past its time a close holds nothing back: the message says why.
+    if (target.role == .writer and target.closing) {
+        shown.controls.send = false;
+        shown.controls.change = false;
+    }
     if (entry) |value| {
         shown.adopted = .{ .state = value.adopted.state, .version = value.adopted.version };
         noteChecking(self, task_id, value, shown.checking);
@@ -1272,6 +1292,7 @@ const FakePort = struct {
                 .format_supported = true,
                 .archived = false,
                 .title = null,
+                .title_by_user = false,
                 .writer = .metacodes,
             } },
         };
@@ -1356,6 +1377,9 @@ test "what was read stays on screen until the history has taken it in" {
         .{ .begins = 0, .rewritten = true, .now = before, .taken_in = false },
         .{ .begins = 0, .rewritten = true, .now = .{ .count = 2, .tail = @splat(2) }, .taken_in = true },
         .{ .begins = 0, .rewritten = true, .now = .{ .count = 4, .tail = @splat(2) }, .taken_in = true },
+        // Only another version, or a turn that is known to be gone.
+        .{ .begins = 0, .rewritten = true, .now = .{ .count = 4, .tail = @splat(1), .version = facts.never_saved }, .taken_in = true },
+        .{ .begins = 0, .rewritten = true, .now = .{ .count = 4, .tail = @splat(1), .least = 3 }, .taken_in = true },
     }) |case| {
         const content: Content = .{
             .version = 1,

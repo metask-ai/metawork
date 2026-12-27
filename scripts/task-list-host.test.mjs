@@ -1134,6 +1134,58 @@ test("a Task history that could not be read asks for a restart first, and offers
   await dialogSays("persistence.recovery.task.body");
 });
 
+test("while nobody can tell whether the last change was saved the notice says that messages wait, and offers to check again, not to replace", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(snapshot) {
+      // As the Host writes it.
+      Object.assign(
+        snapshot.capabilities,
+        JSON.parse(
+          readFileSync(
+            "frontend/src/contracts/__fixtures__/history-unconfirmed.fixture",
+            "utf8",
+          ),
+        ),
+      );
+    },
+  });
+  const notice = document.querySelector(".task-persistence-error");
+  assert.equal(
+    notice?.querySelector("span")?.textContent,
+    t("task.persistence.outcome_unknown"),
+  );
+  assertNotShown(
+    within(notice).queryByText(t("persistence.recovery.original_retained")),
+    "that a file is kept",
+  );
+  fireEvent.click(
+    within(notice).getByRole("button", {
+      name: t("persistence.recheck.action"),
+    }),
+  );
+  await waitFor(() =>
+    assertShown(
+      screen.queryByText(t("persistence.recheck.body")),
+      "what checking again does",
+    ),
+  );
+  fireEvent.click(
+    within(deleteDialog()).getByRole("button", {
+      name: t("persistence.recheck.confirm"),
+    }),
+  );
+  await waitFor(() =>
+    assert.equal(app.named(command.recoverHistory).length, 1),
+  );
+  await app.answer(command.recoverHistory, { outcome: "outcome_unknown" });
+  await waitFor(() =>
+    assertShown(
+      screen.queryByText(t("persistence.recheck.begun")),
+      "that it is checked again",
+    ),
+  );
+});
+
 // Archive's own generation checks (main's rules): an answer that arrives
 // in a newer generation reads no view; a view read after a new generation
 // began shows no notice.

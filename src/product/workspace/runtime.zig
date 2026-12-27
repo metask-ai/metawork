@@ -329,6 +329,10 @@ pub const Runtime = struct {
     /// Why the Automatic Workspace root became unavailable without anyone
     /// asking, for Product Control to record once.
     root_failure: ?RootFailure = null,
+    /// Whether the directories in the history are the ones a person chose. Not
+    /// in an automation build: it opens every directory as a temporary one, and
+    /// the history does not say so.
+    restores_chosen: bool = true,
 
     /// Finding or opening the root, or checking it against the restored
     /// Workspaces, and the error that stopped it.
@@ -1388,6 +1392,13 @@ pub const Runtime = struct {
         return canonical;
     }
 
+    /// Whether a restored directory is one a person chose and still has. One
+    /// that was only taken off the project list is: it stays a working
+    /// directory, and the history keeps it as it does one that was never there.
+    fn stillChosen(self: *const Runtime, fact: RestoreFact, authorization: Authorization) bool {
+        return self.restores_chosen and fact.kind == .manual and fact.visible and authorization == .available;
+    }
+
     pub fn restore(
         self: *Runtime,
         fact: RestoreFact,
@@ -1402,8 +1413,8 @@ pub const Runtime = struct {
         errdefer storage.free(projected_root);
         const display_name = try storage.copy(fact.display_name, self.max_workspace_bytes);
         errdefer storage.free(display_name);
-        const temporary = try storage.copy(fact.canonical_root, self.max_workspace_bytes);
-        errdefer storage.free(temporary);
+        const temporary = if (self.stillChosen(fact, authorization)) null else try storage.copy(fact.canonical_root, self.max_workspace_bytes);
+        errdefer if (temporary) |root| storage.free(root);
         self.records[target] = .{
             .id = fact.id,
             .kind = fact.kind,
@@ -1413,7 +1424,7 @@ pub const Runtime = struct {
             .projected_root_len = projected_root.len,
             .display_name_storage = display_name,
             .display_name_len = display_name.len,
-            .trust = .{ .temporary = temporary },
+            .trust = if (temporary) |root| .{ .temporary = root } else .explicitly_trusted,
             .authorization = authorization,
             .visible = fact.visible,
             .recent_order = fact.recent_order,
@@ -1982,6 +1993,48 @@ const NoDirectoryOpens = struct {
         return error.AccessDenied;
     }
 };
+
+fn testRestoredTrust(fact: RestoreFact, restores_chosen: bool) !std.meta.Tag(TrustFact) {
+    var context: u8 = 0;
+    const storage: Storage = .{
+        .context = &context,
+        .copy_fn = testStorageCopy,
+        .project_fn = testStorageProject,
+        .free_fn = testStorageFree,
+        .redact_fn = testStorageRedact,
+    };
+    var runtime = try Runtime.init(std.testing.allocator, std.testing.io, 1, std.Io.Dir.max_path_bytes, .{});
+    defer runtime.deinit(storage);
+    runtime.restores_chosen = restores_chosen;
+    try runtime.restore(fact, storage);
+    return runtime.facts(fact.id).?.trust;
+}
+
+test "a directory a person chose is trusted as before after a restart, and no other one is" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDir(io, "chosen", .default_dir);
+    const chosen = try tmp.dir.realPathFileAlloc(io, "chosen", std.testing.allocator);
+    defer std.testing.allocator.free(chosen);
+    const project: RestoreFact = .{ .id = 7, .epoch = 1, .kind = .manual, .canonical_root = chosen, .display_name = "chosen", .visible = true, .project_entry = true, .recent_order = 1 };
+    var directory = project;
+    directory.project_entry = false;
+    for ([_]RestoreFact{ project, directory }) |fact| {
+        try std.testing.expectEqual(.explicitly_trusted, try testRestoredTrust(fact, true));
+        // As an automation build has it.
+        try std.testing.expectEqual(.temporary, try testRestoredTrust(fact, false));
+    }
+    var revoked = directory;
+    revoked.visible = false;
+    try std.testing.expectEqual(.temporary, try testRestoredTrust(revoked, true));
+    var automatic = directory;
+    automatic.kind = .automatic;
+    try std.testing.expectEqual(.temporary, try testRestoredTrust(automatic, true));
+
+    try tmp.dir.deleteDir(io, "chosen");
+    try std.testing.expectEqual(.temporary, try testRestoredTrust(project, true));
+}
 
 fn testRestoredAuthorization(io: std.Io, canonical_root: []const u8) !Authorization {
     var context: u8 = 0;

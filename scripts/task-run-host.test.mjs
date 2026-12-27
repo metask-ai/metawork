@@ -7,7 +7,11 @@ import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
 
-import { productStateFixture } from "./test-support/product-view-fixture.mjs";
+import { decodeAppSnapshot } from "../frontend/src/contracts/decode-contracts.ts";
+import {
+  productStateFixture,
+  productViewFixture,
+} from "./test-support/product-view-fixture.mjs";
 
 // The Run's commands as the whole App runs them (features/tasks): the resend
 // and the discard of a failed message, the resend and the delete of a stopped
@@ -123,6 +127,7 @@ test.after(async () => {
 
 const t = (id, values) => translate("en-US", id, values);
 const command = {
+  keepTaskUnshared: "metawork.tasks.keepUnshared",
   retryInput: "metawork.tasks.retryInput",
   discardInputRetry: "metawork.tasks.discardInputRetry",
   editInput: "metawork.tasks.editInput",
@@ -1269,6 +1274,119 @@ test("a message to an idle Task brings a scrolled-up conversation to the latest 
   assert.equal(screen.getAllByText("Check again").length, 1);
 });
 
+const sharedWith = (send) => ({
+  state: send ? "free" : "held_idle",
+  product: "metacodes",
+  pid: send ? null : 4821,
+  reason: null,
+  sinceMs: null,
+  wakeups: 0,
+  previousExecution: false,
+  checking: false,
+  loading: false,
+  loadFailed: false,
+  newerFormat: false,
+  root: null,
+  takeover: "none",
+  refusal: null,
+  notice: "none",
+  fromCopy: false,
+  wakeupsEnded: 0,
+  messageReturned: false,
+  editReturned: false,
+  loaded: 0,
+  content: null,
+  folder: null,
+  controls: {
+    send,
+    takeOver: send ? null : true,
+    rename: send,
+    archive: send,
+    delete: send,
+    change: send,
+    copy: true,
+  },
+});
+
+/** What the Host writes of a Task that shares, or shared, as the App has it:
+ * read by the decoder of the real connection. */
+function toldByHost(name) {
+  const { tasks } = JSON.parse(
+    readFileSync(
+      join(
+        process.cwd(),
+        "frontend/src/contracts/__fixtures__/shared-task.fixture",
+      ),
+      "utf8",
+    ),
+  );
+  const value = productViewFixture(structuredClone(fixture));
+  Object.assign(value.taskPage.task, tasks[name]);
+  const { task } = decodeAppSnapshot(value).taskPage;
+  return Object.fromEntries(
+    Object.keys(tasks[name]).map((field) => [field, task[field]]),
+  );
+}
+
+test("a Task says why its shared copy cannot be opened, what to do about it, and from then on where it is saved", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (task) => (task.runs = [finishedRun()]),
+  });
+  const banner = () =>
+    [
+      "shared.too_large",
+      "shared.too_large_no_point",
+      "shared.outgrown",
+      "shared.outgrown_theirs",
+      "shared.ended",
+      "shared.saved_here_only",
+    ].filter((id) => screen.queryByText(t(id)) !== null);
+  const button = (id) => screen.queryByRole("button", { name: t(id) });
+  const tell = async (name) => {
+    for (const field of [
+      "sharing",
+      "sharingEnded",
+      "sharingOutgrown",
+      "savedHereOnly",
+      "sharedSegments",
+    ])
+      delete app.task[field];
+    Object.assign(app.task, toldByHost(name));
+    await app.publish();
+  };
+  await tell("tooLargeWithoutCheckpoint");
+  assert.deepEqual(banner(), ["shared.too_large_no_point"]);
+  assertNotShown(button("shared.keep_unshared"), "the button");
+  assert.equal(composerInput().placeholder, t("shared.placeholder.too_large"));
+  await tell("tooLarge");
+  assert.deepEqual(banner(), ["shared.too_large"]);
+  // What the input says to look at cannot be sent away.
+  assert.deepEqual(
+    [...document.querySelectorAll(".shared-task-banner button")].map(
+      (element) => element.textContent,
+    ),
+    [t("shared.keep_unshared")],
+  );
+  fireEvent.click(button("shared.keep_unshared"));
+  await waitFor(() =>
+    assert.equal(app.named(command.keepTaskUnshared).length, 1),
+  );
+
+  // It shares nothing any more, and says so for as long as it is there. One
+  // that left by itself is told once more than that, and only what is known to
+  // be of MetaCodes is said to be there.
+  for (const [name, expected] of [
+    ["savedHereOnly", ["shared.saved_here_only"]],
+    ["outgrown", ["shared.outgrown"]],
+    ["outgrownWithMetaCodes", ["shared.outgrown", "shared.outgrown_theirs"]],
+    ["outgrownWithSomebody", ["shared.outgrown"]],
+    ["sharingEnded", ["shared.ended"]],
+  ]) {
+    await tell(name);
+    assert.deepEqual(banner(), expected, name);
+  }
+});
+
 test("a message the Host refused is not sent again while another application has the conversation, and can be deleted", async (ctx) => {
   const app = await renderApp(ctx, {
     setup: (task) => (task.runs = [finishedRun()]),
@@ -1281,40 +1399,7 @@ test("a message the Host refused is not sent again while another application has
   const button = (id) => screen.queryByRole("button", { name: t(id) });
   assert.equal(button("input.resend").disabled, false);
 
-  const sharing = (send) => ({
-    state: send ? "free" : "held_idle",
-    product: "metacodes",
-    pid: send ? null : 4821,
-    reason: null,
-    sinceMs: null,
-    wakeups: 0,
-    previousExecution: false,
-    checking: false,
-    loading: false,
-    loadFailed: false,
-    newerFormat: false,
-    root: null,
-    takeover: "none",
-    refusal: null,
-    notice: "none",
-    fromCopy: false,
-    wakeupsEnded: 0,
-    messageReturned: false,
-    editReturned: false,
-    loaded: 0,
-    content: null,
-    folder: null,
-    controls: {
-      send,
-      takeOver: send ? null : true,
-      rename: send,
-      archive: send,
-      delete: send,
-      change: send,
-      copy: true,
-    },
-  });
-  app.task.sharing = sharing(false);
+  app.task.sharing = sharedWith(false);
   await app.publish();
   assert.equal(button("input.resend").disabled, true);
   assert.equal(button("input.delete").disabled, false);
@@ -1322,7 +1407,7 @@ test("a message the Host refused is not sent again while another application has
   assert.equal(app.named(command.sendInput).length, 1);
   assert.equal(screen.getAllByText("Check again").length, 1);
 
-  app.task.sharing = sharing(true);
+  app.task.sharing = sharedWith(true);
   await app.publish();
   assert.equal(button("input.resend").disabled, false);
   fireEvent.click(button("input.resend"));

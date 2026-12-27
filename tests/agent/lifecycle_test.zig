@@ -137,6 +137,100 @@ test "a turn that is saved keeps its Session when only the title and the like co
     }
 }
 
+test "what is saved is told where no checkpoint is, from memory alone" {
+    fake_core.reset();
+    defer fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const directory = try std.fs.path.join(std.testing.allocator, &.{ path, "sessions" });
+    defer std.testing.allocator.free(directory);
+    const shared: lifecycle.SharedSessions = .{ .directory = directory, .writer_product = "metawork", .write_patterns = &.{"/shared/sessions/**"} };
+    fake_core.expected_state_dir = path;
+    fake_core.expected_shared_sessions = shared;
+    const runtime = try createTestRuntime(.{ .max_sessions = 1, .state_dir = path, .shared_sessions = shared });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    // Asks for the Session while its checkpoint is written. The version and
+    // the count go together because nobody gets it before both are told.
+    const Meanwhile = struct {
+        session: *lifecycle.Session,
+        result: lifecycle.CheckpointSinkWriteResult,
+        asked: usize = 0,
+        kept: bool = true,
+
+        fn write(context: ?*anyopaque, _: []const u8) lifecycle.CheckpointSinkWriteResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.asked += 1;
+            if (self.session.prepareRun(.{ .text = "too soon" })) |_| {
+                self.kept = false;
+            } else |err| if (err != error.SessionNotIdle) {
+                self.kept = false;
+            }
+            // Nor is it handed to anybody.
+            if (self.session.answerHandoff(.{ .prepare_yield = null })) |_| {
+                self.kept = false;
+            } else |err| if (err != error.SessionNotIdle) {
+                self.kept = false;
+            }
+            return self.result;
+        }
+    };
+    const written = "{\"persisting\":true,\"last_outcome\":\"written\",\"last_error\":null,\"content_id\":\"9:a:b\"}";
+    for ([_]struct { name: []const u8, status: u32 = wire.STATUS_RESOURCE_LIMIT, sink: lifecycle.CheckpointSinkWriteResult = .ok, described: []const u8 = written, told: bool = false }{
+        .{ .name = "too long for a checkpoint", .told = true },
+        .{ .name = "nothing to write the checkpoint to", .status = wire.STATUS_OK, .sink = .io_failed, .told = true },
+        // The Conversation is there. Only its title and the like are not.
+        .{ .name = "without meta.json", .described = "{\"persisting\":true,\"last_outcome\":\"written\",\"last_error\":\"no_space\",\"content_id\":\"9:a:b\"}", .told = true },
+        .{ .name = "it was called off", .status = wire.STATUS_OK, .sink = .cancelled },
+        .{ .name = "it was not saved", .described = "{\"persisting\":true,\"last_outcome\":\"failed\",\"last_error\":\"no_space\",\"content_id\":\"9:a:b\"}" },
+        .{ .name = "the Session saves nothing", .described = "{\"persisting\":false,\"last_outcome\":\"none\",\"last_error\":null,\"content_id\":null}" },
+        .{ .name = "the version has no name", .described = "{\"persisting\":true,\"last_outcome\":\"written\",\"last_error\":null,\"content_id\":null}" },
+        .{ .name = "AgentCore does not say", .described = "null" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const session = try fixture.openSavedSession(runtime, "0123456789abcdef01234501".*);
+        fake_core.transcript = .{ .outcome = wire.TRANSCRIPT_OUTCOME_WRITTEN, .failure = wire.TRANSCRIPT_ERROR_NONE };
+        fake_core.described_transcript = case.described;
+        const run_id = try session.prepareRun(.{ .text = "go on" });
+        var run = try session.beginRun(run_id);
+        var terminal = run.execute();
+        run.deinit();
+        defer terminal.deinit();
+        try std.testing.expectEqual(null, terminal.failure);
+
+        if (case.status != wire.STATUS_OK) fake_core.forceNextCheckpointExportStatus(case.status);
+        var meanwhile: Meanwhile = .{ .session = session, .result = case.sink };
+        var outcome = try session.exportCheckpoint(checkpoint_test_limits, .{ .context = &meanwhile, .write_fn = Meanwhile.write }, run_id, 0, "fixture-model");
+        defer outcome.deinit();
+        // Where AgentCore got as far as writing one.
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.status == wire.STATUS_OK)), meanwhile.asked);
+        try std.testing.expect(meanwhile.kept);
+        // The file is not read for it, however the export went: that may not
+        // come back, and the next message waits for this. AgentCore here takes
+        // no such call.
+        try std.testing.expectEqual(.idle, session.snapshot().state);
+        const failure = &outcome.failure;
+        try std.testing.expectEqual(.reusable, failure.disposition);
+        try std.testing.expectEqual(case.told, failure.saved_version != null);
+        if (failure.saved_version) |*version| {
+            try std.testing.expectEqualStrings("9:a:b", version.content_id.slice());
+            try std.testing.expectEqual(2, version.count);
+        }
+        try closeSession(session, .session_close);
+        try runtime.releaseClosedSession(session);
+        // What its Run told would keep the queue's one place for a Session from
+        // the next one, whose Run waits for it.
+        while (runtime.takeEvent()) |event| {
+            var owned = event;
+            owned.deinit();
+        }
+    }
+}
+
 test "a saved Session is made or gone on with only after AgentCore says it was not deleted" {
     fake_core.reset();
     var tmp = std.testing.tmpDir(.{});

@@ -3892,6 +3892,7 @@ const fake_session_control_api = wire.SessionControlApiV1{
     .compact = sessionCompact,
     .abort_compact = sessionAbortCompact,
     .export_checkpoint = sessionExportCheckpoint,
+    .export_state = sessionExportCheckpoint,
     .set_prompt_profile = sessionSetPromptProfile,
     .update_permission_mode = sessionUpdatePermissionMode,
     .rewind_to_user_message = sessionRewindToUserMessage,

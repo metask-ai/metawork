@@ -303,6 +303,10 @@ function AppContent() {
       updateHostSettings({ automaticErrorReports: enabled }),
     [updateHostSettings],
   );
+  const shareNewTasks = useCallback(
+    (share: boolean) => updateHostSettings({ shareNewTasks: share }),
+    [updateHostSettings],
+  );
   const connectorNames = useConnectorNames(snapshot.mcpConnectors);
   const { controls: feedback, dialog: feedbackDialog } = useFeedbackReports(
     client,
@@ -1490,6 +1494,7 @@ function AppContent() {
                 enabled: feedback.automaticErrorReports,
                 set: feedback.setAutomaticErrorReports,
               }}
+              onShareNewTasks={shareNewTasks}
               account={account}
               modelConfiguration={modelConfiguration}
               updates={updates}

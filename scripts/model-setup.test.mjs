@@ -1447,6 +1447,36 @@ test("a setting the Host cannot record still suppresses repeat setup in this ses
   assert.ok(screen.getByRole("button", { name: "Get started" }));
 });
 
+test("turning off that new Tasks are shared goes to the Host, and the row follows what it has", async (ctx) => {
+  hostSettings.modelSetupIntroduced = true;
+  const path = "/home/u/.metask/sessions";
+  const snapshot = signedOut();
+  snapshot.newTasksShared = { path };
+  const app = await renderApp(ctx, snapshot);
+  const user = userEvent.setup({ document: dom.window.document });
+  await user.click(
+    await screen.findByRole("button", {
+      name: /Account and application menu/,
+    }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+  const toggle = () =>
+    screen.findByRole("switch", {
+      name: translate("en-US", "settings.share_new_tasks.title"),
+    });
+  assert.equal((await toggle()).getAttribute("aria-checked"), "true");
+  await user.click(await toggle());
+  await waitFor(() =>
+    assert.deepEqual(settingsUpdates, [{ shareNewTasks: false }]),
+  );
+  delete snapshot.newTasksShared;
+  snapshot.newTasksNotShared = { reason: "turned_off", path };
+  await app.publish();
+  await waitFor(async () =>
+    assert.equal((await toggle()).getAttribute("aria-checked"), "false"),
+  );
+});
+
 test("Chinese setup and the persistent hint remain actionable", async (ctx) => {
   await renderApp(ctx, signedOut(), { locale: "zh-CN" });
   const user = userEvent.setup({ document: dom.window.document });

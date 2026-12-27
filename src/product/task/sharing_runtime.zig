@@ -22,10 +22,15 @@ pub const Due = union(enum) {
     none,
     /// Tell `sharing`.
     event: sharing.Event,
+    /// Have the history take the id of the session that is to be made: nothing
+    /// is made under it before.
+    record_id,
     /// Start the restore that opens it.
     open,
     /// Write the adoption that is already applied.
     commit,
+    /// Have the history take that the Task leaves its shared copy.
+    leave,
 };
 
 /// How long an opening waits for a title MetaWork is writing into the same
@@ -58,7 +63,9 @@ pub fn takeDue(self: *Runtime, task_id: u64, now_ms: i64) Due {
         }
     };
     if (task.sharing_commit_pending) return .commit;
+    if (task.leaves_large_copy) return .leave;
     if (task.sharing_open_at_ms) |at| if (now_ms >= at and !waitsForTitle(task, now_ms - at)) {
+        if (task.shared_id_unrecorded) return .record_id;
         task.sharing_open_at_ms = null;
         // A restore would only refuse it, without saying why.
         if (task_policy.sharedWay(task) == .checkpoint and !checkpointUsable(task))
@@ -135,6 +142,7 @@ pub fn planOpening(self: *const Runtime, task_id: u64, from_copy: bool) sharing.
         .has_checkpoint = task.durable.checkpoint != null,
         .all_saved = allSaved(task),
         .from_copy = from_copy,
+        .unbound = if (binding.own) |own| if (agent.SyncConfirmation.ContentId.from(own.content_id)) |id| (id.savedBytes() orelse 0) >= agent.large_copy_bytes else false else false,
         .begun = task_policy.anythingSaid(task),
         .observation = machine.observationOf(viewer, binding.published),
         .shown = viewer.shown,
@@ -150,14 +158,7 @@ pub fn allSaved(task: *const task_state.Task) bool {
     return true;
 }
 
-/// The stored checkpoint is there, whole, the one the history names, and of
-/// the conversation the Task shares.
-pub fn checkpointUsable(task: *const task_state.Task) bool {
-    const record = task.durable.checkpoint orelse return false;
-    const binding = task.durable.shared.bindingConst() orelse return false;
-    if (!std.mem.eql(u8, record.session.logical_session_id, &binding.session_id)) return false;
-    return task.durable.checkpoint_anchor == .available and task_policy.checkpointMatchesCurrentHistory(task, record);
-}
+pub const checkpointUsable = task_policy.sharedCheckpointUsable;
 
 pub fn openAt(self: *Runtime, task_id: u64, at_ms: i64) void {
     const task = find(self, task_id) orelse return;
@@ -185,6 +186,7 @@ pub fn startAdoption(self: *Runtime, task_id: u64, way: sharing.opening.Way, con
         .session_id = binding.session_id,
         .from = if (binding.own) |own| own.count else 0,
         .tail_digest = if (binding.own) |own| own.tail_digest else null,
+        .version = if (binding.own) |own| sharing.ContentId.of(own.content_id) else null,
         .last_turn = lastTurn(task),
         .way = way,
         .confirmed = confirmed,
@@ -227,6 +229,9 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
     const edit = if (way == .transcript) editWrittenLater(task, binding, turns) else null;
     var runs: std.ArrayList(adoption.OwnRun) = .empty;
     defer runs.deinit(allocator);
+    // The digests of what was added to them.
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         // One still waiting to be sent has no place yet.
         const terminal = task_state.terminalPayload(run) orelse continue;
@@ -244,6 +249,7 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
             .finished = terminal.phase != .interrupted,
             .covered = run.coverage == .covered,
             .copy = run.shared_copy,
+            .added = try addedDigests(arena.allocator(), run),
         });
     };
     std.mem.sort(adoption.OwnRun, runs.items, {}, struct {
@@ -255,6 +261,8 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
     defer allocator.free(seen);
     for (seen, turns.turns) |*target, turn| target.* = .{ .at = turn.at, .input = turn.input };
     const own_count = if (edit) |by| by.conversation_position.? - 1 else if (binding.own) |own| own.count else 0;
+    // The version MetaWork named last, and nothing else.
+    const unchanged = if (binding.own) |own| std.mem.eql(u8, own.content_id, turns.content_id.slice()) else false;
     var result = try adoption.adopt(allocator, .{
         .way = way,
         .runs = runs.items,
@@ -262,13 +270,24 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
         .own_tail = tail: {
             if (edit != null) break :tail .unknown;
             const own = binding.own orelse break :tail .same;
+            // Nothing is another than it was, also where its last message was
+            // never read.
+            if (unchanged) break :tail .same;
             const expected = own.tail_digest orelse break :tail .unknown;
-            const found = turns.before_digest orelse break :tail .changed;
+            const found = turns.before_digest orelse {
+                // All of it was read. It is as long as it was and ends as it
+                // did, so its turns say whether it changed before that or was
+                // only written anew, as a compaction does.
+                const ends_alike = turns.count == own.count and std.meta.eql(turns.last_digest, own.tail_digest);
+                break :tail if (ends_alike and adoption.turnsKept(runs.items, seen, own.count)) .same else .changed;
+            };
             break :tail if (std.mem.eql(u8, &expected, &found)) .same else .changed;
         },
         .count = turns.count,
         .turns = seen,
-        .last_writer = task.sharing_last_writer,
+        // What is there behind what was confirmed is then MetaWork's too: its
+        // last message was not read in time. Others may have opened it since.
+        .last_writer = if (unchanged) .metawork else task.sharing_last_writer,
         .placed_after = if (task.durable.foreign_segments.getLastOrNull()) |last| last.after_run_id orelse 0 else 0,
         .placed_to = if (task.durable.foreign_segments.getLastOrNull()) |last| last.last_message +| 1 else 0,
     });
@@ -282,6 +301,8 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
     }
     try task.durable.foreign_segments.ensureUnusedCapacity(allocator, result.segments.len);
     // What fails has failed; from here on everything is taken.
+    task.shared_tail = null;
+    task.shared_boundary_before = null;
     if (turns.count != 0 or way != .fresh)
         try binding.setOwn(allocator, turns.content_id.slice(), result.own_count, turns.last_digest);
     if (result.drop_segments) task.durable.foreign_segments.clearRetainingCapacity();
@@ -306,6 +327,17 @@ fn inputDigest(run: *const task_state.RunRecord) ?[32]u8 {
     };
 }
 
+/// What was added to a Run while it went, in the order AgentCore took it in,
+/// each as `inputDigest`. Nothing where one may not have been taken in: the
+/// user may have said the same again elsewhere, and that is not this Run's.
+fn addedDigests(arena: std.mem.Allocator, run: *const task_state.RunRecord) std.mem.Allocator.Error![]const ?[32]u8 {
+    const taken = task_policy.adoptedInputs(run) catch return &.{};
+    const digests = try arena.alloc(?[32]u8, taken.items().len);
+    for (digests, taken.items()) |*digest, record|
+        digest.* = if (record.redacted or record.quotes.len != 0) null else agent.saved_session.textInputDigest(record.text);
+    return digests;
+}
+
 /// MetaWork's own last turn in what it confirmed last. Null when that cannot be
 /// compared, and then only the last message says whether anything changed: what
 /// a file, a Skill or a quote was made of is not in the history, a masked
@@ -326,6 +358,21 @@ pub fn lastTurn(task: *const task_state.Task) ?sharing.facts.LastTurn {
     if (task.durable.foreign_segments.getLastOrNull()) |segment| if (at <= segment.last_message) return null;
     if (run.input == .multimodal and run.input.multimodal.attachments.len != 0) return null;
     return .{ .at = at, .input = inputDigest(run) orelse return null };
+}
+
+/// How many messages the shared copy has at least while every turn is there that
+/// MetaWork saved in it, counted or not. A turn that was sent again has no place
+/// of its own, and of one that was interrupted nothing may be there.
+pub fn leastCount(task: *const task_state.Task) u64 {
+    var least: u64 = 0;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        const position = run.conversation_position orelse continue;
+        if (position <= least or run.shared_copy != .saved or run.input == .retry) continue;
+        const terminal = task_state.terminalPayload(run) orelse continue;
+        if (terminal.phase == .interrupted or run.refusedInput() != null or task_policy.replacedInCopy(task, run)) continue;
+        least = position;
+    };
+    return least;
 }
 
 /// The edit whose rewind AgentCore could not write at first, and wrote as the

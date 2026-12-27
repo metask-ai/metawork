@@ -169,6 +169,13 @@ const Rig = struct {
         defer allocator.free(target_path);
         self.provider = try Provider.start(self.trace, target_path);
         errdefer self.provider.deinit();
+        try self.open();
+        errdefer self.close();
+        try configureProvider(&self.control, self.provider.endpoint);
+    }
+
+    /// One launch of the app, over the files the one before left.
+    fn open(self: *Rig) !void {
         self.runtime = try f.lifecycle.Runtime.init(io, allocator, .{
             .max_sessions = 2,
             .event_ready_notifier = .{ .context = &self.wakes, .notify_fn = f.ControlWakes.eventReady },
@@ -181,7 +188,9 @@ const Rig = struct {
         defer allocator.free(store);
         self.history = try task_api.history.FileStore.init(io, store);
         errdefer self.history.deinit();
-        self.typed_history = .{ .file_store = &self.history };
+        const persisted = try self.history.loadAlloc(allocator);
+        defer if (persisted) |bytes| allocator.free(bytes);
+        self.typed_history = .{ .file_store = &self.history, .fixture_restore = persisted };
         errdefer self.typed_history.deinit();
         self.checkpoints = try task_api.checkpoint_store.FileStore.init(io, store);
         errdefer self.checkpoints.deinit();
@@ -206,13 +215,12 @@ const Rig = struct {
             .max_runs_per_task = 5,
         }, configuration);
         errdefer self.control.deinit();
+        self.typed_history.fixture_restore = null;
         self.configuration = .at(store);
         try self.control.startCustomProviders(f.models_ports.testing.files(self.configuration.path()), self.vault.capability());
-        errdefer self.control.stopCustomProviders();
-        try configureProvider(&self.control, self.provider.endpoint);
     }
 
-    fn deinit(self: *Rig) void {
+    fn close(self: *Rig) void {
         self.control.stopCustomProviders();
         self.control.shutdownExecutor();
         self.control.deinit();
@@ -222,6 +230,10 @@ const Rig = struct {
         self.history.deinit();
         self.runtime.shutdown() catch unreachable;
         self.runtime.deinit();
+    }
+
+    fn deinit(self: *Rig) void {
+        self.close();
         std.crypto.secureZero(u8, &self.vault.key);
         self.provider.deinit();
         allocator.free(self.trace);
@@ -252,6 +264,15 @@ const Rig = struct {
         const record = state.findRun(task.durable.runs, run_id).?;
         try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(record).?.outcome);
         return self.request(text);
+    }
+
+    fn lastRun(self: *Rig, task_id: u64) *const state.RunRecord {
+        const runs = self.control.testTask(task_id).?.durable.runs;
+        var last: u64 = 0;
+        for (runs) |entry| if (entry) |record| {
+            last = @max(last, record.id);
+        };
+        return state.findRun(runs, last).?;
     }
 
     /// Runs a scheduled plan now and returns its occurrence's Task once that
@@ -347,6 +368,18 @@ const Rig = struct {
             try self.turn();
             if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
         }
+        try self.reopen(task_id);
+    }
+
+    /// The app is closed and starts again, and the Tasks go on.
+    fn restart(self: *Rig, tasks: []const u64) !void {
+        self.close();
+        try self.open();
+        for (tasks) |task_id| try self.reopen(task_id);
+    }
+
+    fn reopen(self: *Rig, task_id: u64) !void {
+        const task = self.control.testTask(task_id).?;
         _ = try self.control.restoreTaskConversation(task_id, task.durable.binding_epoch);
         var restored = self.wakes.begin();
         while (true) : (try restored.next()) {
@@ -504,6 +537,34 @@ test "an Automatic Workspace sends only the global file, even with an AGENTS.md 
     try std.testing.expect(!request.has("# User instructions: project"));
     try std.testing.expect(!request.has("PROJECT-AUTOMATIC"));
     try std.testing.expect(rig.control.testTask(task_id).?.durable.runs[0].?.instructions.?.project == null);
+}
+
+test "after a restart a Task still has the AGENTS.md of the directory the user chose, and one in an Automatic Workspace has none" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.write(global_file, "GLOBAL-RESTART Keep replies short.");
+    try rig.write(project_file, "PROJECT-RESTART Use tabs.");
+    const chosen = try rig.control.createTask(.{ .workspace_root = rig.workspace, .trust = .explicitly_trusted }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const automatic = try rig.control.createTaskForWorkspace(.automatic, null, try control_api.TestSupport.fixtureModelSelection(&rig.control), null, null, .{ .interactive = null });
+    const beside = try std.fs.path.join(allocator, &.{ rig.control.testTask(automatic).?.durable.workspace_root, "AGENTS.md" });
+    defer allocator.free(beside);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = beside, .data = "PROJECT-AUTOMATIC must not be sent." });
+    for ([_][2][]const u8{ .{ "Chosen turn one.", "Automatic turn one." }, .{ "Chosen turn two.", "Automatic turn two." } }, 0..) |texts, launch| {
+        errdefer std.debug.print("launch {d}\n", .{launch + 1});
+        if (launch != 0) try rig.restart(&.{ chosen, automatic });
+        var there = try rig.run(chosen, texts[0]);
+        defer there.deinit();
+        try std.testing.expect(there.has("GLOBAL-RESTART Keep replies short."));
+        try std.testing.expect(there.endsWith("PROJECT-RESTART Use tabs."));
+        const use = rig.lastRun(chosen).instructions.?;
+        try std.testing.expectEqual(state.product_instructions.State.applied, use.project.?.state);
+        var alone = try rig.run(automatic, texts[1]);
+        defer alone.deinit();
+        try std.testing.expect(alone.endsWith("GLOBAL-RESTART Keep replies short."));
+        try std.testing.expect(!alone.has("PROJECT-AUTOMATIC"));
+        try std.testing.expect(rig.lastRun(automatic).instructions.?.project == null);
+    }
 }
 
 test "a scheduled occurrence's Run tells the Provider approvals may go unanswered; the user's next Run in that Task does not" {

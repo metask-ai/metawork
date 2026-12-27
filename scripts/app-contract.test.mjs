@@ -3,6 +3,7 @@ import { productViewFixture } from "./test-support/product-view-fixture.mjs";
 import {
   initialViewScope,
   modelErrorCategories,
+  sharedStates,
 } from "../frontend/src/contracts/contracts.ts";
 import {
   decodeProductStateFixture as decodeAppSnapshot,
@@ -209,10 +210,50 @@ test("a Task says that it stopped sharing only with true, and only when the Host
     Object.assign(value.taskPage.task, told);
     return decodeScopedSnapshot(value).taskPage.task;
   };
-  assert.equal("sharingEnded" in decode({}), false);
-  assert.equal(decode({ sharingEnded: true }).sharingEnded, true);
-  for (const wrong of [false, null, "true"])
-    assert.throws(() => decode({ sharingEnded: wrong }), /sharingEnded/);
+  for (const name of ["sharingEnded", "sharingOutgrown", "savedHereOnly"]) {
+    assert.equal(name in decode({}), false);
+    assert.equal(decode({ [name]: true })[name], true);
+    for (const wrong of [false, null, "true"])
+      assert.throws(() => decode({ [name]: wrong }), new RegExp(name));
+  }
+});
+
+test("nothing the Host tells of a shared conversation, or of one a Task left, is lost or taken on trust", () => {
+  const { tasks, row, states } = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/shared-task.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.deepEqual([...sharedStates].sort(), states.sort());
+  const decode = (told, listed = {}) => {
+    const value = clone(productViewFixture(fixture));
+    Object.assign(value.taskPage.task, clone(told));
+    Object.assign(value.taskIndex[0], listed);
+    return decodeScopedSnapshot(value);
+  };
+  for (const [name, told] of Object.entries(tasks)) {
+    const { task } = decode(told).taskPage;
+    for (const field of Object.keys(told))
+      assert.deepEqual(task[field], told[field], `${name}: ${field}`);
+  }
+  assert.deepEqual(decode({}, row).taskIndex[0].sharing, row.sharing);
+
+  const large = tasks.tooLarge.sharing;
+  const { canKeep, ...unsaid } = large;
+  assert.equal(canKeep, true);
+  assert.equal(tasks.tooLargeWithoutCheckpoint.sharing.canKeep, false);
+  for (const sharing of [
+    unsaid,
+    { ...large, canKeep: null },
+    { ...large, canKeep: "true" },
+    // Only of one that nobody can open.
+    { ...large, state: "free" },
+  ])
+    assert.throws(() => decode({ sharing }), /sharing/);
 });
 
 test("a Task tells where others wrote in its history, in order", () => {

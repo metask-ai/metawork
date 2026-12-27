@@ -294,6 +294,7 @@ const FakeRuntime = struct {
             .session_id_floor = self.flags.session_id_floor,
         };
         if (self.flags.canonical_core) if (self.shared) |shared| {
+            agent.saved_session.assertTestDirectory(shared.place());
             limits.state_dir = std.fs.path.join(std.heap.c_allocator, &.{ self.flags.data_root orelse return null, "agentcore" }) catch return null;
             limits.shared_sessions = .{ .directory = shared.place(), .writer_product = "metawork", .write_patterns = shared.closed };
         };

@@ -56,6 +56,7 @@ test("development uses its owned Vite server without changing inherited environm
     NATIVE_SDK_HMR: "0",
     NATIVE_SDK_MODE: "release",
     KEEP: "preserved",
+    METASK_HOME: "/home/me/.metask",
   };
   try {
     const environment = developmentEnvironment(
@@ -70,6 +71,35 @@ test("development uses its owned Vite server without changing inherited environm
     assert.equal(environment.METAWORK_DEV_REQUIRE_PRIMARY, "1");
     assert.equal(inherited.NATIVE_SDK_HMR, "0");
     assert.equal(inherited.NATIVE_SDK_FRONTEND_URL, "http://old-server/");
+    // The person's own sessions are not written, unless that is asked for.
+    assert.ok(!("METASK_HOME" in environment));
+    assert.equal(inherited.METASK_HOME, "/home/me/.metask");
+    const asked = developmentEnvironment(root, "http://127.0.0.1:5173/", {
+      ...inherited,
+      METAWORK_DEV_METASK_HOME: "/work/metask",
+    });
+    assert.equal(asked.METASK_HOME, "/work/metask");
+    // The names are what the system takes for the same.
+    const spelled = {
+      Metask_Home: "C:\\Users\\me\\.metask",
+      metawork_dev_metask_home: "D:\\metask",
+    };
+    const windows = developmentEnvironment(
+      root,
+      "http://127.0.0.1:5173/",
+      spelled,
+      "win32",
+    );
+    assert.equal(windows.METASK_HOME, "D:\\metask");
+    assert.ok(!("Metask_Home" in windows));
+    const elsewhere = developmentEnvironment(
+      root,
+      "http://127.0.0.1:5173/",
+      spelled,
+      "darwin",
+    );
+    assert.ok(!("METASK_HOME" in elsewhere));
+    assert.equal(elsewhere.Metask_Home, spelled.Metask_Home);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

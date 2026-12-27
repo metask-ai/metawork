@@ -25,6 +25,7 @@ export function MessageQueue({
   draft,
   draftOf,
   shortcutEnabled = false,
+  historyUnconfirmed = false,
   onAction,
 }: {
   messages: readonly QueuedMessage[];
@@ -36,6 +37,9 @@ export function MessageQueue({
   draftOf: (message: QueuedMessage) => ComposerDraft | null;
   /** Whether empty-draft Ctrl+Enter / macOS Cmd+Enter can insert right now. */
   shortcutEnabled?: boolean;
+  /** What they wait for is no Run: nobody can tell yet whether the last change
+   * of the history was saved. The first of them says so. */
+  historyUnconfirmed?: boolean;
   onAction: (message: QueuedMessage, action: QueueAction) => void;
 }) {
   const { t } = useI18n();
@@ -46,7 +50,7 @@ export function MessageQueue({
       : null;
   return (
     <ol className="composer-queue" aria-label={t("queue.label")}>
-      {messages.map((message) => {
+      {messages.map((message, index) => {
         const summary = queuedMessageSummary(message);
         const phase = message.queue.phase;
         const insertBlocked = insertUnavailable(message);
@@ -92,6 +96,11 @@ export function MessageQueue({
               {message.queue.insertNotice && (
                 <p className="composer-queue-notice">
                   {t(`queue.notice.${message.queue.insertNotice}`)}
+                </p>
+              )}
+              {historyUnconfirmed && index === 0 && phase === "queued" && (
+                <p className="composer-queue-notice" role="status">
+                  {t("input.waiting_for_history")}
                 </p>
               )}
             </div>

@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sdk = @import("metask_agentcore");
 const saved_session = @import("saved_session.zig");
+const shared_access = @import("shared_access.zig");
 const permission_facts = @import("permission_facts.zig");
 const wire = sdk.types;
 
@@ -44,8 +45,41 @@ pub const Target = struct {
     root: []const u8,
 };
 
+pub const Rename = struct {
+    title: []const u8,
+    /// Whose title is left there instead of this one.
+    yields_to: YieldsTo,
+
+    pub const YieldsTo = enum {
+        nobody,
+        /// One a person gave.
+        user,
+        /// Also one the model gave.
+        anyone,
+    };
+};
+
+/// A title the Session was given, by value.
+pub const Title = struct {
+    pub const max_bytes = shared_access.max_title_bytes;
+    bytes: [max_bytes]u8 = @splat(0),
+    len: u16 = 0,
+    by_user: bool,
+
+    pub fn of(text: []const u8, by_user: bool) ?Title {
+        if (text.len == 0 or text.len > max_bytes) return null;
+        var self: Title = .{ .len = @intCast(text.len), .by_user = by_user };
+        @memcpy(self.bytes[0..text.len], text);
+        return self;
+    }
+
+    pub fn slice(self: *const Title) []const u8 {
+        return self.bytes[0..@min(self.len, max_bytes)];
+    }
+};
+
 pub const Change = union(enum) {
-    rename: []const u8,
+    rename: Rename,
     set_archived: bool,
     /// Only while the Conversation is still this version. Never left out, so
     /// that nothing unseen is deleted.
@@ -65,6 +99,9 @@ pub const Outcome = union(enum) {
     handing_over,
     /// Nothing was deleted. The version there now, when AgentCore named it.
     content_changed: ?Version,
+    /// Nothing was written: the Session has this title, which the one asked for
+    /// yields to.
+    titled: Title,
     newer_format,
     /// A Run, or the opening of the Session, is in the way.
     busy,
@@ -103,6 +140,7 @@ pub fn perform(
     if (change == .delete and api.raw.abi_revision < compares_version_since) return .failed;
     const request = try requestJson(allocator, target.place, change);
     defer allocator.free(request);
+    if (change == .rename) if (try titledBefore(allocator, api, runtime, target.place, change.rename)) |outcome| return outcome;
     const transcript = api.transcript();
     const function = switch (change) {
         .rename => transcript.renameSession(),
@@ -122,9 +160,36 @@ pub fn perform(
     return .{ .missing = .{ .deleted = try wasDeleted(allocator, api, runtime, target.place) } };
 }
 
+/// What the title there now says of writing another; null when it may be
+/// written. AgentCore writes a title over whatever is there, so this is asked
+/// last of all: only while nobody has the Session open can another application
+/// still give one in between.
+pub fn titledBefore(allocator: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, place: Place, rename: Rename) std.mem.Allocator.Error!?Outcome {
+    if (rename.yields_to == .nobody) return null;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const looked = try shared_access.look(arena.allocator(), api, runtime, .{ .workspace = place.cwd, .session_ids = &.{&place.id} }) orelse return .unknown;
+    return switch (looked[0]) {
+        // AgentCore says so itself, and why.
+        .absent => null,
+        .present => |present| goesBefore(rename, present.title, present.title_by_user),
+    };
+}
+
+fn goesBefore(rename: Rename, there: ?[]const u8, by_user: bool) ?Outcome {
+    const title = there orelse return null;
+    switch (rename.yields_to) {
+        .nobody => return null,
+        .user => if (!by_user) return null,
+        .anyone => {},
+    }
+    if (std.mem.eql(u8, title, rename.title)) return .done;
+    return .{ .titled = Title.of(title, by_user) orelse return null };
+}
+
 fn requestJson(allocator: std.mem.Allocator, place: Place, change: Change) std.mem.Allocator.Error![]u8 {
     return switch (change) {
-        .rename => |title| std.json.Stringify.valueAlloc(allocator, .{ .cwd = place.cwd, .session_id = @as([]const u8, &place.id), .custom_title = title }, .{}),
+        .rename => |rename| std.json.Stringify.valueAlloc(allocator, .{ .cwd = place.cwd, .session_id = @as([]const u8, &place.id), .custom_title = rename.title }, .{}),
         .set_archived => |archived| std.json.Stringify.valueAlloc(allocator, .{ .cwd = place.cwd, .session_id = @as([]const u8, &place.id), .archived = archived }, .{}),
         .delete => |*version| std.json.Stringify.valueAlloc(allocator, .{ .cwd = place.cwd, .session_id = @as([]const u8, &place.id), .expected_content_id = version.slice() }, .{}),
     } catch return error.OutOfMemory;
@@ -299,6 +364,34 @@ test "a deletion always names the version it is for" {
     const request = try requestJson(testing.allocator, place, .{ .delete = Version.of("none").? });
     defer testing.allocator.free(request);
     try testing.expectEqualStrings("{\"cwd\":\"/work \\\"here\\\"\",\"session_id\":\"0123456789abcdef01234567\",\"expected_content_id\":\"none\"}", request);
+}
+
+test "a title is written over the one there only when it need not yield to whoever gave that" {
+    const Case = struct { Rename.YieldsTo, ?[]const u8, bool, ?std.meta.Tag(Outcome) };
+    for ([_]Case{
+        // Nobody gave one: AgentCore only guessed.
+        .{ .nobody, null, false, null },
+        .{ .user, null, false, null },
+        .{ .anyone, null, false, null },
+        .{ .nobody, "theirs", true, null },
+        .{ .nobody, "theirs", false, null },
+        .{ .user, "theirs", true, .titled },
+        .{ .user, "theirs", false, null },
+        .{ .anyone, "theirs", true, .titled },
+        .{ .anyone, "theirs", false, .titled },
+        // It is there already.
+        .{ .user, "mine", true, .done },
+        .{ .anyone, "mine", false, .done },
+    }) |case| {
+        const yields_to, const there, const by_user, const expected = case;
+        errdefer std.debug.print("yields to {t}, there {?s}, by a person {}\n", .{ yields_to, there, by_user });
+        const outcome = goesBefore(.{ .title = "mine", .yields_to = yields_to }, there, by_user);
+        try testing.expectEqual(expected, if (outcome) |value| std.meta.activeTag(value) else null);
+        if (expected) |tag| if (tag == .titled) {
+            try testing.expectEqualStrings("theirs", outcome.?.titled.slice());
+            try testing.expectEqual(by_user, outcome.?.titled.by_user);
+        };
+    }
 }
 
 test "a Session was deleted only when AgentCore says so" {

@@ -1,14 +1,16 @@
 //! Application settings the user decides: the display language, whether
-//! automatic error reports go out, and whether the model setup introduction
-//! was handled. The Host keeps them in `settings.json` (schema 1); the
-//! Renderer keeps none of them. A field that is absent is one the user has
-//! not decided.
+//! automatic error reports go out, whether new Tasks are shared with
+//! MetaCodes, and whether the model setup introduction was handled. The Host
+//! keeps them in `settings.json` (schema 1); the Renderer keeps none of them.
+//! A field that is absent is one the user has not decided.
 //!
-//! Automatic error reports are off whenever the user's choice cannot be
-//! known: when the store is unavailable, and after an undecodable file was
+//! Automatic error reports and sharing are off whenever the user's choice
+//! cannot be known: when the store is unavailable, and after an undecodable file was
 //! set aside. Only a user who never had a settings file gets the default,
 //! on. A set-aside file leaves its copy in the directory, so a
-//! later launch that finds no settings file still knows one existed.
+//! later launch that finds no settings file still knows one existed. So does
+//! one that finds a file without a word on sharing: an older release sets
+//! aside a file that has one, and writes its own without it.
 
 const std = @import("std");
 const fs = @import("metawork_fs_contract");
@@ -25,6 +27,7 @@ pub const Values = struct {
     display_language: ?Language = null,
     automatic_error_reports: ?bool = null,
     model_setup_introduced: ?bool = null,
+    share_new_tasks: ?bool = null,
 };
 
 /// What the Renderer and the feedback coordinator act on.
@@ -43,6 +46,7 @@ const Wire = struct {
     display_language: ?Language = null,
     automatic_error_reports: ?bool = null,
     model_setup_introduced: ?bool = null,
+    share_new_tasks: ?bool = null,
 };
 
 pub const CommitError = error{ Unavailable, OutOfMemory } || fs.Error;
@@ -92,6 +96,13 @@ pub const Store = struct {
     pub fn automaticReportsAllowed(self: *const Store) bool {
         if (self.file == null) return false;
         return self.values.automatic_error_reports orelse true;
+    }
+
+    /// Whether a Task created now is to be shared with MetaCodes, where it can
+    /// be. As for the reports: unknown is no.
+    pub fn sharesNewTasks(self: *const Store) bool {
+        if (self.file == null) return false;
+        return self.values.share_new_tasks orelse true;
     }
 
     /// Writes `candidate`, then adopts it. A write that failed, or that
@@ -151,13 +162,17 @@ pub const Store = struct {
                 return self.startWithoutFile();
             },
         };
+        // The user may have turned sharing off in the file that was set aside.
+        // Where nobody can say whether there is one, it is off as well.
+        if (self.values.share_new_tasks == null and (file.hasCopy() catch true)) self.values.share_new_tasks = false;
     }
 
     /// A new user, or one whose file was set aside. The latter may have
-    /// turned automatic reports off in the file just lost, so they are off.
+    /// turned automatic reports or sharing off in the file just lost, so both
+    /// are off.
     fn startWithoutFile(self: *Store) !void {
         if (!try self.file.?.hasCopy()) return;
-        self.values = .{ .automatic_error_reports = false };
+        self.values = .{ .automatic_error_reports = false, .share_new_tasks = false };
         // Best effort: if this write fails, the copy keeps the next launch
         // from taking the user for a new one.
         self.commit(self.values) catch |err| {
@@ -172,6 +187,7 @@ pub fn encode(allocator: std.mem.Allocator, values: Values) std.mem.Allocator.Er
         .display_language = values.display_language,
         .automatic_error_reports = values.automatic_error_reports,
         .model_setup_introduced = values.model_setup_introduced,
+        .share_new_tasks = values.share_new_tasks,
     }, .{ .emit_null_optional_fields = false });
 }
 
@@ -185,6 +201,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Values {
         .display_language = parsed.value.display_language,
         .automatic_error_reports = parsed.value.automatic_error_reports,
         .model_setup_introduced = parsed.value.model_setup_introduced,
+        .share_new_tasks = parsed.value.share_new_tasks,
     };
 }
 
@@ -266,6 +283,90 @@ test "settings: decisions survive a reopen and absent fields stay undecided" {
     const bytes = try fixture.tmp.dir.readFileAlloc(testing.io, file_name, testing.allocator, .limited(max_file_bytes));
     defer testing.allocator.free(bytes);
     try testing.expectEqualStrings("{\"schema\":1,\"display_language\":\"zh-CN\",\"automatic_error_reports\":false}", bytes);
+}
+
+test "settings: new Tasks are shared until the user says otherwise, and not where that cannot be known" {
+    {
+        var fixture: Fixture = undefined;
+        fixture.init();
+        defer fixture.deinit();
+        {
+            var store = fixture.open();
+            try testing.expect(store.sharesNewTasks());
+            try store.commit(.{ .display_language = .@"en-US" });
+            try testing.expect(store.sharesNewTasks());
+            var next = store.values;
+            next.share_new_tasks = false;
+            try store.commit(next);
+        }
+        var store = fixture.open();
+        try testing.expect(!store.sharesNewTasks());
+        try testing.expect(store.automaticReportsAllowed());
+        var next = store.values;
+        next.share_new_tasks = true;
+        try store.commit(next);
+        try testing.expect(store.sharesNewTasks());
+    }
+    // A file that was lost may have said no. It stays off until it is said again.
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    try fixture.writeSettings("not json");
+    for (0..2) |_| {
+        const store = fixture.open();
+        try testing.expect(!store.sharesNewTasks());
+        try testing.expectEqual(false, store.values.share_new_tasks.?);
+    }
+    var blocked: Fixture = undefined;
+    blocked.init();
+    defer blocked.deinit();
+    try blocked.block();
+    const store = blocked.open();
+    try testing.expect(!store.sharesNewTasks());
+}
+
+test "settings: sharing that was turned off stays off after an older release has written the settings" {
+    // What it leaves: the file it could not read beside its own, which has only
+    // what it knows. The language stands for whatever the user chose there.
+    const older = "{\"schema\":1,\"display_language\":\"zh-CN\",\"automatic_error_reports\":false}";
+    for ([_]bool{ true, false }) |set_aside| {
+        errdefer std.debug.print("a file was set aside: {}\n", .{set_aside});
+        var fixture: Fixture = undefined;
+        fixture.init();
+        defer fixture.deinit();
+        if (set_aside) {
+            {
+                var store = fixture.open();
+                try store.commit(.{ .share_new_tasks = false });
+            }
+            // The older release takes the field for damage. Any other does here.
+            const saved = try fixture.tmp.dir.readFileAlloc(testing.io, file_name, testing.allocator, .limited(max_file_bytes));
+            defer testing.allocator.free(saved);
+            const unreadable = try std.mem.concat(testing.allocator, u8, &.{ saved, "}" });
+            defer testing.allocator.free(unreadable);
+            try fixture.writeSettings(unreadable);
+            _ = fixture.open();
+            try testing.expectEqual(1, try fixture.quarantineCount());
+        }
+        try fixture.writeSettings(older);
+        {
+            var store = fixture.open();
+            try testing.expectEqual(!set_aside, store.sharesNewTasks());
+            // Nothing else of the file is doubted.
+            try testing.expectEqual(Language.@"zh-CN", store.view().display_language.?);
+            // Another choice writes it down with the rest.
+            var next = store.values;
+            next.display_language = .@"en-US";
+            try store.commit(next);
+            try testing.expectEqual(!set_aside, store.sharesNewTasks());
+            // And the user can turn it on again, for good.
+            next.share_new_tasks = true;
+            try store.commit(next);
+        }
+        const store = fixture.open();
+        try testing.expect(store.sharesNewTasks());
+        try testing.expectEqual(@as(usize, @intFromBool(set_aside)), try fixture.quarantineCount());
+    }
 }
 
 test "settings: a damaged file is set aside and automatic reports turn off" {

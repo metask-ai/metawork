@@ -79,6 +79,23 @@ pub fn requestLetGo(task: *task_state.Task, cause: sharing.machine.LetGo, notifi
     notifier.notify();
 }
 
+/// The shared copy is too large to be gone on with, and the checkpoint the
+/// history has just taken holds all of that version. The Session saves
+/// there for as long as it is open, so it is let go before the next message.
+/// Whoever wants it let go for something else goes first, and so does one that
+/// is not at rest: the next turn asks again.
+pub fn outgrow(task: *task_state.Task) void {
+    if (task.large_copy == null) return;
+    if (!holds(task) or lettingGo(task) or task.runtime.close_requested or
+        task.approval_change != null or task.model_intent_prepared or task.deletion != .idle)
+    {
+        task.large_copy = null;
+        return;
+    }
+    task.runtime.let_go_refused = false;
+    task.runtime.let_go = .large_copy;
+}
+
 /// Whether AgentCore kept the Session it was asked to let go of. Said once:
 /// whoever asks next has it asked again.
 pub fn takeRefusal(task: *task_state.Task) bool {
@@ -146,7 +163,9 @@ pub fn news(self: *Runtime, task_id: u64) ?sharing.Event {
             // It went through the state and came back: refused.
             task.runtime.let_go = null;
             task.runtime.let_go_sent = false;
-            task.runtime.let_go_refused = true;
+            // Nobody waits for one that only got too large.
+            task.runtime.let_go_refused = cause != .large_copy;
+            task.large_copy = null;
         } else if (cause == .model_change or runtime.closeReady(task)) {
             if (busy != null) return .{ .activity = null };
             task.runtime.let_go_sent = true;

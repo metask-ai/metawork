@@ -320,12 +320,26 @@ export function developmentEnvironment(
   root,
   frontendUrl,
   inherited = process.env,
+  platform = process.platform,
 ) {
   const environment = localArchiveEnvironment(root, inherited);
   environment.NATIVE_SDK_FRONTEND_URL = frontendUrl;
   environment.NATIVE_SDK_HMR = "1";
   environment.NATIVE_SDK_MODE = "dev";
   environment.METAWORK_DEV_REQUIRE_PRIMARY = "1";
+  // One set in the terminal names the person's own MetaCodes sessions. The
+  // build follows it only where it is asked to (src/app/shared_sessions.zig),
+  // and then AgentCore has to be told the same. Windows takes any spelling of
+  // either name.
+  const spelled = (name) =>
+    Object.keys(environment).filter(
+      (key) => (platform === "win32" ? key.toUpperCase() : key) === name,
+    );
+  const asked = spelled("METAWORK_DEV_METASK_HOME")
+    .map((key) => environment[key])
+    .find(Boolean);
+  for (const key of spelled("METASK_HOME")) delete environment[key];
+  if (asked) environment.METASK_HOME = asked;
   return environment;
 }
 

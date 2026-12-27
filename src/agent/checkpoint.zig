@@ -55,6 +55,55 @@ pub const Failure = struct {
     stage: Stage,
     reason: FailureReason,
     disposition: OperationDisposition,
+    /// The saved copy as it was then, where the Session saves one: what a
+    /// checkpoint would have told of it.
+    saved_version: ?SavedVersion = null,
+};
+
+/// From here on a saved Conversation is not gone on with: AgentCore opens none
+/// over 128 MiB, and says nothing as it writes one. What lies between is room
+/// for a turn. A stretch without a compaction holds at most the 64 MiB of a
+/// checkpoint, a fifth to a fourth more as it is written there. That is what
+/// was measured, not a bound: whoever crosses it all the same goes on too,
+/// since the checkpoint is made from memory and not from the saved copy.
+pub const large_copy_bytes: u64 = 48 * 1024 * 1024;
+
+/// AgentCore's name for one version of a saved Conversation. Only compared, but
+/// for the length it begins with.
+pub const ContentId = struct {
+    bytes: [256]u8,
+    len: u16,
+
+    pub fn from(text: []const u8) ?ContentId {
+        if (text.len == 0 or text.len > 256) return null;
+        var self: ContentId = .{ .bytes = @splat(0), .len = @intCast(text.len) };
+        @memcpy(self.bytes[0..text.len], text);
+        return self;
+    }
+
+    pub fn slice(self: *const ContentId) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    /// How long the saved Conversation is. Null where the name does not say it
+    /// in the way known here, as that of one never saved.
+    pub fn savedBytes(self: *const ContentId) ?u64 {
+        const text = self.slice();
+        const digits = text[0 .. std.mem.indexOfScalar(u8, text, ':') orelse return null];
+        for (digits) |byte| if (!std.ascii.isDigit(byte)) return null;
+        return std.fmt.parseUnsigned(u64, digits, 10) catch null;
+    }
+};
+
+/// One version of a saved copy, as the Session that wrote it knows it.
+pub const SavedVersion = struct {
+    content_id: ContentId,
+    /// How many messages it holds.
+    count: u64,
+
+    pub fn of(content_id: ?[]const u8, count: u64) ?SavedVersion {
+        return .{ .content_id = ContentId.from(content_id orelse return null) orelse return null, .count = count };
+    }
 };
 
 pub const Export = struct {
@@ -130,9 +179,6 @@ pub const Description = struct {
     /// Which version of the Conversation the saved copy holds, as AgentCore
     /// names it. Null for a Session that saves none.
     content_id: ?[]u8 = null,
-    /// `saved_session.messageDigest` of the last message that version holds.
-    /// Null when it was not or could not be read back.
-    tail_digest: ?[32]u8 = null,
 
     pub fn deinit(self: *Description) void {
         if (self.content_id) |value| self.allocator.free(value);
@@ -195,6 +241,9 @@ pub const Success = struct {
     /// Where `checkpoint`'s bytes are.
     placement: Placement,
     description: Description,
+    /// The saved copy has all of it and is too large to be gone on with: this
+    /// is an `active` one, for a Session that saves nothing.
+    copy_is_large: bool = false,
 
     pub fn deinit(self: *Success) void {
         self.description.deinit();
@@ -743,5 +792,23 @@ test "a saved Session that names no Run stands for the last one before it was op
     }) |case| {
         const expectation: Expectation = .{ .checkpoint_generation = 1, .last_run_id = 5, .last_compact_id = 2, .model = "m", .opened_at = case.opened_at, .left_out_run_id = case.left_out };
         try std.testing.expectEqual(case.named, expectation.names(case.told.last_run_id, case.told.last_compact_id));
+    }
+}
+
+test "the name of a version says how long the saved Conversation is" {
+    for ([_]struct { []const u8, ?u64 }{
+        .{ "0:ab:cd", 0 },
+        .{ "12876503:ab:cd", 12_876_503 },
+        .{ "18446744073709551615:ab:cd", std.math.maxInt(u64) },
+        .{ "18446744073709551616:ab:cd", null },
+        .{ "none", null },
+        .{ ":ab:cd", null },
+        .{ "12", null },
+        .{ "+12:ab:cd", null },
+        .{ "1_2:ab:cd", null },
+        .{ "12 :ab:cd", null },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], ContentId.from(case[0]).?.savedBytes());
     }
 }

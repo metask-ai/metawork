@@ -1419,6 +1419,8 @@ pub fn forgetReplacement(task: *task_state.Task, run_id: u64) void {
 /// `run` and what follows it. Of what was confirmed there no more is known than
 /// what comes before.
 pub fn leaveCopy(task: *task_state.Task, binding: *task_state.shared_session.Binding, run: *const task_state.RunRecord) void {
+    // As in `supersedeFrom`: what is still read there may be of before.
+    task.shared_tail = null;
     retireReplaced(task, run);
     const position = run.conversation_position orelse return;
     if (binding.own) |*own| if (own.count > position -| 1) {
@@ -2523,6 +2525,15 @@ pub fn checkpointMatchesCurrentHistory(
             else
                 false,
     };
+}
+
+/// The stored checkpoint is there, whole, the one the history names, and of
+/// the conversation the Task shares.
+pub fn sharedCheckpointUsable(task: *const task_state.Task) bool {
+    const record = task.durable.checkpoint orelse return false;
+    const binding = task.durable.shared.bindingConst() orelse return false;
+    if (!std.mem.eql(u8, record.session.logical_session_id, &binding.session_id)) return false;
+    return task.durable.checkpoint_anchor == .available and checkpointMatchesCurrentHistory(task, record);
 }
 
 pub fn foldTerminalDisposition(
@@ -4090,14 +4101,22 @@ pub fn sharedWay(task: *const task_state.Task) ?task_state.sharing.opening.Way {
 }
 
 /// What a restore opens for this Task, `none` for one that shares nothing.
-/// Null while the shared conversation is not to be opened.
+/// Null while the shared conversation is not to be opened, and whoever asks for
+/// the restore, before the history is known to hold the id of its session.
 pub fn savedSessionToOpen(task: *const task_state.Task) ?agent.SavedSession {
     const binding = task.durable.shared.bindingConst() orelse return .none;
+    if (task.shared_id_unrecorded) return null;
     return switch (sharedWay(task) orelse return null) {
         .fresh => .{ .create = binding.session_id },
         .transcript => .{ .open = binding.session_id },
         .checkpoint => .{ .resume_checkpoint = if (binding.published) .saved_before else .never_saved },
     };
+}
+
+/// Whether the Task begins now with what a Task made without sharing has from
+/// the start: a Session, which it got without asking the history.
+pub fn beginsAlone(task: *const task_state.Task) bool {
+    return task.gave_up_sharing and task.durable.shared == .none and task.durable.checkpoint == null and !anythingSaid(task);
 }
 
 /// The restore starts from what is saved, not from the Task's checkpoint.
@@ -4144,11 +4163,43 @@ pub fn noteSavedCopy(task: *task_state.Task, run: ?*task_state.RunRecord, saved:
 
 /// Takes down which version of the shared copy a checkpoint goes with. Not
 /// while a Run is missing from it: the copy is then older than the checkpoint.
-/// False, and nothing changed, then and when memory ran out.
+/// How much of it is known does not grow before its last message was read
+/// (`confirmSharedCopy`). False when there is nothing to read.
 pub fn noteSharedCopy(allocator: std.mem.Allocator, task: *task_state.Task, reading: *const task_state.SharedCopyReading) bool {
     const binding = task.durable.shared.binding() orelse return false;
     if (!binding.published) return false;
     for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return false;
-    binding.setOwn(allocator, reading.content_id, reading.count, reading.tail_digest) catch return false;
+    // Shorter than what was confirmed, it is not told by that.
+    if (binding.own) |own| if (own.count <= reading.count)
+        binding.setOwn(allocator, reading.content_id, own.count, own.tail_digest) catch {};
+    return true;
+}
+
+/// Whether the shared conversation is being opened: what is there has not been
+/// sorted into what is MetaWork's and what is not.
+pub fn opensShared(task: *const task_state.Task) bool {
+    return switch (task.sharing) {
+        .writer => |writer| writer == .syncing,
+        .viewer => |viewer| viewer.opening != null,
+        .closed => false,
+    };
+}
+
+/// Takes down how much of the shared copy is MetaWork's own, now that the last
+/// message of the version it wrote was read. That may be long after, so only
+/// while the binding is what it was, but for the name of that very version: too
+/// little may be known, and never too much. False when nothing was taken down.
+pub fn confirmSharedCopy(allocator: std.mem.Allocator, task: *task_state.Task, tail: *const task_state.SharedTail, digest: [32]u8) bool {
+    const binding = task.durable.shared.binding() orelse return false;
+    if (!binding.published or binding.deleting or !std.mem.eql(u8, &binding.session_id, &tail.session_id)) return false;
+    // What is there is about to be sorted, from what was confirmed until now.
+    if (opensShared(task)) return false;
+    for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return false;
+    if (binding.own) |own| {
+        const before = if (tail.before) |*known| known else return false;
+        if (own.count != before.count or !std.meta.eql(own.tail_digest, before.tail_digest)) return false;
+        if (!std.mem.eql(u8, own.content_id, tail.content_id.slice()) and !std.mem.eql(u8, own.content_id, before.content_id.slice())) return false;
+    } else if (tail.before != null) return false;
+    binding.setOwn(allocator, tail.content_id.slice(), tail.count, digest) catch return false;
     return true;
 }

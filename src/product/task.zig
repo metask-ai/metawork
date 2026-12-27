@@ -13,6 +13,7 @@ const execution_binding = @import("product_task_execution_binding");
 
 pub const Runtime = runtime.Runtime;
 pub const SensitivePlace = runtime.Runtime.SensitivePlace;
+pub const SharedDirectory = runtime.Runtime.SharedDirectory;
 pub const sensitive_places = runtime.sensitive_places;
 pub const HistoryInput = runtime.HistoryInput;
 pub const SearchCursor = runtime.SearchCursor;
@@ -41,6 +42,7 @@ pub const PreparedAutomaticTitle = runtime.PreparedAutomaticTitle;
 pub const GeneratedAutomaticTitle = runtime.GeneratedAutomaticTitle;
 pub const generateAutomaticTitle = runtime.generateAutomaticTitle;
 pub const PreparedSharedChange = runtime.PreparedSharedChange;
+pub const SharedChangeSettled = runtime.SharedChangeSettled;
 pub const SharedTold = runtime.SharedTold;
 pub const PermissionReviewIdentity = runtime.PermissionReviewIdentity;
 pub const PermissionReviewEffects = runtime.PermissionReviewEffects;

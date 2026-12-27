@@ -278,6 +278,7 @@ pub fn prepareRun(
         .last_run_id = run_id,
         .last_compact_id = task_policy.lastConversationCompactId(task),
         .model = run_record.execution_model,
+        .shared = task.durable.shared.bindingConst() != null,
     };
 
     // Last of all that can fail before the Run starts. Where the Conversation
@@ -341,6 +342,7 @@ fn rewindFor(self: *Runtime, task: *task_state.Task, access: *task_agent_session
         // treats this as busy and comes back.
         if (err == error.SessionNotIdle) return error.TaskBusy;
         // Core may have done it all the same.
+        task.shared_tail = null;
         if (task.runtime.attached()) |attached| attached.health = .session_poisoned;
         return err;
     };
@@ -460,6 +462,7 @@ pub fn startCompact(
         .last_run_id = after_run_id,
         .last_compact_id = operation_id,
         .model = task.durable.execution_model,
+        .shared = task.durable.shared.bindingConst() != null,
     };
     const previous_active_operation = task.runtime.active_operation;
     task.runtime.active_operation = .{ .compact = operation_id };
@@ -948,6 +951,9 @@ pub fn discardSelectedSkill(effects: OperationEffects, record: task_state.Select
 /// turns have left it. Where it could not, they are there until the new Run is
 /// saved, and `noteSavedCopy` says so then.
 pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edited_run_id: u64, by_run_id: u64, written: bool) void {
+    // What is still read of the shared copy is of before. The binding cannot
+    // tell: a turn that was never counted there leaves it as it is.
+    task.shared_tail = null;
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
         if (run.id == by_run_id or task_policy.runSuperseded(task, run)) continue;
@@ -1117,6 +1123,7 @@ pub fn applyProvisionalTitle(
     }
     task.durable.title = projected.value;
     task.durable.title_redacted = projected.redacted;
+    task.durable.title_by_user = false;
     return true;
 }
 

@@ -24,7 +24,7 @@ import {
  * Who has the conversation this Task shares, over the conversation itself,
  * and what can be done about it. The Host decides both: this shows them and
  * sends what the user chose. A Task that shares nothing has no banner, but is
- * told once that it stopped sharing.
+ * told once that it stopped sharing, and from then on where it is saved.
  */
 export function SharedTaskBanner({
   task,
@@ -71,16 +71,31 @@ export function SharedTaskBanner({
       <Icon name="close" />
     </Button>
   );
-  if (!sharing)
-    return task.sharingEnded ? (
-      <section className="shared-task-banner" data-tone="info">
-        <Icon name="info" />
-        <div className="shared-task-banner-text" role="status">
-          <p>{t("shared.ended")}</p>
-        </div>
-        {dismiss}
-      </section>
+  if (!sharing) {
+    // Read where it was written. Of what nobody knows who wrote it, nothing is
+    // said to be there.
+    const theirs = task.sharedSegments?.items.some(
+      ({ kind }) => kind === "metacodes",
+    );
+    if (task.sharingEnded || task.sharingOutgrown)
+      return (
+        <section className="shared-task-banner" data-tone="info">
+          <Icon name="info" />
+          <div className="shared-task-banner-text" role="status">
+            <p>
+              {t(task.sharingOutgrown ? "shared.outgrown" : "shared.ended")}
+            </p>
+            {task.sharingOutgrown && theirs && (
+              <p>{t("shared.outgrown_theirs")}</p>
+            )}
+          </div>
+          {dismiss}
+        </section>
+      );
+    return task.savedHereOnly ? (
+      <p className="projection-note">{t("shared.saved_here_only")}</p>
     ) : null;
+  }
   const choose = (action: SharedBannerAction) => {
     if (action === "open_from_copy") return setAskingCopy(true);
     // The list's own confirmation asks before anything is deleted.

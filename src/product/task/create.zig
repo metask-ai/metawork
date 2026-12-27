@@ -500,6 +500,7 @@ pub fn create(
             .ui_history = ui_history,
             .shared = owned.shared,
         },
+        .shared_id_unrecorded = owned.shared == .shared,
         .runtime = if (owned.session) |*session| .{
             .mcp_authority = session.mcp_authority,
             .mcp_digest = session.mcp_digest,

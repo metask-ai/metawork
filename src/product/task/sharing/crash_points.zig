@@ -121,8 +121,12 @@ const Until = enum {
     /// The shared copy has it, the history not its result.
     saved,
     /// The history has its result. No checkpoint does, or none that the
-    /// history names.
+    /// history names, and nothing says how much of the shared copy that is.
     recorded,
+    /// The history names the version, with its checkpoint where one could be
+    /// stored. The last message of it was not read, so how much of it is
+    /// MetaWork's own is what was known before.
+    named,
     done,
 };
 
@@ -159,6 +163,9 @@ const World = struct {
     stopped: bool = false,
     commit_fails: bool = false,
     checkpoint_damaged: bool = false,
+    /// No checkpoint can be stored of what is there by now. What the shared
+    /// copy holds is taken down all the same.
+    unstored: bool = false,
 
     // MetaWork's own turns, outside the rules under test.
 
@@ -190,7 +197,10 @@ const World = struct {
         last.copy = .saved;
         self.published = true;
         if (until == .recorded) return;
-        self.keep(self.disk.log);
+        if (!self.unstored) self.store(self.disk.log);
+        if (until == .named) {
+            if (self.own) |*own| own.id = self.disk.version();
+        } else self.confirm();
     }
 
     /// The turn ended, AgentCore could not save it, and a checkpoint has it.
@@ -239,9 +249,17 @@ const World = struct {
     }
 
     fn keep(self: *World, log: Log) void {
+        self.store(log);
+        self.confirm();
+    }
+
+    fn store(self: *World, log: Log) void {
         self.checkpoint = .{ .log = log, .base = self.disk.log };
         for (self.runs[0..self.run_count]) |*own|
             own.covered = own.finished and own.at < log.len and std.meta.eql(log.items[own.at], Message{ .text = own.id, .user = true });
+    }
+
+    fn confirm(self: *World) void {
         self.own = .{ .id = self.disk.version(), .count = self.disk.log.len, .last = if (self.disk.log.len == 0) null else self.disk.log.items[self.disk.log.len - 1] };
     }
 
@@ -588,6 +606,49 @@ test "P6 to P13: a turn that was stopped at each of its writes" {
         try world.open();
         try expectOpened(&world, case.expected);
     }
+}
+
+test "P11: a turn is MetaWork's own, whether or not a checkpoint has it or its end was confirmed" {
+    for ([_]Until{ .recorded, .named, .done }) |until| for ([_]bool{ true, false }) |unstored| {
+        errdefer std.debug.print("{t}, unstored: {}\n", .{ until, unstored });
+        var world: World = .{};
+        world.run(1, .done);
+        world.unstored = unstored;
+        world.run(2, until);
+        // Never more than there is, and all of it once that was read.
+        try testing.expectEqual(@as(u64, if (until == .done) 4 else 2), world.own.?.count);
+        try testing.expectEqual(4, world.disk.log.len);
+        world.restart();
+        try world.open();
+        const way: Way = if (unstored or until == .recorded) .transcript else .checkpoint;
+        try expectOpened(&world, .{ .way = way, .conversation = &.{ 1, 2 }, .marks = &.{ .saved, .saved } });
+    };
+}
+
+test "P11: where a turn ends is known once it was confirmed, also where nobody asked anything since" {
+    const Then = enum { asked, answered_unasked };
+    for ([_]Until{ .recorded, .named, .done }) |until| for (std.enums.values(Then)) |then| for ([_]bool{ true, false }) |unstored| {
+        errdefer std.debug.print("{t}, {t}, unstored: {}\n", .{ until, then, unstored });
+        var world: World = .{};
+        world.run(1, .done);
+        world.unstored = unstored;
+        world.run(2, until);
+        const log = world.theirs();
+        switch (then) {
+            .asked => log.turn(50),
+            .answered_unasked => {
+                log.add(.{ .text = 50, .user = false });
+                log.add(.{ .text = 51, .user = false });
+            },
+        }
+        world.restart();
+        try world.open();
+        try testing.expectEqual(7, world.sent.?);
+        for (world.runs[0..2]) |own| try testing.expectEqual(Copy.saved, own.copy);
+        // Not known, more is said to be theirs than is: the answer here too.
+        const first: u64 = if (until != .done and then == .answered_unasked) 3 else 4;
+        try testing.expectEqualDeep(@as([]const Segment, &.{foreign(2, first, 5)}), world.segments[0..world.segment_count]);
+    };
 }
 
 test "P3, P14 and P17: a turn AgentCore could not save is added on opening" {

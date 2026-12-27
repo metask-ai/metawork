@@ -313,7 +313,7 @@ pub fn writeSummary(writer: *std.Io.Writer, task: *const task_state.Task, text: 
 
 /// Only a Task that shares a conversation has this field: the list is as it
 /// was for every other one. Fixed in size, for the list holds every Task.
-fn writeSharingRow(writer: *std.Io.Writer, task: *const task_state.Task) Error!void {
+pub fn writeSharingRow(writer: *std.Io.Writer, task: *const task_state.Task) Error!void {
     if (task.durable.shared.bindingConst() == null) return;
     const shown = task.shared_shown;
     std.json.Stringify.value(.{
@@ -383,7 +383,18 @@ fn writeSharing(writer: *std.Io.Writer, text: TextProjection, task: *const task_
         try text.writeJson(writer, binding.root)
     else
         writer.writeAll("null") catch return error.SnapshotTooLarge;
+    // Nobody can open it any more: whether MetaWork can go on without it.
+    if (shown.state == .too_large) writer.print(",\"canKeep\":{}", .{task_policy.sharedCheckpointUsable(task)}) catch return error.SnapshotTooLarge;
     writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
+/// All that the open Task tells of a conversation it shares, or shared.
+pub fn writeShared(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task) Error!void {
+    try writeSharing(writer, text, task);
+    if (task.sharing_ended) writer.writeAll(",\"sharingEnded\":true") catch return error.SnapshotTooLarge;
+    if (task.sharing_outgrown) writer.writeAll(",\"sharingOutgrown\":true") catch return error.SnapshotTooLarge;
+    if (task.durable.shared == .detached_copy) writer.writeAll(",\"savedHereOnly\":true") catch return error.SnapshotTooLarge;
+    try writeSharedSegments(writer, task);
 }
 
 /// At most what `text` takes inside a JSON string.
@@ -920,9 +931,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
             .{attempt.id},
         ) catch return error.SnapshotTooLarge,
     }
-    try writeSharing(writer, input.text, task);
-    if (task.sharing_ended) writer.writeAll(",\"sharingEnded\":true") catch return error.SnapshotTooLarge;
-    try writeSharedSegments(writer, task);
+    try writeShared(writer, input.text, task);
     writer.print(",\"currentRunId\":\"{d}\",\"currentRunPhase\":", .{
         if (current_run_phase == null) 0 else task.runtime.active_run_id,
     }) catch return error.SnapshotTooLarge;

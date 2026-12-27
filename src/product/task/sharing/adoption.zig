@@ -27,6 +27,10 @@ pub const OwnRun = struct {
     /// The stored checkpoint has it.
     covered: bool = false,
     copy: Copy = .unknown,
+    /// Digests of the messages AgentCore took in while it ran, in that order.
+    /// The conversation holds each as a message of its own, and none of them
+    /// begins another turn. Null as for `input`.
+    added: []const ?Digest = &.{},
 };
 
 /// A message in the shared copy that starts a turn. Null: what was said there
@@ -46,7 +50,8 @@ pub const Input = struct {
     own_tail: Tail,
     /// The conversation as it was read last, under the lock.
     count: u64,
-    /// Its turns from `own_count` on; all of them unless the tail is the same.
+    /// Its turns from `own_count` on; all of them unless the tail is the same,
+    /// and then there may be all of them too.
     turns: []const Turn,
     /// As it was before AgentCore confirmed: what it repairs or adds then
     /// names MetaWork.
@@ -64,7 +69,8 @@ pub const Tail = enum {
     changed,
     /// Its digest was never recorded, or that message was replaced by an edit.
     /// It counts as the same only while every Run of MetaWork's own before it
-    /// is recognized in its place.
+    /// is recognized in its place, and what the last of them was answered only
+    /// while MetaWork is the last to have written.
     unknown,
 };
 
@@ -137,8 +143,8 @@ pub fn adopt(allocator: std.mem.Allocator, input: Input) std.mem.Allocator.Error
         if (input.placed_after > (under orelse 0)) under = input.placed_after;
         // Whether the turn of the Run before is there.
         var kept = false;
-        // Where the last turn begins that is known for MetaWork's own by its
-        // input, and that only.
+        // Where the last message is that is known for MetaWork's own by what it
+        // says, and that only: the one that began a turn, or one added to it.
         var asked: ?u64 = null;
         for (input.runs) |run| {
             const at = run.at orelse {
@@ -157,7 +163,18 @@ pub fn adopt(allocator: std.mem.Allocator, input: Input) std.mem.Allocator.Error
                 continue;
             }
             if (run.retries and run.finished) {
-                if (kept and run.copy == .saved) under = run.id else mark(&marks, run, goneAs(run));
+                if (kept and run.copy == .saved) {
+                    under = run.id;
+                    // What was added to it is all it has of its own to go by.
+                    const first = for (input.turns, 0..) |turn, index| {
+                        if (turn.at == cursor) break index;
+                    } else input.turns.len;
+                    const next = behindAdded(input.turns, first, run);
+                    if (next != first) {
+                        cursor = placeOf(input, next);
+                        asked = input.turns[next - 1].at;
+                    }
+                } else mark(&marks, run, goneAs(run));
                 continue;
             }
             kept = false;
@@ -166,15 +183,16 @@ pub fn adopt(allocator: std.mem.Allocator, input: Input) std.mem.Allocator.Error
                 // A turn that is not known to have been saved may be somebody
                 // else's with the same input. It is shown as such.
                 if (index != null and run.copy == .saved) {
-                    cursor = endOf(input, index.?);
+                    const next = behindAdded(input.turns, index.? + 1, run);
+                    cursor = placeOf(input, next);
                     under = run.id;
                     kept = true;
-                    asked = at;
+                    asked = input.turns[next - 1].at;
                 } else mark(&marks, run, goneAs(run));
             } else if (index != null) {
                 // The Run stays interrupted, and what it had saved is shown
                 // under it, apart from what somebody else added.
-                const end = endOf(input, index.?);
+                const end = placeOf(input, behindAdded(input.turns, index.? + 1, run));
                 segments.appendAssumeCapacity(.{ .after_run_id = run.id, .first_message = cursor, .last_message = end - 1, .kind = .interrupted_run });
                 cursor = end;
                 under = run.id;
@@ -185,7 +203,10 @@ pub fn adopt(allocator: std.mem.Allocator, input: Input) std.mem.Allocator.Error
         // No turn begins behind MetaWork's last one, and yet somebody else wrote
         // last: they went on without asking anything, or had it answered again.
         // Where its own part ends cannot be told, so none of it is said to be.
-        const begins = if (cursor == input.count and input.last_writer != .metawork) (if (asked) |at| @min(at + 1, input.count - 1) else cursor) else cursor;
+        // The same where that turn was confirmed, and what it ended with was not:
+        // one answer in the place of another leaves the count as it is.
+        const known = if (asked) |at| at + 1 else if (input.own_tail == .unknown and cursor == own_count) questionBefore(input, own_count) else null;
+        const begins = if (cursor == input.count and input.last_writer != .metawork) (if (known) |at| @min(at, input.count - 1) else cursor) else cursor;
         if (begins < input.count) segments.appendAssumeCapacity(.{
             .after_run_id = under,
             .first_message = begins,
@@ -203,6 +224,21 @@ pub fn adopt(allocator: std.mem.Allocator, input: Input) std.mem.Allocator.Error
 /// `finished` does not matter: an interrupted Run ended too.
 pub fn allSaved(runs: []const OwnRun) bool {
     for (runs) |run| if (run.copy != .saved) return false;
+    return true;
+}
+
+/// Whether every turn saved before `own_count` is still in its place, as far as
+/// what was asked can be compared. An answer that is another one is not seen.
+pub fn turnsKept(runs: []const OwnRun, turns: []const Turn, own_count: u64) bool {
+    for (runs) |run| {
+        const at = run.at orelse continue;
+        if (at >= own_count or !run.finished or run.retries or run.copy != .saved) continue;
+        const there = for (turns) |turn| {
+            if (turn.at == at) break turn;
+        } else return false;
+        const asked = there.input orelse continue;
+        if (!std.mem.eql(u8, &asked, &(run.input orelse continue))) return false;
+    }
     return true;
 }
 
@@ -256,6 +292,20 @@ fn shortenedTo(input: Input) ?u64 {
     return end;
 }
 
+/// How far what comes before `own_count` is known for MetaWork's own where the
+/// last message of it is not: to the end of what was asked last, and to where
+/// that begins if it cannot be compared either. Null when others wrote the last
+/// of it, or a Run that never ended did: that is stored as such already.
+fn questionBefore(input: Input, own_count: u64) ?u64 {
+    var last: ?OwnRun = null;
+    for (input.runs) |run| if (run.at) |at| if (at < own_count and !isOutside(run)) {
+        last = run;
+    };
+    const run = last orelse return null;
+    if (!run.finished or run.at.? < input.placed_to) return null;
+    return if (run.input == null and !run.retries) run.at.? else run.at.? + 1;
+}
+
 fn isOutside(run: OwnRun) bool {
     return run.copy == .left_out or run.copy == .rewound;
 }
@@ -291,8 +341,22 @@ fn turnOf(turns: []const Turn, run: OwnRun) ?usize {
     return null;
 }
 
-fn endOf(input: Input, index: usize) u64 {
-    return if (index + 1 < input.turns.len) input.turns[index + 1].at else input.count;
+/// The first turn from `index` on that is not a message added to `run`. The
+/// first that is another, or cannot be compared, may be somebody else's.
+fn behindAdded(turns: []const Turn, index: usize, run: OwnRun) usize {
+    var next = index;
+    for (run.added) |added| {
+        if (next == turns.len) break;
+        const there = turns[next].input orelse break;
+        if (!std.mem.eql(u8, &there, &(added orelse break))) break;
+        next += 1;
+    }
+    return next;
+}
+
+/// Where that turn begins, or the conversation ends.
+fn placeOf(input: Input, index: usize) u64 {
+    return if (index < input.turns.len) input.turns[index].at else input.count;
 }
 
 fn lastRunBefore(runs: []const OwnRun, position: u64) ?u64 {
@@ -347,6 +411,13 @@ fn stopped(id: u64, at: ?u64) OwnRun {
     return .{ .id = id, .at = at, .input = said(@intCast(id)), .finished = false };
 }
 
+/// The Run, and what was added to it while it went.
+fn with(run: OwnRun, added: []const ?Digest) OwnRun {
+    var result = run;
+    result.added = added;
+    return result;
+}
+
 test "each part of the conversation is shown once, and as whose it is" {
     const Case = struct {
         name: []const u8,
@@ -357,6 +428,12 @@ test "each part of the conversation is shown once, and as whose it is" {
     };
     const two = [_]OwnRun{ ran(1, 0, .saved), ran(2, 2, .saved) };
     const three = [_]OwnRun{ ran(1, 0, .saved), ran(2, 2, .saved), ran(3, 4, .saved) };
+    // What was added to a Run: one message, two, one the history cannot
+    // compare, and one behind which there is such a one.
+    const one_added = [_]?Digest{said(60)};
+    const two_added = [_]?Digest{ said(60), said(61) };
+    const unclear_added = [_]?Digest{null};
+    const half_added = [_]?Digest{ said(60), null };
     for ([_]Case{
         .{
             .name = "nothing new",
@@ -610,6 +687,95 @@ test "each part of the conversation is shown once, and as whose it is" {
         .{
             .name = "the same, and it is the last",
             .input = .{ .way = .transcript, .runs = &two, .own_count = 2, .own_tail = .same, .count = 8, .turns = &.{.{ .at = 2, .input = said(2) }}, .last_writer = .metawork },
+        },
+        .{
+            // It has five messages: its question, a call and its result, what was
+            // added, and the answer.
+            .name = "a message was added to a Run no checkpoint has, and MetaCodes went on",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), with(ran(2, 2, .saved), &one_added) }, .own_count = 2, .own_tail = .same, .count = 9, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 5, .input = said(60) }, .{ .at = 7, .input = said(50) } }, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 2, .first_message = 7, .last_message = 8, .kind = .metacodes }},
+        },
+        .{
+            .name = "the same, behind the next Run of MetaWork's own",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), with(ran(2, 2, .saved), &one_added), ran(3, 7, .saved) }, .own_count = 2, .own_tail = .same, .count = 11, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 5, .input = said(60) }, .{ .at = 7, .input = said(3) }, .{ .at = 9, .input = said(50) } }, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 3, .first_message = 9, .last_message = 10, .kind = .metacodes }},
+        },
+        .{
+            .name = "a message was added to a Run no checkpoint has, and nobody else wrote",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), with(ran(2, 2, .saved), &one_added), ran(3, 7, .saved) }, .own_count = 2, .own_tail = .same, .count = 9, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 5, .input = said(60) }, .{ .at = 7, .input = said(3) } }, .last_writer = .metawork },
+        },
+        .{
+            .name = "the same, and it is the last",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), with(ran(2, 2, .saved), &one_added) }, .own_count = 2, .own_tail = .same, .count = 7, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 5, .input = said(60) } }, .last_writer = .metawork },
+        },
+        .{
+            .name = "two messages were added to it",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), with(ran(2, 2, .saved), &two_added), ran(3, 8, .saved) }, .own_count = 2, .own_tail = .same, .count = 10, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 5, .input = said(60) }, .{ .at = 6, .input = said(61) }, .{ .at = 8, .input = said(3) } }, .last_writer = .metawork },
+        },
+        .{
+            .name = "a message was added to an interrupted Run, and MetaCodes went on",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), with(stopped(2, 2), &one_added) }, .own_count = 2, .own_tail = .same, .count = 9, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 5, .input = said(60) }, .{ .at = 7, .input = said(50) } }, .last_writer = .metacodes },
+            .segments = &.{
+                .{ .after_run_id = 2, .first_message = 2, .last_message = 6, .kind = .interrupted_run },
+                .{ .after_run_id = 2, .first_message = 7, .last_message = 8, .kind = .metacodes },
+            },
+        },
+        .{
+            .name = "a message was added to a Run that tried the last one again",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), ran(2, 2, .saved), with(again(3, 3, .saved), &one_added) }, .own_count = 2, .own_tail = .same, .count = 9, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 5, .input = said(60) }, .{ .at = 7, .input = said(50) } }, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 3, .first_message = 7, .last_message = 8, .kind = .metacodes }},
+        },
+        .{
+            // Everything up to the added message is as it was.
+            .name = "MetaCodes went on without asking, behind a Run a message was added to",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), with(ran(2, 2, .saved), &one_added) }, .own_count = 2, .own_tail = .same, .count = 9, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 5, .input = said(60) } }, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 2, .first_message = 6, .last_message = 8, .kind = .metacodes }},
+        },
+        .{
+            .name = "MetaCodes went back past the added message, and said something else",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), with(ran(2, 2, .saved), &one_added) }, .own_count = 2, .own_tail = .same, .count = 7, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 5, .input = said(50) } }, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 2, .first_message = 5, .last_message = 6, .kind = .metacodes }},
+        },
+        .{
+            // It is shown as what it may be, and so is all that follows.
+            .name = "the added message cannot be compared",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), with(ran(2, 2, .saved), &unclear_added), ran(3, 7, .saved) }, .own_count = 2, .own_tail = .same, .count = 9, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 5, .input = said(60) }, .{ .at = 7, .input = said(3) } }, .last_writer = .metacodes },
+            .marks = &.{.{ .run = 3, .copy = .rewound }},
+            .segments = &.{.{ .after_run_id = 2, .first_message = 5, .last_message = 8, .kind = .metacodes }},
+        },
+        .{
+            .name = "the same for the second one only",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), with(ran(2, 2, .saved), &half_added) }, .own_count = 2, .own_tail = .same, .count = 8, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 5, .input = said(60) }, .{ .at = 6, .input = said(61) } }, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 2, .first_message = 6, .last_message = 7, .kind = .metacodes }},
+        },
+        .{
+            .name = "what is where the added message was cannot be told",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), with(ran(2, 2, .saved), &one_added) }, .own_count = 2, .own_tail = .same, .count = 7, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 5, .input = null } }, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 2, .first_message = 5, .last_message = 6, .kind = .metacodes }},
+        },
+        .{
+            .name = "MetaCodes had the last Run answered again, and what it had ended with was never read",
+            .input = .{ .way = .transcript, .runs = &two, .own_count = 4, .own_tail = .unknown, .count = 4, .turns = &.{ .{ .at = 0, .input = said(1) }, .{ .at = 2, .input = said(2) } }, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 2, .first_message = 3, .last_message = 3, .kind = .metacodes }},
+        },
+        .{
+            .name = "the same, and MetaWork wrote last",
+            .input = .{ .way = .transcript, .runs = &two, .own_count = 4, .own_tail = .unknown, .count = 4, .turns = &.{ .{ .at = 0, .input = said(1) }, .{ .at = 2, .input = said(2) } }, .last_writer = .metawork },
+        },
+        .{
+            .name = "the same behind a Run that tried the last one again",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), ran(2, 2, .saved), again(3, 3, .saved) }, .own_count = 4, .own_tail = .unknown, .count = 4, .turns = &.{ .{ .at = 0, .input = said(1) }, .{ .at = 2, .input = said(2) } }, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 3, .first_message = 3, .last_message = 3, .kind = .metacodes }},
+        },
+        .{
+            .name = "the same behind a Run the history cannot compare",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), attached(2, 2, .saved) }, .own_count = 4, .own_tail = .unknown, .count = 4, .turns = &.{ .{ .at = 0, .input = said(1) }, .{ .at = 2, .input = said(77) } }, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 2, .first_message = 2, .last_message = 3, .kind = .metacodes }},
+        },
+        .{
+            // They are in a segment already.
+            .name = "the same where others wrote the last of what was confirmed",
+            .input = .{ .way = .transcript, .runs = &.{ran(1, 0, .saved)}, .own_count = 4, .own_tail = .unknown, .count = 4, .turns = &.{ .{ .at = 0, .input = said(1) }, .{ .at = 2, .input = said(50) } }, .last_writer = .metacodes, .placed_after = 1, .placed_to = 4 },
         },
         .{
             .name = "a mark once made stays true",

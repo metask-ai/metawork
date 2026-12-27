@@ -99,6 +99,7 @@ pub const CheckpointSuccess = checkpoint.Success;
 pub const CloseOutcome = surface.CloseOutcome;
 pub const CompactTerminalResult = control.CompactTerminalResult;
 pub const Completion = completion.Completion;
+pub const large_copy_bytes = checkpoint.large_copy_bytes;
 /// One auxiliary call on top of Completion, shared by its consumers.
 pub const auxiliary = completion.auxiliary;
 pub const CompletionCancellation = completion.Cancellation;

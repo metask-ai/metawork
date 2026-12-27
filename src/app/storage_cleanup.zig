@@ -492,15 +492,16 @@ test "storage cleanup leaves the shared sessions alone, wherever sharing may put
     try site.writeHistory(&.{ .{ .session = session_1, .key = key_1 }, .{ .session = session_2, .key = key_2 } }, false);
     const core = site.fixture.paths.directory(.agentcore);
     const root = site.fixture.root;
-    // Sharing is switched on: what the window settles on, for every kind of
+    // What the window settles on, for every kind of
     // build and every way to name the directory.
     const Settled = struct {
         fn directory(a: std.mem.Allocator, s: *Site, kind: @FieldType(shared_sessions.Decision.Inputs, "kind"), metask_home: ?[]const u8) !?[]const u8 {
             var environment = std.process.Environ.Map.init(a);
             try environment.put("HOME", try std.fs.path.join(a, &.{ s.fixture.root, "home" }));
-            if (metask_home) |value| try environment.put("METASK_HOME", value);
+            // A development build is asked to follow it.
+            if (metask_home) |value| for ([_][]const u8{ "METASK_HOME", "METAWORK_DEV_METASK_HOME" }) |name| try environment.put(name, value);
             const data_root = std.fs.path.dirname(s.fixture.paths.directory(.agentcore)).?;
-            const decision = shared_sessions.Decision.begin(true, testing.allocator, io, .{
+            const decision = shared_sessions.Decision.begin(testing.allocator, io, .{
                 .kind = kind,
                 .environment = &environment,
                 .describe = shared_sessions.answerFrom(&environment),
@@ -529,7 +530,7 @@ test "storage cleanup leaves the shared sessions alone, wherever sharing may put
     try testing.expectEqualStrings(shared.items[2], try std.fs.path.join(arena, &.{ elsewhere, "sessions" }));
     // METASK_HOME in the data directory, by its path or through a link, is
     // never shared. The first of these would share the very directory that is
-    // cleaned up.
+    // cleaned up. An automation build does not follow it at all.
     const linked = try std.fs.path.join(arena, &.{ root, "linked" });
     try linkForTest(core, linked);
     var inside: std.ArrayList([]const u8) = .empty;
@@ -537,7 +538,8 @@ test "storage cleanup leaves the shared sessions alone, wherever sharing may put
     for (site.fixture.paths.directories.values) |path| try inside.append(arena, path);
     for (inside.items) |metask_home| for ([_]@FieldType(shared_sessions.Decision.Inputs, "kind"){ .development, .release, .automation }) |kind| {
         errdefer std.debug.print("METASK_HOME={s}\n", .{metask_home});
-        try testing.expectEqual(null, try Settled.directory(arena, &site, kind, metask_home));
+        const settled = try Settled.directory(arena, &site, kind, metask_home);
+        if (kind == .automation) try testing.expectEqualStrings(shared.items[0], settled.?) else try testing.expectEqual(null, settled);
     };
 
     // Saved sessions as AgentCore lays them out, and by their id alone: a

@@ -13,6 +13,7 @@ import {
   sharedSendHeld,
 } from "../frontend/src/features/tasks/shared-task.ts";
 import { sharedChangeRefusals } from "../frontend/src/contracts/contracts.ts";
+import { translate } from "../frontend/src/i18n/runtime.ts";
 
 const sharing = (overrides = {}, controls = {}) => ({
   state: "free",
@@ -141,6 +142,52 @@ test("letting go of the shared copy is offered for a deleted one, never for a br
     );
 });
 
+test("a shared copy nobody can open is said to be too large, and never to be in use or unwritable", () => {
+  // What a look, a reading or an opening left behind goes behind it.
+  for (const left of [
+    {},
+    { loadFailed: true },
+    { loading: true },
+    { checking: true },
+    { notice: "copy_unwritable" },
+    { notice: "lost_race" },
+  ]) {
+    const large = (canKeep) =>
+      sharing({ state: "too_large", canKeep, ...left });
+    assert.deepEqual(says(large(true)), [
+      "shared.too_large",
+      ["keep_unshared"],
+    ]);
+    // Without anything saved in MetaWork there is nothing to go on from.
+    assert.deepEqual(says(large(false)), ["shared.too_large_no_point", []]);
+    assert.equal(
+      sharedPlaceholder(large(true), true),
+      "shared.placeholder.too_large",
+    );
+  }
+});
+
+test("a Task that left its shared copy says what is where, in both languages", () => {
+  for (const [id, zh, en] of [
+    [
+      "shared.outgrown",
+      /只保存在 MetaWork.*MetaCodes 里还在/,
+      /MetaWork only.*still in MetaCodes/,
+    ],
+    ["shared.outgrown_theirs", /请到那边查看/, /Open MetaCodes/],
+    ["shared.saved_here_only", /只保存在 MetaWork/, /MetaWork only/],
+    [
+      "shared.too_large",
+      /助手不记得那之后的内容/,
+      /not remember anything after that/,
+    ],
+    ["shared.too_large_no_point", /请新建任务继续/, /Start a new task/],
+  ]) {
+    assert.match(translate("zh-CN", id), zh);
+    assert.match(translate("en-US", id), en);
+  }
+});
+
 test("a folder MetaWork is not using is not tried again: it comes by itself, or after reopening", () => {
   const value = sharing({
     state: "unavailable",
@@ -206,6 +253,20 @@ test("the input says that a conversation is being opened, and nothing of a look 
   );
 });
 
+test("the input names nobody while MetaWork closes what it had open itself", () => {
+  for (const state of ["idle", "busy"]) {
+    assert.equal(says(sharing({ state })), null);
+    assert.equal(
+      sharedPlaceholder(sharing({ state }), true),
+      "shared.placeholder.closing",
+    );
+    assert.equal(
+      sharedPlaceholder(sharing({ state }, { send: true }), true),
+      null,
+    );
+  }
+});
+
 test("a row is marked only while something is to be said", () => {
   const row = (state) => ({ state, product: "metacodes" });
   assert.equal(sharedRowMark(undefined), null);
@@ -214,6 +275,10 @@ test("a row is marked only while something is to be said", () => {
   assert.equal(sharedRowMark(row("held_busy")).mark, "busy");
   assert.equal(sharedRowMark(row("held_idle")).mark, "open");
   assert.equal(sharedRowMark(row("deleted")).mark, "deleted");
+  assert.deepEqual(sharedRowMark(row("too_large")), {
+    mark: "folder",
+    label: "shared.row.too_large",
+  });
   assert.equal(sharedRowMark(row("unavailable")).mark, "folder");
 });
 
@@ -239,12 +304,59 @@ test("going on from the shared copy is told until it is dismissed", () => {
     "shared.from_copy",
     "shared.wakeups_ended",
   ]);
-  assert.deepEqual(sharedNotes(sharing({ messageReturned: true })), [
-    "shared.message_returned",
-  ]);
   assert.deepEqual(sharedNotes(sharing({ editReturned: true })), [
     "shared.edit_returned",
   ]);
+});
+
+test("the shared copy is told of without a word on permissions, and its deletion names the folder", () => {
+  // What a Task remembers is MetaWork's own, whichever copy it goes on from.
+  for (const id of ["shared.from_copy", "shared.open_from_copy_body"]) {
+    assert.doesNotMatch(translate("zh-CN", id), /授权|允许/);
+    assert.doesNotMatch(translate("en-US", id), /allow|permission/i);
+  }
+  const deleted = "task.delete_confirm_shared";
+  assert.match(translate("zh-CN", deleted), /共享文件夹.*MetaCodes/);
+  assert.match(translate("en-US", deleted), /shared folder.*MetaCodes/);
+});
+
+test("a message that came back names another application only when that wrote last", () => {
+  const returned = (content) =>
+    sharedNotes(sharing({ messageReturned: true, content }));
+  assert.deepEqual(returned({ writer: "metacodes" }), [
+    "shared.message_returned",
+  ]);
+  // MetaWork's own edit came to nothing, or nobody can say who it was.
+  for (const content of [{ writer: "metawork" }, { writer: "other" }, null])
+    assert.deepEqual(returned(content), ["shared.message_returned_changed"]);
+  // The message itself does not know who it was.
+  for (const id of [
+    "shared.message_returned_changed",
+    "mutation.reason.conversation_moved_on",
+  ]) {
+    assert.doesNotMatch(translate("zh-CN", id), /应用|MetaCodes|窗口/);
+    assert.doesNotMatch(translate("en-US", id), /another app|MetaCodes/i);
+  }
+});
+
+test("an edit is said to have changed nothing only when that is known", () => {
+  const unchanged = {
+    "zh-CN": /未作任何改动|没有改动/,
+    "en-US": /nothing was changed|was not changed/i,
+  };
+  for (const [locale, claim] of Object.entries(unchanged)) {
+    // Refused before anything was taken back.
+    for (const reason of [
+      "edit_continued_elsewhere",
+      "rewind_position_rejected",
+    ])
+      assert.match(translate(locale, `mutation.reason.${reason}`), claim);
+    // AgentCore did not say how the rewind went: the shared copy may be shorter.
+    assert.doesNotMatch(
+      translate(locale, "mutation.reason.rewind_failed"),
+      claim,
+    );
+  }
 });
 
 const segments = (overrides = {}) => ({
@@ -306,6 +418,17 @@ test("what others wrote is still there after a restart, each part with its own m
     shown(0, segments({ state: "gone", version: null }), held, false),
     [theirs, "shared.messages.gone", []],
   );
+  // MetaCodes has nothing of what MetaWork was cut off in.
+  const broken = segments({ state: "gone", version: null });
+  broken.items = broken.items.map((item) => ({
+    ...item,
+    kind: "interrupted_run",
+  }));
+  assert.deepEqual(shown(0, broken, held, false), [
+    "shared.messages.metawork",
+    "shared.messages.unknown",
+    [],
+  ]);
 });
 
 test("each part goes behind the Run it follows, and waits for Runs that are not loaded", () => {

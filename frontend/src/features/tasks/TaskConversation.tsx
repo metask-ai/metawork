@@ -152,6 +152,10 @@ export function TaskConversation({
         revision={snapshot.revision}
         responseDisabled={unavailable}
         execution={snapshot.execution}
+        historyUnconfirmed={
+          snapshot.capabilities.taskHistoryPersistenceHealth ===
+          "outcome_unknown"
+        }
         fileChangesEnabled={snapshot.capabilities.typedFileChanges}
         outputsEnabled={snapshot.capabilities.typedOutputs}
         onShowOutputs={given.onShowOutputs}

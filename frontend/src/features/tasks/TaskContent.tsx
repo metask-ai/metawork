@@ -766,6 +766,9 @@ type TaskContentProps = {
   responseDisabled: boolean;
   /** What starting the execution process meets now (#701). */
   execution?: ExecutionStatus;
+  /** Nobody can tell yet whether the last change of the history was saved: no
+   * message begins a turn before that. */
+  historyUnconfirmed?: boolean;
   fileChangesEnabled: boolean;
   outputsEnabled: boolean;
   webLink: MarkdownWebLink;
@@ -875,6 +878,7 @@ export function TaskContent({
   revision,
   responseDisabled,
   execution,
+  historyUnconfirmed = false,
   fileChangesEnabled,
   outputsEnabled,
   onShowOutputs: onShowOutputsProp,
@@ -1217,6 +1221,7 @@ export function TaskContent({
     ],
   );
 
+  const waitsForHistory = historyUnconfirmed && !isRunInFlight(task);
   const renderSubmission = useCallback(
     (record: ReadingSubmission) => {
       // The reading plan places later Run inputs at their submission anchors.
@@ -1246,7 +1251,9 @@ export function TaskContent({
               <p className="projection-note">
                 {t(
                   record.state === "waiting"
-                    ? "input.waiting"
+                    ? waitsForHistory
+                      ? "input.waiting_for_history"
+                      : "input.waiting"
                     : record.state === "cancelled"
                       ? "input.cancelled"
                       : "input.unexecuted",
@@ -1388,6 +1395,7 @@ export function TaskContent({
       taskId,
       taskTitle,
       task?.compactBlocker,
+      waitsForHistory,
       onCompact,
       onInspectDraft,
       responseDisabled,

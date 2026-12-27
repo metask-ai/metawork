@@ -392,6 +392,69 @@ const Rig = struct {
         try self.control.startCustomProviders(f.models_ports.testing.files(self.configuration.path()), self.vault.capability());
     }
 
+    /// No Run reads a picture here.
+    fn nothingToRead(_: *anyopaque) control_api.SharedDirectory {
+        unreachable;
+    }
+
+    /// A person is asked about each way to read the shared sessions directory,
+    /// by the rule of MetaWork's data.
+    fn expectSharedAsked(self: *Rig) !void {
+        const directory = try std.fs.path.join(allocator, &.{ self.root, shared_home_name, ".metask", "sessions" });
+        defer allocator.free(directory);
+        self.control.setSharingPort(.{ .context = self, .new_task_root_fn = notShared, .directory_fn = nothingToRead, .directory = .{ .named = directory, .real = directory } });
+        defer self.control.setSharingPort(null);
+        const task_id = try self.control.createTask(.{
+            .workspace_root = self.workspace,
+            .trust = .explicitly_trusted,
+            .approval_mode = .manual,
+        }, try control_api.TestSupport.fixtureModelSelection(&self.control));
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const file = try std.fs.path.join(arena, &.{ directory, "projects", "transcript.jsonl" });
+        const above = std.fs.path.dirname(directory).?;
+        _ = try self.play(task_id, &.{
+            .{ .tool = "Read", .raw = try std.json.Stringify.valueAlloc(arena, .{ .file_path = file }, .{}) },
+            .{ .tool = "Grep", .raw = try std.json.Stringify.valueAlloc(arena, .{ .pattern = "x", .path = above }, .{}) },
+            .{ .tool = "Glob", .raw = try std.json.Stringify.valueAlloc(arena, .{ .pattern = "*", .path = directory }, .{}) },
+            .{ .tool = "Bash", .raw = try std.json.Stringify.valueAlloc(arena, .{ .command = try std.fmt.allocPrint(arena, "ls '{s}'", .{directory}) }, .{}) },
+        }, &.{
+            .{ .tool = "Read", .answer = .deny_once },
+            .{ .tool = "Grep", .answer = .allow_once },
+            .{ .tool = "Glob", .answer = .allow_once },
+            .{ .tool = "Bash", .answer = .deny_once },
+        });
+        // So is one on all of the directory above, whatever ends its path. Each
+        // is denied, and never runs. In a Task of their own: what was asked before
+        // is in its view as well.
+        const commands_id = try self.control.createTask(.{
+            .workspace_root = self.workspace,
+            .trust = .explicitly_trusted,
+            .approval_mode = .manual,
+        }, try control_api.TestSupport.fixtureModelSelection(&self.control));
+        const task = self.control.testTask(commands_id).?;
+        const home = std.fs.path.dirname(above).?;
+        for ([_][]const u8{ "/.metask", "/.metask -a", "/.metask/", "/.metask/ -a", "/.metask | head", "'/.metask'", "\"/.metask/\"" }) |ending| {
+            errdefer std.debug.print("ls {s}\n", .{ending});
+            const command = try std.fmt.allocPrint(arena, "D='{s}'; ls \"$D\"{s}", .{ home, ending });
+            const before = task.runtime.pending_ui_request_id;
+            const run_id = try self.begin(commands_id, &.{.{ .tool = "Bash", .raw = try std.json.Stringify.valueAlloc(arena, .{ .command = command }, .{}) }});
+            const request_id = try self.awaitPrompt(commands_id, before);
+            const card = try self.control.writeViewFixture(try arena.alloc(u8, 512 * 1024), .{ .task_id = commands_id });
+            try std.testing.expect(std.mem.indexOf(u8, card, "\"reason\":{\"kind\":\"sensitive_command\",\"place\":\"metawork_data\"}") != null);
+            // It is a fixed rule that asks: to that there is no answer for more
+            // than once.
+            try std.testing.expect(std.mem.indexOf(u8, card, "\"allow_session\"") == null);
+            try self.control.respondUi(commands_id, run_id, request_id, .{ .permission = .deny_once });
+            _ = try self.settle(commands_id, run_id);
+        }
+    }
+
+    fn notShared(_: *anyopaque) ?[]const u8 {
+        return null;
+    }
+
     fn turn(self: *Rig) !void {
         try self.control.drainAgentEvents();
         self.control.syncLifecycle();
@@ -554,6 +617,7 @@ test "full_access works beside a shared sessions directory with parentheses and 
         const written = rig.tmp.dir.statFile(io, shared_session_name ++ "/handoff.request", .{});
         // The rules are what stops it: without them the same call writes.
         if (target == .shared_session) try std.testing.expectError(error.FileNotFound, written) else _ = try written;
+        if (target == .shared_session) try rig.expectSharedAsked();
     }
 }
 
