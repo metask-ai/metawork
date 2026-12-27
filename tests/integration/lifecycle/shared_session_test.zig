@@ -794,8 +794,15 @@ const Calls = struct {
     mutex: std.Io.Mutex = .init,
     kept: [256]Call = undefined,
     count: usize = 0,
+    /// How often a turn was brought further, and the whole reads that did since
+    /// its last step.
+    moved_on: u64 = 0,
+    whole_reads: [128]u64 = undefined,
+    whole_read_count: usize = 0,
 
-    const What = enum { open, confirm, turns, read_shared, bounds, query_skills, refresh_skills, prepare_run, export_checkpoint, answer_handoff };
+    /// A scan of the Skills is in here twice: while it waits for a thread, and
+    /// while it is made.
+    const What = enum { open, confirm, turns, read_shared, bounds, scan_queued, scan, query_skills, refresh_skills, prepare_run, export_checkpoint, answer_handoff };
     const Call = struct {
         what: What,
         began: std.Io.Timestamp,
@@ -819,6 +826,46 @@ const Calls = struct {
         const call = &self.kept[at % self.kept.len];
         call.took_ms = call.began.durationTo(.now(io, .awake)).toMilliseconds();
         call.reads = reads;
+    }
+
+    /// The turn reached a step it had not been at.
+    fn stepped(self: *Calls) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.moved_on += 1;
+        self.whole_read_count = 0;
+    }
+
+    /// All of the shared copy was read for `what`. That brings a turn further
+    /// once: the same read made again before its next step does not.
+    fn readWhole(self: *Calls, what: []const u8) void {
+        const read = std.hash.Wyhash.hash(0, what);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (std.mem.indexOfScalar(u64, self.whole_reads[0..self.whole_read_count], read) != null) return;
+        if (self.whole_read_count == self.whole_reads.len) return;
+        self.whole_reads[self.whole_read_count] = read;
+        self.whole_read_count += 1;
+        self.moved_on += 1;
+    }
+
+    fn movedOn(self: *Calls) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.moved_on;
+    }
+
+    /// How long the calls of one kind took since `since`, one under way as far
+    /// as it is.
+    fn spent(self: *Calls, what: What, since: std.Io.Timestamp) i64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var sum: i64 = 0;
+        for (self.kept[0..@min(self.count, self.kept.len)]) |*call| {
+            if (call.what != what or since.durationTo(call.began).toMilliseconds() < 0) continue;
+            sum += call.took_ms orelse call.began.durationTo(.now(io, .awake)).toMilliseconds();
+        }
+        return sum;
     }
 
     const Whole = struct { reads: u64 = 0, ms: i64 = 0 };
@@ -859,9 +906,156 @@ const Calls = struct {
 /// Outlives every Rig, as `stuck` does.
 var calls: Calls = .{};
 
+/// Scans of the Skills on their way through the Host's workers: how long each
+/// waits for one, and how long it takes then.
+const Scans = struct {
+    const ports = @FieldType(@FieldType(control_api.Runtime, "skill"), "ports");
+    const Executor = @FieldType(ports, "executor");
+    const Job = @typeInfo(@typeInfo(@FieldType(Executor, "enqueue_fn")).pointer.child).@"fn".params[1].type.?;
+    const Enqueued = @typeInfo(@typeInfo(@FieldType(Executor, "enqueue_fn")).pointer.child).@"fn".return_type.?;
+    const Slot = struct { job: ?Job = null, queued: usize = 0 };
+
+    mutex: std.Io.Mutex = .init,
+    executor: Executor = undefined,
+    slots: [8]Slot = @splat(.{}),
+
+    fn around(self: *Scans, executor: Executor) Executor {
+        self.* = .{ .executor = executor };
+        return .{ .context = self, .enqueue_fn = enqueue, .cancel_fn = cancel };
+    }
+
+    fn enqueue(context: *anyopaque, job: Job) Enqueued {
+        const self: *Scans = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(io);
+        const unused = for (&self.slots) |*slot| {
+            if (slot.job == null) break slot;
+        } else null;
+        if (unused) |slot| slot.* = .{ .job = job, .queued = calls.begin(.scan_queued) };
+        self.mutex.unlock(io);
+        const slot = unused orelse return self.executor.enqueue(job);
+        self.executor.enqueue(.{ .identity = job.identity, .context = slot, .execute_fn = execute, .cancel_fn = cancelled }) catch |err| {
+            _ = take(slot);
+            return err;
+        };
+    }
+
+    fn cancel(context: *anyopaque, identity: *anyopaque) bool {
+        const self: *Scans = @ptrCast(@alignCast(context));
+        return self.executor.cancel(identity);
+    }
+
+    fn take(slot: *Slot) Job {
+        scans.mutex.lockUncancelable(io);
+        defer scans.mutex.unlock(io);
+        defer slot.job = null;
+        calls.end(slot.queued, 0);
+        return slot.job.?;
+    }
+
+    fn execute(context: *anyopaque) void {
+        const job = take(@ptrCast(@alignCast(context)));
+        const call = calls.begin(.scan);
+        defer calls.end(call, 0);
+        job.execute_fn(job.context);
+    }
+
+    fn cancelled(context: *anyopaque) void {
+        const job = take(@ptrCast(@alignCast(context)));
+        job.cancel_fn(job.context);
+    }
+};
+
+/// Outlives every Rig, as `stuck` does.
+var scans: Scans = .{};
+
+/// Tells of every whole read of the shared copy when it ends. AgentCore reads
+/// all of it for each page, and one call on the Session asks for many.
+const WholeReads = struct {
+    var api: wire.ApiV1 = undefined;
+    var transcript: wire.TranscriptApiV1 = undefined;
+    var read_messages: wire.JsonRequestFnV1 = undefined;
+
+    fn watch(runtime: *f.lifecycle.Runtime) void {
+        api = runtime.api.raw.*;
+        transcript = api.transcript.?.*;
+        read_messages = transcript.read_messages.?;
+        transcript.read_messages = read;
+        api.transcript = &transcript;
+        runtime.api = .{ .raw = &api };
+    }
+
+    fn read(runtime: ?*wire.RuntimeHandle, request: wire.BytesViewV1, result: ?*wire.OwnedBytesV1, diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const status = read_messages(runtime, request, result, diagnostic);
+        if (status == wire.STATUS_OK) calls.readWhole(f.sdk.borrowedBytes(request) catch "");
+        return status;
+    }
+};
+
+/// How long a turn is waited for. One over a shared copy near its limit reads
+/// all of it many times, so it has longer in all, but only for as long as it
+/// gets further: a whole read ended, a step was reached or the history was
+/// written. A call that does not come back is none of that, nor is anything
+/// that is tried again.
+const Patience = struct {
+    in_all_ms: i64 = 30_000,
+    moved_on: u64 = 0,
+    moved_on_ms: i64 = 0,
+
+    const heavy: Patience = .{ .in_all_ms = 120_000 };
+    const without_progress_ms = 30_000;
+    const Over = enum { no_progress, limit_in_all };
+
+    fn look(self: *Patience, now_ms: i64, moved_on: u64) ?Over {
+        if (moved_on != self.moved_on) {
+            self.moved_on = moved_on;
+            self.moved_on_ms = now_ms;
+        }
+        if (now_ms > self.in_all_ms) return .limit_in_all;
+        return if (now_ms - self.moved_on_ms > without_progress_ms) .no_progress else null;
+    }
+};
+
+test "a turn over a large shared copy is waited for while it gets further, and not for what is tried again and again" {
+    const Turn = enum { scan_fails_again_and_again, scan_does_not_come_back, same_read_again_and_again, same_step_again_and_again, reads_on, reads_on_and_stops, small_and_reads_on };
+    for ([_]struct { turn: Turn, over: Patience.Over, after_s: i64 }{
+        .{ .turn = .scan_fails_again_and_again, .over = .no_progress, .after_s = 31 },
+        .{ .turn = .scan_does_not_come_back, .over = .no_progress, .after_s = 31 },
+        .{ .turn = .same_read_again_and_again, .over = .no_progress, .after_s = 31 },
+        .{ .turn = .same_step_again_and_again, .over = .no_progress, .after_s = 31 },
+        .{ .turn = .reads_on, .over = .limit_in_all, .after_s = 121 },
+        .{ .turn = .reads_on_and_stops, .over = .no_progress, .after_s = 71 },
+        .{ .turn = .small_and_reads_on, .over = .limit_in_all, .after_s = 31 },
+    }) |case| {
+        errdefer std.debug.print("the turn: {t}\n", .{case.turn});
+        var made: Calls = .{};
+        var progress: Progress = .{ .calls = &made, .began = .now(io, .awake), .operation_id = "", .run_before = 0 };
+        var patience: Patience = if (case.turn == .small_and_reads_on) .{} else .heavy;
+        var second: i64 = 0;
+        // No time passes here: `second` is what the turn is told it is.
+        const over = while (second < 200) : (second += 1) {
+            switch (case.turn) {
+                .scan_fails_again_and_again => for ([_]Calls.What{ .scan_queued, .scan, .query_skills }) |what| made.end(made.begin(what), 0),
+                .scan_does_not_come_back => if (second == 0) {
+                    _ = made.begin(.scan);
+                },
+                .same_read_again_and_again => {
+                    made.end(made.begin(.turns), 1);
+                    made.readWhole("from the first message on");
+                },
+                .same_step_again_and_again => progress.reach(.opened, true),
+                .reads_on, .reads_on_and_stops, .small_and_reads_on => if (@mod(second, 20) == 0 and (case.turn != .reads_on_and_stops or second <= 40)) made.readWhole(std.mem.asBytes(&second)),
+            }
+            if (patience.look(second * 1_000, made.movedOn())) |over| break over;
+        } else return error.WaitedOnAndOn;
+        try std.testing.expectEqual(case.over, over);
+        try std.testing.expectEqual(case.after_s, second);
+    }
+}
+
 /// How far a turn got: every change of what the app knows of it, and when. It
 /// says nothing of what was said, and names no path.
 const Progress = struct {
+    calls: *Calls = &calls,
     began: std.Io.Timestamp,
     operation_id: []const u8,
     run_before: u64,
@@ -906,6 +1100,12 @@ const Progress = struct {
 
     fn sinceBegan(self: *const Progress) i64 {
         return self.began.durationTo(.now(io, .awake)).toMilliseconds();
+    }
+
+    /// Another number whenever the turn got further. What `Seen` has is no
+    /// measure of that: much of it goes back and forth.
+    fn movedOn(self: *const Progress, rig: *Rig) u64 {
+        return self.calls.movedOn() + rig.host.refusing.written.load(.acquire);
     }
 
     fn conversationOf(task: *const state.Task) []const u8 {
@@ -987,7 +1187,9 @@ const Progress = struct {
     }
 
     fn reach(self: *Progress, step: Step, reached: bool) void {
-        if (reached and self.steps.get(step) == null) self.steps.set(step, self.looked_ms);
+        if (!reached or self.steps.get(step) != null) return;
+        self.steps.set(step, self.looked_ms);
+        self.calls.stepped();
     }
 
     /// One line: when each step was seen, what the message waited for, and what
@@ -998,8 +1200,9 @@ const Progress = struct {
         for (std.enums.values(Step)) |step| if (self.steps.get(step)) |at| print(" {t} {d}", .{ step, at });
         print("; waited for:", .{});
         for (std.enums.values(state.InputWaitReason)) |reason| if (self.waited.get(reason) != 0) print(" {t} {d}", .{ reason, self.waited.get(reason) });
-        const before = calls.whole(self.began, self.steps.get(.begun) orelse std.math.maxInt(i64));
-        const all = calls.whole(self.began, std.math.maxInt(i64));
+        print("; Skill scans waited {d} ms for a thread and took {d} ms", .{ self.calls.spent(.scan_queued, self.began), self.calls.spent(.scan, self.began) });
+        const before = self.calls.whole(self.began, self.steps.get(.begun) orelse std.math.maxInt(i64));
+        const all = self.calls.whole(self.began, std.math.maxInt(i64));
         print("; whole reads before the Run {d} in {d} ms, after it {d} in {d} ms; {d} passes, the longest {d} ms; last change at {d}\n", .{ before.reads, before.ms, all.reads - before.reads, all.ms - before.ms, self.passes, self.longest_pass_ms, self.changed_ms });
     }
 
@@ -1022,7 +1225,7 @@ const Progress = struct {
         print("{s}", .{self.storage[0..self.len]});
         if (self.left_out != 0) print("  and {d} more changes\n", .{self.left_out});
         print("calls to AgentCore since then, those that read the whole copy or took 100 ms:\n", .{});
-        calls.tell(self.began);
+        self.calls.tell(self.began);
         print("workers that have the Task: {d}, a restore {}, shared call {}, letting go {?t}; events waiting: {d}\n", .{ task.runtime.worker_leases.liveCount(), task.runtime.restore_job != null, task.sharing_job != null, task.runtime.let_go, control.agent_runtime.pendingEventCount(task.runtime.routeId()) });
         for (control.skill.workspaces) |*entry| if (entry.*) |*workspace|
             print("skills of workspace {d}: job {?t}, asked {d}, done {d}, to be asked again {}\n", .{ workspace.id, if (workspace.job) |job| job.state.load(.acquire) else null, workspace.control.request_generation, workspace.control.completed_generation, workspace.reschedule_pending });
@@ -1218,8 +1421,13 @@ const Stuck = struct {
         try stuck.opening();
         const call = calls.begin(.open);
         // A new one has nothing to read.
-        defer calls.end(call, @intFromBool(given.saved_session == .open));
+        var reads: u64 = 0;
+        defer calls.end(call, reads);
         var route = try stuck.port.vtable.create_session_route(context, given);
+        if (given.saved_session == .open) {
+            reads = 1;
+            calls.readWhole("to open it");
+        }
         _ = stuck.opened.fetchAdd(1, .acq_rel);
         route.session = stuck.sessionAround(route.session);
         return route;
@@ -1229,8 +1437,13 @@ const Stuck = struct {
         errdefer |err| stuck.not_opened = err;
         try stuck.opening();
         const call = calls.begin(.open);
-        defer calls.end(call, @intFromBool(given.session.saved_session == .open));
+        var reads: u64 = 0;
+        defer calls.end(call, reads);
         var route = try stuck.port.vtable.restore_session_route(context, given);
+        if (given.session.saved_session == .open) {
+            reads = 1;
+            calls.readWhole("to open it");
+        }
         _ = stuck.opened.fetchAdd(1, .acq_rel);
         route.session = stuck.sessionAround(route.session);
         return route;
@@ -1428,6 +1641,8 @@ const Rig = struct {
     /// is started with. For `across_link`.
     linked: ?struct { given: []const u8, closed: [2][]const u8 } = null,
     place_wait_ms: i64 = 10_000,
+    /// `makeHeavy` made its shared copy.
+    heavy: bool = false,
     provider: Provider,
     vault: Vault = .{},
     /// Whether a Task created now is to be shared.
@@ -1569,6 +1784,7 @@ const Rig = struct {
             // Control has it from here on.
             connection = null;
             errdefer self.control.deinit();
+            self.control.skill.ports.executor = scans.around(self.control.skill.ports.executor);
             self.typed_history.fixture_restore = null;
             self.control.setSharingPort(.{ .context = rig, .new_task_root_fn = newTaskRoot, .directory_fn = directoryNow });
             if (rig.studio) |studio| studio.opens(&self.control);
@@ -1621,6 +1837,7 @@ const Rig = struct {
             // AgentCore's settings are the process's, so what a Runtime without
             // the directory answers is had from the one that has it.
             runtime.shares_sessions = rig.core_shares;
+            if (rig.heavy) WholeReads.watch(runtime);
             self.core = .{ .here = runtime };
         }
 
@@ -1844,6 +2061,8 @@ const Rig = struct {
         var operation: [48]u8 = undefined;
         const operation_id = try std.fmt.bufPrint(&operation, "send-{d}-{x}", .{ task_id, std.hash.Wyhash.hash(0, text) });
         var progress: Progress = .start(self.task(task_id), operation_id);
+        var patience: Patience = if (self.heavy) .heavy else .{};
+        patience.moved_on = progress.movedOn(self);
         const sent = try self.host.control.sendInput(operation_id, task_id, .{ .text = text });
         try std.testing.expectEqual(.accepted, sent.outcome);
         while (true) : (try self.nextPass()) {
@@ -1855,7 +2074,11 @@ const Rig = struct {
                 std.debug.print("the message was given back: {?t}, last restore {?t}; the conversation: {any}\n", .{ submission.reason, current.runtime.last_restore_failure, current.sharing });
                 return error.MessageNotSent;
             };
-            if (progress.sinceBegan() > 30_000) {
+            if (patience.look(progress.sinceBegan(), progress.movedOn(self))) |over| {
+                switch (over) {
+                    .no_progress => std.debug.print("no progress for {d} ms, the last of it at {d} ms; ", .{ Patience.without_progress_ms, patience.moved_on_ms }),
+                    .limit_in_all => std.debug.print("the limit of {d} ms in all is over, the last progress was at {d} ms; ", .{ patience.in_all_ms, patience.moved_on_ms }),
+                }
                 std.debug.print("the turn did not end: operation {any}, last restore {?t}; the conversation: {any}\n", .{ current.runtime.active_operation, current.runtime.last_restore_failure, current.sharing });
                 progress.tell(self, task_id);
                 return error.TurnNotSettled;
@@ -2541,6 +2764,7 @@ const Rig = struct {
     /// conversation of that length was summed up on the way, unless nobody did.
     /// What it is then: `said` tells the Task that MetaWork wrote all of it.
     fn makeHeavy(self: *Rig, arena: std.mem.Allocator, id: *const [24]u8, size: u64, summed_up: bool) !Heavy {
+        self.heavy = true;
         const directory = try self.sessionDirectory(arena, id);
         const path = try std.fs.path.join(arena, &.{ directory, "transcript.jsonl" });
         const text = try self.dir.readFileAlloc(io, path, arena, .limited(4 * 1024 * 1024));
