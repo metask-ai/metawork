@@ -4,17 +4,20 @@ import {
   PreviewImageSecurityError as StaleSecurity,
 } from "./preview-image-pool.ts";
 import type { NativeSdkJson } from "@native-sdk/cli";
-import type {
-  FileDescriptionResult,
-  FilePreview,
-  FilePreviewLoadOptions,
-  FilePreviewResponse,
-  FileTarget,
-  MediaTarget,
-  MediaThumbnailResult,
-  FilePreviewPlayback,
-  ThumbnailTarget,
-  WorkspaceDirectory,
+import {
+  documentFormats,
+  type FileDescriptionResult,
+  type FilePreview,
+  type FilePreviewDocument,
+  type FilePreviewLoadOptions,
+  type FilePreviewReason,
+  type FilePreviewResponse,
+  type FileTarget,
+  type MediaTarget,
+  type MediaThumbnailResult,
+  type FilePreviewPlayback,
+  type ThumbnailTarget,
+  type WorkspaceDirectory,
 } from "../contracts/contracts.ts";
 import { commands } from "../contracts/commands.ts";
 import {
@@ -48,6 +51,9 @@ function delay(ms: number, signal: AbortSignal) {
 
 type Invoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
 type PlaybackDescriptor = NonNullable<FilePreviewResponse["video" | "audio"]>;
+type DocumentDescriptor = NonNullable<FilePreviewResponse["document"]>;
+/** What the documents of this window's open tabs may hold together. */
+const maxDocumentBytesHeld = 256 * 1024 * 1024;
 /** Loads what an address the Host gave stands for, whole. */
 type LoadAddress = (address: string, signal: AbortSignal) => Promise<Blob>;
 const loadAddress: LoadAddress = async (address, signal) => {
@@ -78,7 +84,7 @@ function mediaKey(target: ThumbnailTarget): string {
   }
 }
 
-const failed = (reason?: "capacity"): FilePreview => ({
+const failed = (reason?: FilePreviewReason): FilePreview => ({
   state: "error",
   content: "",
   truncated: false,
@@ -100,6 +106,10 @@ export class FilePreviewLoader {
   private readonly generation: () => string | undefined;
   private readonly images: PreviewImagePool;
   private readonly playbacks = new Map<() => void, string>();
+  private readonly documents = new Map<
+    () => void,
+    { epoch: string; bytes: number }
+  >();
   private readonly loadAddress: LoadAddress;
   constructor(
     invoke: Invoke,
@@ -119,6 +129,7 @@ export class FilePreviewLoader {
     this.epoch = null;
     this.images.clear();
     for (const release of this.playbacks.keys()) release();
+    for (const release of this.documents.keys()) release();
     for (const notify of this.epochWaiters) notify();
   }
   observeSecurityEpoch(epoch: string) {
@@ -128,6 +139,8 @@ export class FilePreviewLoader {
     this.images.observeSecurityEpoch(epoch);
     for (const [release, ownerEpoch] of this.playbacks)
       if (ownerEpoch !== epoch) release();
+    for (const [release, held] of this.documents)
+      if (held.epoch !== epoch) release();
     for (const notify of this.epochWaiters) notify();
   }
   private waitForNewEpoch(previous: string | null, signal: AbortSignal) {
@@ -437,7 +450,7 @@ export class FilePreviewLoader {
           }
           if (response.state === "stale_security") throw new StaleSecurity();
           const played = response.video ?? response.audio;
-          const descriptor = played ?? response.image;
+          const descriptor = played ?? response.document ?? response.image;
           if (!descriptor)
             return {
               state: response.state,
@@ -466,6 +479,40 @@ export class FilePreviewLoader {
               release,
             };
           }
+          // Everything else is taken whole, and the Host's copy given back.
+          const fetched = async (valid: () => boolean) => {
+            const releaseReceipt = await this.images.receive(signal, priority);
+            try {
+              const bytes = await this.loadAddress(
+                descriptor.address,
+                signal,
+              ).catch(() => null);
+              check(signal);
+              await releaseHost();
+              check(signal);
+              if (!valid() || this.epoch !== descriptor.securityEpoch)
+                throw new StaleSecurity();
+              return bytes?.size === descriptor.sizeBytes ? bytes : null;
+            } finally {
+              releaseReceipt();
+            }
+          };
+          if (response.document) {
+            const held = this.holdDocument(response.document);
+            disposeReservation = held.release;
+            const bytes = await fetched(held.document.valid);
+            if (!bytes) return failed();
+            held.setBytes(bytes);
+            disposeReservation = undefined;
+            return {
+              state: "ready",
+              content: "",
+              truncated: false,
+              redacted: false,
+              document: held.document,
+              release: held.release,
+            };
+          }
           const imageDescriptor = response.image!;
           const reservation = this.images.reserve(
             {
@@ -478,22 +525,9 @@ export class FilePreviewLoader {
           // original's size travels with it.
           const { image, release: dispose } = reservation;
           disposeReservation = dispose;
-          const releaseReceipt = await this.images.receive(signal, priority);
-          try {
-            const bytes = await this.loadAddress(
-              imageDescriptor.address,
-              signal,
-            ).catch(() => null);
-            check(signal);
-            await releaseHost();
-            check(signal);
-            if (!image.valid() || this.epoch !== imageDescriptor.securityEpoch)
-              throw new StaleSecurity();
-            if (bytes?.size !== imageDescriptor.sizeBytes) return failed();
-            reservation.setSource(bytes);
-          } finally {
-            releaseReceipt();
-          }
+          const bytes = await fetched(image.valid);
+          if (!bytes) return failed();
+          reservation.setSource(bytes);
           disposeReservation = undefined;
           return {
             state: "ready",
@@ -527,6 +561,51 @@ export class FilePreviewLoader {
       sessionSignal.removeEventListener("abort", abort);
       options.signal?.removeEventListener("abort", abort);
     }
+  }
+
+  /// Room for one document of an open tab, and its bytes until it is let go.
+  private holdDocument({
+    mediaType,
+    version,
+    sizeBytes,
+    securityEpoch,
+  }: DocumentDescriptor) {
+    let total = sizeBytes;
+    for (const held of this.documents.values()) total += held.bytes;
+    if (total > maxDocumentBytesHeld) throw new Capacity();
+    let valid = true;
+    let bytes: Blob | null = null;
+    const listeners = new Set<() => void>();
+    const release = () => {
+      if (!valid) return;
+      valid = false;
+      bytes = null;
+      this.documents.delete(release);
+      for (const notify of listeners) notify();
+      listeners.clear();
+    };
+    this.documents.set(release, { epoch: securityEpoch, bytes: sizeBytes });
+    const document: FilePreviewDocument = {
+      format: documentFormats[mediaType],
+      get bytes() {
+        return bytes;
+      },
+      version,
+      valid: () => valid,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    };
+    return {
+      document,
+      release,
+      setBytes: (value: Blob) => {
+        if (valid) bytes = value;
+      },
+    };
   }
 
   /// One of the few files that may be played at once: its address, until it

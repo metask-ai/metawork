@@ -4,7 +4,8 @@
 // `steps <count> <at> <tokens>` the next turn first makes that many Bash
 // calls, and only the call numbered <at> reports <tokens>. After
 // `write <path>` the next turn first makes one Write call for that path, and
-// after `call <tool> <input>` one of the tool whose name is or begins with that.
+// after `call <tool> <input>` one of the tool whose name is or begins with that,
+// followed by one for each `then <tool> <input>` said after it.
 // Between `cut` and `mend` the connection breaks in the middle of every answer
 // that is no tool call. After `half` the next such answer stops in its middle,
 // and no more of it comes. After `refuse summaries` a summary is answered with an
@@ -30,7 +31,7 @@ let steps = { count: 0, at: 0, tokens: 0 };
 let step = 0;
 let calls = 0;
 let writing = null;
-let calling = null;
+let calling = [];
 let cutting = false;
 let halving = false;
 let turns = [];
@@ -67,11 +68,12 @@ const server = createServer((request, response) => {
       response.end('{"error":{"message":"no answer today"}}');
       return;
     }
+    const next = calling[0];
     const tool =
-      calling &&
-      (tools.find(({ name }) => name === calling.tool) ??
-        tools.find(({ name }) => name.startsWith(calling.tool)));
-    if (tools.length !== 0 && calling && !tool) {
+      next &&
+      (tools.find(({ name }) => name === next.tool) ??
+        tools.find(({ name }) => name.startsWith(next.tool)));
+    if (tools.length !== 0 && next && !tool) {
       response.writeHead(400, { "content-type": "application/json" });
       response.end('{"error":{"message":"that tool was not offered"}}');
       return;
@@ -95,9 +97,8 @@ const server = createServer((request, response) => {
     const reported = working && (step += 1) === steps.at;
     const file_path = working ? null : writing;
     if (file_path !== null) writing = null;
-    const called = working || file_path !== null ? null : calling;
-    if (called !== null) calling = null;
-    if (working || file_path !== null || called !== null) calls += 1;
+    const called = working || file_path !== null ? undefined : calling.shift();
+    if (working || file_path !== null || called) calls += 1;
     else if (cutting || halving) {
       const partly = protocolTextSse("anthropic", "Partly answered");
       response.write(
@@ -116,7 +117,7 @@ const server = createServer((request, response) => {
             file_path,
             content: `step ${calls}`,
           })
-        : called !== null
+        : called
           ? protocolToolSse("anthropic", calls, tool.name, called.input)
           : protocolTextSse("anthropic", "Answered.");
     const answer = () =>
@@ -142,11 +143,12 @@ commands.on("line", (line) => {
   }
   if (command === "refuse") refuseSummaries = true;
   if (command === "write") writing = line.slice("write ".length);
-  if (command === "call")
-    calling = {
+  if (command === "call") calling = [];
+  if (command === "call" || command === "then")
+    calling.push({
       tool: values[0],
-      input: JSON.parse(line.slice(`call ${values[0]} `.length)),
-    };
+      input: JSON.parse(line.slice(`${command} ${values[0]} `.length)),
+    });
   if (command === "cut") cutting = true;
   if (command === "mend") cutting = false;
   if (command === "half") halving = true;

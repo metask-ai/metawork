@@ -4434,9 +4434,10 @@ test("Native SDK use needs no compatibility seam", () => {
   // prepared; the URL is built only from the site owner's port and the name
   // the request rules accept.
   assert.equal([...platformAdapter.matchAll(/\.activate\(/g)].length, 2);
+  // A file that is no web page is a site of that one file.
   assert.match(
     platformAdapter,
-    /self\.site = try sites\.prepare\(self\.root, self\.root_kind, self\.relative, cancelled\)/,
+    /self\.site = if \(output_file\.openKind\(self\.relative\) == \.browser\)\s*try sites\.prepare\(self\.root, self\.root_kind, self\.relative, cancelled\)\s*else\s*try sites\.prepareAlone\(self\.root, self\.relative, cancelled\);/,
   );
   // What a Workspace's root is, and so how an HTML file in it opens and how
   // much of it a site serves, is Product's to say from the Workspace's kind.

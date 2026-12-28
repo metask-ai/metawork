@@ -5,7 +5,7 @@ import type {
   RunManifest,
 } from "../../contracts/contracts.ts";
 import { findRunFileReference } from "../../stores/run-file-references.ts";
-import { isWebPageFile } from "./web-pages.ts";
+import { isHtmlFile, isPdfFile } from "./web-pages.ts";
 
 type RunTarget = { taskId: string; runId: string };
 /** The changes of one turn, or of every turn without a Run. */
@@ -76,9 +76,18 @@ export type TaskPanelTab =
 export function htmlFileTab(
   tab: TaskPanelTab | null | undefined,
 ): TaskPanelFileTab | null {
-  return tab && "displayPath" in tab && isWebPageFile(tab.displayPath)
+  return tab && "displayPath" in tab && isHtmlFile(tab.displayPath)
     ? tab
     : null;
+}
+
+/** The tab, when a page shows its file: an HTML file, or a PDF. */
+export function pageFileTab(
+  tab: TaskPanelTab | null | undefined,
+): TaskPanelFileTab | null {
+  return tab && "displayPath" in tab && isPdfFile(tab.displayPath)
+    ? tab
+    : htmlFileTab(tab);
 }
 
 /** The file a tab shows; a review, the outputs list and a web page have none. */

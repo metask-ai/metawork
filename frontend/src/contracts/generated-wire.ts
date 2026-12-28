@@ -20,6 +20,8 @@ export const rendererLocationFiles = [
   "react-dom",
   "syntax-highlight",
   "server.browser",
+  "office-preview",
+  "rolldown-runtime",
   "bootstrap.ts",
   "main.tsx",
   "App.tsx",

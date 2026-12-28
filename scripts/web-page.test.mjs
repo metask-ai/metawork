@@ -8,7 +8,8 @@ import {
 } from "../frontend/src/features/task-panel/web-page-address.ts";
 import { webPageStage } from "../frontend/src/features/task-panel/web-page-area.ts";
 import {
-  isWebPageFile,
+  isHtmlFile,
+  isPdfFile,
   WebPages,
 } from "../frontend/src/features/task-panel/web-pages.ts";
 
@@ -308,11 +309,15 @@ const report = {
 const onFile = (pageId, file, value) =>
   state(pageId, { address: null, file, ...value });
 
-test("only an HTML file is shown as a web page", () => {
+test("only an HTML file is a web page, and only a PDF is shown like one", () => {
   for (const path of ["a.html", "成果/季报.HTM", "a.b.html"])
-    assert.ok(isWebPageFile(path), path);
+    assert.ok(isHtmlFile(path), path);
   for (const path of ["a.xhtml", "html", "a.html.txt", "a.md", "a.svg"])
-    assert.ok(!isWebPageFile(path), path);
+    assert.ok(!isHtmlFile(path), path);
+  for (const path of ["a.pdf", "成果/合同.v2.PDF"])
+    assert.ok(isPdfFile(path) && !isHtmlFile(path), path);
+  for (const path of ["a.pdf.html", "pdf", "a.pdf.txt", "a.docx"])
+    assert.ok(!isPdfFile(path), path);
 });
 
 test("a file opens in its tab's page by its identity, and shows as the Host says", async () => {

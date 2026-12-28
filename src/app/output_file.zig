@@ -37,9 +37,71 @@ pub const Inspection = struct {
     header: [header_bytes]u8 = @splat(0),
     header_len: u8 = 0,
     modified: std.Io.Timestamp,
+    /// The number its disk has for the file.
+    inode: std.Io.File.INode,
 
     pub fn headerView(self: *const Inspection) []const u8 {
         return self.header[0..self.header_len];
+    }
+};
+
+/// Which file was at a path each time one was read, for as long as one Run.
+/// What a file holds does not tell it from a copy; its number does, and stays
+/// when the file is renamed. The Run's workers and AgentCore's callbacks read
+/// at the same time, so every use but the release holds the lock.
+pub const Readings = struct {
+    mutex: std.Io.Mutex = .init,
+    arena: std.heap.ArenaAllocator,
+    items: std.ArrayList(Reading) = .empty,
+
+    pub const Held = struct { size_bytes: u64, modified_ns: i96, sha256: [32]u8 };
+    const Reading = struct {
+        path: []const u8,
+        held: Held,
+        inode: std.Io.File.INode,
+
+        fn matches(self: *const Reading, path: []const u8, held: *const Held) bool {
+            return std.meta.eql(self.held, held.*) and std.mem.eql(u8, self.path, path);
+        }
+    };
+
+    pub fn init(allocator: std.mem.Allocator) Readings {
+        return .{ .arena = .init(allocator) };
+    }
+
+    /// Takes no lock: its owner is released once the Run's execution is over,
+    /// however it ended, and nothing reads through it any more.
+    pub fn deinit(self: *Readings) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// One there is no memory for is left out, and its file is then one whose
+    /// number is not known.
+    pub fn add(self: *Readings, io: std.Io, path: []const u8, read_file: *const Inspection) void {
+        // What a disk that numbers no files says of each.
+        if (read_file.inode == 0) return;
+        const held: Held = .{ .size_bytes = read_file.size_bytes, .modified_ns = read_file.modified.nanoseconds, .sha256 = read_file.sha256 };
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.items.items) |*known| if (known.inode == read_file.inode and known.matches(path, &held)) return;
+        const allocator = self.arena.allocator();
+        self.items.ensureUnusedCapacity(allocator, 1) catch return;
+        self.items.appendAssumeCapacity(.{ .path = allocator.dupe(u8, path) catch return, .held = held, .inode = read_file.inode });
+    }
+
+    /// The number of the file that held this at a path. Asked by what was read
+    /// and not by the path alone: another file may have been read there since.
+    /// Two files that held the same leave it open which one is meant.
+    pub fn inodeOf(self: *Readings, io: std.Io, path: []const u8, held: *const Held) ?std.Io.File.INode {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var found: ?std.Io.File.INode = null;
+        for (self.items.items) |*known| if (known.matches(path, held)) {
+            if (found != null) return null;
+            found = known.inode;
+        };
+        return found;
     }
 };
 
@@ -93,6 +155,12 @@ pub fn openKind(path: []const u8) ?OpenKind {
         if (std.ascii.eqlIgnoreCase(extension[1..], candidate)) return types.kind;
     };
     return null;
+}
+
+/// Whether a page of the Task panel shows the file: a web page, or a PDF,
+/// which the web component of both systems shows by itself.
+pub fn shownInPage(path: []const u8) bool {
+    return openKind(path) == .browser or std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".pdf");
 }
 
 pub const OfficeKind = enum {
@@ -736,7 +804,7 @@ fn read(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), 
     defer named_file.close(io);
     if (!stable(after, try named_file.stat(io))) return error.OutputChanged;
     if (cancelled.load(.acquire)) return error.Cancelled;
-    const result: Inspection = .{ .size_bytes = offset, .sha256 = hash.finalResult(), .header = header, .header_len = header_len, .modified = before.mtime };
+    const result: Inspection = .{ .size_bytes = offset, .sha256 = hash.finalResult(), .header = header, .header_len = header_len, .modified = before.mtime, .inode = before.inode };
     if (copy) |destination| {
         try destination.sync(io);
         const actual = try destination.stat(io);
@@ -1120,6 +1188,11 @@ test "the open list names every type once and decides by the last extension alon
         defer std.testing.allocator.free(name);
         try std.testing.expectEqual(types.kind == .office, OfficeKind.fromPath(name) != null);
     };
+}
+
+test "a page shows web pages and PDF files, by the last extension alone" {
+    for ([_][]const u8{ "a.html", "成果/季报.HTM", "a.pdf", "成果/合同.v2.PDF" }) |path| try std.testing.expect(shownInPage(path));
+    for ([_][]const u8{ "a.pdf.exe", "a.docx", "a.svg", "a.md", ".pdf", "pdf", "a.pdf/README", "" }) |path| try std.testing.expect(!shownInPage(path));
 }
 
 test "opening reads only Office documents and refuses what the list does not name" {
@@ -1606,4 +1679,48 @@ test "a link anywhere in the path of a folder reads as no directory, and a step 
     var below: TestWork = .{ .request = chosen.request() };
     below.request.relative_path = "linked/report.txt";
     try std.testing.expectError(error.NotDir, below.execute());
+}
+
+test "a reading is known by its path and all it held, and by nothing where two files held it or the disk has no numbers" {
+    const io = std.testing.io;
+    var readings: Readings = .init(std.testing.allocator);
+    defer readings.deinit();
+    const Case = struct {
+        fn read(byte: u8, modified_ns: i96, inode: std.Io.File.INode) Inspection {
+            return .{ .size_bytes = 4, .sha256 = @splat(byte), .modified = .{ .nanoseconds = modified_ns }, .inode = inode };
+        }
+        fn held(byte: u8, modified_ns: i96) Readings.Held {
+            return .{ .size_bytes = 4, .sha256 = @splat(byte), .modified_ns = modified_ns };
+        }
+    };
+    // One path, and another file at it each time. The first stays known, as
+    // does one that was read and never shown.
+    for (&[_]Inspection{ Case.read(1, 10, 7), Case.read(1, 10, 7), Case.read(2, 10, 8), Case.read(1, 11, 9) }) |*read_file|
+        readings.add(io, "report.docx", read_file);
+    try std.testing.expectEqual(@as(usize, 3), readings.items.items.len);
+    try std.testing.expectEqual(7, readings.inodeOf(io, "report.docx", &Case.held(1, 10)).?);
+    try std.testing.expectEqual(8, readings.inodeOf(io, "report.docx", &Case.held(2, 10)).?);
+    try std.testing.expectEqual(9, readings.inodeOf(io, "report.docx", &Case.held(1, 11)).?);
+    try std.testing.expectEqual(null, readings.inodeOf(io, "report.docx", &Case.held(2, 11)));
+    try std.testing.expectEqual(null, readings.inodeOf(io, "other.docx", &Case.held(1, 10)));
+    // Two files that cannot be told apart by what is known of them.
+    readings.add(io, "report.docx", &Case.read(2, 10, 12));
+    try std.testing.expectEqual(null, readings.inodeOf(io, "report.docx", &Case.held(2, 10)));
+    readings.add(io, "stick.docx", &Case.read(1, 10, 0));
+    try std.testing.expectEqual(null, readings.inodeOf(io, "stick.docx", &Case.held(1, 10)));
+}
+
+test "a reading there is no memory for is left out" {
+    const io = std.testing.io;
+    for (0..3) |fail_index| {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        var readings: Readings = .init(failing.allocator());
+        defer readings.deinit();
+        const read_file: Inspection = .{ .size_bytes = 4, .sha256 = @splat(1), .modified = .{ .nanoseconds = 10 }, .inode = 7 };
+        // Longer than an arena takes up with what it has.
+        const path = "a/" ** 2048 ++ "report.docx";
+        readings.add(io, path, &read_file);
+        const known = readings.inodeOf(io, path, &.{ .size_bytes = 4, .modified_ns = 10, .sha256 = @splat(1) });
+        try std.testing.expectEqual(failing.has_induced_failure, known == null);
+    }
 }
