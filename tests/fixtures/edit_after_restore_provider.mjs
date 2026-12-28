@@ -17,7 +17,8 @@
 // `request` is also told which turns the summary in that request was made of.
 // A summary names them as #01, which is not the way a turn is said. `carried
 // <text>` is answered with whether the last turn request held it, and whether
-// the result of a tool did.
+// the result of a tool did, and `offered <tool>` with whether it could call one
+// whose name begins with that.
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
@@ -169,6 +170,12 @@ commands.on("line", (line) => {
         ),
         result: resultsOf(last).some((result) => result.includes(text)),
       }) + "\n",
+    );
+    return;
+  }
+  if (command === "offered") {
+    process.stdout.write(
+      `${(last.tools ?? []).some(({ name }) => name.startsWith(values[0]))}\n`,
     );
     return;
   }
