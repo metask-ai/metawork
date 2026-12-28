@@ -200,6 +200,7 @@ function mcpSnapshot(change = () => undefined) {
     applyFailureCount: 0,
     runtimeUncertain: false,
     runtimeTimeoutLimitMs: 120000,
+    closeWarning: null,
   };
   change(state);
   return productStateFixture(state, {

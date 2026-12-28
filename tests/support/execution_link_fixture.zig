@@ -75,6 +75,8 @@
 //!     caller withdraws, a notification, a lost connection as the connector
 //!     reports a FATAL exchange, close. What this half saw is reported in
 //!     further exchanges, so the UI half can check both sides.
+//!   * `--hold-mcp-connection` -- open a member through the link and leave
+//!     its connection open until the execution process is shut down.
 
 const std = @import("std");
 
@@ -105,6 +107,7 @@ pub const large_messages_flag = "--large-messages";
 pub const hang_shutdown_flag = "--hang-shutdown";
 pub const session_floor_flag = "--session-id-floor=";
 pub const exercise_mcp_flag = "--exercise-mcp";
+pub const hold_mcp_connection_flag = "--hold-mcp-connection";
 pub const no_runtime_flag = "--no-runtime";
 pub const exercise_effects_flag = "--exercise-effects";
 pub const data_root_flag = "--data-root=";
@@ -146,6 +149,7 @@ const Flags = struct {
     expect_core_destroy: bool = false,
     fail_catalog_release: bool = false,
     exercise_mcp: bool = false,
+    hold_mcp_connection: bool = false,
     no_runtime: bool = false,
     exercise_effects: bool = false,
     crash_in_run: bool = false,
@@ -192,6 +196,7 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, "--expect-core-destroy")) flags.expect_core_destroy = true;
         if (std.mem.eql(u8, argument, "--fail-catalog-release")) flags.fail_catalog_release = true;
         if (std.mem.eql(u8, argument, exercise_mcp_flag)) flags.exercise_mcp = true;
+        if (std.mem.eql(u8, argument, hold_mcp_connection_flag)) flags.hold_mcp_connection = true;
         if (std.mem.eql(u8, argument, no_runtime_flag)) flags.no_runtime = true;
         if (std.mem.eql(u8, argument, exercise_effects_flag)) flags.exercise_effects = true;
         if (std.mem.eql(u8, argument, crash_in_run_flag)) flags.crash_in_run = true;
@@ -305,12 +310,13 @@ const FakeRuntime = struct {
         self.runtime = runtime;
         if (self.flags.fail_catalog_release) lifecycle_fixture.fake_core.catalog_release_failures = 1;
         var runtime_port = runtime.runtimePort();
-        if (self.flags.exercise_mcp or self.flags.exercise_effects or self.flags.crash_in_run or self.flags.hold_every_run or self.flags.refuse_memory_after_open) {
+        if (self.flags.exercise_mcp or self.flags.hold_mcp_connection or self.flags.exercise_effects or self.flags.crash_in_run or self.flags.hold_every_run or self.flags.refuse_memory_after_open) {
             exercising_vtable = runtime_port.vtable.*;
-            if (self.flags.exercise_mcp) exercising_vtable.apply_mcp_configuration = applyExercised;
+            if (self.flags.exercise_mcp or self.flags.hold_mcp_connection) exercising_vtable.apply_mcp_configuration = applyExercised;
             if (self.flags.exercise_effects or self.flags.crash_in_run or self.flags.hold_every_run) exercising_vtable.create_session_route = createExercised;
             if (self.flags.refuse_memory_after_open) exercising_vtable.create_session_route = createThenRefuse;
             exercise_effects = self.flags.exercise_effects;
+            hold_mcp_connection = self.flags.hold_mcp_connection;
             crash_in_run = self.flags.crash_in_run;
             hold_every_run = self.flags.hold_every_run;
             runtime_port.vtable = &exercising_vtable;
@@ -324,6 +330,7 @@ const FakeRuntime = struct {
     var original_cancel: @FieldType(agent.SessionPort.VTable, "cancel_prepared_run") = undefined;
     var original_begin: @FieldType(agent.SessionPort.VTable, "begin_run_outcome") = undefined;
     var exercise_effects: bool = false;
+    var hold_mcp_connection: bool = false;
     var crash_in_run: bool = false;
     var hold_every_run: bool = false;
     const RunVTable = @typeInfo(@FieldType(RunPort, "vtable")).pointer.child;
@@ -538,7 +545,12 @@ const FakeRuntime = struct {
 
     fn applyExercised(context: ?*anyopaque, input: *agent.McpRuntimeInput) (agent.Error || std.mem.Allocator.Error)!agent.McpConfigurationApplyOutcome {
         const runtime: *agent.Runtime = @ptrCast(@alignCast(context.?));
-        for (input.members()) |member| exercise(member.transport());
+        if (hold_mcp_connection) for (input.members()) |member| {
+            // Deliberately leave the remote handle open. The UI half must
+            // close it when this process loses its link during shutdown.
+            _ = member.transport().open_fn(member.transport().context, .actual, .modern_2026_07_28, 1_000);
+        };
+        if (!hold_mcp_connection) for (input.members()) |member| exercise(member.transport());
         return runtime.applyMcpConfiguration(input);
     }
 
