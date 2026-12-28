@@ -21959,6 +21959,146 @@ test "a missing or replaced Workspace reference returns its staged message befor
     }
 }
 
+test "missing-reference notice clears on new message or delete, stays on refused retry, and yields to a later queued question" {
+    const Case = enum { new_message_clears, delete_clears, later_question_wins };
+    for ([_]Case{ .new_message_clears, .delete_clears, .later_question_wins }) |case| {
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var files = try InstructionFiles.init();
+        defer files.deinit();
+        try files.write(InstructionFiles.global_path, "Global rule.");
+        try files.write("workspace/note.txt", "referenced note");
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = files.home;
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 4,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        const workspace_id = control.testTask(task_id).?.durable.workspace_id;
+        const workspace_epoch = control.testTask(task_id).?.durable.workspace_epoch;
+        const staged_id = try control.prepareAttachmentAdd();
+        try control.beginAttachmentReference(42, staged_id, .{ .file = .{ .workspace = .{
+            .task_id = task_id,
+            .workspace_id = workspace_id,
+            .workspace_epoch = workspace_epoch,
+            .path = "note.txt",
+        } } });
+        const Capture = struct {
+            done: bool = false,
+            id: u64 = 0,
+            fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.done = true;
+                if (result == .ready) self.id = result.ready[0].id;
+            }
+        };
+        var capture: Capture = .{};
+        var stage_wakes = beginControlWait(&control);
+        while (!capture.done) {
+            control.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
+            if (!capture.done) try stage_wakes.next();
+        }
+        try std.testing.expect(capture.id != 0);
+        try files.tmp.dir.deleteFile(std.testing.io, "workspace/note.txt");
+        if (case == .later_question_wins) {
+            // Hold A's reader so B is already queued behind A before A's
+            // missing-reference notice is recorded; only a later send clears it.
+            const Hold = struct {
+                entered: std.Io.Event = .unset,
+                release: std.Io.Event = .unset,
+                count: std.atomic.Value(u32) = .init(0),
+                fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+                    const self: *@This() = @ptrCast(@alignCast(context.?));
+                    if (self.count.fetchAdd(1, .acq_rel) == 0) {
+                        self.entered.set(io);
+                        self.release.waitUncancelable(io);
+                        return .{ .observation = .absent, .outcome = .absent };
+                    }
+                    return .{ .observation = .{ .failed = .io_error }, .outcome = .{ .unreadable = .io_error }, .transient = true };
+                }
+            };
+            var hold: Hold = .{};
+            const original_ctx = control.turn_start_reads.ops.context;
+            const original_project = control.turn_start_reads.ops.project_fn;
+            defer {
+                hold.release.set(std.testing.io);
+                control.turn_start_reads.ops.context = original_ctx;
+                control.turn_start_reads.ops.project_fn = original_project;
+            }
+            control.turn_start_reads.ops.context = &hold;
+            control.turn_start_reads.ops.project_fn = Hold.project;
+            try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{capture.id} } })).outcome);
+            try hold.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+            try std.testing.expectEqual(.accepted, (try control.sendInput("msg-b", task_id, .{ .text = "msg B" })).outcome);
+            hold.release.set(std.testing.io);
+            var wakes = beginControlWait(&control);
+            while (true) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                if (control.turn_start_reads.currentWait(task_id)) |w| if (w.question) break;
+                try wakes.next();
+            }
+            var buf: [512 * 1024]u8 = undefined;
+            const q_page = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, q_page, "\"turnStart\":{\"state\":\"question\",\"operationId\":\"msg-b\"") != null);
+            const rev = control.turn_start_reads.currentWait(task_id).?.revision;
+            try std.testing.expect(control.answerTurnStart(task_id, "msg-b", rev, .continue_without));
+            var done_wakes = beginControlWait(&control);
+            while (fake_core.run_calls == 0) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                if (fake_core.run_calls == 0) try done_wakes.next();
+            }
+            const after_b = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after_b, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+            const task = control.testTask(task_id).?;
+            var found_a = false;
+            for (task.input_submissions.items) |sub| {
+                if (std.mem.eql(u8, sub.submission.operation_id[0..sub.submission.operation_id_len], "ref-a")) {
+                    found_a = true;
+                    try std.testing.expect(sub.retry_payload != null);
+                    try std.testing.expectEqualStrings("msg A", sub.input.multimodal.text.?);
+                }
+            }
+            try std.testing.expect(found_a);
+            continue;
+        }
+        try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{capture.id} } })).outcome);
+        const task = control.testTask(task_id).?;
+        var wakes = beginControlWait(&control);
+        while (true) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (task.input_submissions.items.len != 0 and task.input_submissions.items[0].state == .cancelled) break;
+            try wakes.next();
+        }
+        var buf: [512 * 1024]u8 = undefined;
+        const before = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+        try std.testing.expect(std.mem.indexOf(u8, before, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+        // A refused retry must keep the returned notice.
+        try std.testing.expectError(error.InvalidInput, control.retryTaskInput(task_id, "ref-a", ""));
+        const still_there = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+        try std.testing.expect(std.mem.indexOf(u8, still_there, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+        if (case == .new_message_clears) {
+            try std.testing.expectEqual(.accepted, (try control.sendInput("new-msg", task_id, .{ .text = "fresh" })).outcome);
+            try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+        } else {
+            try std.testing.expectEqual(.deleted, control.deleteTaskInput(task_id, "ref-a"));
+        }
+        const after = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+        try std.testing.expect(std.mem.indexOf(u8, after, "\"turnStart\":{\"state\":\"returned\"") == null);
+    }
+}
+
 test "a Run carries the user's instruction files, and a later Run replaces them only when a file changed" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });

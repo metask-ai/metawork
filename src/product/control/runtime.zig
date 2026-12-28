@@ -5449,6 +5449,7 @@ pub const Runtime = struct {
             return result;
         };
         result.outcome = .accepted;
+        if (!self.turn_start_closed) self.turn_start_reads.clearMissingReference(task_id, null);
         self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
@@ -5607,6 +5608,7 @@ pub const Runtime = struct {
             return result;
         };
         result.outcome = .accepted;
+        if (!self.turn_start_closed) self.turn_start_reads.clearMissingReference(task_id, original);
         self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
@@ -8650,14 +8652,26 @@ pub const Runtime = struct {
 
     pub fn turnStartProjection(self: *Runtime, task_id: u64) ?task_runtime.ProjectionEffects.TurnStart {
         if (self.turn_start_closed) return null;
-        // Returning a stopped message takes precedence over a later queue
-        // head. Otherwise its one-shot notice could disappear before the
-        // Renderer has merged the message with the current draft.
+        // Priority for a single task slot: an active question needing the
+        // user's answer comes first, then a retained missing-reference return
+        // notice (cleared only when retried, deleted/stopped/withdrawn, or a
+        // new message is accepted), and finally the latest reading or notice.
+        // While a later message's question takes the slot, the returned
+        // message stays in the task's retryable records so its notice returns
+        // once the question is answered.
         var selected: ?*const turn_start.Manager.Wait = null;
         for (self.turn_start_reads.waits.items) |*wait| {
-            if (wait.task_id == task_id and wait.missing_reference) {
+            if (wait.task_id == task_id and wait.question) {
                 selected = wait;
                 break;
+            }
+        }
+        if (selected == null) {
+            for (self.turn_start_reads.waits.items) |*wait| {
+                if (wait.task_id == task_id and wait.missing_reference) {
+                    selected = wait;
+                    break;
+                }
             }
         }
         if (selected == null) {

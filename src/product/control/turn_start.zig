@@ -466,6 +466,34 @@ pub const Manager = struct {
         };
     }
 
+    /// Clears retained missing-reference notices for a task (either for the
+    /// named queued operation, or for every operation when `operation_id` is
+    /// null). Called when that message is retried and accepted, or when the
+    /// user sends a new accepted message in the same task.
+    pub fn clearMissingReference(self: *Manager, task_id: u64, operation_id: ?[]const u8) void {
+        var index: usize = 0;
+        while (index < self.waits.items.len) {
+            const wait = &self.waits.items[index];
+            if (wait.task_id != task_id or !wait.missing_reference) {
+                index += 1;
+                continue;
+            }
+            if (operation_id) |target| {
+                if (wait.identity != .queued) {
+                    index += 1;
+                    continue;
+                }
+                const queued = wait.identity.queued;
+                if (!std.mem.eql(u8, queued.bytes[0..queued.len], target)) {
+                    index += 1;
+                    continue;
+                }
+            }
+            wait.deinit();
+            _ = self.waits.swapRemove(index);
+        }
+    }
+
     pub fn cancelInput(self: *Manager, task_id: u64, operation_id: []const u8) void {
         for (self.waits.items) |wait| {
             if (wait.task_id != task_id or wait.identity != .queued) continue;
