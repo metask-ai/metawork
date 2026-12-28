@@ -22104,6 +22104,195 @@ test "missing-reference notice clears on new message or delete, stays on refused
     }
 }
 
+test "missing-reference notice clears on archive and task deletion while keeping archived retry payload" {
+    const Case = enum { archive_clears, delete_task_clears };
+    for ([_]Case{ .archive_clears, .delete_task_clears }) |case| {
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var files = try InstructionFiles.init();
+        defer files.deinit();
+        try files.write(InstructionFiles.global_path, "Global rule.");
+        try files.write("workspace/note.txt", "referenced note");
+        const store_root = try std.fs.path.join(std.testing.allocator, &.{ files.home, "attachments" });
+        defer std.testing.allocator.free(store_root);
+        var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
+        defer store.deinit();
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = files.home;
+        configuration.attachment_store = &store;
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 4,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        const workspace_id = control.testTask(task_id).?.durable.workspace_id;
+        const workspace_epoch = control.testTask(task_id).?.durable.workspace_epoch;
+        const staged_id = try control.prepareAttachmentAdd();
+        try control.beginAttachmentReference(42, staged_id, .{ .file = .{ .workspace = .{
+            .task_id = task_id,
+            .workspace_id = workspace_id,
+            .workspace_epoch = workspace_epoch,
+            .path = "note.txt",
+        } } });
+        const Capture = struct {
+            done: bool = false,
+            id: u64 = 0,
+            fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.done = true;
+                if (result == .ready) self.id = result.ready[0].id;
+            }
+        };
+        var capture: Capture = .{};
+        var stage_wakes = beginControlWait(&control);
+        while (!capture.done) {
+            control.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
+            if (!capture.done) try stage_wakes.next();
+        }
+        try std.testing.expect(capture.id != 0);
+        try files.tmp.dir.deleteFile(std.testing.io, "workspace/note.txt");
+        try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{capture.id} } })).outcome);
+        const task = control.testTask(task_id).?;
+        var wakes = beginControlWait(&control);
+        while (true) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (task.input_submissions.items.len != 0 and task.input_submissions.items[0].state == .cancelled) break;
+            try wakes.next();
+        }
+        var buf: [512 * 1024]u8 = undefined;
+        const before = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+        try std.testing.expect(std.mem.indexOf(u8, before, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+
+        if (case == .archive_clears) {
+            try control.setTaskArchived(task_id, true);
+            try std.testing.expect(control.turnStartProjection(task_id) == null);
+            try control.setTaskArchived(task_id, false);
+            try std.testing.expect(control.turnStartProjection(task_id) == null);
+            const after = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after, "\"turnStart\":{\"state\":\"returned\"") == null);
+            try std.testing.expect(task.input_submissions.items[0].retry_payload != null);
+            try std.testing.expectEqualStrings("msg A", task.input_submissions.items[0].input.multimodal.text.?);
+        } else {
+            try control.deleteTask(task_id);
+            try std.testing.expect(control.turnStartProjection(task_id) == null);
+            for (control.turn_start_reads.waits.items) |wait| {
+                try std.testing.expect(wait.task_id != task_id or !wait.missing_reference);
+            }
+        }
+    }
+}
+
+test "missing-reference notice clears on accepted edit, stays on refused edit, and is not shadowed by an inactive question" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write("workspace/note.txt", "referenced note");
+    const store_root = try std.fs.path.join(std.testing.allocator, &.{ files.home, "attachments" });
+    defer std.testing.allocator.free(store_root);
+    var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
+    defer store.deinit();
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    configuration.attachment_store = &store;
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 4,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    const first_run = try runInstructionTurn(&control, task_id, "first");
+    const task = control.testTask(task_id).?;
+    const first_run_id = first_run.id;
+
+    const workspace_id = task.durable.workspace_id;
+    const workspace_epoch = task.durable.workspace_epoch;
+    const staged_id = try control.prepareAttachmentAdd();
+    try control.beginAttachmentReference(42, staged_id, .{ .file = .{ .workspace = .{
+        .task_id = task_id,
+        .workspace_id = workspace_id,
+        .workspace_epoch = workspace_epoch,
+        .path = "note.txt",
+    } } });
+    const Capture = struct {
+        done: bool = false,
+        id: u64 = 0,
+        fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.done = true;
+            if (result == .ready) self.id = result.ready[0].id;
+        }
+    };
+    var capture: Capture = .{};
+    var stage_wakes = beginControlWait(&control);
+    while (!capture.done) {
+        control.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
+        if (!capture.done) try stage_wakes.next();
+    }
+    try std.testing.expect(capture.id != 0);
+    try files.tmp.dir.deleteFile(std.testing.io, "workspace/note.txt");
+    try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{capture.id} } })).outcome);
+    var wakes = beginControlWait(&control);
+    while (true) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.input_submissions.items.len != 0 and task.input_submissions.items[task.input_submissions.items.len - 1].state == .cancelled) break;
+        try wakes.next();
+    }
+    const before = control.turnStartProjection(task_id).?;
+    try std.testing.expectEqual(.returned, before.state);
+    try std.testing.expectEqualStrings("ref-a", before.operation_id.?);
+
+    // An inactive question earlier in the wait list must not shadow returned.
+    var stale_bytes: [64]u8 = @splat(0);
+    const stale_id = "stale-q";
+    @memcpy(stale_bytes[0..stale_id.len], stale_id);
+    try control.turn_start_reads.waits.insert(std.testing.allocator, 0, .{
+        .task_id = task_id,
+        .identity = .{ .queued = .{ .bytes = stale_bytes, .len = stale_id.len } },
+        .started_ms = 0,
+        .active = false,
+        .question = true,
+    });
+    const projected = control.turnStartProjection(task_id).?;
+    try std.testing.expectEqual(.returned, projected.state);
+    try std.testing.expectEqualStrings("ref-a", projected.operation_id.?);
+    _ = control.turn_start_reads.waits.orderedRemove(0);
+
+    // A refused edit keeps the returned notice.
+    try std.testing.expectError(error.InvalidInput, control.editTaskInput("", task_id, first_run_id, .{ .text = "edited" }));
+    try std.testing.expectEqual(.returned, control.turnStartProjection(task_id).?.state);
+
+    // An accepted edit clears the returned notice.
+    try std.testing.expectEqual(.accepted, (try control.editTaskInput("edited-1", task_id, first_run_id, .{ .text = "edited" })).outcome);
+    var edit_wakes = beginControlWait(&control);
+    while (task.durable.runs[1] == null or task.runtime.active_operation != .none or task.runtime.worker_leases.hasLive()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.durable.runs[1] == null or task.runtime.active_operation != .none or task.runtime.worker_leases.hasLive()) try edit_wakes.next();
+    }
+    if (control.turnStartProjection(task_id)) |ts| {
+        try std.testing.expect(ts.state != .returned);
+    }
+}
+
 test "a Run carries the user's instruction files, and a later Run replaces them only when a file changed" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });

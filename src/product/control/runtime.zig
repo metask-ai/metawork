@@ -5545,6 +5545,7 @@ pub const Runtime = struct {
             return result;
         };
         result.outcome = .accepted;
+        if (!self.turn_start_closed) self.turn_start_reads.clearMissingReference(task_id, null);
         self.reapTaskInputResources();
         self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
@@ -6724,6 +6725,7 @@ pub const Runtime = struct {
         if (self.task_runtime.archiveWaitsForSession(task_id)) _ = shared_tasks.send(self, task_id, .{ .let_go = .archive });
         if (self.syncSharedChanges()) self.bumpRevision();
         if (archived) {
+            if (!self.turn_start_closed) self.turn_start_reads.cancelTask(task_id);
             self.pruneTurnStartWaits();
             self.rearmTurnStartTimerNoFail();
         }
@@ -6750,8 +6752,6 @@ pub const Runtime = struct {
             self.bumpRevision();
             return err;
         };
-        self.pruneTurnStartWaits();
-        self.rearmTurnStartTimerNoFail();
         const requested = switch (began) {
             .unchanged => false,
             .requested => true,
@@ -6761,6 +6761,9 @@ pub const Runtime = struct {
                 return err;
             },
         };
+        if (requested and !self.turn_start_closed) self.turn_start_reads.cancelTask(task_id);
+        self.pruneTurnStartWaits();
+        self.rearmTurnStartTimerNoFail();
         self.reapTaskInputResources();
         if (self.task_runtime.taskWorkspaceId(task_id)) |id| {
             if (self.workspace.facts(id)) |workspace|
@@ -8661,7 +8664,7 @@ pub const Runtime = struct {
         // once the question is answered.
         var selected: ?*const turn_start.Manager.Wait = null;
         for (self.turn_start_reads.waits.items) |*wait| {
-            if (wait.task_id == task_id and wait.question) {
+            if (wait.task_id == task_id and wait.active and wait.question) {
                 selected = wait;
                 break;
             }
