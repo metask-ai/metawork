@@ -3389,8 +3389,15 @@ test "Application file delivery does not follow a file that took the place of th
     defer files.deinit();
     const dir = files.tmp.dir;
     try files.show(&.{ "report.docx", "images/one.png" });
-    // Saved through another file, and renamed after that.
-    try dir.writeFile(io, .{ .sub_path = "workspace/report.tmp", .data = "report.docx" });
+    // Saved through another file, and renamed after that. The clock may give
+    // both writes one time, and what was read of them would then be the same.
+    const first = try dir.statFile(io, "workspace/report.docx", .{});
+    {
+        const second = try dir.createFile(io, "workspace/report.tmp", .{});
+        defer second.close(io);
+        try second.writeStreamingAll(io, "report.docx");
+        try second.setTimestamps(io, .{ .modify_timestamp = .{ .new = first.mtime.addDuration(.fromSeconds(1)) } });
+    }
     try dir.rename("workspace/report.tmp", dir, "workspace/report.docx", io);
     try dir.rename("workspace/report.docx", dir, "workspace/final.docx", io);
     // Some disks give the number of a deleted file to the next one.
