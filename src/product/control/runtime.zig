@@ -1763,7 +1763,7 @@ pub const FilePreviewMedia = struct {
     /// Of the content: the same content has the same one.
     version: u64,
 };
-/// One image, video or audio file between its read and its release.
+/// One image, video, audio file or document between its read and its release.
 pub const PreviewMediaSlot = struct {
     taken: file_preview.Taken,
     security_epoch: u64,
@@ -24438,6 +24438,43 @@ test "file preview keeps what is played past every deadline and ends an image th
     try std.testing.expectEqual(@as(usize, 1), try fixture.copies.count());
 }
 
+test "file preview hands an Office document over whole and unchecked, beside every other place" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const control = fixture.control;
+    // What a preview of text would hide, a document is shown with.
+    const bytes = "PK\x03\x04 SECRET-KEY " ++ "d" ** file_preview_scan_bytes;
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "report.docx", .data = bytes });
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "book.xlsx", .data = "PK\x03\x04 rows" });
+    const epoch = control.workspace.binding(2).?.epoch;
+    const report: FileTarget = .{ .workspace = testWorkspacePath(3, epoch, "report.docx") };
+    const book: FileTarget = .{ .workspace = testWorkspacePath(3, epoch, "book.xlsx") };
+    // Every image and every player there can be, then a document as well.
+    for (0..file_preview.max_playbacks) |index| try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(10 + index, PreviewCopyFixture.clip)).state);
+    for (0..file_preview.max_image_slots) |index| try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(20 + index, PreviewCopyFixture.image)).state);
+    const opened = try fixture.open(1, report);
+    try std.testing.expectEqual(FilePreviewState.ready, opened.state);
+    try std.testing.expectEqual(bytes.len, opened.image.?.size_bytes);
+    const media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    try std.testing.expectEqualStrings(media_type, opened.image.?.media_type);
+    try fixture.expectServed(1, media_type, bytes);
+    // Another waits until this one is fetched and let go.
+    try std.testing.expectEqual(FilePreviewState.busy, (try fixture.open(2, book)).state);
+    try std.testing.expect(control.releaseFilePreview(1));
+    const next = try fixture.open(3, book);
+    try std.testing.expectEqualStrings("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", next.image.?.media_type);
+    // One nobody fetches is ended, and one no longer allowed is not served.
+    TestSupport.expirePreview(control, 3);
+    var ended: PreviewTestCapture = .{};
+    control.drainFilePreviewCompletions(ended.sink());
+    try std.testing.expect(!control.hasFilePreviewMedia(3));
+    try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(4, report)).state);
+    product_workspace.testing.setAuthorization(&control.workspace, 2, .removing);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expectError(error.RestrictedPreview, control.filePreviewCopy(4, &buffer));
+}
+
 test "file preview answers once when its copy fails, is cancelled or is too many" {
     var fixture: PreviewCopyFixture = undefined;
     try fixture.init();
@@ -29051,7 +29088,8 @@ test "renamed outputs stay one output each, in their turn, in later turns and af
         try std.testing.expectEqual(@as(u64, 42), run.outputs.items[0].digest.?.size_bytes);
 
         // A later turn renames one of them and the document, shows the picture
-        // under its new name, and finds another of them nowhere.
+        // under each of the two names it gives it, and finds another of them
+        // nowhere.
         task.runtime.active_run_id = 0;
         const slot = try control.reserveRunRecord(task, .{ .text = "rename them" });
         const earlier = &task.durable.runs[0].?;
@@ -29063,9 +29101,9 @@ test "renamed outputs stay one output each, in their turn, in later turns and af
         task.runtime.active_operation = .{ .run = later.id };
         var shown = try testEnvelope(3, later.id, "{\"tool_result\":{\"id\":\"again\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"\",\"is_error\":false}}");
         defer shown.deinit();
-        try attachTestReceipts(&shown, &.{try testOutputReceipt(10, "generated-images/final.png", 42, .image)});
+        try attachTestReceipts(&shown, &.{ try testOutputReceipt(11, "generated-images/draft.png", 42, .image), try testOutputReceipt(10, "generated-images/final.png", 42, .image) });
         try control.applyEvent(&shown);
-        try setTestMissingOutputs(later, &.{ .{ "generated-images/menu.png", "generated-images/final.png" }, .{ "report.docx", "年度报告.docx" } });
+        try setTestMissingOutputs(later, &.{ .{ "generated-images/draft.png", "generated-images/final.png" }, .{ "generated-images/menu.png", "generated-images/final.png" }, .{ "report.docx", "年度报告.docx" } });
         const version = earlier.projection_content_version;
         try finishTestRun(&control, 3, later.id);
         finalizeTestTerminalEvents(&control);

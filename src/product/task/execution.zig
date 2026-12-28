@@ -295,7 +295,7 @@ pub fn executeRun(context: *anyopaque) void {
 }
 
 /// Finds where the files of the Task's outputs went that are no longer at
-/// their paths, by the content each was last known with: so before the files
+/// their paths, by the file each was when it was shown: so before the files
 /// this Run showed are read again. Cut short, it says nothing of any.
 fn findMissingOutputs(io: std.Io, run: *state.RunRecord, shown: []const agent.OutputReceipt, exiting: *const std.atomic.Value(bool), workspace_id: u64, task_id: u64, log_sink: ?log.Sink) void {
     const delivery = run.file_delivery orelse return;
@@ -514,6 +514,9 @@ test "a Run is checked as it ends whatever stopped it, except the exit" {
         fn filesOfSize(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u64, _: *const std.atomic.Value(bool)) ?[]const []const u8 {
             return &.{};
         }
+        fn inodeOf(_: *anyopaque, _: []const u8, _: *const state.OwnedFileDelivery.Facts) ?std.Io.File.INode {
+            return null;
+        }
         fn release(_: *anyopaque) void {}
         fn retain(_: *anyopaque) void {}
     };
@@ -528,9 +531,12 @@ test "a Run is checked as it ends whatever stopped it, except the exit" {
         run.file_delivery = .{
             .input = .{ .context = &source, .inspect_fn = Source.inspect },
             .release_fn = Source.release,
-            .retain_fn = Source.retain,
             .stamp_fn = Source.stamp,
-            .files_of_size_fn = Source.filesOfSize,
+            .rename_search = .{
+                .retain_fn = Source.retain,
+                .files_of_size_fn = Source.filesOfSize,
+                .inode_fn = Source.inodeOf,
+            },
         };
         var shown = [_]agent.OutputReceipt{try .init(("02" ** 8).*, "report.docx", .{ .size_bytes = 4, .sha256 = @splat(10), .kind = .file, .modified_ns = 10 })};
         observeOutputs(&run, .before, &.{}, &never_exiting);

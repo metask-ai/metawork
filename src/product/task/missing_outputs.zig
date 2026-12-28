@@ -7,6 +7,7 @@ const agent = @import("metawork_agent_contract");
 const state = @import("product_task_state");
 
 const Cancelled = std.atomic.Value(bool);
+const Facts = state.OwnedFileDelivery.Facts;
 
 pub const search_limit_ns: u64 = 2 * std.time.ns_per_s;
 pub const search_stop_check_ms: u64 = 10;
@@ -224,7 +225,7 @@ pub fn findBounded(io: std.Io, workspace_id: u64, delivery: *const state.OwnedFi
 fn findBoundedFor(io: std.Io, workspace_id: u64, delivery: *const state.OwnedFileDelivery, shown: []const agent.OutputReceipt, tracked: []const state.TrackedOutput, pending: *const std.atomic.Value(state.PendingInterruption), exiting: *const Cancelled, limit_ns: u64, capacity_waited_ms: *?u64) ?BoundedResult {
     capacity_waited_ms.* = null;
     if (shown.len == 0 and tracked.len == 0) return null;
-    if (delivery.stamp_fn == null or delivery.retain_fn == null) return null;
+    if (delivery.stamp_fn == null or delivery.rename_search == null) return null;
     if (exiting.load(.acquire) or pending.load(.acquire) != .none) return null;
     const deadline_ns = clockNs(io) +| limit_ns;
     var capacity_wait_started_ns: ?u64 = null;
@@ -289,7 +290,7 @@ fn findBoundedFor(io: std.Io, workspace_id: u64, delivery: *const state.OwnedFil
         std.heap.page_allocator.destroy(work);
         return null;
     }
-    work.delivery.retain_fn.?(delivery.input.context);
+    work.delivery.rename_search.?.retain_fn(delivery.input.context);
     const thread = std.Thread.spawn(.{}, Background.run, .{work}) catch {
         work.delivery.deinit();
         work.arena.deinit();
@@ -323,15 +324,23 @@ fn findBoundedFor(io: std.Io, workspace_id: u64, delivery: *const state.OwnedFil
 
 const Gone = struct {
     path: []const u8,
-    content: state.OutputRecord.Digest,
+    /// What the file was when it was last read, and its number if known.
+    facts: Facts,
+    inode: ?std.Io.File.INode,
     /// Shown by the Run that ends.
     own: bool,
     id: ?[32]u8 = null,
     now: ?[]const u8 = null,
     folder: enum { unread, searched, unsure } = .unread,
 
-    fn wants(self: *const Gone, size_bytes: u64, sha256: *const [32]u8) bool {
-        return self.now == null and self.content.size_bytes == size_bytes and std.mem.eql(u8, &self.content.sha256, sha256);
+    fn holds(self: *const Gone, facts: *const Facts) bool {
+        return self.facts.size_bytes == facts.size_bytes and std.mem.eql(u8, &self.facts.sha256, &facts.sha256);
+    }
+
+    /// Both are needed: a copy holds the same under a number of its own, and
+    /// some disks give the number of a deleted file to the next one.
+    fn is(self: *const Gone, inode: ?std.Io.File.INode, facts: *const Facts) bool {
+        return inode != null and self.inode == inode and self.holds(facts);
     }
 
     fn isIn(self: *const Gone, folder: []const u8) bool {
@@ -339,11 +348,13 @@ const Gone = struct {
     }
 };
 
-/// Looks for the content each missing file was last known with: among the
+/// Looks for each missing file by its number and by what it held: among the
 /// files the Run showed, then right in the folder the file was in. A file is
-/// missing only when the Workspace says so for certain, and an output is given
-/// up only when every place was looked at. No two outputs come to one file.
-/// Everything is the arena's.
+/// missing only when the Workspace says so for certain. An output is given up
+/// only when every place was looked at and no file there may be it: one that
+/// holds the same and is not known to be another leaves the output where it
+/// was. A file that had several names is found for each of them. Everything is
+/// the arena's.
 pub fn find(arena: std.mem.Allocator, delivery: *const state.OwnedFileDelivery, shown: []const agent.OutputReceipt, tracked: []const state.TrackedOutput, cancelled: *const Cancelled) std.mem.Allocator.Error![]const state.MissingOutputs.Entry {
     return (try findWithBudget(arena, delivery, shown, tracked, cancelled, null)).items;
 }
@@ -357,10 +368,10 @@ pub fn findWithBudget(arena: std.mem.Allocator, delivery: *const state.OwnedFile
         const path = try arena.dupe(u8, receipt.pathView());
         const location = stamp(delivery.input.context, path, cancelled);
         if (search.cut()) return .{};
-        if (location == .gone)
-            try search.gone.append(arena, .{ .path = path, .content = .{ .size_bytes = receipt.size_bytes, .sha256 = receipt.sha256 }, .own = true })
-        else
-            try search.here.append(arena, path);
+        if (location == .gone) {
+            const facts = receipt.facts();
+            try search.gone.append(arena, .{ .path = path, .facts = facts, .inode = search.inodeOf(path, &facts), .own = true });
+        } else try search.here.append(arena, path);
     }
     const own = search.gone.items.len;
     for (tracked) |*output| {
@@ -378,15 +389,19 @@ pub fn findWithBudget(arena: std.mem.Allocator, delivery: *const state.OwnedFile
             // A complete negative search stays settled while the original
             // path has never been seen again. Do not enumerate its folder.
             continue;
-        } else if (if (output.before) |facts| state.OutputRecord.Digest{ .size_bytes = facts.size_bytes, .sha256 = facts.sha256 } else output.recorded) |content|
-            try search.gone.append(arena, .{ .path = path, .content = content, .own = false, .id = output.id });
+        } else if (output.before) |facts| if (search.inodeOf(path, &facts)) |inode|
+            try search.gone.append(arena, .{ .path = path, .facts = facts, .inode = inode, .own = false, .id = output.id });
     }
 
-    for (search.gone.items) |*entry| for (shown) |*receipt| {
+    for (shown) |*receipt| {
         const path = receipt.pathView();
-        if (entry.wants(receipt.size_bytes, &receipt.sha256) and has(search.here.items, path) and !search.isTaken(path))
+        if (!has(search.here.items, path) or has(search.earlier.items, path)) continue;
+        const facts = receipt.facts();
+        const inode = search.inodeOf(path, &facts);
+        for (search.gone.items) |*entry| if (entry.now == null and entry.is(inode, &facts)) {
             entry.now = try arena.dupe(u8, path);
-    };
+        };
+    }
     var missing: std.ArrayList(state.MissingOutputs.Entry) = .empty;
     var settled: std.ArrayList([32]u8) = .empty;
     for (search.gone.items) |*entry| {
@@ -415,27 +430,37 @@ const Search = struct {
         return self.cancelled.load(.acquire) or (if (self.budget) |budget| budget.expired() else false);
     }
 
+    fn inodeOf(self: *const Search, path: []const u8, facts: *const Facts) ?std.Io.File.INode {
+        const rename = self.delivery.rename_search orelse return null;
+        return rename.inode_fn(self.delivery.input.context, path, facts);
+    }
+
     /// Looks through one folder once for every missing file that was in it.
     fn lookThrough(self: *Search, folder: []const u8) std.mem.Allocator.Error!void {
         if (self.cut()) return;
         const context = self.delivery.input.context;
         var sizes: std.ArrayList(u64) = .empty;
-        for (self.gone.items) |*entry| if (entry.now == null and entry.isIn(folder)) try sizes.append(self.arena, entry.content.size_bytes);
-        const names = if (self.delivery.files_of_size_fn) |list| list(context, self.arena, folder, sizes.items, self.cancelled) else null;
+        for (self.gone.items) |*entry| if (entry.now == null and entry.isIn(folder)) {
+            try sizes.append(self.arena, entry.facts.size_bytes);
+            entry.folder = .searched;
+        };
+        const names = if (self.delivery.rename_search) |rename| rename.files_of_size_fn(context, self.arena, folder, sizes.items, self.cancelled) else null;
         if (self.cut()) return;
         var complete = names != null;
         for (names orelse &.{}) |name| {
             if (self.cut()) return;
             const path = if (folder.len == 0) name else try std.mem.concat(self.arena, u8, &.{ folder, "/", name });
             agent.validateOutputPath(path) catch continue;
-            if (has(self.here.items, path) or self.isTaken(path)) continue;
+            if (has(self.here.items, path) or has(self.earlier.items, path)) continue;
             const inspection = self.delivery.input.inspect_fn(context, path, self.cancelled);
             if (self.cut()) return;
             switch (inspection) {
-                .verified => |facts| for (self.gone.items) |*entry| {
-                    if (!entry.isIn(folder) or !entry.wants(facts.size_bytes, &facts.sha256)) continue;
-                    entry.now = path;
-                    break;
+                .verified => |facts| {
+                    const inode = self.inodeOf(path, &facts);
+                    for (self.gone.items) |*entry| {
+                        if (entry.now != null or !entry.isIn(folder) or !entry.holds(&facts)) continue;
+                        if (entry.is(inode, &facts)) entry.now = path else entry.folder = .unsure;
+                    }
                 },
                 // What cannot be read may be the file.
                 .failed => |failure| if (failure != .missing) {
@@ -443,15 +468,9 @@ const Search = struct {
                 },
             }
         }
-        for (self.gone.items) |*entry| if (entry.isIn(folder)) {
-            entry.folder = if (complete) .searched else .unsure;
+        if (!complete) for (self.gone.items) |*entry| if (entry.isIn(folder)) {
+            entry.folder = .unsure;
         };
-    }
-
-    /// Whether a path is an earlier output, or where a missing one is now.
-    fn isTaken(self: *const Search, path: []const u8) bool {
-        for (self.gone.items) |*entry| if (entry.now) |now| if (std.ascii.eqlIgnoreCase(now, path)) return true;
-        return has(self.earlier.items, path);
     }
 };
 
@@ -466,17 +485,25 @@ fn has(paths: []const []const u8, path: []const u8) bool {
 }
 
 const Disk = struct {
-    const File = struct { path: []const u8, byte: u8, size: u64 = 4, locked: bool = false };
+    const File = struct { path: []const u8, byte: u8, id: ?u8 = null, size: u64 = 4, locked: bool = false };
 
     files: []const File,
+    /// What was read before the files were as they are.
+    known: []const Known = &.{},
     away: bool = false,
     listable: bool = true,
     case_sensitive: bool = false,
     lists: usize = 0,
 
     fn delivery(self: *Disk) state.OwnedFileDelivery {
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
+        return .{
+            .input = .{ .context = self, .inspect_fn = inspect },
+            .release_fn = release,
+            .stamp_fn = stamp,
+            .rename_search = .{ .retain_fn = retain, .files_of_size_fn = filesOfSize, .inode_fn = inodeOf },
+        };
     }
+    fn retain(_: *anyopaque) void {}
     fn at(self: *const Disk, path: []const u8) ?*const File {
         return for (self.files) |*file| {
             if (if (self.case_sensitive) std.mem.eql(u8, file.path, path) else std.ascii.eqlIgnoreCase(file.path, path)) break file;
@@ -493,6 +520,14 @@ const Disk = struct {
         const file = self.at(path) orelse return .{ .failed = .missing };
         if (file.locked) return .{ .failed = .restricted };
         return .{ .verified = .{ .size_bytes = file.size, .sha256 = @splat(file.byte), .kind = .file, .modified_ns = 1 } };
+    }
+    fn inodeOf(context: *anyopaque, path: []const u8, facts: *const Facts) ?std.Io.File.INode {
+        const self: *Disk = @ptrCast(@alignCast(context));
+        const byte = facts.sha256[0];
+        const id = if (self.at(path)) |file| file.id orelse file.byte else for (self.known) |known| {
+            if (std.mem.eql(u8, known.path, path) and known.byte == byte) break known.id orelse byte;
+        } else 0;
+        return if (id == 0) null else id;
     }
     fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, _: *const Cancelled) ?[]const []const u8 {
         const self: *Disk = @ptrCast(@alignCast(context));
@@ -511,13 +546,15 @@ const Disk = struct {
     fn release(_: *anyopaque) void {}
 };
 
-/// One output as it was last known: the Run that ends showed it, or an
-/// earlier one did.
-const Known = struct { path: []const u8, byte: u8 = 1, earlier: bool = false, recorded: bool = true, before: ?u8 = null };
+/// One output as it was last read: the Run that ends showed it, or an earlier
+/// one did and the file was there as this one began. Its number is its byte
+/// where the two need no telling apart, and 0 on a disk that gives none.
+const Known = struct { path: []const u8, byte: u8 = 1, id: ?u8 = null, earlier: bool = false, read: bool = true };
 
 /// `old>new` where a file went, `old>` for an output given up.
 fn expectMissing(expected: []const []const u8, disk: *Disk, outputs: []const Known) !void {
     const allocator = std.testing.allocator;
+    disk.known = outputs;
     var shown: std.ArrayList(agent.OutputReceipt) = .empty;
     defer shown.deinit(allocator);
     var tracked: std.ArrayList(state.TrackedOutput) = .empty;
@@ -525,8 +562,7 @@ fn expectMissing(expected: []const []const u8, disk: *Disk, outputs: []const Kno
     for (outputs) |known| if (known.earlier) try tracked.append(allocator, .{
         .id = ("01" ** 16).*,
         .locator = @constCast(known.path),
-        .recorded = if (known.recorded) .{ .size_bytes = 4, .sha256 = @splat(known.byte) } else null,
-        .before = if (known.before) |byte| .{ .size_bytes = 4, .sha256 = @splat(byte), .kind = .file, .modified_ns = 1 } else null,
+        .before = if (known.read) .{ .size_bytes = 4, .sha256 = @splat(known.byte), .kind = .file, .modified_ns = 1 } else null,
     }) else try shown.append(allocator, try .init(@splat(1), known.path, .{ .size_bytes = 4, .sha256 = @splat(known.byte), .kind = .file, .modified_ns = 1 }));
     const delivery = disk.delivery();
     const never: Cancelled = .init(false);
@@ -553,8 +589,18 @@ test "a file renamed in the turn is found where the turn showed it, or in its fo
     var apart: Disk = .{ .files = &.{.{ .path = "Menu.png", .byte = 1 }}, .case_sensitive = true };
     try expectMissing(&.{"menu.png>Menu.png"}, &apart, &.{.{ .path = "menu.png" }});
     try expectMissing(&.{"menu.png>Menu.png"}, &apart, &.{.{ .path = "menu.png", .earlier = true }});
-    // Renamed twice and shown each time: one output is left, the last names.
-    try expectMissing(&.{ "images/a.png>images/menu.png", "images/b.png>" }, &disk, &.{ .{ .path = "images/a.png" }, .{ .path = "images/b.png" }, .{ .path = "images/menu.png" } });
+}
+
+test "a file renamed twice is found under its last name for each it had, shown there or not" {
+    var disk: Disk = .{ .files = &.{.{ .path = "images/menu.png", .byte = 1 }} };
+    const names = [_]Known{ .{ .path = "images/a.png" }, .{ .path = "images/b.png" }, .{ .path = "images/menu.png" } };
+    for ([_]usize{ 2, 3 }) |shown|
+        try expectMissing(&.{ "images/a.png>images/menu.png", "images/b.png>images/menu.png" }, &disk, names[0..shown]);
+    // The first name is an earlier turn's.
+    var earlier = names;
+    earlier[0].earlier = true;
+    for ([_]usize{ 2, 3 }) |shown|
+        try expectMissing(&.{ "images/b.png>images/menu.png", "images/a.png>images/menu.png" }, &disk, earlier[0..shown]);
 }
 
 test "an output of the turn is given up only when its content is nowhere it was looked for" {
@@ -565,30 +611,76 @@ test "an output of the turn is given up only when its content is nowhere it was 
     try expectMissing(&.{}, &disk, &.{ .{ .path = "images/a.png", .earlier = true }, .{ .path = "images/b.png", .byte = 3, .earlier = true } });
 }
 
-test "an earlier output is found by its record, whoever renamed the file and whenever" {
+test "an earlier output is looked for only when its file was there as the turn began" {
     var disk: Disk = .{ .files = &.{ .{ .path = "images/menu.png", .byte = 1 }, .{ .path = "report.docx", .byte = 3 } } };
-    // Renamed between the turns, in the turn, and shown again by it.
+    // Renamed in the turn, and shown again by it.
     try expectMissing(&.{"images/a.png>images/menu.png"}, &disk, &.{.{ .path = "images/a.png", .earlier = true }});
-    try expectMissing(&.{"images/a.png>images/menu.png"}, &disk, &.{.{ .path = "images/a.png", .earlier = true, .before = 1 }});
     try expectMissing(&.{"images/a.png>images/menu.png"}, &disk, &.{ .{ .path = "images/a.png", .earlier = true }, .{ .path = "images/menu.png" } });
-    // The user edited it before the turn renamed it: what it was then counts.
-    try expectMissing(&.{"draft.docx>report.docx"}, &disk, &.{.{ .path = "draft.docx", .byte = 2, .earlier = true, .before = 3 }});
-    // Older history without a content has nothing to look for.
-    try expectMissing(&.{}, &disk, &.{.{ .path = "images/a.png", .earlier = true, .recorded = false }});
+    // Renamed before it: nothing says which file it was.
+    try expectMissing(&.{}, &disk, &.{.{ .path = "images/a.png", .earlier = true, .read = false }});
+    try expectMissing(&.{}, &disk, &.{ .{ .path = "images/a.png", .earlier = true, .read = false }, .{ .path = "images/menu.png" } });
 }
 
-test "a copy is an output of its own, and no two outputs come to one file" {
-    var copies: Disk = .{ .files = &.{ .{ .path = "a.png", .byte = 1 }, .{ .path = "copy.png", .byte = 1 } } };
+const original: Disk.File = .{ .path = "quote-final.md", .byte = 1, .id = 1 };
+const backup: Disk.File = .{ .path = "quote-backup.md", .byte = 1, .id = 2 };
+const quotes = [_]Known{ .{ .path = "quote.md", .id = 1 }, .{ .path = "quote.md", .id = 1, .earlier = true } };
+
+test "a renamed file is found beside a copy of it, whichever its folder lists first" {
+    for ([_][2]Disk.File{ .{ backup, original }, .{ original, backup } }) |files| for (quotes) |quote| {
+        var disk: Disk = .{ .files = &files };
+        try expectMissing(&.{"quote.md>quote-final.md"}, &disk, &.{quote});
+    };
+}
+
+test "a copy left behind is not the file it was made of, and leaves the output where it was" {
+    var disk: Disk = .{ .files = &.{backup} };
+    for (quotes) |quote| try expectMissing(&.{}, &disk, &.{quote});
+}
+
+test "a copy the turn shows is an output of its own, whatever became of the file it was made of" {
+    const shown: Known = .{ .path = backup.path };
+    for (quotes) |quote| {
+        var renamed: Disk = .{ .files = &.{ backup, original } };
+        try expectMissing(&.{"quote.md>quote-final.md"}, &renamed, &.{ quote, shown });
+        // Shown in the place of the turn's own, the copy is all there is left.
+        var gone: Disk = .{ .files = &.{backup} };
+        try expectMissing(if (quote.earlier) &.{} else &.{"quote.md>"}, &gone, &.{ quote, shown });
+    }
+}
+
+test "of two outputs of one content each keeps its own file" {
+    var copies: Disk = .{ .files = &.{ .{ .path = "a.png", .byte = 1, .id = 1 }, .{ .path = "copy.png", .byte = 1, .id = 2 } } };
     try expectMissing(&.{}, &copies, &.{ .{ .path = "a.png" }, .{ .path = "copy.png" } });
     try expectMissing(&.{}, &copies, &.{.{ .path = "a.png" }});
-    var one: Disk = .{ .files = &.{.{ .path = "Copy.png", .byte = 1 }} };
-    // The same file is another output already, under either case of its name.
-    try expectMissing(&.{}, &one, &.{ .{ .path = "a.png", .earlier = true }, .{ .path = "copy.png", .earlier = true } });
-    try expectMissing(&.{"a.png>"}, &one, &.{ .{ .path = "a.png" }, .{ .path = "copy.png", .earlier = true } });
-    // Two pictures of one content, both renamed, each get a file.
-    var two: Disk = .{ .files = &.{ .{ .path = "x.png", .byte = 1 }, .{ .path = "y.png", .byte = 1 } } };
-    try expectMissing(&.{ "a.png>x.png", "b.png>y.png" }, &two, &.{ .{ .path = "a.png" }, .{ .path = "b.png" } });
-    try expectMissing(&.{ "a.png>x.png", "b.png>y.png" }, &two, &.{ .{ .path = "a.png", .earlier = true }, .{ .path = "b.png", .earlier = true } });
+    // Both renamed, and listed the other way around.
+    var both: Disk = .{ .files = &.{ .{ .path = "x.png", .byte = 1, .id = 2 }, .{ .path = "y.png", .byte = 1, .id = 1 } } };
+    // One renamed and one deleted.
+    var one: Disk = .{ .files = &.{.{ .path = "x.png", .byte = 1, .id = 2 }} };
+    for ([_][2]bool{ .{ false, false }, .{ true, true }, .{ true, false }, .{ false, true } }) |earlier| {
+        const outputs = [_]Known{ .{ .path = "a.png", .id = 1, .earlier = earlier[0] }, .{ .path = "b.png", .id = 2, .earlier = earlier[1] } };
+        // The turn's own come first.
+        const swapped = earlier[0] and !earlier[1];
+        try expectMissing(if (swapped) &.{ "b.png>x.png", "a.png>y.png" } else &.{ "a.png>y.png", "b.png>x.png" }, &both, &outputs);
+        try expectMissing(&.{"b.png>x.png"}, &one, &outputs);
+    }
+    // A file at another output's path is that output's, under either case of
+    // its name.
+    var taken: Disk = .{ .files = &.{.{ .path = "Copy.png", .byte = 1 }} };
+    try expectMissing(&.{}, &taken, &.{ .{ .path = "a.png", .earlier = true }, .{ .path = "copy.png", .earlier = true } });
+    try expectMissing(&.{"a.png>"}, &taken, &.{ .{ .path = "a.png" }, .{ .path = "copy.png", .earlier = true } });
+}
+
+test "neither a number nor a content alone says a file is the one that is gone" {
+    // The number was given again, to a file that holds something else.
+    var reused: Disk = .{ .files = &.{.{ .path = "x.png", .byte = 2, .id = 1 }} };
+    try expectMissing(&.{"a.png>"}, &reused, &.{.{ .path = "a.png", .id = 1 }});
+    try expectMissing(&.{}, &reused, &.{.{ .path = "a.png", .id = 1, .earlier = true }});
+    // The disk gives no numbers, or gave the file another as it was renamed.
+    for ([_]u8{ 0, 2 }) |id| {
+        var unproven: Disk = .{ .files = &.{.{ .path = "x.png", .byte = 1, .id = id }} };
+        for ([_]bool{ false, true }) |earlier|
+            try expectMissing(&.{}, &unproven, &.{.{ .path = "a.png", .id = if (id == 0) 0 else 1, .earlier = earlier }});
+    }
 }
 
 test "what cannot be read is not taken for missing, and may be what is looked for" {
@@ -626,11 +718,22 @@ test "one deadline covers every missing output and leaves uncertain records alon
             if (self.advance) self.clock.now = 2_000_000_000;
             return &.{};
         }
+        fn inodeOf(_: *anyopaque, path: []const u8, _: *const Facts) ?std.Io.File.INode {
+            if (std.mem.eql(u8, path, "one/a.png") or std.mem.eql(u8, path, "one/new.png")) return 1;
+            if (std.mem.eql(u8, path, "two/b.png")) return 2;
+            return null;
+        }
+        fn retain(_: *anyopaque) void {}
         fn release(_: *anyopaque) void {}
     };
     var clock: Clock = .{};
     var source: Source = .{ .clock = &clock };
-    const delivery: state.OwnedFileDelivery = .{ .input = .{ .context = &source, .inspect_fn = Source.inspect }, .release_fn = Source.release, .stamp_fn = Source.stamp, .files_of_size_fn = Source.list };
+    const delivery: state.OwnedFileDelivery = .{
+        .input = .{ .context = &source, .inspect_fn = Source.inspect },
+        .release_fn = Source.release,
+        .stamp_fn = Source.stamp,
+        .rename_search = .{ .retain_fn = Source.retain, .files_of_size_fn = Source.list, .inode_fn = Source.inodeOf },
+    };
     const receipts = [_]agent.OutputReceipt{
         try .init(@splat(1), "one/a.png", .{ .size_bytes = 4, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 }),
         try .init(@splat(2), "two/b.png", .{ .size_bytes = 4, .sha256 = @splat(2), .kind = .file, .modified_ns = 1 }),
@@ -652,8 +755,8 @@ test "one deadline covers every missing output and leaves uncertain records alon
 }
 
 test "only a complete negative search settles an earlier output" {
-    var disk: Disk = .{ .files = &.{} };
-    const tracked = [_]state.TrackedOutput{.{ .id = @splat('a'), .locator = @constCast("gone.txt"), .recorded = .{ .size_bytes = 4, .sha256 = @splat(1) } }};
+    var disk: Disk = .{ .files = &.{}, .known = &.{.{ .path = "gone.txt", .byte = 1, .id = 1 }} };
+    const tracked = [_]state.TrackedOutput{.{ .id = @splat('a'), .locator = @constCast("gone.txt"), .before = .{ .size_bytes = 4, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 } }};
     const cancelled: Cancelled = .init(false);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -665,11 +768,16 @@ test "only a complete negative search settles an earlier output" {
     disk.listable = false;
     const incomplete = try findWithBudget(arena.allocator(), &delivery, &.{}, &tracked, &cancelled, null);
     try std.testing.expectEqual(@as(usize, 0), incomplete.settled_ids.len);
+    // An unknown file number cannot settle an earlier output either.
+    disk.listable = true;
+    disk.known = &.{.{ .path = "gone.txt", .byte = 1, .id = 0 }};
+    const no_inode = try findWithBudget(arena.allocator(), &delivery, &.{}, &tracked, &cancelled, null);
+    try std.testing.expectEqual(@as(usize, 0), no_inode.settled_ids.len);
 }
 
 test "settled absence still stamps the original path and a restored file can be searched again" {
-    var disk: Disk = .{ .files = &.{} };
-    var tracked = [_]state.TrackedOutput{.{ .id = @splat('a'), .locator = @constCast("old.txt"), .recorded = .{ .size_bytes = 4, .sha256 = @splat(1) } }};
+    var disk: Disk = .{ .files = &.{}, .known = &.{.{ .path = "old.txt", .byte = 1, .id = 1 }} };
+    var tracked = [_]state.TrackedOutput{.{ .id = @splat('a'), .locator = @constCast("old.txt"), .before = .{ .size_bytes = 4, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 } }};
     const cancelled: Cancelled = .init(false);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -677,10 +785,11 @@ test "settled absence still stamps the original path and a restored file can be 
     const first = try findWithBudget(arena.allocator(), &delivery, &.{}, &tracked, &cancelled, null);
     try std.testing.expectEqual(@as(usize, 1), first.settled_ids.len);
     tracked[0].rename_settled = true;
+    tracked[0].before = null;
     const second = try findWithBudget(arena.allocator(), &delivery, &.{}, &tracked, &cancelled, null);
     try std.testing.expectEqual(@as(usize, 1), disk.lists);
     try std.testing.expectEqual(@as(usize, 0), second.settled_ids.len);
-    disk.files = &.{.{ .path = "old.txt", .byte = 1 }};
+    disk.files = &.{.{ .path = "old.txt", .byte = 1, .id = 1 }};
     const restored = try findWithBudget(arena.allocator(), &delivery, &.{}, &tracked, &cancelled, null);
     try std.testing.expectEqual(@as(usize, 1), restored.recovered_ids.len);
     try std.testing.expectEqual(@as(usize, 1), disk.lists);
@@ -691,7 +800,6 @@ test "settled absence still stamps the original path and a restored file can be 
     try std.testing.expectEqual(@as(usize, 2), disk.lists);
     try std.testing.expectEqual(@as(usize, 1), removed_in_run.settled_ids.len);
     tracked[0].rename_settled = false;
-    tracked[0].before = null;
     const deleted_again = try findWithBudget(arena.allocator(), &delivery, &.{}, &tracked, &cancelled, null);
     try std.testing.expectEqual(@as(usize, 3), disk.lists);
     try std.testing.expectEqual(@as(usize, 1), deleted_again.settled_ids.len);
@@ -711,12 +819,8 @@ test "a renamed output is still found within the shared deadline" {
 }
 
 test "a retained file source finds a renamed output through the bounded worker" {
-    const Retain = struct {
-        fn keep(_: *anyopaque) void {}
-    };
     var disk: Disk = .{ .files = &.{.{ .path = "images/new.png", .byte = 1 }} };
-    var delivery = disk.delivery();
-    delivery.retain_fn = Retain.keep;
+    const delivery = disk.delivery();
     const shown = [_]agent.OutputReceipt{try .init(@splat(1), "images/old.png", .{ .size_bytes = 4, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 })};
     const pending: std.atomic.Value(state.PendingInterruption) = .init(.none);
     const exiting: Cancelled = .init(false);
@@ -745,6 +849,12 @@ test "stop and exit abandon an OS-stuck scan without accumulating threads" {
         fn inspect(_: *anyopaque, _: []const u8, _: *const Cancelled) agent.FileDeliveryInspection {
             return .{ .failed = .missing };
         }
+        fn list(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u64, _: *const Cancelled) ?[]const []const u8 {
+            return null;
+        }
+        fn inodeOf(_: *anyopaque, _: []const u8, _: *const Facts) ?std.Io.File.INode {
+            return null;
+        }
         fn retain(_: *anyopaque) void {}
         fn release(_: *anyopaque) void {}
     };
@@ -756,7 +866,12 @@ test "stop and exit abandon an OS-stuck scan without accumulating threads" {
             source.released.store(true, .release);
             while (hasDetachedScans(std.testing.io)) std.atomic.spinLoopHint();
         }
-        const delivery: state.OwnedFileDelivery = .{ .input = .{ .context = &source, .inspect_fn = Source.inspect }, .release_fn = Source.release, .retain_fn = Source.retain, .stamp_fn = Source.stamp };
+        const delivery: state.OwnedFileDelivery = .{
+            .input = .{ .context = &source, .inspect_fn = Source.inspect },
+            .release_fn = Source.release,
+            .stamp_fn = Source.stamp,
+            .rename_search = .{ .retain_fn = Source.retain, .files_of_size_fn = Source.list, .inode_fn = Source.inodeOf },
+        };
         const shown = [_]agent.OutputReceipt{try .init(@splat(1), "gone.txt", .{ .size_bytes = 4, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 })};
         var capacity_waited_ms: ?u64 = null;
         try std.testing.expect(findBoundedFor(std.testing.io, 1, &delivery, &shown, &.{}, &pending, &exiting, std.math.maxInt(u64), &capacity_waited_ms) == null);

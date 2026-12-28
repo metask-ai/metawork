@@ -1581,20 +1581,32 @@ pub const OwnedFileReaders = struct {
 pub const OwnedFileDelivery = struct {
     input: agent.FileDeliveryInput,
     release_fn: *const fn (*anyopaque) void,
-    /// Retains the frozen source for a bounded background check. A retained
-    /// copy may finish after its Run has released the original. Without this
-    /// capability the rename search has no safe result to apply.
-    retain_fn: ?*const fn (*anyopaque) void = null,
     /// The error behind the last failed inspection, for the owner's log
     /// record. The inspection result itself crosses the execution link and
     /// names only the kind of failure.
     last_error_fn: ?*const fn (*anyopaque) ?anyerror = null,
     /// Whether a file is at its path, asked without reading the file.
     stamp_fn: ?*const fn (*anyopaque, []const u8, *const std.atomic.Value(bool)) OutputStamp = null,
-    /// The names of the files right in a folder, empty for the Workspace
-    /// root, that have one of these sizes. Null when the folder was not looked
-    /// through to the end. Allocated in the caller's arena.
-    files_of_size_fn: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u64, *const std.atomic.Value(bool)) ?[]const []const u8 = null,
+    /// Capabilities required together to follow a renamed output in a bounded
+    /// background scan. Grouping them prevents a file source from supplying
+    /// folder lookup without retain or file identity numbers.
+    rename_search: ?RenameSearch = null,
+
+    pub const Facts = @FieldType(agent.FileDeliveryInspection, "verified");
+
+    pub const RenameSearch = struct {
+        /// Retains the frozen source for a bounded background check. A retained
+        /// copy may finish after its Run has released the original.
+        retain_fn: *const fn (*anyopaque) void,
+        /// The names of the files right in a folder, empty for the Workspace
+        /// root, that have one of these sizes. Null when the folder was not looked
+        /// through to the end. Allocated in the caller's arena.
+        files_of_size_fn: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u64, *const std.atomic.Value(bool)) ?[]const []const u8,
+        /// The number the disk has for the file an inspection of this capability
+        /// found at a path, by the facts it gave. Null when none gave them there,
+        /// when two different files did, and on a disk without numbers.
+        inode_fn: *const fn (*anyopaque, []const u8, *const Facts) ?std.Io.File.INode,
+    };
 
     pub const OutputStamp = union(enum) {
         /// The check at the end of a Run reads a file again only when these
@@ -1706,8 +1718,8 @@ pub const MissingOutputs = struct {
     settled_ids: []const [32]u8 = &.{},
     recovered_ids: []const [32]u8 = &.{},
 
-    /// `now` is where the same content is; null for an output of that Run
-    /// whose content is nowhere.
+    /// `now` is where the same file is; null for an output of that Run whose
+    /// file is certainly nowhere it was looked for.
     pub const Entry = struct { path: []const u8, now: ?[]const u8 };
 
     pub fn deinit(self: *MissingOutputs) void {
@@ -1727,10 +1739,8 @@ pub const TrackedOutput = struct {
     /// This identity was absent after a complete rename search. Continue
     /// ordinary content observation and the original-path stamp.
     rename_settled: bool = false,
-    /// What the last Run to touch the file left in it, as far as recorded.
-    recorded: ?OutputRecord.Digest = null,
     /// What the file was as the Run began.
-    before: ?@FieldType(agent.FileDeliveryInspection, "verified") = null,
+    before: ?OwnedFileDelivery.Facts = null,
     /// What the Run left in the file, once it changed it.
     after: ?OutputRecord.Digest = null,
 };

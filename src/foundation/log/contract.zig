@@ -343,7 +343,7 @@ pub const BuildCommit = struct {
 // The logical bundle filename omits its content hash. A wire value can only
 // identify a shipped chunk or a known development entry point.
 pub const RendererLocation = struct {
-    file: enum { main, index, @"index.dom", @"react-dom", @"syntax-highlight", @"server.browser", @"bootstrap.ts", @"main.tsx", @"App.tsx" },
+    file: enum { main, index, @"index.dom", @"react-dom", @"syntax-highlight", @"server.browser", @"office-preview", @"rolldown-runtime", @"bootstrap.ts", @"main.tsx", @"App.tsx" },
     line: u32,
     column: u32,
 };

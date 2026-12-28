@@ -192,6 +192,7 @@ const FrozenFileDelivery = struct {
     /// A Run may inspect through one delivery from two workers; only the
     /// file actions, which inspect once per delivery, read this back.
     last_error: std.atomic.Value(ErrorCode) = .init(0),
+    readings: output_file.Readings = .init(std.heap.c_allocator),
 
     fn prepare(io: std.Io, main_thread_id: std.Thread.Id, root: []const u8) ?product_task.OwnedFileDelivery {
         if (std.Thread.getCurrentId() != main_thread_id) return null;
@@ -202,7 +203,18 @@ const FrozenFileDelivery = struct {
             return null;
         };
         self.* = .{ .io = io, .main_thread_id = main_thread_id, .root = owned };
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .retain_fn = retain, .last_error_fn = lastError, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
+        return .{
+            .input = .{ .context = self, .inspect_fn = inspect },
+            .release_fn = release,
+            .last_error_fn = lastError,
+            .stamp_fn = stamp,
+            .rename_search = .{ .retain_fn = retain, .files_of_size_fn = filesOfSize, .inode_fn = inodeOf },
+        };
+    }
+
+    fn inodeOf(context: *anyopaque, path: []const u8, facts: *const product_task.OwnedFileDelivery.Facts) ?std.Io.File.INode {
+        const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
+        return self.readings.inodeOf(self.io, path, &.{ .size_bytes = facts.size_bytes, .modified_ns = facts.modified_ns, .sha256 = facts.sha256 });
     }
 
     fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) product_task.OwnedFileDelivery.OutputStamp {
@@ -248,6 +260,7 @@ const FrozenFileDelivery = struct {
                 else => .read_failed,
             };
         } };
+        self.readings.add(self.io, path, &value);
         return .{ .verified = .{
             .size_bytes = value.size_bytes,
             .sha256 = value.sha256,
@@ -269,6 +282,7 @@ const FrozenFileDelivery = struct {
     fn release(context: *anyopaque) void {
         const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        self.readings.deinit();
         std.heap.c_allocator.free(self.root);
         std.heap.c_allocator.destroy(self);
     }
@@ -2648,7 +2662,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
     const chosen = try chosen_dir.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(chosen);
     const own = data.fixture.paths.automaticWorkspaceSystemRoot().?;
-    for ([_][]const u8{ "report.html", "other.html", "private.json" }) |name| {
+    for ([_][]const u8{ "report.html", "other.html", "private.json", "paper.pdf" }) |name| {
         try cleanup.Site.makeFile(own, key, name);
         try chosen_dir.dir.writeFile(io, .{ .sub_path = name, .data = "kept words" });
     }
@@ -2688,7 +2702,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
         states: [8]product_control.FileActionState = undefined,
         count: usize = 0,
         /// Which pages were last told to be incomplete.
-        incomplete: [4]bool = @splat(false),
+        incomplete: [6]bool = @splat(false),
         released: [2]u64 = undefined,
         released_count: usize = 0,
         logged: std.ArrayList(u8) = .empty,
@@ -2785,7 +2799,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
         }
     };
     pages.incompleteChanged();
-    try std.testing.expectEqualSlices(bool, &.{ false, false, true, true }, &seen.incomplete);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, true }, seen.incomplete[0..4]);
     const file_url = pages.pages[1].file.?.site.url();
     Second.at(pages, "https://example.com/", false);
     try std.testing.expect(!seen.incomplete[2]);
@@ -2817,6 +2831,20 @@ test "web pages show a file only as far as its Workspace allows, and end with it
     try std.testing.expectEqual(.restricted, try Open.run(control, &seen, 5, Open.target(2, "../report.html")));
     try std.testing.expectEqual(3, harness.null_platform.webview_count);
 
+    // A PDF is given alone even from a directory served whole, and its site
+    // goes with the page. The default browser has no part in it.
+    try std.testing.expectEqual(.opened, try Open.run(control, &seen, 4, Open.target(1, "paper.pdf")));
+    try std.testing.expectEqual(200, try Seen.status(pages, 3, "paper.pdf"));
+    try std.testing.expectEqual(404, try Seen.status(pages, 3, "report.html"));
+    try std.testing.expectEqual(@as(usize, 0), Browser.url_len);
+    var paper: [web_site.max_url_bytes]u8 = undefined;
+    const paper_url = try std.fmt.bufPrint(&paper, "{s}", .{pages.pages[3].file.?.site.url()});
+    pages.host().close_fn(pages, 4);
+    try Seen.refused(paper_url);
+    // Shown again it is another opening, which ends with its Workspace.
+    try std.testing.expectEqual(.opened, try Open.run(control, &seen, 5, Open.target(1, "paper.pdf")));
+    const reopened_url = try std.fmt.bufPrint(&paper, "{s}", .{pages.pages[3].file.?.site.url()});
+
     var urls: [3][web_site.max_url_bytes]u8 = undefined;
     var served: [3][]const u8 = undefined;
     for (&urls, &served, 0..) |*buffer, *url, index| url.* = try std.fmt.bufPrint(buffer, "{s}", .{pages.pages[index].file.?.site.url()});
@@ -2824,8 +2852,9 @@ test "web pages show a file only as far as its Workspace allows, and end with it
     pages.navigated(.{ .window_id = 1, .label = web_pages.policies[1].label, .url = "https://example.com/", .can_go_back = true, .can_go_forward = false });
 
     try control.deleteTask(1);
-    try std.testing.expectEqualSlices(u64, &.{1}, seen.released[0..seen.released_count]);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 5 }, seen.released[0..seen.released_count]);
     try Seen.refused(served[0]);
+    try Seen.refused(reopened_url);
     try std.testing.expectEqual(200, try Seen.status(pages, 1, "report.html"));
     seen.released_count = 0;
     try control.removeWorkspace(3);
@@ -2836,7 +2865,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
 
     // The logs say that sites served and stopped, and nothing of what.
     try std.testing.expect(std.mem.indexOf(u8, seen.logged.items, "web_site.serving") != null);
-    for ([_][]const u8{ "127.0.0.1", "http", "report", "other", "private", "missing", "incomplete", key, std.fs.path.basename(chosen) }) |secret|
+    for ([_][]const u8{ "127.0.0.1", "http", "report", "other", "private", "paper", "missing", "incomplete", key, std.fs.path.basename(chosen) }) |secret|
         try std.testing.expect(std.mem.indexOf(u8, seen.logged.items, secret) == null);
 }
 
@@ -3219,87 +3248,173 @@ test "Application file delivery freezes Workspace root and keeps all file reads 
     try std.testing.expectEqual(.cancelled, work.outcome.?.failed);
 }
 
+/// A Workspace on a real disk, with what a Run read in it and what the end of
+/// the Run finds, both off the main thread as its worker does.
+const DeliveredFiles = struct {
+    const state = product_task.testing.state_module;
+    const io = std.testing.io;
+    const never: std.atomic.Value(bool) = .init(false);
+
+    tmp: std.testing.TmpDir,
+    root: []u8,
+    delivery: product_task.OwnedFileDelivery,
+    /// Each file as the Run showed it, and as it found an earlier Run's.
+    shown: std.ArrayList(agent.OutputReceipt) = .empty,
+    tracked: std.ArrayList(state.TrackedOutput) = .empty,
+
+    fn init() !DeliveredFiles {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "workspace/images");
+        try tmp.dir.createDirPath(io, "workspace/site");
+        const base = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(base);
+        const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });
+        errdefer std.testing.allocator.free(root);
+        return .{ .tmp = tmp, .root = root, .delivery = FrozenFileDelivery.prepare(io, std.Thread.getCurrentId(), root) orelse return error.OutOfMemory };
+    }
+
+    fn deinit(self: *DeliveredFiles) void {
+        self.shown.deinit(std.testing.allocator);
+        self.tracked.deinit(std.testing.allocator);
+        self.delivery.deinit();
+        std.testing.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    /// Writes files that hold their own names, and reads each.
+    fn show(self: *DeliveredFiles, comptime names: []const []const u8) !void {
+        inline for (names) |name| {
+            try self.tmp.dir.writeFile(io, .{ .sub_path = "workspace/" ++ name, .data = name });
+            try self.read(name);
+        }
+    }
+
+    fn read(self: *DeliveredFiles, comptime name: []const u8) !void {
+        const Reading = struct {
+            fn run(input: agent.FileDeliveryInput, result: *agent.FileDeliveryInspection) void {
+                result.* = input.inspect_fn(input.context, name, &never);
+            }
+        };
+        var result: agent.FileDeliveryInspection = undefined;
+        const thread = try std.Thread.spawn(.{}, Reading.run, .{ self.delivery.input, &result });
+        thread.join();
+        try self.shown.append(std.testing.allocator, try .init(@splat(1), name, result.verified));
+        try self.tracked.append(std.testing.allocator, .{ .id = @splat('1'), .locator = @constCast(name), .before = result.verified });
+    }
+
+    const Expected = []const struct { []const u8, ?[]const u8 };
+
+    /// What becomes of the files when the Run that ends showed them, and when
+    /// an earlier one did.
+    fn expect(self: *DeliveredFiles, own: Expected, earlier: Expected) !void {
+        try self.find(self.shown.items, &.{}, own);
+        try self.find(&.{}, self.tracked.items, earlier);
+    }
+
+    fn find(self: *DeliveredFiles, shown: []const agent.OutputReceipt, tracked: []const state.TrackedOutput, expected: Expected) !void {
+        const Search = struct {
+            arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
+            missing: anyerror![]const state.MissingOutputs.Entry = error.NotStarted,
+            fn run(search: *@This(), delivery: *const product_task.OwnedFileDelivery, own: []const agent.OutputReceipt, others: []const state.TrackedOutput) void {
+                search.missing = product_task.testing.execution_module.missing_outputs.find(search.arena.allocator(), delivery, own, others, &never);
+            }
+        };
+        var search: Search = .{};
+        defer search.arena.deinit();
+        const thread = try std.Thread.spawn(.{}, Search.run, .{ &search, &self.delivery, shown, tracked });
+        thread.join();
+        const missing = try search.missing;
+        errdefer for (missing) |entry| std.debug.print("{s}>{s}\n", .{ entry.path, entry.now orelse "" });
+        try std.testing.expectEqual(expected.len, missing.len);
+        for (expected, missing) |wanted, entry| {
+            try std.testing.expectEqualStrings(wanted[0], entry.path);
+            try std.testing.expectEqualStrings(wanted[1] orelse "", entry.now orelse "");
+        }
+    }
+};
+
 test "Application file delivery follows renamed outputs and gives up only what is certainly gone" {
     const io = std.testing.io;
-    const TrackedOutput = product_task.testing.state_module.TrackedOutput;
-    // What a Run's worker does, off the main thread.
-    const Work = struct {
-        delivery: *const product_task.OwnedFileDelivery,
-        path: []const u8 = "",
-        shown: []const agent.OutputReceipt = &.{},
-        tracked: []const TrackedOutput = &.{},
-        read: agent.FileDeliveryInspection = .{ .failed = .unavailable },
-        arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
-        missing: anyerror![]const product_task.testing.state_module.MissingOutputs.Entry = error.NotStarted,
-
-        const never: std.atomic.Value(bool) = .init(false);
-        fn check(self: *@This()) void {
-            if (self.path.len != 0) self.read = self.delivery.input.inspect_fn(self.delivery.input.context, self.path, &never);
-            self.missing = product_task.testing.execution_module.missing_outputs.find(self.arena.allocator(), self.delivery, self.shown, self.tracked, &never);
-        }
-        fn execute(self: *@This()) !void {
-            const thread = try std.Thread.spawn(.{}, check, .{self});
-            thread.join();
-        }
-        fn expect(self: *@This(), expected: []const struct { []const u8, ?[]const u8 }) !void {
-            try self.execute();
-            defer _ = self.arena.reset(.free_all);
-            const missing = try self.missing;
-            try std.testing.expectEqual(expected.len, missing.len);
-            for (expected, missing) |wanted, entry| {
-                try std.testing.expectEqualStrings(wanted[0], entry.path);
-                try std.testing.expectEqualStrings(wanted[1] orelse "", entry.now orelse "");
-            }
-        }
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "workspace/images");
-    try tmp.dir.createDirPath(io, "workspace/site");
-    const base = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(base);
-    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });
-    defer std.testing.allocator.free(root);
-    var delivery = FrozenFileDelivery.prepare(io, std.Thread.getCurrentId(), root).?;
-    defer delivery.deinit();
-
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    const dir = files.tmp.dir;
     // Two pictures of one size, and a document in the Workspace itself.
-    const names = [_][]const u8{ "images/one.png", "images/two.png", "report.docx" };
-    var shown: [names.len]agent.OutputReceipt = undefined;
-    var tracked: [names.len]TrackedOutput = undefined;
-    for (names, &shown, &tracked) |name, *receipt, *output| {
-        var path: [64]u8 = undefined;
-        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&path, "workspace/{s}", .{name}), .data = name });
-        var reading: Work = .{ .delivery = &delivery, .path = name };
-        try reading.execute();
-        defer reading.arena.deinit();
-        receipt.* = try .init(@splat(1), name, reading.read.verified);
-        output.* = .{ .id = @splat('1'), .locator = @constCast(name), .recorded = .{ .size_bytes = receipt.size_bytes, .sha256 = receipt.sha256 } };
-    }
-    var turn: Work = .{ .delivery = &delivery, .shown = &shown };
-    var later: Work = .{ .delivery = &delivery, .tracked = &tracked };
-    try turn.expect(&.{});
-    try later.expect(&.{});
+    try files.show(&.{ "images/one.png", "images/two.png", "report.docx" });
+    try files.expect(&.{}, &.{});
 
-    try tmp.dir.rename("workspace/images/two.png", tmp.dir, "workspace/images/menu.png", io);
-    try tmp.dir.rename("workspace/report.docx", tmp.dir, "workspace/年度报告.docx", io);
-    for ([_]*Work{ &turn, &later }) |work|
-        try work.expect(&.{ .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } });
+    try dir.rename("workspace/images/two.png", dir, "workspace/images/menu.png", io);
+    try dir.rename("workspace/report.docx", dir, "workspace/年度报告.docx", io);
+    const renamed: DeliveredFiles.Expected = &.{ .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } };
+    try files.expect(renamed, renamed);
 
     // Moved to another folder: the turn's own output is given up, an earlier
     // one is left as it is.
-    try tmp.dir.rename("workspace/images/one.png", tmp.dir, "workspace/site/one.png", io);
-    try turn.expect(&.{ .{ "images/one.png", null }, .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } });
-    try later.expect(&.{ .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } });
+    try dir.rename("workspace/images/one.png", dir, "workspace/site/one.png", io);
+    try files.expect(&.{ .{ "images/one.png", null }, renamed[0], renamed[1] }, renamed);
+
+    // Another Run read nothing under the old names, and follows none.
+    var other = FrozenFileDelivery.prepare(io, std.Thread.getCurrentId(), files.root).?;
+    defer other.deinit();
+    std.mem.swap(product_task.OwnedFileDelivery, &files.delivery, &other);
+    try files.expect(&.{.{ "images/one.png", null }}, &.{});
+    std.mem.swap(product_task.OwnedFileDelivery, &files.delivery, &other);
 
     // A Workspace that is not there says nothing of its files.
-    try tmp.dir.rename("workspace", tmp.dir, "elsewhere", io);
-    try turn.expect(&.{});
-    try tmp.dir.rename("elsewhere", tmp.dir, "workspace", io);
+    try dir.rename("workspace", dir, "elsewhere", io);
+    try files.expect(&.{}, &.{});
+    try dir.rename("elsewhere", dir, "workspace", io);
 
     // A folder that is gone holds none of its files.
-    try tmp.dir.deleteTree(io, "workspace/images");
-    try turn.expect(&.{ .{ "images/one.png", null }, .{ "images/two.png", null }, .{ "report.docx", "年度报告.docx" } });
+    try dir.deleteTree(io, "workspace/images");
+    try files.expect(&.{ .{ "images/one.png", null }, .{ "images/two.png", null }, .{ "report.docx", "年度报告.docx" } }, &.{.{ "report.docx", "年度报告.docx" }});
+}
+
+test "Application file delivery follows a renamed output past a copy of it" {
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    const dir = files.tmp.dir;
+    try files.show(&.{"quote.md"});
+    for ([_][]const u8{ "workspace/quote-backup.md", "workspace/quote-zero.md" }) |copy|
+        try dir.writeFile(std.testing.io, .{ .sub_path = copy, .data = "quote.md" });
+    try dir.rename("workspace/quote.md", dir, "workspace/quote-final.md", std.testing.io);
+    const renamed: DeliveredFiles.Expected = &.{.{ "quote.md", "quote-final.md" }};
+    try files.expect(renamed, renamed);
+    // The turn showed the copy, and not the file under its new name.
+    try files.read("quote-backup.md");
+    try files.expect(renamed, renamed);
+}
+
+test "Application file delivery does not take a copy left behind for the output" {
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    try files.show(&.{"quote.md"});
+    try files.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/quote-backup.md", .data = "quote.md" });
+    try files.tmp.dir.deleteFile(std.testing.io, "workspace/quote.md");
+    try files.expect(&.{}, &.{});
+}
+
+test "Application file delivery does not follow a file that took the place of the one it read, or its number" {
+    const io = std.testing.io;
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    const dir = files.tmp.dir;
+    try files.show(&.{ "report.docx", "images/one.png" });
+    // Saved through another file, and renamed after that.
+    try dir.writeFile(io, .{ .sub_path = "workspace/report.tmp", .data = "report.docx" });
+    try dir.rename("workspace/report.tmp", dir, "workspace/report.docx", io);
+    try dir.rename("workspace/report.docx", dir, "workspace/final.docx", io);
+    // Some disks give the number of a deleted file to the next one.
+    try dir.deleteFile(io, "workspace/images/one.png");
+    try dir.writeFile(io, .{ .sub_path = "workspace/images/new.png", .data = "images/two.png" });
+    try files.expect(&.{.{ "images/one.png", null }}, &.{});
+    // Shown again after it was saved, the file it is now is known.
+    try dir.rename("workspace/final.docx", dir, "workspace/report.docx", io);
+    try files.read("report.docx");
+    try dir.rename("workspace/report.docx", dir, "workspace/final.docx", io);
+    const again: DeliveredFiles.Expected = &.{.{ "report.docx", "final.docx" }};
+    try files.find(files.shown.items[2..], &.{}, again);
+    try files.find(&.{}, files.tracked.items[2..], again);
 }
 
 // Compiled only by the explicit account-evaluation build entry.

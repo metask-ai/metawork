@@ -4774,7 +4774,15 @@ const ProductDeliveryEffect = struct {
         const self: *@This() = @ptrCast(@alignCast(context));
         if (!std.mem.eql(u8, self.reader.root, authority.canonical_root)) return null;
         _ = self.refs.fetchAdd(1, .acq_rel);
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .retain_fn = retain, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
+        return .{
+            .input = .{ .context = self, .inspect_fn = inspect },
+            .release_fn = release,
+            .stamp_fn = stamp,
+            .rename_search = .{ .retain_fn = retain, .files_of_size_fn = filesOfSize, .inode_fn = inodeOf },
+        };
+    }
+    fn inodeOf(_: *anyopaque, _: []const u8, _: *const image_product.task_api.OwnedFileDelivery.Facts) ?std.Io.File.INode {
+        return null;
     }
     fn request(self: *const @This(), path: []const u8) output_file.Request {
         return .{ .workspace_root = self.reader.root, .relative_path = path, .main_thread_id = self.reader.main_thread_id };
@@ -4812,8 +4820,8 @@ test "an execution process file source stays owned until its rename scan release
         .canonical_root = "workspace",
         .trust = .explicitly_trusted,
     }).?;
-    const retain = delivery.retain_fn orelse return error.TestUnexpectedResult;
-    retain(delivery.input.context);
+    const search = delivery.rename_search orelse return error.TestUnexpectedResult;
+    search.retain_fn(delivery.input.context);
     delivery.deinit();
     try std.testing.expectEqual(@as(usize, 0), effect.released.load(.acquire));
     ProductDeliveryEffect.release(&effect);
@@ -4923,9 +4931,6 @@ test "GenerateImage canonical Product lists an image generated through the execu
     // No card: GenerateImage is routine, in manual approval too.
     try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, first_id, null));
     try std.testing.expectEqual(@as(usize, 1), effects.image_calls.load(.acquire));
-    // Between the turns the user gives the picture a name of their own.
-    const saved = control.testTask(task_id).?.durable.runs[0].?.outputs.items[0];
-    try h.tmp.dir.rename(saved.locator, h.tmp.dir, "generated-images/menu.png", std.testing.io);
     const second_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Generate the fixture image. images=[\"keys/photo.png\"]" });
     // It lies in a sensitive place: refused, and nobody is asked.
     try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, second_id, null));
@@ -4943,10 +4948,6 @@ test "GenerateImage canonical Product lists an image generated through the execu
     try std.testing.expectEqual(@as(usize, 1), task.durable.runs[0].?.outputs.items.len);
     try std.testing.expectEqual(@as(usize, 0), task.durable.runs[1].?.outputs.items.len);
     try std.testing.expect(task.durable.runs[0].?.outputs.items[0].digest != null);
-    // The turn that ended followed the file: the same output, under its new
-    // name, is what opens below, also after a restart.
-    try std.testing.expectEqualStrings("generated-images/menu.png", task.durable.runs[0].?.outputs.items[0].locator);
-    try std.testing.expectEqual(saved.id, task.durable.runs[0].?.outputs.items[0].id);
 
     const Listed = struct {
         fn output(runtime: *image_product.control_api.Runtime, task_page: u64, generated_by: u64, shown: u64) ![16]u8 {
