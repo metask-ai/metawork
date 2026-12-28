@@ -1379,7 +1379,9 @@ pub const Runtime = struct {
     /// Replaces one idle Session's complete MCP authority view. Holding the
     /// Runtime mutex across the synchronous ABI call prevents a catalog
     /// refresh, shutdown, or Session release from changing the validated
-    /// Runtime generation while AgentCore copies the selection.
+    /// Runtime generation while AgentCore copies the selection. A refresh
+    /// under way leaves the published catalog good until it is noted here, as
+    /// for a Session that is created or restored meanwhile.
     pub fn updateSessionMcpSelection(
         self: *Runtime,
         session: *Session,
@@ -1389,7 +1391,7 @@ pub const Runtime = struct {
         defer self.sessions_mutex.unlock(self.io);
         if (self.shutting_down.load(.acquire))
             return error.RuntimeShuttingDown;
-        if (self.mcp_operation.busy()) return error.McpRefreshInProgress;
+        if (self.mcp_operation.phase == .apply) return error.McpRefreshInProgress;
 
         var found = false;
         for (self.sessions) |entry| if (entry == session) {
@@ -1446,8 +1448,14 @@ pub const Runtime = struct {
         return switch (status) {
             .ok => {},
             .busy, .session_handoff_in_progress => error.SessionNotIdle,
-            .mcp_not_refreshed => error.McpNotRefreshed,
-            .invalid_mcp_selection => error.InvalidMcpSelection,
+            // AgentCore has what a refresh found a moment before that is noted
+            // here: this selection is of the catalog before, not a wrong one.
+            .mcp_not_refreshed, .invalid_mcp_selection => if (self.mcp_operation.busy())
+                error.McpRefreshInProgress
+            else if (status == .mcp_not_refreshed)
+                error.McpNotRefreshed
+            else
+                error.InvalidMcpSelection,
             .checkpoint_budget_required => error.McpCheckpointBudgetRequired,
             .out_of_memory, .core_error, .resource_limit => error.McpSelectionUpdateFailed,
             else => unreachable,

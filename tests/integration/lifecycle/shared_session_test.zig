@@ -243,8 +243,20 @@ const Connector = struct {
     };
 
     fn start(self: *Connector) !void {
+        return self.startWith(&.{});
+    }
+
+    /// One that lists its tools again only once `<gate>.release` is there, and
+    /// writes `<gate>.waiting` meanwhile.
+    fn startGated(self: *Connector, gate: []const u8) !void {
+        return self.startWith(&.{ "--refresh-gate", gate });
+    }
+
+    fn startWith(self: *Connector, more: []const []const u8) !void {
+        const argv = try std.mem.concat(allocator, []const u8, &.{ &.{ options.node_path, options.connector_path, "--transport", "http", "--protocol", "2025-11-25", "--framing", "json" }, more });
+        defer allocator.free(argv);
         var server = try std.process.spawn(io, .{
-            .argv = &.{ options.node_path, options.connector_path, "--transport", "http", "--protocol", "2025-11-25", "--framing", "json" },
+            .argv = argv,
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,
@@ -5020,6 +5032,156 @@ test "a connector's tool is used in a shared Task, and what it answered is there
     try rig.provider.call("mcp__echoes__", "{\"text\":\"echoed next\"}");
     try rig.goesOnAfterRestart(task_id, &.{"Turn 01"}, "Turn 02");
     for ([_][]const u8{ "echoed first", "echoed next" }) |text| try rig.provider.expectResult(text);
+}
+
+/// The connector's tools being listed again, which does not end by itself.
+const Listing = struct {
+    folder: std.testing.TmpDir,
+    gate: []u8,
+
+    fn init(self: *Listing) !void {
+        self.folder = std.testing.tmpDir(.{});
+        errdefer self.folder.cleanup();
+        const root = try self.folder.dir.realPathFileAlloc(io, ".", allocator);
+        defer allocator.free(root);
+        self.gate = try std.fs.path.join(allocator, &.{ root, "listing" });
+        errdefer allocator.free(self.gate);
+        try self.folder.dir.writeFile(io, .{ .sub_path = "listing.release", .data = "" });
+    }
+
+    fn deinit(self: *Listing) void {
+        allocator.free(self.gate);
+        self.folder.cleanup();
+    }
+
+    const Cause = enum { due, no_longer_good };
+
+    fn begin(self: *Listing, rig: *Rig, cause: Cause) !void {
+        try self.folder.dir.deleteFile(io, "listing.release");
+        self.folder.dir.deleteFile(io, "listing.waiting") catch |err| if (err != error.FileNotFound) return err;
+        const control = &rig.host.control;
+        switch (cause) {
+            .due => control.onMcpRefreshTimer(),
+            .no_longer_good => try std.testing.expect(control.mcp.?.recoverExpiredCatalog()),
+        }
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (true) {
+            if (self.folder.dir.access(io, "listing.waiting", .{})) |_| break else |err| if (err != error.FileNotFound) return err;
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.NotListedAgain;
+            try rig.pass();
+        }
+        try expectUnderWay(rig);
+    }
+
+    fn expectUnderWay(rig: *Rig) !void {
+        try std.testing.expect(rig.host.control.mcp.?.hasRefreshJob());
+    }
+
+    fn end(self: *Listing, rig: *Rig) !void {
+        try self.folder.dir.writeFile(io, .{ .sub_path = "listing.release", .data = "" });
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (rig.host.control.mcp.?.hasRefreshJob()) {
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.StillListed;
+            try rig.pass();
+        }
+    }
+};
+
+test "the first message of a new shared Task, and the first after a restart, are answered with the connector's tools while those are listed again" {
+    var listing: Listing = undefined;
+    try listing.init();
+    defer listing.deinit();
+    var connector: Connector = undefined;
+    try connector.startGated(listing.gate);
+    defer connector.deinit();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.connector = &connector;
+    var made: ?u64 = null;
+    for ([_][]const u8{ "Turn 01", "Turn 02" }, [_][]const u8{ "echoed first", "echoed next" }) |turn, text| {
+        errdefer std.debug.print("{s}\n", .{turn});
+        try rig.restart();
+        try listing.begin(&rig, .due);
+        const task_id = made orelse try rig.create();
+        made = task_id;
+        const call = try std.fmt.allocPrint(allocator, "{{\"text\":\"{s}\"}}", .{text});
+        defer allocator.free(call);
+        try rig.provider.call("mcp__echoes__", call);
+        try rig.say(task_id, turn);
+        try rig.provider.expectResult(text);
+        try Listing.expectUnderWay(&rig);
+        try listing.end(&rig);
+    }
+}
+
+test "a message waits for the connectors to be listed again where the last listing is no longer good, and does not go without their tools" {
+    var listing: Listing = undefined;
+    try listing.init();
+    defer listing.deinit();
+    var connector: Connector = undefined;
+    try connector.startGated(listing.gate);
+    defer connector.deinit();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.connector = &connector;
+    try rig.restart();
+    try listing.begin(&rig, .no_longer_good);
+    const task_id = try rig.create();
+    try rig.provider.call("mcp__echoes__", "{\"text\":\"echoed late\"}");
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("waits", task_id, .{ .text = "Turn 01" })).outcome);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (rig.task(task_id).input_submissions.items[0].waiting_reason != .catalog_loading) try rig.passSince(began, task_id, "the message to come to the connectors");
+    // However often it is looked at.
+    for (0..20) |_| try rig.pass();
+    try std.testing.expectEqual(0, Rig.latestRun(rig.task(task_id)));
+    try Listing.expectUnderWay(&rig);
+    try listing.end(&rig);
+    try std.testing.expect(try rig.settled(task_id, "waits", 0));
+    try rig.provider.expectResult("echoed late");
+}
+
+test "a message is stopped while its conversation is opened or while it waits for the connectors, and is there to be sent again" {
+    var listing: Listing = undefined;
+    try listing.init();
+    defer listing.deinit();
+    var connector: Connector = undefined;
+    try connector.startGated(listing.gate);
+    defer connector.deinit();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.connector = &connector;
+    try rig.restart();
+    const control = &rig.host.control;
+    const When = enum { opening, waiting };
+    for ([_]When{ .opening, .waiting }) |when| {
+        errdefer std.debug.print("stopped while {t}\n", .{when});
+        try listing.begin(&rig, .no_longer_good);
+        const task_id = try rig.create();
+        const task = rig.task(task_id);
+        const sent, const again = switch (when) {
+            .opening => .{ "opening", "opening-again" },
+            .waiting => .{ "waiting", "waiting-again" },
+        };
+        try std.testing.expectEqual(.accepted, (try control.sendInput(sent, task_id, .{ .text = "Turn 01" })).outcome);
+        const began = std.Io.Timestamp.now(io, .awake);
+        switch (when) {
+            .opening => while (task.runtime.active_operation != .restore) try rig.passSince(began, task_id, "the conversation to be opened"),
+            .waiting => while (task.input_submissions.items[0].waiting_reason != .catalog_loading) try rig.passSince(began, task_id, "the message to come to the connectors"),
+        }
+        try control.stopTask(task_id);
+        try std.testing.expectEqual(.cancelled, task.input_submissions.items[0].state);
+        try listing.end(&rig);
+        for (0..20) |_| try rig.pass();
+        // It does not begin by itself, and nothing is lost.
+        try std.testing.expectEqual(0, Rig.latestRun(task));
+        try std.testing.expectEqual(1, task.input_submissions.items.len);
+        try std.testing.expectEqual(.accepted, (try control.retryTaskInput(task_id, sent, again)).outcome);
+        try std.testing.expect(try rig.settled(task_id, again, 0));
+        try rig.provider.expectTurns("Turn 01");
+    }
 }
 
 test "a picture, a sound and a film made in a shared Task are there after a restart, and so is what was said of them" {

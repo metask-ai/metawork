@@ -3853,6 +3853,11 @@ pub const Runtime = struct {
             .{ .digest = target.digest, .removes = false, .carried = 0 };
         if (held_digest) |digest| if (std.mem.eql(u8, &digest, &plan.digest))
             return .{ .unchanged = authority };
+        // A refresh under way does not hold a Run back while what was listed
+        // before is good. Where it is not, the Session keeps what it has, or
+        // the Run waits: it does not go without tools for a moment's sake.
+        if (self.mcp) |*mcp| if (mcp.targetAwaitsRefresh())
+            return if (plan.removes) error.CatalogLoading else .{ .unchanged = authority };
         const prepared = if (self.mcp) |*mcp| try mcp.prepareTaskReference(task_id, target.selection) else null;
         return .{ .replace = .{
             .selection = target.selection,

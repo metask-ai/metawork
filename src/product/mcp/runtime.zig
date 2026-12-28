@@ -358,6 +358,12 @@ pub const Runtime = struct {
         return .{ .available = admission.available, .selection = admission.selection, .digest = digest };
     }
 
+    /// Whether `taskTarget` may lack tools now that the refresh under way
+    /// brings back: their listing expired, or none is good until it is over.
+    pub fn targetAwaitsRefresh(self: *const Runtime) bool {
+        return self.refresh_job != null and (self.state.admission != .ready or self.catalogObservationExpired());
+    }
+
     pub fn retainTaskReference(self: *Runtime, task_id: u64, selection: ?*const agent.McpSelection) Error!void {
         for (self.state.task_references.items) |reference| if (reference.task_id == task_id) return error.InvalidMcpSelection;
         const reference = try self.prepareTaskReference(task_id, selection) orelse return;

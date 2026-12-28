@@ -1290,9 +1290,9 @@ test "canonical MCP replacement of an idle Session's selection reaches its next 
     try std.testing.expectEqual(@as(usize, 0), try case.run(session, .second_echo, .allow_once));
     try std.testing.expectEqual(@as(usize, 1), try case.calls("second.jsonl"));
 
-    // Refusals keep the selection and its grants: a refresh in flight, a
-    // selection the refresh made stale, and a Core rejection of a selector
-    // set that is only partly valid.
+    // While the catalog is listed again the one before is still good, for a
+    // replacement as for a new Session: it is taken, and Runs call its tools
+    // before that listing is over.
     tmp.dir.deleteFile(std.testing.io, "catalog.release") catch {};
     tmp.dir.deleteFile(std.testing.io, "catalog.waiting") catch {};
     const Refresh = struct {
@@ -1311,7 +1311,13 @@ test "canonical MCP replacement of an idle Session's selection reaches its next 
         };
         break;
     } else return error.TestUnexpectedResult;
-    try std.testing.expectError(error.McpRefreshInProgress, session.updateMcpSelection(all));
+    try session.updateMcpSelection(all);
+    try std.testing.expectEqual(@as(usize, 3), try case.tools(session.raw.?));
+    try std.testing.expectEqual(@as(usize, 1), try case.run(session, .second_echo, .allow_once));
+    try std.testing.expectEqual(@as(usize, 2), try case.calls("second.jsonl"));
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, .echo, .allow_once));
+    try session.updateMcpSelection(without_second);
+    try std.testing.expectEqual(.refresh, runtime.mcp_operation.phase);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "catalog.release", .data = "release" });
     refresh_thread.join();
     switch (refresh.outcome orelse return error.TestUnexpectedResult) {
@@ -1321,6 +1327,8 @@ test "canonical MCP replacement of an idle Session's selection reaches its next 
         },
         else => return error.TestUnexpectedResult,
     }
+    // Refusals keep the selection and its grants: one the refresh made stale,
+    // and a Core rejection of a selector set that is only partly valid.
     try std.testing.expectError(error.StaleMcpSelection, session.updateMcpSelection(all));
     {
         var description = try MembershipCase.describe(runtime, session.raw.?);
@@ -1376,6 +1384,41 @@ test "canonical MCP replacement of an idle Session's selection reaches its next 
         try restored.session.close(.session_close);
         try runtime.releaseClosedSession(restored.session);
     }
+
+    // AgentCore has a new catalog a moment before that is noted here. What it
+    // refuses then is to be asked again once it is noted, not to be taken as a
+    // selection that is no good: the Run would go without its servers.
+    const last = try runtime.createSession(open: {
+        var options_now = open;
+        options_now.mcp_selection = current;
+        options_now.operation_id_floor = .{ .last_run_id = case.last_run };
+        break :open options_now;
+    });
+    defer {
+        last.close(.session_close) catch {};
+        runtime.releaseClosedSession(last) catch {};
+    }
+    const kept = try runtime.createMcpAdmissionSelection(activation, &.{
+        .{ .id = "deterministic-http", .tools = &.{"echo"} },
+        .{ .id = "second-http", .tools = &.{"echo"} },
+    }) orelse return error.TestUnexpectedResult;
+    defer kept.deinit();
+    const before = activation.catalogGeneration();
+    try tmp.dir.deleteFile(std.testing.io, "catalog.extra");
+    const shrunk = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    activation.deinit();
+    activation = shrunk;
+    const noted = runtime.mcp_operation;
+    runtime.mcp_operation = .{ .phase = .refresh, .current_generation = before };
+    defer runtime.mcp_operation = noted;
+    try std.testing.expectError(error.McpRefreshInProgress, last.updateMcpSelection(current));
+    try std.testing.expectEqual(agent.SessionState.idle, last.snapshot().state);
+    // One whose tools are all still there is taken.
+    try last.updateMcpSelection(kept);
+    try std.testing.expectEqual(@as(usize, 2), try case.tools(last.raw.?));
 }
 
 const MembershipRequest = struct { offered: []const []const u8 };
