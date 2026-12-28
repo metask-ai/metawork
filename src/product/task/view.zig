@@ -1901,7 +1901,7 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         .bash_output, .kill_shell => parse(BackgroundJobInput, "job_id", allocator, tool),
         .web_search => parse(WebSearchInput, "query", allocator, tool),
         .web_fetch => parse(WebFetchInput, "url", allocator, tool),
-        .skill => parse(struct { skill: []const u8 }, "skill", allocator, tool),
+        .skill => skillInvocationName(allocator, tool.input),
         // The server an add or a remove names; a list names none.
         .manage_mcp => parse(struct { name: ?[]const u8 = null }, "name", allocator, tool),
         .scheduled_tasks => parse(struct { title: ?[]const u8 = null }, "title", allocator, tool),
@@ -1911,6 +1911,16 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         // `writeProcessTarget` names a connector's tool.
         .mcp, .generate_image, .generate_video, .generate_audio => null,
     };
+}
+
+/// Both the live step and its paged record name the invocation the model
+/// requested, even after the Skill catalog changes.
+fn skillInvocationName(allocator: std.mem.Allocator, input: []const u8) ?[]const u8 {
+    const args = std.json.parseFromSliceLeaky(struct { name: std.json.Value }, allocator, input, .{ .ignore_unknown_fields = true }) catch return null;
+    if (args.name != .string) return null;
+    const name = args.name.string;
+    if (name.len == 0 or name.len > 128 or std.mem.indexOfAny(u8, name, " \t\r\n") != null) return null;
+    return name;
 }
 
 fn writeProcessTarget(w: *std.Io.Writer, text: TextProjection, tool: *const ToolProjection, scratch: *JsonScratch) Error!void {
@@ -2527,7 +2537,7 @@ fn writeToolPresentation(
 
     // Bash has its own presentation; unsupported tools must not initialize
     // the generic parser scratch merely to return a null presentation.
-    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch, ManageScheduledTasks, ManageMemory }, tool.name) orelse {
+    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch, Skill, ManageScheduledTasks, ManageMemory }, tool.name) orelse {
         writer.writeAll("null") catch return error.SnapshotTooLarge;
         return false;
     };
@@ -2650,6 +2660,17 @@ fn writeToolPresentation(
         redacted = text.containsSensitive(value.query);
         writer.writeAll("{\"kind\":\"web_search\",\"query\":") catch return error.SnapshotTooLarge;
         try text.writeJson(writer, value.query);
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+        return redacted;
+    }
+    if (kind == .Skill) {
+        const name = skillInvocationName(allocator.allocator(), tool.input) orelse {
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
+            return false;
+        };
+        redacted = text.containsSensitive(name);
+        writer.writeAll("{\"kind\":\"skill\",\"target\":") catch return error.SnapshotTooLarge;
+        try text.writeJson(writer, if (redacted) "***" else name);
         writer.writeByte('}') catch return error.SnapshotTooLarge;
         return redacted;
     }
@@ -3486,7 +3507,13 @@ const ExcerptTestText = struct {
 
 test "Product view process tool kinds and in-flight groups match the Renderer fixture" {
     const allocator = std.testing.allocator;
-    const fixture = try std.json.parseFromSlice(struct { kinds: std.json.Value, segment: std.json.Value, connectorSegment: std.json.Value, connectorTool: std.json.Value }, allocator, @import("task_view_fixture").process_tools, .{});
+    const fixture = try std.json.parseFromSlice(struct {
+        kinds: std.json.Value,
+        segment: std.json.Value,
+        connectorSegment: std.json.Value,
+        connectorTool: std.json.Value,
+        skillTool: std.json.Value,
+    }, allocator, @import("task_view_fixture").process_tools, .{});
     defer fixture.deinit();
     var covered = std.EnumSet(ToolKind).initEmpty();
     var cases = fixture.value.kinds.object.iterator();
@@ -3559,6 +3586,43 @@ test "Product view process tool kinds and in-flight groups match the Renderer fi
     const connector_tool = try std.json.Stringify.valueAlloc(allocator, fixture.value.connectorTool, .{});
     defer allocator.free(connector_tool);
     try std.testing.expectEqualStrings(connector_tool, writer.buffered());
+
+    // A single call names the same Skill in the live step, group and record.
+    var skill: ToolProjection = .{
+        .route_digest = agent.toolRouteDigest("skill-1"),
+        .id = @constCast("skill-1"),
+        .name = @constCast("Skill"),
+        .order = 1,
+        .after_output_count = 0,
+        .input = @constCast("{\"name\":\"frontend-design\",\"values\":[\"argument\"]}"),
+        .progress = &.{},
+        .content = @constCast("Skill contents"),
+        .state = .completed,
+    };
+    writer = std.Io.Writer.fixed(&storage);
+    try writeToolPageEntry(&writer, text.projection(), &skill, null, false);
+    const skill_tool = try std.json.Stringify.valueAlloc(allocator, fixture.value.skillTool, .{});
+    defer allocator.free(skill_tool);
+    try std.testing.expectEqualStrings(skill_tool, writer.buffered());
+
+    skill.state = .running;
+    run.in_flight.clearRetainingCapacity();
+    try run.in_flight.append(allocator, skill.route_digest);
+    writer = std.Io.Writer.fixed(&storage);
+    _ = try writeProcessSegments(&writer, text.projection(), &run, true, &.{.{ .tool = &skill }}, &.{}, allocator);
+    try std.testing.expectEqual(2, std.mem.count(u8, writer.buffered(), "\"target\":\"frontend-design\""));
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "argument") == null);
+
+    skill.input_truncated = true;
+    writer = std.Io.Writer.fixed(&storage);
+    try writeToolPageEntry(&writer, text.projection(), &skill, null, false);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"presentation\":null") != null);
+    skill.input_truncated = false;
+    skill.input = @constCast("{\"name\":\"fixture-\\u0073ecret\"}");
+    writer = std.Io.Writer.fixed(&storage);
+    try writeToolPageEntry(&writer, text.projection(), &skill, null, false);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"target\":\"***\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "fixture-") == null);
 }
 
 test "file links leave out paths holding a known credential, so no two read the same" {

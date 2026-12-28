@@ -131,6 +131,7 @@ function presentationTarget(tool: ToolView): string | null {
     case "read":
     case "write":
     case "edit":
+    case "skill":
       return presentation.target;
     case "glob":
     case "grep":
@@ -170,6 +171,7 @@ export function recordWords(
   }
   if (kind === "view_image" && tool.progress)
     return said(t("process.view_image.step"), tool.progress);
+  if (kind === "skill") return words(kind, presentationTarget(tool), t);
   if (kind === "other") return words(kind, tool.name, t);
   return words(
     kind,

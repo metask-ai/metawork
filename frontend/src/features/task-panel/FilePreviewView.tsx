@@ -1,13 +1,11 @@
 import {
   ImageFileActions,
   useFileMenuTrigger,
-  useOpenFileMenu,
   type MenuFile,
 } from "../../components/FileMenu.tsx";
 import { AudioPlayer } from "../../components/AudioPlayer.tsx";
 import { previewImageCopy } from "../../components/preview-image-copy.ts";
 import { PreviewImageView } from "../../components/PreviewImageView.tsx";
-import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
 import {
   useCallback,
   useLayoutEffect,
@@ -34,6 +32,9 @@ import { useI18n } from "../../i18n/context.ts";
 import { MediaLightboxPopup } from "../../components/MediaLightboxPopup.tsx";
 import { HighlightedSource } from "./HighlightedSource.tsx";
 import { DelimitedTable, parseDelimitedTable } from "./DelimitedTable.tsx";
+import type { OfficePosition } from "./office-document.ts";
+import { OfficeDocumentView } from "./OfficeDocumentView.tsx";
+import { UnshownFile } from "./UnshownFile.tsx";
 import type { FilePreviewMode } from "./useTaskPanelViewStates.ts";
 export type FilePreviewViewState = {
   selected: FileReferenceView;
@@ -182,26 +183,31 @@ export function FilePreviewView({
   file = null,
   mode,
   scrollTop,
+  documentPosition,
   onModeChange,
   onScrollTopChange,
   onRetry,
   onNextSettled,
   webLink,
+  onOpenInBrowser,
 }: {
   state: FilePreviewViewState;
   file?: MenuFile | null;
   mode: FilePreviewMode;
   scrollTop: number;
+  /** Where the reader is in an Office document, kept with the tab. */
+  documentPosition: { current: OfficePosition | null };
   onModeChange: (mode: FilePreviewMode) => void;
   onScrollTopChange: (scrollTop: number) => void;
   onRetry: () => void;
   /** The next picture is decoded, or cannot be. */
   onNextSettled?: (next: FilePreview) => void;
   webLink: MarkdownWebLink;
+  /** Opens a web address in the system browser; false when it could not. */
+  onOpenInBrowser: (address: string) => Promise<boolean>;
 }) {
   const { t } = useI18n();
   const root = useRef<HTMLDivElement | null>(null);
-  const openMenu = useOpenFileMenu();
   const markdown = /\.(?:md|markdown)$/i.test(state.selected.displayPath);
   const ready = state.phase !== "loading" && state.preview?.state === "ready";
   const rows = useMemo(() => {
@@ -213,14 +219,18 @@ export function FilePreviewView({
       preview.redacted ||
       preview.image ||
       preview.video ||
-      preview.audio
+      preview.audio ||
+      preview.document
     )
       return null;
     return parseDelimitedTable(state.selected.displayPath, preview.content);
   }, [ready, state.preview, state.selected.displayPath]);
   const rendered = markdown || rows !== null;
   const shownInPlace =
-    state.preview?.image ?? state.preview?.video ?? state.preview?.audio;
+    state.preview?.image ??
+    state.preview?.video ??
+    state.preview?.audio ??
+    state.preview?.document;
   const status = state.phase === "loading" ? "loading" : state.preview?.state;
   const failureMessage = state.preview?.reason
     ? (`file_preview.state.${state.preview.reason}` as const)
@@ -311,6 +321,19 @@ export function FilePreviewView({
                 file={file}
                 onFailure={() => state.preview?.release?.()}
               />
+            ) : state.preview.document ? (
+              <OfficeDocumentView
+                key={JSON.stringify([
+                  state.selected.id,
+                  state.preview.document.version,
+                ])}
+                document={state.preview.document}
+                displayPath={state.selected.displayPath}
+                file={file}
+                position={documentPosition}
+                onOpenLink={onOpenInBrowser}
+                onRetry={onRetry}
+              />
             ) : rendered ? (
               <>
                 <Tabs.Panel
@@ -349,25 +372,11 @@ export function FilePreviewView({
               />
             )}
           </>
-        ) : status === "unsupported" && file && !state.preview?.reason ? (
-          <div className="task-panel-resource-state">
-            <div className="task-panel-file-details">
-              <FileTypeIcon name={file.displayPath} />
-              <strong dir="auto">{file.displayPath.split("/").at(-1)}</strong>
-              <p>{t(failureMessage)}</p>
-              {openMenu && (
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  aria-haspopup="menu"
-                  onClick={(event) => openMenu(file, event, true)}
-                >
-                  {t("outputs.more")}
-                </Button>
-              )}
-            </div>
-          </div>
+        ) : status === "unsupported" &&
+          file &&
+          (!state.preview?.reason ||
+            state.preview.reason === "document_limit") ? (
+          <UnshownFile file={file} reason={failureMessage} />
         ) : (
           <div className="task-panel-resource-state">
             <div>

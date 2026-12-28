@@ -93,7 +93,7 @@ type TaskPanelProps = {
   activeTabId: string | null;
   /** The file a tab shows, whose menu its button opens. */
   fileOf?: (tab: TaskPanelTab) => MenuFile | null;
-  /** The web page a tab shows now, which may be an HTML file's. */
+  /** The page a tab shows now, which may show its file. */
   webPageOf?: (tab: TaskPanelTab) => WebPage | undefined;
   /** Opens a tab for a web page; without it there is no button for one. */
   onOpenWebPage?: (opener: HTMLButtonElement) => void;

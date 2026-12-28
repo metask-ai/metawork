@@ -2607,11 +2607,10 @@ const RunExchange = memo(function RunExchange({
   const lastDeliveryEntry = [...readingFlow]
     .reverse()
     .find(isDelivery)?.identity;
-  // It leads to what the reply does not show already: other turns' outputs.
   const outputsEntry = outputsEnabled &&
     run.terminal !== null &&
     run.outputs.length > 0 &&
-    outputsCount > run.outputs.length &&
+    outputsCount > 0 &&
     onShowOutputs && (
       <button
         type="button"
@@ -2717,14 +2716,6 @@ const RunExchange = memo(function RunExchange({
     segments: run.process.segments,
     current: lastGroup?.segment ?? null,
   });
-  // A text that grows shows its own progress, and one that ended the turn
-  // leaves nothing to say of it being put away.
-  const textIsProgress =
-    lastWork?.kind === "assistant" &&
-    synchronized &&
-    !requestingStop &&
-    (presentation.activity?.kind === "writing_response" ||
-      presentation.activity?.kind === "finalizing");
   const completed = run.phase === "completed";
   const supplementSlot = renderRunSupplement?.({
     taskId,
@@ -2774,13 +2765,8 @@ const RunExchange = memo(function RunExchange({
     <Fragment key="slot">{supplementSlot}</Fragment>,
     presentation.active && compactionRow,
     <Fragment key="run">
-      {live && !lastGroup && !textIsProgress && (
-        <RunStage
-          target={live}
-          connectorNames={connectorNames}
-          cards={cards}
-          afterText={lastWork?.kind === "assistant"}
-        />
+      {live && !lastGroup && (
+        <RunStage target={live} connectorNames={connectorNames} cards={cards} />
       )}
       {live && isCurrent && <RunStageAnnouncement target={live} />}
       <div className="run-terminal-feedback">

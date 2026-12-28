@@ -16,11 +16,13 @@ import { closeOpenMenus } from "../../components/ui/open-menus.ts";
 import { Tooltip } from "../../components/ui/tooltip.tsx";
 import type { MessageId } from "../../i18n/context.ts";
 import { useI18n } from "../../i18n/context.ts";
+import { desktopPlatform } from "../../platform/keyboard.ts";
 import { useStore } from "../../stores/react/use-store.ts";
 import { typedWebAddress } from "./web-page-address.ts";
 import { watchWebPageArea } from "./web-page-area.ts";
-import type { WebPage, WebPages } from "./web-pages.ts";
+import { isPdfFile, type WebPage, type WebPages } from "./web-pages.ts";
 
+type ProblemMessages = Record<NonNullable<WebPage["problem"]>, MessageId>;
 const problemMessages = {
   network: "web_page.problem.network",
   host_not_found: "web_page.problem.host_not_found",
@@ -33,7 +35,30 @@ const problemMessages = {
   restricted: "outputs.state.restricted",
   busy: "outputs.state.busy",
   changed: "outputs.state.file_changed",
-} as const satisfies Record<NonNullable<WebPage["problem"]>, MessageId>;
+} as const satisfies ProblemMessages;
+
+/** A PDF is a file of the Workspace, so no web site is to blame. */
+const pdfProblemMessages: ProblemMessages = {
+  ...problemMessages,
+  network: "web_page.pdf.failed",
+  host_not_found: "web_page.pdf.failed",
+  timeout: "web_page.pdf.failed",
+  certificate: "web_page.pdf.failed",
+  other: "web_page.pdf.failed",
+  ended: "web_page.pdf.ended",
+  unavailable: "web_page.pdf.failed",
+};
+
+/** Where else what the page shows opens. */
+const elsewhere = {
+  browser: {
+    action: "open",
+    icon: "external-link",
+    label: "web_page.open_in_browser",
+  },
+  default_app: { action: "open", icon: "external-link", label: "outputs.open" },
+  folder: { action: "reveal", icon: "folder-open", label: "outputs.reveal" },
+} as const;
 
 function ToolbarButton({
   label,
@@ -76,8 +101,10 @@ function ToolbarButton({
  * page is native and stands above the interface, so what this says about it
  * stays outside that room or takes the page's place.
  *
- * While the page shows a file the address field has the file's name, and is
- * not one to type in: the file has no address to give.
+ * While the page shows a file the toolbar displays its name. Web and empty
+ * tabs use an address field in the same spot. An HTML file goes to the
+ * browser and a PDF to its default application, or on macOS, where the Host
+ * hands no file to one, to its folder.
  */
 export function WebPageView({
   pages,
@@ -99,7 +126,7 @@ export function WebPageView({
   /** What the user is typing; the page's own address when null. */
   const [typed, setTyped] = useState<string | null>(null);
   const [notAddress, setNotAddress] = useState(false);
-  /** Why the system browser did not take the page. */
+  /** Why what was to open it elsewhere did not. */
   const [browserFailure, setBrowserFailure] = useState<MessageId | null>(null);
   const fileActions = useFileMenuHandler();
 
@@ -135,10 +162,26 @@ export function WebPageView({
     return () => window.cancelAnimationFrame(focus);
   }, []);
 
+  const file = page?.file ?? null;
+  useEffect(() => {
+    if (file === null) return;
+    setTyped(null);
+    setNotAddress(false);
+  }, [file]);
+
   if (!page) return null;
-  const { address, file } = page;
+  const { address } = page;
   const shown = address !== null || file !== null;
-  const openInBrowser = () => {
+  const pdf = file !== null && isPdfFile(file);
+  const other =
+    elsewhere[
+      !pdf
+        ? "browser"
+        : desktopPlatform() === "macos"
+          ? "folder"
+          : "default_app"
+    ];
+  const openElsewhere = () => {
     setBrowserFailure(null);
     if (file !== null) {
       const target = fileAt?.(file);
@@ -147,7 +190,7 @@ export function WebPageView({
         return;
       }
       void fileActions
-        .perform(target, "open", new AbortController().signal)
+        .perform(target, other.action, new AbortController().signal)
         .then(
           (outcome) => setBrowserFailure(outcome?.message ?? null),
           () => setBrowserFailure("outputs.state.failed"),
@@ -162,8 +205,10 @@ export function WebPageView({
     ? "web_page.not_address"
     : (browserFailure ??
       (page.downloadRefused
-        ? "web_page.download_refused"
-        : file !== null && page.incomplete
+        ? pdf
+          ? "web_page.pdf.not_saved"
+          : "web_page.download_refused"
+        : file !== null && !pdf && page.incomplete
           ? "web_page.incomplete"
           : null));
 
@@ -200,62 +245,61 @@ export function WebPageView({
             <Icon name="refresh" />
           </ToolbarButton>
         )}
-        <form
-          className="web-page-address"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (file !== null) return;
-            const next = typedWebAddress(typed ?? address ?? "");
-            setNotAddress(next === null);
-            if (next === null) return;
-            setTyped(null);
-            setBrowserFailure(null);
-            pages.navigate(pageId, next);
-          }}
-        >
-          <Input
-            ref={field}
-            type="text"
-            inputMode="url"
-            autoComplete="off"
-            autoCapitalize="off"
-            spellCheck={false}
-            className="h-8 text-xs"
-            aria-label={t(file !== null ? "web_page.file" : "web_page.address")}
-            aria-invalid={notAddress || undefined}
-            placeholder={t("web_page.address_placeholder")}
-            readOnly={file !== null}
-            title={file ?? undefined}
-            value={
-              file !== null
-                ? (file.split("/").at(-1) ?? file)
-                : (typed ?? address ?? "")
-            }
-            onFocus={(event) => event.currentTarget.select()}
-            onChange={(event) => {
-              setTyped(event.target.value);
-              setNotAddress(false);
-            }}
-            onBlur={() => {
-              if (address === null) return;
-              setTyped(null);
-              setNotAddress(false);
-            }}
-            onKeyDown={(event) => {
-              // Escape first gives up what was typed, then closes the panel.
-              if (event.key !== "Escape" || typed === null) return;
+        {file !== null ? (
+          <span className="web-page-file" title={file}>
+            {file.split("/").at(-1) ?? file}
+          </span>
+        ) : (
+          <form
+            className="web-page-address"
+            onSubmit={(event) => {
               event.preventDefault();
+              const next = typedWebAddress(typed ?? address ?? "");
+              setNotAddress(next === null);
+              if (next === null) return;
               setTyped(null);
-              setNotAddress(false);
+              setBrowserFailure(null);
+              pages.navigate(pageId, next);
             }}
-          />
-        </form>
+          >
+            <Input
+              ref={field}
+              type="text"
+              inputMode="url"
+              autoComplete="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              className="h-8 text-xs"
+              aria-label={t("web_page.address")}
+              aria-invalid={notAddress || undefined}
+              placeholder={t("web_page.address_placeholder")}
+              value={typed ?? address ?? ""}
+              onFocus={(event) => event.currentTarget.select()}
+              onChange={(event) => {
+                setTyped(event.target.value);
+                setNotAddress(false);
+              }}
+              onBlur={() => {
+                if (address === null) return;
+                setTyped(null);
+                setNotAddress(false);
+              }}
+              onKeyDown={(event) => {
+                // Escape first gives up what was typed, then closes the panel.
+                if (event.key !== "Escape" || typed === null) return;
+                event.preventDefault();
+                setTyped(null);
+                setNotAddress(false);
+              }}
+            />
+          </form>
+        )}
         <ToolbarButton
-          label={t("web_page.open_in_browser")}
+          label={t(other.label)}
           disabled={!shown}
-          onClick={openInBrowser}
+          onClick={openElsewhere}
         >
-          <Icon name="external-link" />
+          <Icon name={other.icon} />
         </ToolbarButton>
       </div>
       {notice && (
@@ -266,7 +310,9 @@ export function WebPageView({
       <div ref={area} className="web-page-area" aria-busy={page.loading}>
         {page.problem && (
           <div className="web-page-problem" role="alert">
-            <p>{t(problemMessages[page.problem])}</p>
+            <p>
+              {t((pdf ? pdfProblemMessages : problemMessages)[page.problem])}
+            </p>
             <div className="web-page-problem-actions">
               <Button
                 variant="secondary"
@@ -283,9 +329,9 @@ export function WebPageView({
                 variant="ghost"
                 size="sm"
                 disabled={!shown}
-                onClick={openInBrowser}
+                onClick={openElsewhere}
               >
-                {t("web_page.open_in_browser")}
+                {t(other.label)}
               </Button>
             </div>
           </div>

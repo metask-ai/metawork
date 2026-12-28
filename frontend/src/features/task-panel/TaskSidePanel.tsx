@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import type { MarkdownWebLink } from "../../components/ai/Markdown.tsx";
-import { Tabs } from "../../components/ui/tabs.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { useStore } from "../../stores/react/use-store.ts";
 import { FileChangesView } from "./FileChangesView.tsx";
@@ -10,7 +9,7 @@ import {
   type FilePreviewViewState,
 } from "./FilePreviewView.tsx";
 import { taskPanelFile, type TaskPanelControl } from "./hooks.ts";
-import { htmlFileTab } from "./task-panel-state.ts";
+import { htmlFileTab, pageFileTab } from "./task-panel-state.ts";
 import { TaskPanel } from "./TaskPanel.tsx";
 import { WebPageView } from "./WebPageView.tsx";
 import { WorkspaceFileTree } from "./WorkspaceFileTree.tsx";
@@ -61,6 +60,7 @@ export function TaskSidePanel({
     : null;
   const previewTarget = activePreview?.target;
   const previewMatchesTarget =
+    activePreview !== undefined &&
     panelTarget.kind !== "empty" &&
     previewTarget !== undefined &&
     panelTarget.taskId === previewTarget.taskId &&
@@ -79,7 +79,7 @@ export function TaskSidePanel({
         panelTarget.path === previewTarget.path));
   const reviewTab =
     target.activeTab?.kind === "review" ? target.activeTab : null;
-  const htmlTab = htmlFileTab(target.activeTab);
+  const pageTab = pageFileTab(target.activeTab);
   const shownPage = target.activeTab && panel.webPageShown(target.activeTab);
   const title =
     panelTarget.kind === "empty"
@@ -90,8 +90,8 @@ export function TaskSidePanel({
           ? t("outputs.title")
           : panelTarget.kind === "web"
             ? t("web_page.title")
-            : htmlTab
-              ? htmlTab.displayPath
+            : pageTab
+              ? pageTab.displayPath
               : previewMatchesTarget && filePreviewViewState
                 ? filePreviewViewState.selected.displayPath
                 : t("file_preview.title");
@@ -102,20 +102,22 @@ export function TaskSidePanel({
       pageId={shownPage}
       onOpenInBrowser={onOpenInBrowser}
       fileAt={(path) =>
-        htmlTab?.displayPath === path
-          ? taskPanelFile(htmlTab)
+        pageTab?.displayPath === path
+          ? taskPanelFile(pageTab)
           : panel.treeFile(path)
       }
     />
   );
   const filePreview = previewMatchesTarget && filePreviewViewState && (
     <FilePreviewView
-      key={activePreview?.tabId}
+      key={activePreview.tabId}
       state={filePreviewViewState}
       file={target.activeTab ? taskPanelFile(target.activeTab) : null}
       webLink={webLink}
+      onOpenInBrowser={onOpenInBrowser}
       mode={activePanelView?.previewMode ?? "preview"}
       scrollTop={activePanelView?.scrollTop ?? 0}
+      documentPosition={views.documentPosition(activePreview.tabId)}
       onModeChange={(mode) => {
         if (target.activeTab)
           views.setPreviewMode(target.activeTab.tabId, mode);
@@ -150,7 +152,18 @@ export function TaskSidePanel({
           fileOf={panel.treeFile}
         />
       }
-      fileOf={taskPanelFile}
+      fileOf={(tab) => {
+        const file = taskPanelFile(tab);
+        const html = htmlFileTab(tab);
+        if (!file || !html || tab.tabId !== target.activeTab?.tabId)
+          return file;
+        return {
+          ...file,
+          viewHtml: shownPage
+            ? { mode: "source", open: () => panel.showSource(html) }
+            : { mode: "page", open: () => panel.showWebPage(html) },
+        };
+      }}
       webPageOf={(tab) => webPages[panel.webPageShown(tab) ?? ""]}
       onOpenWebPage={
         panel.webPagesAvailable
@@ -181,34 +194,6 @@ export function TaskSidePanel({
         outputs
       ) : panelTarget.kind === "empty" ? (
         <p className="task-panel-empty">{t("task_panel.empty")}</p>
-      ) : htmlTab && (page || filePreview) ? (
-        <Tabs.Root
-          key={htmlTab.tabId}
-          render={<section />}
-          className="task-panel-resource-view"
-          value={page ? "page" : "source"}
-          onValueChange={(value) =>
-            value === "page"
-              ? panel.showWebPage(htmlTab)
-              : panel.showSource(htmlTab)
-          }
-        >
-          <Tabs.List
-            className="task-panel-preview-modes"
-            aria-label={t("file_preview.mode")}
-          >
-            <Tabs.Tab value="page">{t("web_page.title")}</Tabs.Tab>
-            <Tabs.Tab value="source">{t("file_preview.source")}</Tabs.Tab>
-          </Tabs.List>
-          {/* One panel, whatever it shows: a second one still leaving would
-              take half of the page's room. */}
-          <Tabs.Panel
-            value={page ? "page" : "source"}
-            className="min-h-0 flex-1 pt-0"
-          >
-            {page || filePreview}
-          </Tabs.Panel>
-        </Tabs.Root>
       ) : page ? (
         page
       ) : filePreview ? (

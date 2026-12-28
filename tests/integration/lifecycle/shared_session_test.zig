@@ -105,7 +105,16 @@ const Provider = struct {
     /// The next turn first calls the tool whose name is `tool`, or begins with
     /// that, and no turn is answered where there is none.
     fn call(self: *Provider, tool: []const u8, input: []const u8) !void {
-        const line = try std.mem.concat(allocator, u8, &.{ "call ", tool, " ", input });
+        try self.queue("call ", tool, input);
+    }
+
+    /// And after that this one, in the same turn.
+    fn then(self: *Provider, tool: []const u8, input: []const u8) !void {
+        try self.queue("then ", tool, input);
+    }
+
+    fn queue(self: *Provider, command: []const u8, tool: []const u8, input: []const u8) !void {
+        const line = try std.mem.concat(allocator, u8, &.{ command, tool, " ", input });
         defer allocator.free(line);
         allocator.free(try self.ask(line));
     }
@@ -442,35 +451,51 @@ const Studio = struct {
         return self.made[@intFromEnum(kind)];
     }
 
+    /// What reads the files of one Run, as the application has one for each.
+    const Delivery = struct {
+        workspace: []const u8,
+        readings: output_file.Readings = .init(allocator),
+
+        fn deinit(self: *Delivery) void {
+            self.readings.deinit();
+        }
+
+        fn at(self: *const Delivery, path: []const u8) output_file.Request {
+            return .{ .workspace_root = self.workspace, .relative_path = path, .main_thread_id = main_thread };
+        }
+    };
+
     fn delivery(context: *anyopaque, _: Authority) ?task_api.OwnedFileDelivery {
-        return .{ .input = .{ .context = context, .inspect_fn = inspect }, .release_fn = keep, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
+        const self: *const Studio = @ptrCast(@alignCast(context));
+        const owned = place(Delivery, .{ .workspace = self.workspace }) orelse return null;
+        return .{ .input = .{ .context = owned, .inspect_fn = inspect }, .release_fn = release(Delivery), .stamp_fn = stamp, .files_of_size_fn = filesOfSize, .inode_fn = inodeOf };
     }
 
-    fn keep(_: *anyopaque) void {}
-
-    fn at(self: *const Studio, path: []const u8) output_file.Request {
-        return .{ .workspace_root = self.workspace, .relative_path = path, .main_thread_id = main_thread };
+    fn inodeOf(context: *anyopaque, path: []const u8, facts: *const task_api.OwnedFileDelivery.Facts) ?std.Io.File.INode {
+        const self: *Delivery = @ptrCast(@alignCast(context));
+        return self.readings.inodeOf(io, path, &.{ .size_bytes = facts.size_bytes, .modified_ns = facts.modified_ns, .sha256 = facts.sha256 });
     }
 
     fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) task_api.OwnedFileDelivery.OutputStamp {
-        const self: *const Studio = @ptrCast(@alignCast(context));
+        const self: *const Delivery = @ptrCast(@alignCast(context));
         const proof = output_file.locate(io, self.at(path), cancelled) catch |err|
             return if (output_file.isGone(io, self.workspace, err)) .gone else .unknown;
         return .{ .file = .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds } };
     }
 
     fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ?[]const []const u8 {
-        const self: *const Studio = @ptrCast(@alignCast(context));
+        const self: *const Delivery = @ptrCast(@alignCast(context));
         return output_file.filesOfSize(io, arena, self.at(folder), sizes, cancelled) catch null;
     }
 
     fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) f.lifecycle.FileDeliveryInspection {
-        const self: *const Studio = @ptrCast(@alignCast(context));
+        const self: *Delivery = @ptrCast(@alignCast(context));
         const found = output_file.inspect(io, self.at(path), cancelled) catch |err| return .{ .failed = switch (err) {
             error.FileNotFound => .missing,
             error.Cancelled => .cancelled,
             else => .read_failed,
         } };
+        self.readings.add(io, path, &found);
         return .{ .verified = .{
             .size_bytes = found.size_bytes,
             .sha256 = found.sha256,
@@ -5098,6 +5123,9 @@ test "what a shared Task made stays with the turn that made it, whatever becomes
         fn turn(of: *Rig, task: u64, text: []const u8, tool: []const u8, run: *u64, output: *[16]u8, path: *[]u8) !void {
             try of.provider.call(tool, "{\"prompt\":\"Something small and red.\"}");
             try of.say(task, text);
+            try known(of, task, run, output, path);
+        }
+        fn known(of: *Rig, task: u64, run: *u64, output: *[16]u8, path: *[]u8) !void {
             run.* = Rig.latestRun(of.task(task));
             const outputs = of.runOf(task, run.*).outputs.items;
             try std.testing.expectEqual(1, outputs.len);
@@ -5109,8 +5137,7 @@ test "what a shared Task made stays with the turn that made it, whatever becomes
     try makes.turn(&rig, task_id, "Turn 02", "GenerateAudio", &runs[1], &ids[1], &paths[1]);
     const ours = rig.binding(task_id).?.own.?.count;
 
-    // While the other application goes on, the picture gets another name and
-    // the sound is deleted.
+    // While the other application goes on, the sound is deleted.
     var metacodes = try rig.startElsewhere();
     defer metacodes.deinit();
     try rig.takeElsewhere(&metacodes, &id);
@@ -5123,14 +5150,17 @@ test "what a shared Task made stays with the turn that made it, whatever becomes
     }
     var workspace = try rig.dir.openDir(io, "workspace", .{});
     defer workspace.close(io);
-    try workspace.rename(paths[0], workspace, "generated-images/menu.png", io);
     try workspace.deleteFile(io, paths[1]);
     _ = try rig.watch(task_id, Rig.canTakeOver);
     try rig.takeBack(&metacodes, task_id);
     const theirs: shared_session.Segment = .{ .after_run_id = runs[1], .first_message = ours, .last_message = ours + 1, .kind = .metacodes };
 
-    // MetaWork's next turn ends, and looks after the files of all before it.
-    try makes.turn(&rig, task_id, "Turn 04", "GenerateVideo", &runs[2], &ids[2], &paths[2]);
+    // MetaWork's next turn gives the picture another name, and looks after the
+    // files of all before it as it ends.
+    try rig.provider.call("Bash", "{\"command\":\"mv generated-images/*.png generated-images/menu.png\"}");
+    try rig.provider.then("GenerateVideo", "{\"prompt\":\"Something small and red.\"}");
+    try rig.say(task_id, "Turn 04");
+    try makes.known(&rig, task_id, &runs[2], &ids[2], &paths[2]);
     try expectMade(&rig, task_id, runs[0], ids[0], "generated-images/menu.png");
     // Nothing earlier is given up, also when its file is nowhere.
     try expectMade(&rig, task_id, runs[1], ids[1], paths[1]);
@@ -5139,19 +5169,67 @@ test "what a shared Task made stays with the turn that made it, whatever becomes
     try metacodes.finish();
 
     // The turn after theirs is said in other words. The film stays with the turn
-    // that made it, which is no longer shown, and the new one has nothing.
+    // that made it, which is no longer shown, and the new one has nothing. The
+    // name somebody gave the picture before it is not known to be the picture's.
     try workspace.rename("generated-images/menu.png", workspace, "generated-images/last.png", io);
     const edited = try rig.edit(task_id, runs[2], "Turn 05");
     try rig.untilRead(task_id);
     for ([_]bool{ false, true }) |restarted| {
         errdefer std.debug.print("restarted: {}\n", .{restarted});
         if (restarted) try rig.restart();
-        try expectMade(&rig, task_id, runs[0], ids[0], "generated-images/last.png");
+        try expectMade(&rig, task_id, runs[0], ids[0], "generated-images/menu.png");
         try expectMade(&rig, task_id, runs[1], ids[1], paths[1]);
         try expectMade(&rig, task_id, runs[2], ids[2], paths[2]);
         try std.testing.expectEqual(0, rig.runOf(task_id, edited).outputs.items.len);
         try std.testing.expectEqualDeep(@as([]const shared_session.Segment, &.{theirs}), @as([]const shared_session.Segment, rig.task(task_id).durable.foreign_segments.items));
         try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03", "Turn 05" });
+    }
+}
+
+test "a picture a turn makes, renames and shows again is one output, and is followed past copies of it, not to them" {
+    for ([_]bool{ false, true }) |across_link| {
+        errdefer std.debug.print("across the link: {}\n", .{across_link});
+        var rig: Rig = undefined;
+        try rig.initWith(across_link);
+        var studio: Studio = Studio.init(rig.root) catch |err| {
+            rig.deinit();
+            return err;
+        };
+        defer studio.deinit();
+        defer rig.deinit();
+        Studio.main_thread = std.Thread.getCurrentId();
+        rig.studio = &studio;
+        try rig.restart();
+        const task_id = try rig.create();
+        try rig.provider.call("GenerateImage", "{\"prompt\":\"Something small and red.\"}");
+        try rig.provider.then("Bash", "{\"command\":\"mv generated-images/*.png generated-images/menu.png\"}");
+        try rig.provider.then("PresentFiles", "{\"paths\":[\"generated-images/menu.png\"]}");
+        try rig.say(task_id, "Turn 01");
+        const made = Rig.latestRun(rig.task(task_id));
+        // One output, with the identity and the place it got when it was made.
+        const run = rig.runOf(task_id, made);
+        const tools = [_]state.ToolView{ run.tools[0].?, run.tools[1].?, run.tools[2].? };
+        for ([_][]const u8{ "GenerateImage", "Bash", "PresentFiles" }, tools) |name, tool| try std.testing.expectEqualStrings(name, tool.name);
+        const id = run.outputs.items[0].id;
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(id, .lower), tools[0].file_refs.?[0].?.id);
+        try expectMade(&rig, task_id, made, id, "generated-images/menu.png");
+        const anchor = run.outputs.items[0].anchor.?;
+        try std.testing.expect(anchor.presentation_order < tools[1].order);
+
+        // A later turn renames it with a copy before it and one after it, by name.
+        try rig.provider.call("Bash", "{\"command\":\"cp generated-images/menu.png generated-images/a.png; cp generated-images/menu.png generated-images/z.png; mv generated-images/menu.png generated-images/last.png\"}");
+        try rig.say(task_id, "Turn 02");
+        try expectMade(&rig, task_id, made, id, "generated-images/last.png");
+        // The next deletes it, and the copies stay.
+        try rig.provider.call("Bash", "{\"command\":\"rm generated-images/last.png\"}");
+        try rig.goesOnAfterRestart(task_id, &.{ "Turn 01", "Turn 02" }, "Turn 03");
+        try std.testing.expectError(error.FileNotFound, studio.read("generated-images/last.png"));
+        for ([_][]const u8{ "generated-images/a.png", "generated-images/z.png" }) |path| allocator.free(try studio.read(path));
+        for ([_]bool{ false, true }) |restarted| {
+            if (restarted) try rig.restart();
+            try expectMade(&rig, task_id, made, id, "generated-images/last.png");
+            try std.testing.expectEqual(anchor, rig.runOf(task_id, made).outputs.items[0].anchor.?);
+        }
     }
 }
 
