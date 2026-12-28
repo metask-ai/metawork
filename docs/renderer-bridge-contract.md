@@ -851,11 +851,12 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 
 ## Renderer 运行错误
 
-`metawork.renderer.reportError` 由启动窗口在主线程调用，允许在 App 握手前发送。请求为 `{ kind, name, location, messageBytes, message }`，成功返回 `{}`。该命令只写本机日志。
+`metawork.renderer.reportError` 由启动窗口在主线程调用，允许在 App 握手前发送。请求为 `{ kind, name, location, messageBytes, message, taskId }`，成功返回 `{}`。该命令只写本机日志。
 
 - `kind` 为 `error | unhandledrejection | render | module`。错误名称使用封闭集合，其他名称归为 `Unknown`。
 - `location` 为 `null` 或 `{ file, line, column }`。文件标识取自同源的已知包内脚本，构建文件省略内容哈希。行、列为非负整数，未知坐标为零。
-- `messageBytes` 是原始消息的 UTF-8 字节数。仅经审查的 MetaWork 错误允许携带 `message`，最多 512 字节，保留完整字符。其他情况传 `null`。Bridge 合同错误可能包含 Host 返回的诊断原文，因此也传 `null`。
+- `messageBytes` 是原始消息的 UTF-8 字节数。仅经审查的 MetaWork 错误允许携带 `message`，最多 512 字节，保留完整字符。其他情况传 `null`。Bridge 合同错误可能包含 Host 返回的诊断原文，因此也传 `null`；其中 Task 内容被拒绝（`TaskDetailContractError`）只含解码器写定的字段路径与规则，可以携带。
+- `taskId` 是内容被拒绝的 Task，canonical decimal u64 string，其他错误为 `null`。
 - Renderer 在原生传输可用时交付缓冲的报告。传输尚未就绪时保留队首，Host 明确拒收时丢弃该条并继续交付。Host 立即记录每组首条报告。一分钟窗口结束或正常退出时，有重复的组各补记一条 `repeat_count`。超过 20 组后的额外报告合计为一条 `overflow_count`。隐私与日志格式见[日志合同 §10](logging.md#10-renderer-错误)。
 
 ## 用户反馈

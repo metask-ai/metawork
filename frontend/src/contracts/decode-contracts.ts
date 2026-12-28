@@ -779,7 +779,7 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
         );
         for (const key of flags)
           if (candidate[key] !== true)
-            fail(attachmentPath, "expected true for " + key);
+            fail(attachmentPath, `expected true for ${key}`);
         const common = {
           ...(candidate.referenced === true
             ? { referenced: true as const }
@@ -7669,7 +7669,11 @@ export function decodeInboxConversationPage(value: unknown) {
   for (const message of result.messages) checkInboxMessage(path, message);
   return result;
 }
-function uniqueKeys(path: string, keys: readonly string[], what: string) {
+function uniqueKeys(
+  path: string,
+  keys: readonly string[],
+  what: "message" | "sub-task" | "project file" | "file category" | "member",
+) {
   if (new Set(keys).size !== keys.length) fail(path, `duplicate ${what}`);
 }
 /** A ready detail is exactly one of a task, a shared file or a project. */
@@ -7741,7 +7745,8 @@ function bindRunPage(
   value: unknown,
   path: string,
   expected: ManifestEntry[],
-  mismatch: string,
+  mismatch:
+    "Run page disagrees with its manifest" | "history Run manifest mismatch",
 ) {
   if (!Array.isArray(value) || value.length !== expected.length)
     fail(path, "missing or unexpected Run page");
