@@ -1955,6 +1955,7 @@ fn readOfficeAttachments() !void {
     var checkpoints = try image_product.task_api.checkpoint_store.FileStore.init(std.testing.io, h.root);
     defer checkpoints.deinit();
     const limits: control_api.Limits = .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 };
+    var wakes: @import("lifecycle_fixture").ControlWakes = .{};
     const configuration: control_api.Configuration = .{
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
@@ -1962,6 +1963,8 @@ fn readOfficeAttachments() !void {
         .file_readers = .{ .transport = h.network.transport(), .decoder = .{ .decode_fn = control_api.TestSupport.attachment_images.decode }, .open_file = @import("app_output_file").openImageSource, .office_reader = @import("office_reader").read },
         .attachment_store = &store,
         .attachment_images = .{ .decode_fn = control_api.TestSupport.attachment_images.decode },
+        .change_notifier = .{ .context = &wakes, .wake = @import("lifecycle_fixture").ControlWakes.changed },
+        .turn_start_wake = .{ .context = &wakes, .notify_fn = @import("lifecycle_fixture").ControlWakes.changed },
     };
     var wake: std.Io.Event = .unset;
     var execution: @import("app_execution_client").Owner = undefined;
@@ -2020,6 +2023,7 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     var checkpoints = try image_product.task_api.checkpoint_store.FileStore.init(std.testing.io, h.root);
     defer checkpoints.deinit();
     const limits: control_api.Limits = .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 };
+    var wakes: @import("lifecycle_fixture").ControlWakes = .{};
     const configuration: control_api.Configuration = .{
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
@@ -2027,6 +2031,8 @@ test "ViewImage canonical Product image-only first turn survives a model change"
         .file_readers = .{ .transport = h.network.transport(), .decoder = .{ .decode_fn = control_api.TestSupport.attachment_images.decode }, .open_file = @import("app_output_file").openImageSource, .office_reader = @import("office_reader").read },
         .attachment_store = &store,
         .attachment_images = .{ .decode_fn = control_api.TestSupport.attachment_images.decode },
+        .change_notifier = .{ .context = &wakes, .wake = @import("lifecycle_fixture").ControlWakes.changed },
+        .turn_start_wake = .{ .context = &wakes, .notify_fn = @import("lifecycle_fixture").ControlWakes.changed },
     };
     var control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), limits, configuration);
     var live = true;
@@ -2122,10 +2128,12 @@ const ImageInputProduct = struct {
     history: image_product.task_api.history.FileStore,
     typed_history: image_product.History,
     checkpoints: image_product.task_api.checkpoint_store.FileStore,
+    wakes: @import("lifecycle_fixture").ControlWakes = .{},
     control: control_api.Runtime,
     task_id: u64,
 
     fn init(self: *ImageInputProduct, mode: []const u8) !void {
+        self.wakes = .{};
         try self.h.init(mode, .{});
         errdefer self.h.deinit();
         self.store = try control_api.AttachmentFileStore.init(std.testing.io, std.testing.allocator, self.h.root);
@@ -2144,6 +2152,8 @@ const ImageInputProduct = struct {
             .file_readers = .{ .transport = self.h.network.transport(), .decoder = .{ .decode_fn = decode }, .open_file = @import("app_output_file").openImageSource, .office_reader = @import("office_reader").read },
             .attachment_store = &self.store,
             .attachment_images = .{ .decode_fn = decode },
+            .change_notifier = .{ .context = &self.wakes, .wake = @import("lifecycle_fixture").ControlWakes.changed },
+            .turn_start_wake = .{ .context = &self.wakes, .notify_fn = @import("lifecycle_fixture").ControlWakes.changed },
         });
         errdefer self.control.deinit();
         try self.control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(self.h.root), self.effects.vault());

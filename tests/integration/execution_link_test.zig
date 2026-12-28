@@ -1124,12 +1124,12 @@ test "a Skill selected with attachments crosses into the execution process as th
     var attachment_store = try product_control.AttachmentFileStore.init(io, allocator, root);
     defer attachment_store.deinit();
     {
-        var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, .{
-            .directories = .{ .canonical_user_home = root },
-            .skill_enablement = .{ .file_store = &skill_enablement_store },
-            .attachment_store = &attachment_store,
-            .attachment_images = .{ .decode_fn = lifecycle.decodeTestAttachmentImage },
-        });
+        var configuration = lifecycle.productControlConfiguration();
+        configuration.directories.canonical_user_home = root;
+        configuration.skill_enablement = .{ .file_store = &skill_enablement_store };
+        configuration.attachment_store = &attachment_store;
+        configuration.attachment_images = .{ .decode_fn = lifecycle.decodeTestAttachmentImage };
+        var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, configuration);
         defer control.deinit();
         try lifecycle.installProductControlExecution(&control);
         const workspace_id = try control.openWorkspace(lifecycle.productControlTaskInput());

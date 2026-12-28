@@ -1195,3 +1195,59 @@ test "a stale catalog query reuses this turn's discovery and deadline" {
     try std.testing.expect(!wait.deadlineReached(11_233));
     try std.testing.expect(wait.deadlineReached(11_234));
 }
+
+test "turn-start detached reader does not touch freed wake context after deinitAfterLink" {
+    const WakeTarget = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn notify(context: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return true;
+        }
+    };
+    const Blocker = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        exited: std.Io.Event = .unset,
+        fn discover(
+            context: ?*anyopaque,
+            io: std.Io,
+            _: std.mem.Allocator,
+            _: []const u8,
+            _: ?[]const u8,
+        ) anyerror!sources.Discovery {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+            self.exited.set(io);
+            return error.Unavailable;
+        }
+    };
+    var blocker: Blocker = .{};
+    const target = try std.testing.allocator.create(WakeTarget);
+    defer std.testing.allocator.destroy(target);
+    target.* = .{};
+    var manager = try Manager.init(std.testing.io, .{ .probe_fn = FakeProbe.succeeds });
+    manager.setWake(.{ .context = target, .notify_fn = WakeTarget.notify });
+    const job = try manager.start(.{
+        .home = "/tmp",
+        .root = "/tmp",
+        .task_id = 1,
+        .workspace_id = 1,
+        .workspace_epoch = 1,
+        .binding_epoch = 1,
+        .identity = .command,
+        .discover_fn = Blocker.discover,
+        .discover_context = &blocker,
+    });
+    blocker.entered.waitUncancelable(std.testing.io);
+    const detached = manager.deinitAfterLink();
+    try std.testing.expect(detached);
+    const calls_after_deinit = target.calls.load(.acquire);
+    blocker.release.set(std.testing.io);
+    blocker.exited.waitUncancelable(std.testing.io);
+    job.local_ready.waitUncancelable(std.testing.io);
+    job.skipQuery();
+    job.finished.waitUncancelable(std.testing.io);
+    try std.testing.expectEqual(calls_after_deinit, target.calls.load(.acquire));
+}
