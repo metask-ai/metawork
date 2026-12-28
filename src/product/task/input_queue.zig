@@ -56,7 +56,7 @@ pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []
     if (operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
     for (operation_id) |byte| if (byte < 0x21 or byte > 0x7e) return error.InvalidInput;
     for (task.input_submissions.items) |record| if (std.mem.eql(u8, operation_id, record.submission.operationId())) return error.InvalidInput;
-    for (task.durable.runs) |entry| if (entry) |run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (run.submission) |submission| if (std.mem.eql(u8, operation_id, submission.operationId())) return error.InvalidInput;
         for (run.additional_inputs) |additional| if (additional) |record| {
             if (std.mem.eql(u8, operation_id, record.operationId())) return error.InvalidInput;
@@ -114,7 +114,7 @@ pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []
     errdefer effects.text.releaseBytes(task_state.additional_input_projection_bytes);
     var submission: Submission = .{ .operation_id_len = @intCast(operation_id.len), .received_at_unix_ms = effects.run_clock.nowUnixMs(), .presentation_order = null };
     @memcpy(submission.operation_id[0..operation_id.len], operation_id);
-    for (task.durable.runs) |entry| if (entry) |run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (run.id > (submission.anchor_run_id orelse 0)) {
             submission.anchor_run_id = run.id;
             submission.after_output_count = run.outputPartCount();
@@ -1045,7 +1045,7 @@ pub fn withdrawInput(self: *Runtime, task_id: u64, operation_id: []const u8, eff
 /// The next presentation order after everything the Conversation shows
 /// now, in the Task's clock and every Run's.
 fn takeTailPresentationOrder(task: *task_state.Task) error{ProjectionCapacity}!u64 {
-    for (task.durable.runs) |entry| if (entry) |run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         task.durable.next_presentation_order = @max(task.durable.next_presentation_order, run.next_activity_order);
     };
     return task.durable.takePresentationOrder();
@@ -1809,10 +1809,10 @@ pub fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, s
         if ((record.input == .retry) != (request == .retry)) return error.RunRecoveryUnavailable;
         return .{ .existing = record.submission };
     };
-    for (task.durable.runs) |entry| if (entry) |run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (run.recovery_source_run_id != target.id) continue;
         // One Core never took in stands for the turn again.
-        if (task_state.terminalPayload(&run) != null and !task_policy.turnTakenIn(&run)) continue;
+        if (task_state.terminalPayload(run) != null and !task_policy.turnTakenIn(run)) continue;
         if ((run.input == .retry) != (request == .retry)) return error.RunRecoveryUnavailable;
         if (run.submission) |submission| return .{ .existing = submission };
     };

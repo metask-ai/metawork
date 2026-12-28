@@ -286,7 +286,7 @@ pub fn writeSummary(writer: *std.Io.Writer, task: *const task_state.Task, text: 
     const active_compact = if (task.runtime.active_operation == .compact) task.runtime.active_operation.compact else null;
     var active_phase: ?task_state.CompactPhase = null;
     var last_phase: ?task_state.CompactPhase = null;
-    for (task.durable.compacts) |entry| if (entry) |*compact| {
+    for (task.durable.compacts) |*entry| if (entry.*) |*compact| {
         last_phase = task_state.compactProjectionFacts(compact).phase;
         if (active_compact == compact.id) active_phase = last_phase;
     };

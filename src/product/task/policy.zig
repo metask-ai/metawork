@@ -1689,7 +1689,7 @@ pub fn recoveryDecision(task: *const task_state.Task, run: *const task_state.Run
     if (!facts.accepts_input) return .none;
     const terminal = task_state.productTerminalFacts(run) orelse return .none;
     if (!run.event_stream_finalized or terminal.outcome == .completed) return .none;
-    for (task.durable.runs) |entry| if (entry) |other| {
+    for (task.durable.runs) |*entry| if (entry.*) |*other| {
         if (other.id > run.id) return .none;
         if (other.input_continuation_pending) return .none;
     };
@@ -4162,7 +4162,7 @@ pub fn noteSavedCopy(task: *task_state.Task, run: ?*task_state.RunRecord, saved:
 pub fn noteSharedCopy(allocator: std.mem.Allocator, task: *task_state.Task, reading: *const task_state.SharedCopyReading) bool {
     const binding = task.durable.shared.binding() orelse return false;
     if (!binding.published) return false;
-    for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return false;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.shared_copy == .unsaved) return false;
     // Shorter than what was confirmed, it is not told by that.
     if (binding.own) |own| if (own.count <= reading.count)
         binding.setOwn(allocator, reading.content_id, own.count, own.tail_digest) catch {};
@@ -4188,7 +4188,7 @@ pub fn confirmSharedCopy(allocator: std.mem.Allocator, task: *task_state.Task, t
     if (!binding.published or binding.deleting or !std.mem.eql(u8, &binding.session_id, &tail.session_id)) return false;
     // What is there is about to be sorted, from what was confirmed until now.
     if (opensShared(task)) return false;
-    for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return false;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.shared_copy == .unsaved) return false;
     if (binding.own) |own| {
         const before = if (tail.before) |*known| known else return false;
         if (own.count != before.count or !std.meta.eql(own.tail_digest, before.tail_digest)) return false;
