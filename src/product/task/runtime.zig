@@ -11525,6 +11525,7 @@ test "Task queue logs a message's waits as they change and nothing after its Run
         }
         fn answer(self: *@This(), work: protocol.Work) protocol.Outcome {
             switch (work) {
+                .prepare_turn_start => return .{ .turn_start = .ready },
                 .prepare_skills => switch (self.admission) {
                     .retry => |err| return .{ .skills = .{ .refused = err } },
                     .admitted => |id| {

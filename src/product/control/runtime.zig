@@ -9310,7 +9310,7 @@ pub const Runtime = struct {
         var command: ?task_runtime.RunInput = null;
         if (command_input) |input| {
             const value = try self.borrowTaskInput(task_id, input.*, &slot.staged, false);
-            if (value == .multimodal) for (slot.staged.items[0..value.multimodal.attachments.len]) |*item| {
+            if (input.* == .multimodal) for (slot.staged.items[0..input.multimodal.attachment_ids.len]) |*item| {
                 item.resource_id = 0;
             };
             command = value;
@@ -9380,7 +9380,7 @@ pub const Runtime = struct {
                     self.restartTurnSourceRead(task_id, turn, memory_key);
                     return error.TaskBusy;
                 },
-                else => return err,
+                error.OutOfMemory => return error.OutOfMemory,
             };
             slot.instructions.?.must_omit_project = turn.unreadable_project and
                 (turn.send_anyway or self.turn_start_reads.hasBypass(task_id));

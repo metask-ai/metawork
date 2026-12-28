@@ -15,6 +15,7 @@ type Returned = {
   input: RunView["input"];
   refusedInput?: RunView["refusedInput"];
   reason?: WaitingInputView["reason"];
+  missingReference?: boolean;
 };
 
 /**
@@ -49,11 +50,17 @@ export function returnedMessages(
   );
   const missingReference =
     turnStart?.state === "returned"
-      ? (task?.inputSubmissions ?? []).filter(
-          (record) =>
-            record.submission.operationId === turnStart.operationId &&
-            record.state === "cancelled",
-        )
+      ? (task?.inputSubmissions ?? [])
+          .filter(
+            (record) =>
+              record.submission.operationId === turnStart.operationId &&
+              record.state === "cancelled",
+          )
+          .map((record) =>
+            record.input.kind === "multimodal"
+              ? { ...record, missingReference: true }
+              : record,
+          )
       : [];
   return [...refused, ...moved, ...missingReference];
 }
@@ -82,8 +89,16 @@ export function draftWithReturned(
   let typed = draft.quotes;
   const operationIds: string[] = [];
   let filesLeft = false;
-  for (const { input, submission, refusedInput } of returned) {
-    const withFiles = input.kind === "multimodal" && input.skill === null;
+  for (const {
+    input,
+    submission,
+    refusedInput,
+    missingReference,
+  } of returned) {
+    const withFiles =
+      (refusedInput !== undefined || missingReference) &&
+      input.kind === "multimodal" &&
+      input.skill === null;
     if ((input.kind !== "text" && !withFiles) || input.redacted) continue;
     const back = [...quotes, ...(input.quotes ?? [])];
     const others = draft.quotes.filter(
