@@ -28,14 +28,12 @@ import { shouldDismissSidePanelForEscape } from "../frontend/src/app/side-panel-
 import { sidePanelFocusReturnTarget } from "../frontend/src/features/task-panel/focus-return.ts";
 import {
   closeTaskPanelTab,
-  createTaskPanelPreviewTab,
   createTaskPanelWorkspaceTab,
   createTaskPanelReviewTab,
   emptyTaskPanelSession,
   emptyTaskPanelTarget,
   openTaskPanelTab,
   reconcileTaskPanelSession,
-  resolveTaskPanelTarget,
   selectTaskPanelTab,
 } from "../frontend/src/features/task-panel/task-panel-state.ts";
 
@@ -862,6 +860,11 @@ function task(overrides = {}) {
   };
 }
 
+/** The tab of a file of the Workspace `task` is in. */
+function fileTab(path) {
+  return createTaskPanelWorkspaceTab("3", "1", "2", path);
+}
+
 function renderTaskContent(value, locale = "en-US", props = {}) {
   return renderToStaticMarkup(
     createElement(
@@ -879,7 +882,6 @@ function renderTaskContent(value, locale = "en-US", props = {}) {
         revision: "1",
         responseDisabled: false,
         fileChangesEnabled: false,
-        onPreviewFile() {},
         onReviewFileChanges() {},
         onRespond() {},
         renderPendingUi() {
@@ -1763,7 +1765,6 @@ function taskContentElement(
       synchronized: true,
       responseDisabled: false,
       fileChangesEnabled: false,
-      onPreviewFile() {},
       onReviewFileChanges() {},
       onRespond() {},
       renderPendingUi() {
@@ -1848,7 +1849,6 @@ test("a streamed snapshot renders only the changing Run across history and the c
       renderRunSupplement,
       onContinueRun() {},
       onReviewFileChanges() {},
-      onPreviewFile() {},
       onRespond() {},
       renderPendingUi() {},
     });
@@ -2769,7 +2769,10 @@ test("closed output keeps its DOM root across status revisions and activates lat
     runs: [activeRun],
   });
   const opened = [];
-  const props = { onPreviewFile: (...args) => opened.push(args) };
+  const props = {
+    workspaceIdentity: { workspaceId: "1", workspaceEpoch: "2" },
+    onPreviewWorkspaceFile: (...args) => opened.push(args),
+  };
   const view = render(taskContentElement(activeTask, "1", props));
   const part = view.container.querySelector(
     '[data-output-identity="9:output:0"]',
@@ -2828,7 +2831,7 @@ test("closed output keeps its DOM root across status revisions and activates lat
     name: "Preview report.md",
   });
   fireEvent.click(opener);
-  assert.deepEqual(opened[0].slice(0, 2), ["3", "9"]);
+  assert.deepEqual(opened[0].slice(0, 2), ["3", "report.md"]);
 });
 
 function linkedRun(response, fileRefs = []) {
@@ -2854,10 +2857,9 @@ const reportReference = {
   displayPath: "p0-file-report.txt",
 };
 
-test("explicit Markdown file links open Workspace files without a Run reference", async () => {
+test("explicit Markdown file links open Workspace files, with a Run reference or without", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const opened = [];
-  const workspaceOpened = [];
   render(
     taskContentElement(
       task({
@@ -2880,10 +2882,8 @@ test("explicit Markdown file links open Workspace files without a Run reference"
       {
         workspaceRoot: "/Users/me/My Work",
         workspaceIdentity: { workspaceId: "1", workspaceEpoch: "2" },
-        onPreviewFile: (taskId, runId, reference) =>
-          opened.push([taskId, runId, reference.id]),
         onPreviewWorkspaceFile: (taskId, path, opener) =>
-          workspaceOpened.push([taskId, path, opener.textContent]),
+          opened.push([taskId, path, opener.textContent]),
       },
     ),
   );
@@ -2896,17 +2896,15 @@ test("explicit Markdown file links open Workspace files without a Run reference"
     ["p0-file-report.txt", "report again"],
   );
   for (const link of report) fireEvent.click(link);
-  assert.deepEqual(opened, [
-    ["3", "9", "report-ref"],
-    ["3", "9", "report-ref"],
-  ]);
   fireEvent.click(
     screen.getByRole("button", { name: "Preview p0-file-manifest.csv" }),
   );
   fireEvent.click(
     screen.getByRole("button", { name: "Preview notes/qa preview.txt" }),
   );
-  assert.deepEqual(workspaceOpened, [
+  assert.deepEqual(opened, [
+    ["3", "p0-file-report.txt", "p0-file-report.txt"],
+    ["3", "p0-file-report.txt", "report again"],
     ["3", "p0-file-manifest.csv", "p0-file-manifest.csv"],
     ["3", "notes/qa preview.txt", "QA preview"],
   ]);
@@ -2920,7 +2918,7 @@ test("explicit Markdown file links open Workspace files without a Run reference"
     "Can't open: outside the current workspace /etc/hosts",
   );
   fireEvent.click(hosts);
-  assert.equal(opened.length + workspaceOpened.length, 4);
+  assert.equal(opened.length, 4);
   await user.hover(hosts);
   await waitFor(() =>
     assert.equal(
@@ -2964,7 +2962,6 @@ test("a file link opens the menu of the file it names", async () => {
           workspaceRoot: "/Users/me/ws",
           workspaceIdentity: { workspaceId: "1", workspaceEpoch: "2" },
           webLink: { failedLabel: "failed", onOpen: async () => true },
-          onPreviewFile: (...args) => previewed.push(args),
           onPreviewWorkspaceFile: (...args) => previewed.push(args),
         },
       ),
@@ -3051,8 +3048,8 @@ test("Markdown file links follow Workspace availability without remounting outpu
     taskContentElement(value, "1", { workspaceRoot: null }, "zh-CN"),
   );
   const part = view.container.querySelector(".agent-response");
-  assert.ok(screen.getByRole("button", { name: "预览 p0-file-report.txt" }));
   for (const [name, target] of [
+    ["p0-file-report.txt", "p0-file-report.txt"],
     ["p0-file-manifest.csv", "p0-file-manifest.csv"],
     ["绝对", "/Users/me/ws/a.txt"],
   ]) {
@@ -3080,11 +3077,10 @@ test("Markdown file links follow Workspace availability without remounting outpu
   );
   assert.equal(view.container.querySelector(".agent-response"), part);
   assert.equal(screen.queryByRole("link"), null);
-  fireEvent.click(
-    screen.getByRole("button", { name: "预览 p0-file-manifest.csv" }),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "预览 a.txt" }));
+  for (const name of ["p0-file-report.txt", "p0-file-manifest.csv", "a.txt"])
+    fireEvent.click(screen.getByRole("button", { name: `预览 ${name}` }));
   assert.deepEqual(workspaceOpened, [
+    ["3", "p0-file-report.txt"],
     ["3", "p0-file-manifest.csv"],
     ["3", "a.txt"],
   ]);
@@ -4697,17 +4693,15 @@ test("reading memory survives unloaded bodies and remount, and restores after hi
 });
 
 test("panel tabs distinguish a manifest-confirmed unloaded Run from deleted evidence", () => {
-  const reference = { id: "file-1", title: "a.txt", displayPath: "a.txt" };
   const selected = task({
     runs: [
       run({
-        tools: [technicalTool({ fileRefs: [reference] })],
         fileChanges: { observation: "complete", changes: [fileChange()] },
       }),
     ],
   });
   const selectedRun = selected.runs[0];
-  const tab = createTaskPanelPreviewTab(selected.id, selectedRun.id, reference);
+  const tab = fileTab("a.txt");
   const opened = openTaskPanelTab(emptyTaskPanelSession, tab, selected, true);
   const unloaded = { ...selected, runs: [] };
   const manifest = [{ id: selectedRun.id, contentVersion: "2" }];
@@ -4725,24 +4719,10 @@ test("panel tabs distinguish a manifest-confirmed unloaded Run from deleted evid
   );
   assert.equal(retained.tabs.length, 2);
   assert.deepEqual(retained.tabs[0], tab);
-  assert.equal(
-    reconcileTaskPanelSession(retained, unloaded, true, []).tabs.length,
-    0,
-  );
-  const removedReference = {
-    ...selected,
-    runs: [{ ...selectedRun, tools: [] }],
-  };
+  // A file is the Workspace's, and has no Run to go with.
   assert.deepEqual(
-    reconcileTaskPanelSession(
-      retained,
-      removedReference,
-      true,
-      manifest,
-    ).tabs.map((entry) => entry.kind),
-    // A reference may sit on a Tool page that was never read, so only the
-    // Host can say it is gone; the tab stays while its Run does.
-    ["preview", "review"],
+    reconcileTaskPanelSession(retained, unloaded, true, []).tabs,
+    [tab],
   );
 });
 
@@ -6341,6 +6321,8 @@ test("the keys and the wheel of a menu do not page the conversation it is in", a
         "1",
         {
           history: { available: true, loading: false, onLoad: () => loads++ },
+          workspaceIdentity: { workspaceId: "1", workspaceEpoch: "2" },
+          onPreviewWorkspaceFile() {},
         },
       ),
     ),
@@ -9514,7 +9496,6 @@ test("a connector added, renamed or removed renames the calls already on screen,
       onOpenConnectors() {},
       onContinueRun() {},
       onReviewFileChanges() {},
-      onPreviewFile() {},
       onRespond() {},
       renderPendingUi() {},
     });
@@ -9672,16 +9653,19 @@ test("conversation references stay in their owning Run and become plain text whe
     ),
   });
   const opened = [];
-  const props = { onPreviewFile: (...args) => opened.push(args) };
+  const props = {
+    workspaceIdentity: { workspaceId: "1", workspaceEpoch: "2" },
+    onPreviewWorkspaceFile: (...args) => opened.push(args),
+  };
   const view = render(taskContentElement(referenced, "1", props));
   const openers = screen.getAllByRole("button", { name: "Preview report.txt" });
   fireEvent.click(openers[0]);
   fireEvent.click(openers[1]);
   assert.deepEqual(
-    opened.map(([taskId, runId, reference]) => [taskId, runId, reference.id]),
+    opened.map(([taskId, path]) => [taskId, path]),
     [
-      ["3", "9", "ref-9"],
-      ["3", "10", "ref-10"],
+      ["3", "report.txt"],
+      ["3", "report.txt"],
     ],
   );
   const next = structuredClone(referenced);
@@ -11110,64 +11094,10 @@ test("Escape dismissal and focus return preserve the real Task Panel opener", ()
   );
 });
 
-test("right-panel targets resolve exact document identities", () => {
-  const value = task({
-    runs: [
-      run({
-        tools: [
-          technicalTool({
-            fileRefs: [{ id: "ref-a", title: "a", displayPath: "a.txt" }],
-          }),
-        ],
-        fileChanges: { observation: "complete", changes: [{ id: "change-a" }] },
-      }),
-    ],
-  });
-  const base = { taskId: "3", runId: "9" };
-  for (const target of [
-    { ...base, kind: "preview", referenceId: "ref-a" },
-    { ...base, kind: "review" },
-  ]) {
-    assert.equal(resolveTaskPanelTarget(target, value, true), target);
-    assert.equal(
-      resolveTaskPanelTarget(target, task({ ...value, id: "other" }), true)
-        .kind,
-      "empty",
-    );
-    assert.equal(
-      resolveTaskPanelTarget({ ...target, runId: "missing" }, value, true).kind,
-      "empty",
-    );
-  }
-  assert.equal(
-    resolveTaskPanelTarget({ ...base, kind: "review" }, value, false).kind,
-    "empty",
-  );
-  assert.equal(
-    resolveTaskPanelTarget(
-      { ...base, kind: "preview", referenceId: "gone" },
-      value,
-      true,
-    ).kind,
-    "empty",
-  );
-});
-
 test("Task Panel sessions preserve creation order and exact preview identity", () => {
-  const firstReference = {
-    id: "ref-a",
-    title: "report.md",
-    displayPath: "one/report.md",
-  };
-  const secondReference = {
-    id: "ref-b",
-    title: "report.md",
-    displayPath: "two/report.md",
-  };
   const value = task({
     runs: [
       run({
-        tools: [technicalTool({ fileRefs: [firstReference, secondReference] })],
         fileChanges: {
           observation: "complete",
           changes: [{ id: "change-a" }],
@@ -11175,8 +11105,8 @@ test("Task Panel sessions preserve creation order and exact preview identity", (
       }),
     ],
   });
-  const first = createTaskPanelPreviewTab("3", "9", firstReference);
-  const second = createTaskPanelPreviewTab("3", "9", secondReference);
+  const first = fileTab("one/report.md");
+  const second = fileTab("two/report.md");
   const review = createTaskPanelReviewTab("3", "9");
   let session = openTaskPanelTab(emptyTaskPanelSession, first, value, true);
   session = openTaskPanelTab(session, second, value, true);
@@ -11197,37 +11127,14 @@ test("Task Panel sessions preserve creation order and exact preview identity", (
 });
 
 test("Task Panel labels disambiguate duplicate file names without changing identity", () => {
-  const tabs = [
-    createTaskPanelPreviewTab("3", "9", {
-      id: "one",
-      title: "report.md",
-      displayPath: "alpha/report.md",
-    }),
-    createTaskPanelPreviewTab("3", "9", {
-      id: "two",
-      title: "report.md",
-      displayPath: "beta/report.md",
-    }),
-    createTaskPanelPreviewTab("3", "10", {
-      id: "three",
-      title: "report.md",
-      displayPath: "beta/report.md",
-    }),
-  ];
+  const tabs = [fileTab("alpha/report.md"), fileTab("beta/report.md")];
   const labels = taskPanelTabLabels(tabs);
   assert.equal(labels.get(tabs[0].tabId), "alpha/report.md");
-  assert.equal(labels.get(tabs[1].tabId), "beta/report.md · 1");
-  assert.equal(labels.get(tabs[2].tabId), "beta/report.md · 2");
+  assert.equal(labels.get(tabs[1].tabId), "beta/report.md");
 });
 
 test("Task Panel tabs use manual keyboard activation and one tab stop", async () => {
-  const tabs = ["a", "b", "c"].map((id) =>
-    createTaskPanelPreviewTab("3", "9", {
-      id,
-      title: `${id}.txt`,
-      displayPath: `${id}.txt`,
-    }),
-  );
+  const tabs = ["a.txt", "b.txt", "c.txt"].map(fileTab);
   function Fixture() {
     const [activeTabId, setActiveTabId] = useState(tabs[0].tabId);
     return localizedView(
@@ -11329,16 +11236,10 @@ test("Task Panel tabs use manual keyboard activation and one tab stop", async ()
 });
 
 test("Task Panel sessions replace the singleton review in place", () => {
-  const reference = {
-    id: "ref-a",
-    title: "a.txt",
-    displayPath: "a.txt",
-  };
   const value = task({
     runs: [
       run({
         id: "9",
-        tools: [technicalTool({ fileRefs: [reference] })],
         fileChanges: {
           observation: "complete",
           changes: [{ id: "change-a" }],
@@ -11353,7 +11254,7 @@ test("Task Panel sessions replace the singleton review in place", () => {
       }),
     ],
   });
-  const preview = createTaskPanelPreviewTab("3", "9", reference);
+  const preview = fileTab("a.txt");
   let session = openTaskPanelTab(emptyTaskPanelSession, preview, value, true);
   session = openTaskPanelTab(
     session,
@@ -11398,56 +11299,30 @@ test("Task Panel sessions replace the singleton review in place", () => {
     { ...value, runs: [] },
     true,
   );
-  assert.deepEqual(
-    emptied.tabs.map(({ kind }) => kind),
-    ["review"],
-  );
+  assert.deepEqual(emptied.tabs, session.tabs);
   assert.deepEqual(
     reconcileTaskPanelSession(session, value, false).tabs.map(
       ({ kind }) => kind,
     ),
-    ["preview"],
+    ["workspace"],
   );
 });
 
-test("Task Panel sessions choose a stable neighbor and reconcile only invalid tabs", () => {
-  const references = ["a", "b", "c"].map((id) => ({
-    id,
-    title: `${id}.txt`,
-    displayPath: `${id}.txt`,
-  }));
-  const value = task({
-    runs: [run({ tools: [technicalTool({ fileRefs: references })] })],
-  });
+test("Task Panel sessions choose a stable neighbor and keep files whose Run goes", () => {
+  const value = task({ runs: [run()] });
   let session = emptyTaskPanelSession;
-  for (const reference of references)
-    session = openTaskPanelTab(
-      session,
-      createTaskPanelPreviewTab("3", "9", reference),
-      value,
-      true,
-    );
+  for (const path of ["a.txt", "b.txt", "c.txt"])
+    session = openTaskPanelTab(session, fileTab(path), value, true);
   session = selectTaskPanelTab(session, session.tabs[1].tabId);
   session = closeTaskPanelTab(session, session.tabs[1].tabId);
   assert.equal(session.activeTabId, session.tabs[1].tabId);
 
-  const withoutLast = task({
-    runs: [
-      run({ tools: [technicalTool({ fileRefs: references.slice(0, 1) })] }),
-    ],
-  });
-  // Records alone cannot retire a preview: the Host answers for references
-  // on unread Tool pages. A tab goes when its Run does.
-  session = reconcileTaskPanelSession(session, withoutLast, true);
+  session = reconcileTaskPanelSession(session, { ...value, runs: [] }, true);
   assert.deepEqual(
-    session.tabs.map((tab) => tab.referenceId),
-    ["a", "c"],
+    session.tabs.map((tab) => tab.path),
+    ["a.txt", "c.txt"],
   );
   assert.equal(session.activeTabId, session.tabs[1].tabId);
-  assert.deepEqual(
-    reconcileTaskPanelSession(session, { ...withoutLast, runs: [] }, true).tabs,
-    [],
-  );
   assert.deepEqual(
     reconcileTaskPanelSession(session, task({ id: "4" }), true),
     emptyTaskPanelSession,
@@ -11455,14 +11330,7 @@ test("Task Panel sessions choose a stable neighbor and reconcile only invalid ta
 });
 
 test("file preview resources load independently and reject closed or switched Task responses", async () => {
-  const references = ["a", "b"].map((id) => ({
-    id,
-    title: `${id}.txt`,
-    displayPath: `${id}.txt`,
-  }));
-  const tabs = references.map((reference) =>
-    createTaskPanelPreviewTab("3", "9", reference),
-  );
+  const tabs = ["a.txt", "b.txt"].map(fileTab);
   const requests = [];
   const load = (target) =>
     new Promise((resolve, reject) =>
@@ -11484,11 +11352,12 @@ test("file preview resources load independently and reject closed or switched Ta
   });
   assert.deepEqual(
     requests.map(({ target }) => target),
-    ["a", "b"].map((fileReferenceId) => ({
-      kind: "reference",
+    ["a.txt", "b.txt"].map((path) => ({
+      kind: "workspace",
       taskId: "3",
-      runId: "9",
-      fileReferenceId,
+      workspaceId: "1",
+      workspaceEpoch: "2",
+      path,
     })),
   );
   await act(async () => {
@@ -11767,17 +11636,7 @@ test("content targets clear on Task switch and never own layout visibility", () 
       session.target.kind,
     );
   }
-  const value = task({
-    runs: [
-      run({
-        tools: [
-          technicalTool({
-            fileRefs: [{ id: "ref-a", title: "a", displayPath: "a.txt" }],
-          }),
-        ],
-      }),
-    ],
-  });
+  const value = task({ runs: [run()] });
   const view = render(createElement(Harness, { value }));
   assert.equal(session.target.kind, "empty");
   assert.equal("open" in session, false);
@@ -11790,8 +11649,14 @@ test("content targets clear on Task switch and never own layout visibility", () 
   assert.equal(session.target.kind, "empty");
   assert.equal("open" in session, false);
   // Drive the same hook used by App, including its render-time identity gate.
+  const workspace = {
+    id: "1",
+    epoch: "2",
+    authorization: "available",
+    redacted: false,
+  };
   function Opener({ value, target }) {
-    const current = useTaskPanelTarget(value, true);
+    const current = useTaskPanelTarget(value, true, undefined, workspace);
     session = current;
     return createElement(
       "button",
@@ -11803,15 +11668,16 @@ test("content targets clear on Task switch and never own layout visibility", () 
     createElement(Opener, {
       value,
       target: {
-        kind: "preview",
+        kind: "workspace",
         taskId: "3",
-        runId: "9",
-        referenceId: "ref-a",
+        workspaceId: "1",
+        workspaceEpoch: "2",
+        path: "a.txt",
       },
     }),
   );
   fireEvent.click(screen.getByRole("button"));
-  assert.equal(session.target.kind, "preview");
+  assert.equal(session.target.kind, "workspace");
   view.rerender(
     createElement(Opener, {
       value: {
@@ -11822,7 +11688,7 @@ test("content targets clear on Task switch and never own layout visibility", () 
       target: emptyTaskPanelTarget,
     }),
   );
-  assert.equal(session.target.kind, "preview");
+  assert.equal(session.target.kind, "workspace");
   view.rerender(
     createElement(Opener, {
       value: task({ id: "4" }),
@@ -12317,7 +12183,7 @@ test("workspace directory loads lazily and ignores late responses after Task swi
 
 test("workspace preview tabs need no Run and retain exact workspace identity", () => {
   const value = task({ workspaceId: "1", runs: [] });
-  const tab = createTaskPanelWorkspaceTab(value.id, "1", "2", "docs/file.md");
+  const tab = fileTab("docs/file.md");
   const session = openTaskPanelTab(emptyTaskPanelSession, tab, value, false);
   assert.equal(session.tabs.length, 1);
   assert.equal(openTaskPanelTab(session, tab, value, false).tabs.length, 1);
@@ -12332,11 +12198,7 @@ test("workspace preview tabs need no Run and retain exact workspace identity", (
 });
 
 test("file tree keyboard toggle preserves the active preview DOM and tab selection", async () => {
-  const tab = createTaskPanelPreviewTab("3", "9", {
-    id: "ref-a",
-    title: "a.txt",
-    displayPath: "a.txt",
-  });
+  const tab = fileTab("a.txt");
   function Fixture() {
     const [fileTreeOpen, setFileTreeOpen] = useState(true);
     return localizedView(
@@ -12814,10 +12676,6 @@ test("App compact errors stay local and their diagnostics survive dismissing the
   fireEvent.click(await screen.findByText("Operation diagnostics"));
   await screen.findByText("safe-compact-diagnostic");
 });
-
-function referenceTarget(fileReferenceId) {
-  return { kind: "reference", taskId: "3", runId: "7", fileReferenceId };
-}
 
 function workspaceTarget(path) {
   return {
@@ -14217,7 +14075,7 @@ test("permanent panel toggle hides and restores the active Task Panel session", 
   assert.equal(diffs.length, 0);
   expandChangeDetails();
   fireEvent.click(filePreviewOpener("a.txt"));
-  assert.deepEqual(previews[0].target, referenceTarget("ref-a"));
+  assert.deepEqual(previews[0].target, workspaceTarget("a.txt"));
   fireEvent.click(toggle);
   await act(async () =>
     previews[0].resolve({
@@ -14319,11 +14177,8 @@ test("permanent panel toggle hides and restores the active Task Panel session", 
   snapshot.tasks[0].runs = [];
   snapshot.revision = String(BigInt(snapshot.revision) + 1n);
   await act(async () => publish());
-  await waitFor(() =>
-    assert.ok(
-      panel().getByText("Open a file or review changes from the conversation."),
-    ),
-  );
+  // The review goes with its last turn, and the file stays.
+  await waitFor(() => assert.ok(panel().getByText("stale body")));
   assert.equal(toggle.disabled, false);
   assert.equal(toggle.getAttribute("aria-expanded"), "true");
   await act(async () =>
@@ -14541,13 +14396,16 @@ test("layout visibility and share survive Task changes, invalidation, and non-Ta
   assert.notEqual(share, null);
   assert.notEqual(Number(share), 1 / 3);
   fireEvent.click(filePreviewOpener("a.txt"));
-  // A preview is retired with its Run; references on Tool pages are the Host's.
-  snapshot.tasks[0].runs = [];
+  // A preview is retired with the authority over its Workspace.
+  snapshot.workspaces[0].authorization = "removing";
   snapshot.revision = String(BigInt(snapshot.revision) + 1n);
   await act(async () => publish());
   await waitFor(() =>
     assert.ok(screen.queryByRole("heading", { name: "a.txt" }) === null),
   );
+  snapshot.workspaces[0].authorization = "available";
+  snapshot.revision = String(BigInt(snapshot.revision) + 1n);
+  await act(async () => publish());
   await act(async () =>
     previews[0].resolve({
       state: "ready",
@@ -14637,7 +14495,7 @@ test("App keeps preview and Review resources independent and rejects stale respo
     redacted: false,
   });
   openPreview();
-  assert.deepEqual(previews[0].target, referenceTarget("ref-a"));
+  assert.deepEqual(previews[0].target, workspaceTarget("a.txt"));
   fireEvent.click(
     screen.getByRole("button", {
       name: "Hide side panel",
@@ -14784,7 +14642,7 @@ test("conversation file links preview directly without expanding tools and retur
   fireEvent.click(second);
   assert.deepEqual(
     previews.map((request) => request.target),
-    [referenceTarget("ref-a"), referenceTarget("ref-b")],
+    [workspaceTarget("a.txt"), workspaceTarget("b.txt")],
   );
   const ready = (content) => ({
     state: "ready",
@@ -14919,7 +14777,7 @@ test("App previews exact operation references, rejects superseded reads, and ref
   fireEvent.click(openers[1]);
   assert.deepEqual(
     previews.map((request) => request.target),
-    [referenceTarget("ref-a"), referenceTarget("ref-b")],
+    [workspaceTarget("a.txt"), workspaceTarget("b.txt")],
   );
   const ready = (content) => ({
     state: "ready",
@@ -14934,14 +14792,14 @@ test("App previews exact operation references, rejects superseded reads, and ref
   const panel = within(document.querySelector("#task-panel"));
   assert.equal(panel.queryByRole("combobox"), null);
   fireEvent.click(panel.getByRole("button", { name: "Refresh" }));
-  assert.deepEqual(previews[2].target, referenceTarget("ref-b"));
+  assert.deepEqual(previews[2].target, workspaceTarget("b.txt"));
   assert.ok(screen.getByText("selected reference"));
   await act(async () => previews[2].resolve(ready("refreshed reference")));
   assert.ok(screen.getByText("refreshed reference"));
   assert.equal(screen.queryByText("selected reference"), null);
   fireEvent.click(screen.getByRole("button", { name: "Hide side panel" }));
   fireEvent.click(openers[1]);
-  assert.deepEqual(previews[3].target, referenceTarget("ref-b"));
+  assert.deepEqual(previews[3].target, workspaceTarget("b.txt"));
   assert.ok(screen.getByText("refreshed reference"));
   fireEvent.click(
     within(document.querySelector("#task-panel")).getByRole("button", {
@@ -14953,7 +14811,7 @@ test("App previews exact operation references, rejects superseded reads, and ref
     "false",
   );
   fireEvent.click(openers[1]);
-  assert.deepEqual(previews[4].target, referenceTarget("ref-b"));
+  assert.deepEqual(previews[4].target, workspaceTarget("b.txt"));
   assert.equal(screen.queryByText("refreshed reference"), null);
   await act(async () => previews[4].resolve(ready("explicit reread")));
   await act(async () => previews[3].resolve(ready("read before the close")));
@@ -16808,9 +16666,7 @@ async function renderVideoReply(ctx, names, outputs = []) {
     {
       "files.preview": async (target, options) => {
         const id =
-          target.fileReferenceId ??
-          videoNames.get(target.outputId) ??
-          target.outputId;
+          target.path ?? videoNames.get(target.outputId) ?? target.outputId;
         const result = videoPreviewResult(
           ctx,
           options.priority === "prefetch" ? `cover-${id}` : id,
@@ -17059,11 +16915,12 @@ test("the side panel lists the Host's generated videos as outputs and keeps its 
   );
   assert.ok(!sidebar.queryByRole("button", { name: "wave.mp4" }));
   await user.click(sidebar.getByRole("button", { name: "lake.mp4" }));
-  assert.deepEqual(requests.at(-1).target, videoTarget("lake"));
+  const path = "generated-videos/lake.mp4";
+  assert.deepEqual(requests.at(-1).target, workspaceTarget(path));
   const tab = sidebar.getByRole("tab", { name: /lake\.mp4/, selected: true });
   const player = await waitFor(() => {
     const video = document.querySelector("#task-panel video[controls]");
-    assert.equal(video?.src, "blob:video-lake");
+    assert.equal(video?.src, `blob:${path}`);
     return video;
   });
   assert.equal(player.autoplay, false);
@@ -17087,7 +16944,7 @@ test("the side panel lists the Host's generated videos as outputs and keeps its 
 });
 
 for (const entry of ["thumbnail", "filename"]) {
-  test(`a delivered generated video appears once and keeps its output identity on ${entry} click and refresh`, async (ctx) => {
+  test(`a delivered generated video opens in the tab of its path on ${entry} click, and says when it cannot play`, async (ctx) => {
     const output = {
       id: "01".repeat(16),
       displayPath: "generated-videos/wave.mp4",
@@ -17108,20 +16965,26 @@ for (const entry of ["thumbnail", "filename"]) {
       entry === "thumbnail" ? `Preview ${output.displayPath}` : "wave.mp4";
     await user.click(await sidebar.findByRole("button", { name }));
     assert.ok(sidebar.getByRole("tab", { name: /wave\.mp4/, selected: true }));
-    const target = {
-      kind: "output",
-      taskId: "3",
-      runId: "7",
-      outputId: output.id,
-    };
+    const target = workspaceTarget(output.displayPath);
     assert.deepEqual(requests.at(-1).target, target);
     const player = document.querySelector("#task-panel video[controls]");
-    assert.equal(player?.src, `blob:${output.id}`);
+    assert.equal(player?.src, `blob:${output.displayPath}`);
+    assert.equal(player.getAttribute("aria-label"), "wave.mp4");
     assert.equal(player.autoplay, false);
     const before = requests.length;
     await user.click(sidebar.getByRole("button", { name: "Refresh" }));
     assert.ok(requests.length > before);
     assert.deepEqual(requests.at(-1).target, target);
+    // What the player cannot decode is still a file to act on.
+    fireEvent.error(document.querySelector("#task-panel video[controls]"));
+    const details = document.querySelector(
+      "#task-panel .task-panel-file-details",
+    );
+    assert.equal(details?.querySelector("strong").textContent, "wave.mp4");
+    assert.ok(within(details).getByText("Could not play the video"));
+    assert.ok(
+      within(details).getByRole("button", { name: "More file actions" }),
+    );
   });
 }
 
@@ -18301,7 +18164,7 @@ test("App removes revoked Host conversation before replacement snapshot can succ
   await waitFor(() => assert.ok(document.querySelector("[data-run-id]")));
 });
 
-test("App keeps a preview through a missing history page and closes it only after its Run is removed", async (ctx) => {
+test("App keeps a preview when the turn that named its file leaves the loaded history", async (ctx) => {
   const fixture = await renderAppFixture(ctx);
   await selectRecentTask(/First task/);
   fireEvent.click(filePreviewOpener("a.txt"));
@@ -18338,25 +18201,13 @@ test("App keeps a preview through a missing history page and closes it only afte
     assert.equal(
       Boolean(
         document.querySelector('[data-run-id="11"]') &&
-        document.querySelector('[data-run-id="7"]'),
+        !document.querySelector('[data-run-id="7"]'),
       ),
       true,
     ),
   );
   await screen.findByText("retained preview body");
   assert.equal(fixture.previews.length, 1);
-  source.runs = source.runs.filter((entry) => entry !== older);
-  await publishAppFixture(fixture);
-  await waitFor(() =>
-    assert.equal(screen.queryByText("retained preview body") === null, true),
-  );
-  await waitFor(() =>
-    assert.equal(
-      document.querySelectorAll('#task-panel [role="tab"]').length,
-      0,
-    ),
-  );
-  assert.equal(screen.queryByText("retained preview body") === null, true);
 });
 
 test("reading memory prunes confirmed deletions while preserving unloaded scopes", () => {

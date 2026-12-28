@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import type {
-  FileReferenceView,
   TaskView,
   RunManifest,
   WorkspaceView,
@@ -8,7 +7,6 @@ import type {
 import {
   activeTaskPanelTab,
   closeTaskPanelTab,
-  createTaskPanelPreviewTab,
   createTaskPanelWorkspaceTab,
   createTaskPanelReviewTab,
   emptyTaskPanelSession,
@@ -29,15 +27,14 @@ export function useTaskPanelTarget(
 ) {
   const [stored, setSession] = useState(emptyTaskPanelSession);
   function authorizedTab(tab: TaskPanelTab) {
-    if (tab.kind !== "workspace" && tab.kind !== "output") return true;
+    if (tab.kind !== "workspace") return true;
     return (
       task?.deletionStatus === "idle" &&
       workspace?.authorization === "available" &&
       !workspace.redacted &&
       workspace.id === task.workspaceId &&
-      (tab.kind === "output" ||
-        (tab.workspaceId === workspace.id &&
-          tab.workspaceEpoch === workspace.epoch))
+      tab.workspaceId === workspace.id &&
+      tab.workspaceEpoch === workspace.epoch
     );
   }
   function authorized(current: typeof stored) {
@@ -73,20 +70,7 @@ export function useTaskPanelTarget(
   return {
     session,
     activeTab,
-    waitingForRun: Boolean(
-      activeTab &&
-      activeTab.kind !== "workspace" &&
-      activeTab.kind !== "output" &&
-      activeTab.kind !== "outputs" &&
-      activeTab.kind !== "web" &&
-      // The review lists a turn whether or not its history is loaded.
-      activeTab.kind !== "review" &&
-      !task?.runs.some((run) => run.id === activeTab.runId),
-    ),
     target: activeTab ?? emptyTaskPanelTarget,
-    openPreview(taskId: string, runId: string, reference: FileReferenceView) {
-      openTab(createTaskPanelPreviewTab(taskId, runId, reference));
-    },
     openWorkspace(
       taskId: string,
       workspaceId: string,

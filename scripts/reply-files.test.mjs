@@ -2075,13 +2075,10 @@ test("a file in the tree opens the same menu and a directory opens none", async 
 
 const panelTabs = [
   {
-    kind: "preview",
     tabId: "preview",
-    taskId: "3",
-    runId: "7",
-    referenceId: "file-3-1-1-1",
     title: "a.md",
     displayPath: "a.md",
+    ...workspaceTarget("a.md"),
   },
   {
     tabId: "workspace",
@@ -2092,10 +2089,10 @@ const panelTabs = [
   { kind: "review", tabId: "review", taskId: "3", runId: "7" },
   { kind: "outputs", tabId: "outputs", taskId: "3" },
 ];
-const panelFile = (tab) => {
-  const target = taskPanelFileTarget(tab);
-  return target && menuFile(target, tab.displayPath);
-};
+const panelFile = (tab) =>
+  tab.kind === "workspace"
+    ? menuFile(taskPanelFileTarget(tab), tab.displayPath)
+    : null;
 const panel = (props = {}, children = null) =>
   createElement(
     TaskPanel,
@@ -2134,7 +2131,7 @@ test("the tab of a file opens its menu and a tab of no one file opens none", asy
     await waitFor(() => assert.ok(!screen.queryByRole("menu")));
     targets.push(calls.at(-1).target);
   }
-  assert.deepEqual(targets, [reference, workspaceTarget("b.md")]);
+  assert.deepEqual(targets, [workspaceTarget("a.md"), workspaceTarget("b.md")]);
   for (const name of ["Review changes", "Delivered files"]) {
     fireEvent.contextMenu(tab(name));
     assert.ok(!screen.queryByRole("menu"));

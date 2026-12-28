@@ -1898,7 +1898,6 @@ export const enUS = {
   "tool.duration_ms": "{count} ms",
   "tool.output_shortened": "Long details were shortened",
   "privacy.sensitive_hidden": "Sensitive values were hidden",
-  "file_preview.title": "File preview",
   "file_preview.state.capacity":
     "Too many previews are open. Close some and retry.",
   "file_preview.state.image_limit":

@@ -37,12 +37,9 @@ export function TaskSidePanel({
 }) {
   const { t } = useI18n();
   const { target, previews, views, fileChanges } = panel;
-  const panelTarget = target.target;
+  const { activeTab } = target;
   const webPages = useStore(panel.webPages);
-  const activePreview =
-    target.activeTab && target.activeTab.kind !== "review"
-      ? previews.resources[target.activeTab.tabId]
-      : undefined;
+  const activePreview = activeTab && previews.resources[activeTab.tabId];
   const filePreviewViewState: FilePreviewViewState | null = !activePreview
     ? null
     : {
@@ -55,46 +52,19 @@ export function TaskSidePanel({
               next: activePreview.next,
             }),
       };
-  const activePanelView = target.activeTab
-    ? views.stateFor(target.activeTab.tabId)
-    : null;
-  const previewTarget = activePreview?.target;
-  const previewMatchesTarget =
-    activePreview !== undefined &&
-    panelTarget.kind !== "empty" &&
-    previewTarget !== undefined &&
-    panelTarget.taskId === previewTarget.taskId &&
-    ((panelTarget.kind === "preview" &&
-      previewTarget.kind === "reference" &&
-      panelTarget.runId === previewTarget.runId &&
-      panelTarget.referenceId === previewTarget.fileReferenceId) ||
-      (panelTarget.kind === "output" &&
-        previewTarget.kind === "output" &&
-        panelTarget.runId === previewTarget.runId &&
-        panelTarget.outputId === previewTarget.outputId) ||
-      (panelTarget.kind === "workspace" &&
-        previewTarget.kind === "workspace" &&
-        panelTarget.workspaceId === previewTarget.workspaceId &&
-        panelTarget.workspaceEpoch === previewTarget.workspaceEpoch &&
-        panelTarget.path === previewTarget.path));
-  const reviewTab =
-    target.activeTab?.kind === "review" ? target.activeTab : null;
-  const pageTab = pageFileTab(target.activeTab);
-  const shownPage = target.activeTab && panel.webPageShown(target.activeTab);
-  const title =
-    panelTarget.kind === "empty"
-      ? t("task_panel.title")
-      : panelTarget.kind === "review"
-        ? t("file_changes.review")
-        : panelTarget.kind === "outputs"
-          ? t("outputs.title")
-          : panelTarget.kind === "web"
-            ? t("web_page.title")
-            : pageTab
-              ? pageTab.displayPath
-              : previewMatchesTarget && filePreviewViewState
-                ? filePreviewViewState.selected.displayPath
-                : t("file_preview.title");
+  const activePanelView = activeTab ? views.stateFor(activeTab.tabId) : null;
+  const reviewTab = activeTab?.kind === "review" ? activeTab : null;
+  const pageTab = pageFileTab(activeTab);
+  const shownPage = activeTab && panel.webPageShown(activeTab);
+  const title = !activeTab
+    ? t("task_panel.title")
+    : activeTab.kind === "review"
+      ? t("file_changes.review")
+      : activeTab.kind === "outputs"
+        ? t("outputs.title")
+        : activeTab.kind === "web"
+          ? t("web_page.title")
+          : activeTab.displayPath;
   const page = shownPage && (
     <WebPageView
       key={shownPage}
@@ -108,28 +78,22 @@ export function TaskSidePanel({
       }
     />
   );
-  const filePreview = previewMatchesTarget && filePreviewViewState && (
+  const filePreview = activePreview && filePreviewViewState && (
     <FilePreviewView
       key={activePreview.tabId}
       state={filePreviewViewState}
-      file={target.activeTab ? taskPanelFile(target.activeTab) : null}
+      file={taskPanelFile(activeTab)}
       webLink={webLink}
       onOpenInBrowser={onOpenInBrowser}
       mode={activePanelView?.previewMode ?? "preview"}
       scrollTop={activePanelView?.scrollTop ?? 0}
       documentPosition={views.documentPosition(activePreview.tabId)}
-      onModeChange={(mode) => {
-        if (target.activeTab)
-          views.setPreviewMode(target.activeTab.tabId, mode);
-      }}
-      onScrollTopChange={(scrollTop) => {
-        if (target.activeTab)
-          views.setScrollTop(target.activeTab.tabId, scrollTop);
-      }}
+      onModeChange={(mode) => views.setPreviewMode(activeTab.tabId, mode)}
+      onScrollTopChange={(scrollTop) =>
+        views.setScrollTop(activeTab.tabId, scrollTop)
+      }
       onRetry={panel.refreshPreview}
-      onNextSettled={(next) => {
-        if (activePreview) previews.showNext(activePreview.tabId, next);
-      }}
+      onNextSettled={(next) => previews.showNext(activeTab.tabId, next)}
     />
   );
   return (
@@ -144,9 +108,7 @@ export function TaskSidePanel({
           tree={panel.tree}
           available={panel.workspaceFilesAvailable}
           selectedPath={
-            target.activeTab && "displayPath" in target.activeTab
-              ? target.activeTab.displayPath
-              : null
+            activeTab?.kind === "workspace" ? activeTab.displayPath : null
           }
           onOpen={panel.openTreeFile}
           fileOf={panel.treeFile}
@@ -155,8 +117,7 @@ export function TaskSidePanel({
       fileOf={(tab) => {
         const file = taskPanelFile(tab);
         const html = htmlFileTab(tab);
-        if (!file || !html || tab.tabId !== target.activeTab?.tabId)
-          return file;
+        if (!file || !html || tab.tabId !== activeTab?.tabId) return file;
         return {
           ...file,
           viewHtml: shownPage
@@ -173,10 +134,7 @@ export function TaskSidePanel({
       tabs={target.session.tabs}
       activeTabId={target.session.activeTabId}
       actions={
-        !target.waitingForRun &&
-        !shownPage &&
-        previewMatchesTarget &&
-        filePreviewViewState ? (
+        !shownPage && filePreviewViewState ? (
           <FilePreviewRefreshAction
             state={filePreviewViewState}
             onRefresh={panel.refreshPreview}
@@ -186,13 +144,9 @@ export function TaskSidePanel({
       onSelectTab={target.selectTab}
       onCloseTab={panel.closeTab}
     >
-      {target.waitingForRun ? (
-        <p role="status" aria-busy="true">
-          {t("common.loading")}
-        </p>
-      ) : outputs ? (
+      {outputs ? (
         outputs
-      ) : panelTarget.kind === "empty" ? (
+      ) : !activeTab ? (
         <p className="task-panel-empty">{t("task_panel.empty")}</p>
       ) : page ? (
         page
