@@ -12818,3 +12818,198 @@ test "AgentCore says which directory MetaCodes keeps its sessions in" {
         .unknown => return error.NotTold,
     }
 }
+
+test "an unconfirmed first turn is not shown twice after archiving while its folder is away" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.waitsToRead();
+    rig.readsNoneByItself();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+
+    try rig.say(task_id, "Turn 01");
+    try std.testing.expectEqual(.saved, rig.runOf(task_id, Rig.latestRun(rig.task(task_id))).shared_copy);
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+    try std.testing.expect(rig.task(task_id).shared_tail != null);
+
+    // Move the workspace away before the tail read completes, then archive and
+    // restore while it is missing.
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try std.testing.expect(try rig.archive(task_id));
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+    try rig.host.control.setTaskArchived(task_id, false);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(shown.content != null);
+    try std.testing.expectEqual(2, shown.content.?.total);
+    try std.testing.expectEqual(2, shown.content.?.begins);
+    try std.testing.expectEqual(0, shown.loaded);
+    try std.testing.expect(rig.binding(task_id).?.own != null);
+    try std.testing.expect(rig.task(task_id).shared_unconfirmed == null);
+
+    rig.readsAsUsual();
+    try rig.say(task_id, "Turn 02");
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+    try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+}
+
+test "another application continuing after an unconfirmed first turn is shown without repeating the first turn" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.waitsToRead();
+    rig.readsNoneByItself();
+
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    const first_run = Rig.latestRun(rig.task(task_id));
+    try rig.say(task_id, "ORIGINAL");
+    const run_id = Rig.latestRun(rig.task(task_id));
+    try std.testing.expect(run_id != first_run);
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try std.testing.expect(try rig.archive(task_id));
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+    try rig.host.control.setTaskArchived(task_id, false);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    try std.testing.expectEqual(wire.STATUS_OK, try metacodes.open(&id, .transcript, false));
+    try metacodes.beginRun(1, "ELSEWHERE");
+    try metacodes.endRun();
+    try metacodes.close();
+    try metacodes.finish();
+
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(shown.content != null);
+    try std.testing.expectEqual(4, shown.content.?.total);
+    try std.testing.expectEqual(2, shown.content.?.begins);
+    try std.testing.expectEqual(run_id, shown.content.?.after_run);
+    try rig.expectText(task_id, shown.content.?.version, &.{"ELSEWHERE"}, &.{"ORIGINAL"});
+}
+
+test "after restarting MetaWork an unconfirmed first turn shows the answer once without hiding it" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.waitsToRead();
+    rig.readsNoneByItself();
+
+    const task_id = try rig.create();
+    const run_id = Rig.latestRun(rig.task(task_id));
+    try rig.say(task_id, "ORIGINAL");
+    const saved_run = Rig.latestRun(rig.task(task_id));
+    try std.testing.expect(saved_run != run_id);
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try std.testing.expect(try rig.archive(task_id));
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+    try rig.host.control.setTaskArchived(task_id, false);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    // Restart clears in-memory `shared_unconfirmed`, so the last writer is no
+    // longer bound to the version read.
+    try rig.restart();
+    try std.testing.expect(rig.task(task_id).shared_unconfirmed == null);
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(shown.content != null);
+    try std.testing.expectEqual(2, shown.content.?.total);
+    try std.testing.expectEqual(1, shown.content.?.begins);
+    try std.testing.expectEqual(saved_run, shown.content.?.after_run);
+}
+
+test "a confirmed first turn is not duplicated after archiving while its folder is away" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    try rig.untilRead(task_id);
+    try std.testing.expect(rig.binding(task_id).?.own != null);
+
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try std.testing.expect(try rig.archive(task_id));
+    try rig.host.control.setTaskArchived(task_id, false);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(shown.content == null or shown.content.?.begins == shown.content.?.total);
+    try std.testing.expectEqual(0, shown.loaded);
+
+    try rig.say(task_id, "Turn 02");
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+    try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+}
+
+test "moving the folder away and back without archiving does not duplicate the turn" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    try rig.untilRead(task_id);
+
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    const shown = try rig.watch(task_id, struct {
+        fn held(value: *const Shown) bool {
+            return value.state == .idle and value.controls.send;
+        }
+    }.held);
+    try std.testing.expect(shown.content == null or shown.content.?.begins == shown.content.?.total);
+    try std.testing.expectEqual(0, shown.loaded);
+
+    try rig.say(task_id, "Turn 02");
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+    try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+}
+
+test "an unconfirmed turn replaced with the same question before viewing is not hidden" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.waitsToRead();
+    rig.readsNoneByItself();
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    const before = Rig.latestRun(rig.task(task_id));
+    try rig.say(task_id, "ORIGINAL");
+    const run_id = Rig.latestRun(rig.task(task_id));
+    try std.testing.expect(run_id != before);
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try std.testing.expect(try rig.archive(task_id));
+    try rig.host.control.setTaskArchived(task_id, false);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    // Replace the assistant reply with a different answer while keeping the exact
+    // same question so the file's content_id changes (otherwise the peer writes
+    // the exact same bytes and answer as MetaWork).
+    const transcript_path = try std.fs.path.join(arena, &.{ try rig.sessionDirectory(arena, &id), "transcript.jsonl" });
+    const original_text = try rig.dir.readFileAlloc(io, transcript_path, arena, .limited(1024 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, original_text, "Answered.") != null);
+    const rewritten = try std.mem.replaceOwned(u8, arena, original_text, "Answered.", "Replied.");
+    try rig.dir.writeFile(io, .{ .sub_path = transcript_path, .data = rewritten });
+
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(shown.content != null);
+    try std.testing.expectEqual(2, shown.content.?.total);
+    try std.testing.expectEqual(1, shown.content.?.begins);
+    try std.testing.expectEqual(run_id, shown.content.?.after_run);
+    try rig.expectText(task_id, shown.content.?.version, &.{"Replied."}, &.{"ORIGINAL"});
+}

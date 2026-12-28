@@ -1408,6 +1408,7 @@ pub fn forgetReplacement(task: *task_state.Task, run_id: u64) void {
 pub fn leaveCopy(task: *task_state.Task, binding: *task_state.shared_session.Binding, run: *const task_state.RunRecord) void {
     // As in `supersedeFrom`: what is still read there may be of before.
     task.shared_tail = null;
+    task.shared_unconfirmed = null;
     retireReplaced(task, run);
     const position = run.conversation_position orelse return;
     if (binding.own) |*own| if (own.count > position -| 1) {
