@@ -3522,6 +3522,7 @@ test "MCP main-thread caller leaves before a normal late exit without a timeout 
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
+    try CloseLimitFixture.waitForReap(io, 0);
     const before = child_reaper.activeCount();
     const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
     var context = try ProcessFixture.context(io, &argv);
@@ -3547,6 +3548,7 @@ test "MCP STDIO exchange cancellation returns while the child keeps every pipe o
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
+    try CloseLimitFixture.waitForReap(io, 0);
     const before = child_reaper.activeCount();
     ProcessFixture.cancellation.store(false, .release);
     const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
@@ -3607,6 +3609,7 @@ test "MCP Agent transport cancellation reaches the STDIO close owner" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
+    try CloseLimitFixture.waitForReap(io, 0);
     const before = child_reaper.activeCount();
     ProcessFixture.cancellation.store(false, .release);
     const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
@@ -3664,6 +3667,7 @@ test "MCP STDIO close returns and a late child exit is reaped" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
+    try CloseLimitFixture.waitForReap(io, 0);
     const before = child_reaper.activeCount();
     const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
     var context = try ProcessFixture.context(io, &argv);
@@ -3714,6 +3718,7 @@ test "MCP independent STDIO connection opens while an old child remains" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
+    try CloseLimitFixture.waitForReap(io, 0);
     const before = child_reaper.activeCount();
     CloseLimitFixture.signal_count.store(0, .release);
     const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
@@ -3760,6 +3765,7 @@ fn testingCloseTwoSlow(io: std.Io) !void {
     if (builtin.os.tag != .macos) return;
     try std.testing.expect(shutdown_close_deadline_ms.load(.acquire) != 0);
     beginShutdownCloseWithLimit(io, 60);
+    try CloseLimitFixture.waitForReap(io, 0);
     const before = child_reaper.activeCount();
     const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
     var context = try ProcessFixture.context(io, &argv);
@@ -3799,6 +3805,7 @@ test "MCP STDIO close shares one configured shutdown deadline" {
 
 test "MCP slow-child capacity is reserved before spawn and released after reap" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
+    try CloseLimitFixture.waitForReap(std.testing.io, 0);
     const before = child_reaper.activeCount();
     var leases: [child_reaper.max_children]child_reaper.Lease = undefined;
     const count = child_reaper.max_children - before;
@@ -3963,6 +3970,7 @@ test "MCP Windows failed child wait records an API error rather than a close tim
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
+    try CloseLimitFixture.waitForReap(io, 0);
     const before = child_reaper.activeCount();
     const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
     var context = try ProcessFixture.context(io, &argv);
