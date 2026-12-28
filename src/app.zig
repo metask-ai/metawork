@@ -296,7 +296,9 @@ const FrozenMediaWorkspaceProbe = struct {
         var threaded: std.Io.Threaded = .init_single_threaded;
         defer threaded.deinit();
         const io = threaded.io();
-        var root = output_file.openRoot(io, self.root) catch |err| return switch (err) {
+        // openRoot's inferred error set varies by target; the matching error
+        // names still have the same meaning on either platform.
+        var root = output_file.openRoot(io, self.root) catch |err| return switch (@as(anyerror, err)) {
             error.FileNotFound, error.NetworkNotFound => .missing,
             error.NotDir, error.InvalidWorkspaceRoot, error.SymLinkLoop, error.AccessDenied, error.PermissionDenied => .unwritable,
             else => .unknown,
