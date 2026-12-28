@@ -2105,6 +2105,10 @@ pub const CleanupKeeps = struct {
 };
 
 pub const Runtime = struct {
+    pub fn renameScanDetached(self: *Runtime) bool {
+        return self.task_runtime.renameScanDetached(self.io);
+    }
+
     pub const testTask = if (builtin.is_test) TestSupport.findTask else struct {};
     pub const testTaskConst = if (builtin.is_test) TestSupport.findTaskConst else struct {};
     pub const testTaskSlots = if (builtin.is_test) TestSupport.taskSlots else struct {};

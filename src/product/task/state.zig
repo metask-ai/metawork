@@ -1581,6 +1581,10 @@ pub const OwnedFileReaders = struct {
 pub const OwnedFileDelivery = struct {
     input: agent.FileDeliveryInput,
     release_fn: *const fn (*anyopaque) void,
+    /// Retains the frozen source for a bounded background check. A retained
+    /// copy may finish after its Run has released the original. Without this
+    /// capability the rename search has no safe result to apply.
+    retain_fn: ?*const fn (*anyopaque) void = null,
     /// The error behind the last failed inspection, for the owner's log
     /// record. The inspection result itself crosses the execution link and
     /// names only the kind of failure.
@@ -1699,6 +1703,8 @@ pub const RunExecution = struct {
 pub const MissingOutputs = struct {
     arena: ?std.heap.ArenaAllocator = null,
     items: []const Entry = &.{},
+    settled_ids: []const [32]u8 = &.{},
+    recovered_ids: []const [32]u8 = &.{},
 
     /// `now` is where the same content is; null for an output of that Run
     /// whose content is nowhere.
@@ -1713,6 +1719,9 @@ pub const MissingOutputs = struct {
 pub const TrackedOutput = struct {
     id: [32]u8,
     locator: []u8,
+    /// This identity was absent after a complete rename search. Continue
+    /// ordinary content observation and the original-path stamp.
+    rename_settled: bool = false,
     /// What the last Run to touch the file left in it, as far as recorded.
     recorded: ?OutputRecord.Digest = null,
     /// What the file was as the Run began.
@@ -2475,6 +2484,8 @@ pub const OfficeRequest = struct {
 pub const Task = struct {
     durable: DurableTaskRecord,
     runtime: RuntimeAttachment,
+    /// Complete, negative rename searches in this application launch only.
+    settled_missing_output_ids: std.ArrayList([32]u8) = .empty,
     /// One synchronous model-intent history overlay may own this Task at a time.
     model_intent_prepared: bool = false,
     /// Product Control has a model choice for this Task that waits for the

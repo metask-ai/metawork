@@ -176,6 +176,7 @@ pub fn isGone(io: std.Io, workspace_root: []const u8, err: anyerror) bool {
 /// end is an error. The names are the caller's arena's.
 pub fn filesOfSize(io: std.Io, arena: std.mem.Allocator, request: Request, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ![]const []const u8 {
     if (std.Thread.getCurrentId() == request.main_thread_id) return error.MainThreadFileEffect;
+    if (cancelled.load(.acquire)) return error.Cancelled;
     if (request.relative_path.len != 0) try validateTargetPath(request.relative_path);
     var root = try openRoot(io, request.workspace_root);
     defer root.close(io);
@@ -187,7 +188,9 @@ pub fn filesOfSize(io: std.Io, arena: std.mem.Allocator, request: Request, sizes
     var names: std.ArrayList([]const u8) = .empty;
     var entries = folder.iterate();
     var seen: usize = 0;
-    while (try entries.next(io)) |entry| {
+    while (true) {
+        if (cancelled.load(.acquire)) return error.Cancelled;
+        const entry = (try entries.next(io)) orelse break;
         if (cancelled.load(.acquire)) return error.Cancelled;
         seen += 1;
         if (seen > max_folder_entries) return error.OutputFolderTooLarge;
@@ -196,6 +199,7 @@ pub fn filesOfSize(io: std.Io, arena: std.mem.Allocator, request: Request, sizes
             error.FileNotFound => continue,
             else => return err,
         };
+        if (cancelled.load(.acquire)) return error.Cancelled;
         if (stat.kind == .file and std.mem.indexOfScalar(u64, sizes, stat.size) != null)
             try names.append(arena, try arena.dupe(u8, entry.name));
     }
