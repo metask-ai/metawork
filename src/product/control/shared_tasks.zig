@@ -54,7 +54,9 @@ pub fn advance(self: *Runtime) void {
 /// while nobody has its Task on screen. Sending unviewed changes the role to
 /// closed, so the nested send cannot meet this condition again.
 fn closeOffscreenViewer(self: *Runtime, task_id: u64) void {
-    if (self.shared_watch.screen != task_id and self.task_runtime.sharedViewerMayClose(task_id))
+    const entry = self.shared_watch.entries.getPtr(task_id);
+    const observing = if (entry) |watching| watching.looking or watching.settling_look or watching.look_again else false;
+    if (self.shared_watch.screen != task_id and !observing and self.task_runtime.sharedViewerMayClose(task_id))
         shared_watch.leave(self, task_id);
 }
 

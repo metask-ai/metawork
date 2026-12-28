@@ -431,7 +431,7 @@ fn stepViewer(state: *State, viewer: *Viewer, event: Event, now_ms: i64, out: *A
                     viewer.takeover = .{ .requesting = .{ .id = id, .deadline_ms = now_ms + takeover_wait_ms } };
                 },
                 .refused => |reason| {
-                    viewer.takeover = .{ .refused = reason };
+                    viewer.takeover = if (cancelled) .none else .{ .refused = reason };
                     out.add(.look);
                 },
             }
@@ -1791,14 +1791,14 @@ test "an opening or an unanswered takeover keeps its viewer after leaving the sc
     try testing.expect(takeover.state.viewer.takeover == .asking);
     try testing.expect(takeover.state.viewer.takeover.asking.cancelled);
     try takeover.send(.{ .takeover_answered = .{ .refused = .failed } }, &.{.look});
-    try testing.expect(takeover.state.viewer.takeover == .refused);
+    try testing.expect(takeover.state.viewer.takeover == .none);
     try takeover.send(.unviewed, &.{});
     try testing.expect(takeover.state == .closed);
 
-    try opening.send(.execution_lost, &.{.look});
-    try testing.expect(opening.state.viewer.opening == null);
-    try opening.send(.unviewed, &.{});
-    try testing.expect(opening.state == .closed);
+    try opening_case.send(.execution_lost, &.{.look});
+    try testing.expect(opening_case.state.viewer.opening == null);
+    try opening_case.send(.unviewed, &.{});
+    try testing.expect(opening_case.state == .closed);
 }
 
 test "a yield that is not ready goes back to where it came from" {

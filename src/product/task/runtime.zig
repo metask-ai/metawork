@@ -2570,7 +2570,7 @@ pub const Runtime = struct {
         const task = self.findConst(task_id) orelse return false;
         if (task.durable.shared.bindingConst() == null or task.sharing != .viewer) return false;
         const viewer = task.sharing.viewer;
-        if (viewer.opening != null or (viewer.takeover != .none and viewer.takeover != .refused)) return false;
+        if (viewer.opening != null or viewer.takeover != .none or viewer.notice != .none) return false;
         // An accepted edit can have left the queue but still be the active Run.
         if (input_queue.hasInputWork(self, task) or task.runtime.active_operation != .none) return false;
         return !task.leaves_large_copy and !task.sharing_commit_pending and

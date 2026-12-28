@@ -8513,6 +8513,9 @@ test "an offscreen opening failure closes after its waiting message is returned"
     var metacodes = try rig.startElsewhere();
     defer metacodes.deinit();
     try rig.takeElsewhere(&metacodes, &id);
+    try std.testing.expect(rig.host.control.actOnShared(task_id, .retry));
+    var began = std.Io.Timestamp.now(io, .awake);
+    while (rig.task(task_id).sharing != .closed) try rig.passSince(began, task_id, "the offscreen handover to settle");
     try metacodes.close();
     try metacodes.finish();
     try std.testing.expect(rig.task(task_id).sharing == .closed);
@@ -8520,14 +8523,16 @@ test "an offscreen opening failure closes after its waiting message is returned"
     defer stuck.what = .nothing;
     defer stuck.ended.set(io);
     try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("failed-opening", task_id, .{ .text = "Turn 02" })).outcome);
-    const began = std.Io.Timestamp.now(io, .awake);
+    began = .now(io, .awake);
     while (!stuck.waiting.load(.acquire)) try rig.passSince(began, task_id, "the offscreen opening to wait");
     try std.testing.expect(rig.task(task_id).sharing == .viewer and rig.task(task_id).sharing.viewer.opening != null);
     stuck.ended.set(io);
+    began = .now(io, .awake);
     while ((try messageOf(&rig, task_id, "failed-opening")).state == .waiting)
         try rig.passSince(began, task_id, "the offscreen opening to fail");
     try std.testing.expectEqual(.shared_conversation_unavailable, (try messageOf(&rig, task_id, "failed-opening")).reason.?);
-    try std.testing.expect(rig.task(task_id).sharing == .closed);
+    try std.testing.expect(rig.task(task_id).sharing == .viewer);
+    try std.testing.expectEqual(machine.Notice.load_failed, rig.task(task_id).sharing.viewer.notice);
 }
 
 test "an offscreen takeover refusal closes after the answer is delivered" {
@@ -8540,16 +8545,20 @@ test "an offscreen takeover refusal closes after the answer is delivered" {
     var metacodes = try rig.startElsewhere();
     defer metacodes.deinit();
     try rig.takeElsewhere(&metacodes, &id);
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    try std.testing.expectEqual(null, try metacodes.poll(arena_state.allocator(), 0));
     _ = try rig.watch(task_id, Rig.canTakeOver);
     stuck.refuse_handoff = true;
     stuck.hold_answer = true;
     defer stuck.answer_goes.set(io);
     try std.testing.expect(rig.host.control.actOnShared(task_id, .take_over));
-    const began = std.Io.Timestamp.now(io, .awake);
+    var began = std.Io.Timestamp.now(io, .awake);
     while (!stuck.answer_waiting.load(.acquire)) try rig.passSince(began, task_id, "the takeover answer to wait");
     try rig.host.control.watchShared(null, &.{});
     try std.testing.expect(rig.task(task_id).sharing == .viewer);
     stuck.answer_goes.set(io);
+    began = .now(io, .awake);
     while (rig.task(task_id).sharing != .closed) try rig.passSince(began, task_id, "the takeover refusal to settle");
     try metacodes.close();
     try metacodes.finish();
@@ -8605,6 +8614,9 @@ test "an offscreen message reads again after an old view read returns" {
     var metacodes = try rig.startElsewhere();
     defer metacodes.deinit();
     try rig.takeElsewhere(&metacodes, &id);
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    try std.testing.expectEqual(null, try metacodes.poll(arena_state.allocator(), 0));
     _ = try rig.watch(task_id, Rig.canTakeOver);
     // Force a harmless old-view read without adding unseen peer messages,
     // which would correctly return the offscreen input to its draft.
@@ -8716,16 +8728,37 @@ test "a shared Task left before release closes even when its one look comes back
     try rig.host.control.watchShared(task_id, &.{});
     try rig.host.control.watchShared(null, &.{});
     try std.testing.expect(rig.task(task_id).sharing == .writer);
-    stuck.look_waiting.store(false, .release);
-    stuck.hold_look.store(true, .release);
-    defer stuck.look_goes.set(io);
+    rig.slow = true;
+    defer stuck.what = .nothing;
+    defer stuck.ended.set(io);
+    defer rig.close_goes.set(io);
     var metacodes = try rig.startElsewhere();
     defer metacodes.deinit();
-    try rig.takeElsewhere(&metacodes, &id);
-    const began = std.Io.Timestamp.now(io, .awake);
-    while (!stuck.look_waiting.load(.acquire)) try rig.passSince(began, task_id, "the release look to wait");
-    stuck.hold_look.store(false, .release);
-    try std.testing.expect(rig.task(task_id).sharing == .closed);
+    var began = std.Io.Timestamp.now(io, .awake);
+    while (true) {
+        const asked = try metacodes.askFor(arena, &id);
+        if (asked.status == wire.STATUS_OK and std.mem.indexOf(u8, asked.answer, "\"requested\"") != null) break;
+        try rig.passSince(began, task_id, "MetaCodes to request the shared copy");
+    }
+    began = .now(io, .awake);
+    while (rig.task(task_id).sharing != .writer or rig.task(task_id).sharing.writer != .yielding)
+        try rig.passSince(began, task_id, "the handover to begin");
+    stuck.what = .look;
+    rig.slow = false;
+    rig.close_goes.set(io);
+    began = .now(io, .awake);
+    while (!stuck.waiting.load(.acquire)) try rig.passSince(began, task_id, "the release look to wait");
+    try std.testing.expect(rig.task(task_id).sharing == .viewer);
+    const entry = rig.host.control.shared_watch.entries.getPtr(task_id).?;
+    try std.testing.expect(entry.looking and !entry.look_again);
+    try rig.passWithoutTimers();
+    try std.testing.expect(rig.task(task_id).sharing == .viewer);
+    try std.testing.expect(entry.looking and !entry.look_again);
+    try rig.openElsewhere(&metacodes, &id);
+    stuck.ended.set(io);
+    began = .now(io, .awake);
+    while (rig.task(task_id).sharing != .closed) try rig.passSince(began, task_id, "the answered look to close the viewer");
+    try std.testing.expect(!entry.looking);
     try std.testing.expect(!rig.host.control.shared_watch.armed);
     // Model a callback already queued when the final Task stopped needing it.
     rig.host.control.shared_watch.armed = true;
@@ -8737,18 +8770,15 @@ test "a shared Task left before release closes even when its one look comes back
     const arm_count = timer.arms;
     rig.host.control.onSharedWatchTimer();
     try std.testing.expectEqual(arm_count, timer.arms);
-    stuck.look_goes.set(io);
-    while (rig.host.control.shared_watch.entries.getPtr(task_id).?.looking)
-        try rig.passSince(began, task_id, "the stale look to return");
     try std.testing.expect(rig.task(task_id).sharing == .closed);
     try metacodes.close();
     try metacodes.rename(&id, "Their name");
     try metacodes.finish();
+    stuck.what = .nothing;
+    _ = try rig.watch(task_id, Rig.canSend);
     stuck.title_answer = null;
     rig.task(task_id).shared_progress.rename_tried = null;
     try expectTitled(&rig, arena, task_id, "Their name");
-    try std.testing.expect(!timer.armed);
-    try rig.host.control.watchShared(task_id, &.{});
     try std.testing.expect(rig.task(task_id).sharing == .viewer);
     try std.testing.expect(timer.armed);
 }
@@ -8768,6 +8798,9 @@ test "an offscreen title attempt while MetaCodes holds the Session changes no sh
     var metacodes = try rig.startElsewhere();
     defer metacodes.deinit();
     try rig.takeElsewhere(&metacodes, &id);
+    try std.testing.expect(rig.host.control.actOnShared(task_id, .retry));
+    const handover_began = std.Io.Timestamp.now(io, .awake);
+    while (rig.task(task_id).sharing != .closed) try rig.passSince(handover_began, task_id, "the offscreen handover to settle");
     try std.testing.expect(rig.task(task_id).sharing == .closed);
     const before = try rig.sharedFiles(arena);
     const directory = try rig.sessionDirectory(arena, &id);

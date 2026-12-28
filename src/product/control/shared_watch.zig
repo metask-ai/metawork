@@ -78,6 +78,8 @@ pub fn readAgainAt(started_ms: i64, took_ms: i64) i64 {
 
 const Entry = struct {
     looking: bool = false,
+    /// A look result is being applied before its possible follow-up is queued.
+    settling_look: bool = false,
     /// Asked for while one was under way: that one may have come too early.
     look_again: bool = false,
     looked_at: ?i64 = null,
@@ -871,6 +873,8 @@ fn settle(self: *Runtime, job: *Job) bool {
         .look => |looked| {
             for (looked.tasks, 0..) |target, index| {
                 const entry = watch.entries.getPtr(target.task_id) orelse continue;
+                entry.settling_look = true;
+                defer entry.settling_look = false;
                 entry.looking = false;
                 const again = entry.look_again;
                 entry.look_again = false;
