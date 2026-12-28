@@ -756,11 +756,11 @@ pub const ReferenceInput = struct {
         const input: *const ReferenceInput = @ptrCast(@alignCast(context));
         return switch (use) {
             .kept => input.current(),
-            // Sending decides whether the Workspace file is still there,
-            // not the Renderer's check before the send: a resend never
-            // runs that check, and the model is pointed at this very file.
+            // Presence is checked by the turn-start reader after acceptance;
+            // this callback stays on the owner thread and only checks the
+            // current authority and reference identity.
             .sent => |task_id| input.task_id == task_id and input.current() and switch (input.source) {
-                .workspace => |file| referencedFilePresent(input.control, file.location),
+                .workspace => true,
                 .message => true,
             },
         };
@@ -844,15 +844,59 @@ pub fn beginAttachmentReference(self: *Runtime, completion: u64, id: u64, target
 /// regular file. Sending decides it, not the Renderer's check before the
 /// send: a resend never runs that check, and the model is pointed at
 /// this very file. A link or a directory in its place is not the file.
-pub fn referencedFilePresent(self: *const Runtime, location: file_target.Location) bool {
-    if (!file_preview.validWorkspacePath(location.relative, false)) return false;
-    var root = std.Io.Dir.openDirAbsolute(self.io, location.root, .{ .follow_symlinks = false }) catch return false;
-    defer root.close(self.io);
+pub const ReferenceCheck = enum { present, missing, unresolved };
+
+pub const WorkspaceReference = union(enum) { message_attachment, missing, workspace: file_target.Location };
+
+/// Borrows the current file location without touching disk. Only the turn
+/// reader may subsequently check its presence; a message attachment has no
+/// Workspace path to check.
+pub fn workspaceReference(self: *const Runtime, id: u64, task_id: u64) WorkspaceReference {
+    const source = self.attachments.draftSource(id) orelse return .missing;
+    if (source.workspace_path == null) return .message_attachment;
+    const input: *const ReferenceInput = @ptrCast(@alignCast(source.context));
+    if (input.task_id != task_id or !input.current()) return .missing;
+    return switch (input.source) {
+        .workspace => |file| .{ .workspace = file.location },
+        .message => .message_attachment,
+    };
+}
+
+/// A detached turn reader calls this with copied location bytes. Failure to
+/// open the Workspace root is unresolved: a mount can be absent for now.
+pub fn checkReferencedFile(io: std.Io, location: file_target.Location) ReferenceCheck {
+    if (!file_preview.validWorkspacePath(location.relative, false)) return .missing;
+    var root = std.Io.Dir.openDirAbsolute(io, location.root, .{ .follow_symlinks = false }) catch return .unresolved;
+    defer root.close(io);
     const separator = std.mem.lastIndexOfScalar(u8, location.relative, '/');
-    var parent = file_preview.openWorkspaceDirectory(self.io, root, if (separator) |pos| location.relative[0..pos] else "") catch return false;
-    defer parent.close(self.io);
-    const stat = parent.statFile(self.io, std.fs.path.basename(location.relative), .{ .follow_symlinks = false }) catch return false;
-    return stat.kind == .file;
+    var parent = file_preview.openWorkspaceDirectory(io, root, if (separator) |pos| location.relative[0..pos] else "") catch |err| return switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => missingIfRootReadable(io, root),
+        else => .unresolved,
+    };
+    defer parent.close(io);
+    const stat = parent.statFile(io, std.fs.path.basename(location.relative), .{ .follow_symlinks = false }) catch |err| return switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => missingIfRootReadable(io, root),
+        else => .unresolved,
+    };
+    return if (stat.kind == .file) .present else .missing;
+}
+
+fn missingIfRootReadable(io: std.Io, root: std.Io.Dir) ReferenceCheck {
+    const stat = root.stat(io) catch return .unresolved;
+    return if (stat.kind == .directory) .missing else .unresolved;
+}
+
+test "a turn checks workspace references with a typed result" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const location: file_target.Location = .{ .workspace_id = 1, .workspace_epoch = 1, .root = root, .relative = "note.txt" };
+    try std.testing.expectEqual(ReferenceCheck.missing, checkReferencedFile(std.testing.io, location));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "note.txt", .data = "hello" });
+    try std.testing.expectEqual(ReferenceCheck.present, checkReferencedFile(std.testing.io, location));
+    const disconnected: file_target.Location = .{ .workspace_id = 1, .workspace_epoch = 1, .root = "/a-workspace-root-that-is-not-open", .relative = "note.txt" };
+    try std.testing.expectEqual(ReferenceCheck.unresolved, checkReferencedFile(std.testing.io, disconnected));
 }
 
 /// The Agent's file tools take absolute paths, so a referenced Workspace

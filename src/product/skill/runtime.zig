@@ -811,8 +811,18 @@ pub const Runtime = struct {
 
     /// Borrowed only for constructing the detached reader. That reader
     /// copies the root and retains the source lifetime before it starts.
-    pub fn turnSource(self: *const Runtime) struct { builtin_root: ?[]const u8, builtin_lifetime: ?agent.CatalogSourceLifetime } {
-        return .{ .builtin_root = self.ports.source_roots.builtin_root, .builtin_lifetime = self.ports.source_roots.builtin_lifetime };
+    pub fn turnSource(self: *const Runtime) struct {
+        builtin_root: ?[]const u8,
+        builtin_lifetime: ?agent.CatalogSourceLifetime,
+        discover_fn: *const fn (?*anyopaque, std.Io, std.mem.Allocator, []const u8, ?[]const u8) anyerror!sources.Discovery,
+        discover_context: ?*anyopaque,
+    } {
+        return .{
+            .builtin_root = self.ports.source_roots.builtin_root,
+            .builtin_lifetime = self.ports.source_roots.builtin_lifetime,
+            .discover_fn = self.ports.source_roots.discover_fn,
+            .discover_context = self.ports.source_roots.context,
+        };
     }
 
     pub fn recordTurnSourceFailure(self: *const Runtime, id: u64, epoch: u64, stage: enum { discover, builtin, sources }, err: anyerror) void {
@@ -2781,8 +2791,9 @@ test "Run preparation can hand its one query to a short-lived caller" {
     }, harness.budget());
     var discovered: sources.Discovery = .{ .allocator = std.testing.allocator, .default_user = .missing, .default_workspace = .missing };
     const prepared = try runtime.prepareWorkspaceCatalogDetached(9, 1, &discovered, runtime.ports.notifier);
+    try std.testing.expect(prepared.job != null);
     try std.testing.expect(try runtime.workspacePreparation(9, 1, prepared.generation) == .pending);
-    prepared.job.execute_fn(prepared.job.context);
+    prepared.job.?.execute_fn(prepared.job.?.context);
     _ = runtime.sync(harness.budget(), test_snapshot_limits, null);
     try std.testing.expectEqual(@as(usize, 1), harness.query_count);
     try std.testing.expect(try runtime.workspacePreparation(9, 1, prepared.generation) == .unavailable);
