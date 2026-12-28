@@ -20,6 +20,9 @@ const vite = await createServer({
 const { TaskContent } = await vite.ssrLoadModule(
   "/src/features/tasks/TaskContent.tsx",
 );
+const { returnedMessages, draftWithReturned } = await vite.ssrLoadModule(
+  "/src/features/composer/returned-messages.ts",
+);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
@@ -335,5 +338,95 @@ test("missing turnStart callbacks keep StartingLine instead of rendering nothing
       question: 0,
       takeBack: 0,
     });
+  }
+});
+
+test("returned missing-file notice shows once in zh-CN and en-US, keeps text and attachment card, and clears after retry", () => {
+  const cases = [
+    {
+      locale: "zh-CN",
+      notice: "引用的文件已不在。这条消息没有发送。",
+      starting: "正在开始…",
+    },
+    {
+      locale: "en-US",
+      notice: "The referenced file is missing. This message was not sent.",
+      starting: "Starting…",
+    },
+  ];
+  for (const item of cases) {
+    const task = withToolSummaries({
+      id: "1",
+      runs: [],
+      compacts: [],
+      pendingUi: null,
+      uiHistory: [],
+      activeOperation: null,
+      inputSubmissions: [
+        {
+          submission: {
+            operationId: "op-missing",
+            anchorRunId: null,
+            afterOutputCount: 0,
+            receivedAtUnixMs: 1_700_000_000_000,
+          },
+          state: "cancelled",
+          reason: null,
+          queue: null,
+          input: {
+            kind: "multimodal",
+            text: "read this note",
+            skill: null,
+            redacted: false,
+            quotes: [],
+            attachments: [
+              {
+                kind: "file",
+                displayName: "note.txt",
+                mediaType: "text/plain",
+                sizeBytes: 12,
+                format: null,
+                reference: true,
+                thumbnailAvailable: false,
+                originalAvailable: false,
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const turnStart = {
+      state: "returned",
+      operationId: "op-missing",
+      revision: "2",
+      projectUnreadable: false,
+      referencesUnresolved: false,
+      previousUnreturned: false,
+      projectReason: null,
+      globalReason: null,
+      skillSkipped: false,
+    };
+    const markup = renderTask(task, turnStart, { locale: item.locale });
+    assert.equal(countOccurrences(markup, item.notice), 1);
+    assert.equal(countOccurrences(markup, item.starting), 0);
+    assert.equal(countOccurrences(markup, "note.txt"), 1);
+
+    const returned = returnedMessages(task, turnStart);
+    assert.equal(returned.length, 1);
+    assert.equal(returned[0].missingReference, true);
+    assert.equal(returned[0].input.attachments[0].displayName, "note.txt");
+    const merged = draftWithReturned(returned, {
+      kind: "text",
+      text: "",
+      quotes: [],
+    });
+    assert.ok(merged);
+    assert.equal(merged.draft.text, "read this note");
+    assert.equal(merged.draft.attachmentsReloadRequired, true);
+    assert.deepEqual(merged.operationIds, ["op-missing"]);
+
+    const cleared = renderTask(task, null, { locale: item.locale });
+    assert.equal(countOccurrences(cleared, item.notice), 0);
+    assert.equal(countOccurrences(cleared, item.starting), 0);
   }
 });

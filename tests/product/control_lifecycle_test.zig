@@ -21697,6 +21697,7 @@ fn waitInstructionQuestion(control: *product_control.Runtime, task_id: u64) !voi
 
 test "chmod 000 on workspace, global, or both reports the right instruction skip and model profile" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
     const Case = struct {
         name: []const u8,
         lock_project: bool,
@@ -21924,6 +21925,14 @@ test "a missing or replaced Workspace reference returns its staged message befor
             try settled.next();
         }
         try std.testing.expectEqual(@as(usize, 0), fake_core.run_calls);
+        var view_buf: [512 * 1024]u8 = undefined;
+        const page = try control.writeViewFixture(&view_buf, .{ .task_id = task_id });
+        if (mode == .workspace_replaced) {
+            try std.testing.expect(std.mem.indexOf(u8, page, "\"turnStart\":{\"state\":\"question\",\"operationId\":\"missing-reference\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, page, "\"referencesUnresolved\":true") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, page, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"missing-reference\"") != null);
+        }
         if (mode == .workspace_replaced and task.input_submissions.items[0].state != .cancelled) {
             try control.stopTask(task_id);
             try std.testing.expectEqual(.cancelled, task.input_submissions.items[0].state);
@@ -21944,6 +21953,9 @@ test "a missing or replaced Workspace reference returns its staged message befor
         try std.testing.expectEqual(.accepted, (try control.retryTaskInput(task_id, "missing-reference", "restored-reference")).outcome);
         try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
         try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+        const after_retry = try control.writeViewFixture(&view_buf, .{ .task_id = task_id });
+        try std.testing.expect(std.mem.indexOf(u8, after_retry, "\"turnStart\":{\"state\":\"returned\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, after_retry, "\"turnStart\":{\"state\":\"question\"") == null);
     }
 }
 
