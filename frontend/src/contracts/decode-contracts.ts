@@ -5627,10 +5627,10 @@ function decodeTask(
     for (const input of run.additionalInputs) {
       if (
         input.transferredToRunId !== null &&
-        (BigInt(input.transferredToRunId) <= BigInt(run.id) ||
-          !manifest.some((target) => target.id === input.transferredToRunId))
+        BigInt(input.transferredToRunId) <= BigInt(run.id)
       )
-        fail(path, "input transfer must target a later Run in the same Task");
+        // An edited message may have replaced that Run: then no page has it.
+        fail(path, "input transfer must target a later Run");
       if (
         (input.state === "continuing" || input.state === "transferred") &&
         run.terminal?.outcome !== "completed"
