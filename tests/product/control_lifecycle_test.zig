@@ -21827,7 +21827,10 @@ test "sending without unreadable project rules refuses an old project profile bu
         while (true) {
             try control.drainAgentEvents();
             control.syncLifecycle();
-            if (task.input_submissions.items.len != 0 and task.input_submissions.items[0].state != .waiting) break;
+            if (if (had_project)
+                task.input_submissions.items.len != 0 and task.input_submissions.items[0].state != .waiting
+            else
+                fake_core.run_calls == previous_runs + 1) break;
             try wakes.next();
         }
         if (had_project) {
