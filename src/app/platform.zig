@@ -83,7 +83,8 @@ pub const Adapter = struct {
     trace_product_delivery: bool = false,
     native_runtime: ?*native_sdk.Runtime = null,
     platform_services: ?native_sdk.platform.PlatformServices = null,
-    /// Serves the HTML files that open as local web sites.
+    /// Serves the HTML files that open as local web sites, and the PDF files
+    /// the Task panel shows.
     web_sites: ?*web_site.Sites = null,
     /// The Task panel's web pages, which show them.
     web_pages: ?*web_pages.Pages = null,
@@ -258,8 +259,8 @@ pub const Adapter = struct {
         root_kind: control_ports.RootKind,
         relative: []u8,
         proof: ?output_file.Proof = null,
-        /// The site an HTML file opens from, once its server is ready; it
-        /// serves nothing until `perform` activates it. A page takes it over.
+        /// The site the file opens from, once its server is ready; it serves
+        /// nothing until `perform` activates it. A page takes it over.
         site: ?web_site.Prepared = null,
 
         fn request(self: *const FileEffect) output_file.Request {
@@ -280,7 +281,10 @@ pub const Adapter = struct {
             };
             if (!from_site) return;
             const sites = self.adapter.web_sites orelse return error.UnsupportedService;
-            self.site = try sites.prepare(self.root, self.root_kind, self.relative, cancelled);
+            self.site = if (output_file.openKind(self.relative) == .browser)
+                try sites.prepare(self.root, self.root_kind, self.relative, cancelled)
+            else
+                try sites.prepareAlone(self.root, self.relative, cancelled);
         }
 
         fn perform(context: *anyopaque) !void {
@@ -399,7 +403,7 @@ pub const Adapter = struct {
         switch (kind) {
             .open => if (fileOpenKind(self, root_kind, relative) == null) return error.UnsupportedService,
             .page => {
-                if (output_file.openKind(relative) != .browser) return error.RestrictedOutput;
+                if (!output_file.shownInPage(relative)) return error.RestrictedOutput;
                 if (self.web_sites == null or self.web_pages == null) return error.UnsupportedService;
             },
             .locate, .reveal, .copy_path => {},

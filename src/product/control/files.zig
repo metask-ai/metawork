@@ -308,7 +308,7 @@ fn recordFileActionFailure(self: *const Runtime, operation: FileOperation, state
 fn filePreviewFailureLevel(state: FilePreviewState, failure: ?file_preview.Failure) ?product_log.Level {
     const value = failure orelse return null;
     return switch (state) {
-        .ready, .busy, .stale_security, .missing, .unsupported, .image_limit, .animated_image, .changing, .capacity => null,
+        .ready, .busy, .stale_security, .missing, .unsupported, .image_limit, .animated_image, .document_limit, .changing, .capacity => null,
         .restricted => if (refusedBySystem(value.err)) .@"error" else null,
         .failed => if (shuttingDown(value.err)) null else .@"error",
     };
@@ -1288,7 +1288,7 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
             self.preview_lane.release(taken);
             continue;
         }
-        if (state == .ready and (raw.image_info != null or raw.video or raw.audio != null)) {
+        if (state == .ready and (raw.image_info != null or raw.video or raw.audio != null or raw.document != null)) {
             if (self.projection_security_epoch == 0) state = .failed else {
                 const overlap = filePreviewCredentialOverlap(self) catch |err| {
                     recordFilePreviewFailure(self, raw.mode, raw.subject, raw.location, raw.completion_id, .failed, .{ .stage = .allocate, .err = err });
@@ -1378,21 +1378,25 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
             announcePreviewMedia(self, sink, image);
             continue;
         }
-        // Bound each drain without paying one event-loop wake per 32 KiB.
-        const end = @min(raw.content.len, image.scanned + file_preview_scan_bytes);
-        const scan_end = end + @min(image.overlap, raw.content.len - end);
-        if (self.containsKnownCredential(raw.content[image.scanned..scan_end])) {
-            self.preview_lane.release(image.taken);
-            slot.* = null;
-            sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .restricted, .content = "", .truncated = false, .redacted = false });
-            continue;
+        // An Office document is the user's own file shown on their own screen,
+        // and compressed besides: its bytes would tell nothing of its text.
+        if (raw.document == null) {
+            // Bound each drain without paying one event-loop wake per 32 KiB.
+            const end = @min(raw.content.len, image.scanned + file_preview_scan_bytes);
+            const scan_end = end + @min(image.overlap, raw.content.len - end);
+            if (self.containsKnownCredential(raw.content[image.scanned..scan_end])) {
+                self.preview_lane.release(image.taken);
+                slot.* = null;
+                sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .restricted, .content = "", .truncated = false, .redacted = false });
+                continue;
+            }
+            image.scanned = end;
+            if (end != raw.content.len) {
+                _ = self.change_notifier.notify();
+                continue;
+            }
         }
-        image.scanned = end;
-        if (end != raw.content.len) {
-            _ = self.change_notifier.notify();
-            continue;
-        }
-        // Only what passed the check reaches the disk.
+        // Any other file reaches the disk only once it passed the check.
         if (self.preview_lane.copy(image.taken)) |_| {
             image.copying = true;
         } else |err| {
@@ -1406,14 +1410,14 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
     }
 }
 
-/// Hands the copy of a checked image, video or audio file over.
+/// Hands the copy of an image, video, audio file or document over.
 fn announcePreviewMedia(self: *Runtime, sink: FilePreviewSink, image: *runtime_module.PreviewMediaSlot) void {
     const raw = image.taken.completion;
     const copy = raw.copy.?;
     var media: FilePreviewMedia = .{
         .id = raw.completion_id,
         .size_bytes = copy.size_bytes,
-        .media_type = if (raw.audio) |format| format.mediaType() else "video/mp4",
+        .media_type = if (raw.document) |document| document.mediaType() else if (raw.audio) |format| format.mediaType() else "video/mp4",
         .security_epoch = image.security_epoch,
         .version = copy.version,
     };

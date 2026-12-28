@@ -9,6 +9,28 @@ const defaultRepositoryRoot = path.resolve(
   "..",
 );
 
+/** Fetched with the first Office document, and never with the interface. */
+const onDemandChunk = /^office-preview-/u;
+
+/** The scripts the page fetches as it starts: what it names, and what each of
+ * those imports outright. An `import()` is not one of them. */
+async function startScripts(html, assetsPath) {
+  const found = new Set();
+  const waiting = [
+    ...html.matchAll(/(?:src|href)="[^"]*\/([^"/]+\.m?js)"/gu),
+  ].map(([, name]) => name);
+  for (let name = waiting.pop(); name; name = waiting.pop()) {
+    if (found.has(name)) continue;
+    found.add(name);
+    const source = await readFile(path.join(assetsPath, name), "utf8");
+    for (const [, imported] of source.matchAll(
+      /\b(?:from|import)\s*["']\.\/([^"']+\.m?js)["']/gu,
+    ))
+      waiting.push(imported);
+  }
+  return found;
+}
+
 export async function verifyFrontendBuild(
   repositoryRoot = defaultRepositoryRoot,
   { outDir = path.join(repositoryRoot, "frontend", "dist") } = {},
@@ -46,6 +68,17 @@ export async function verifyFrontendBuild(
     if (!rendererChunkFile("/assets/" + asset))
       throw new Error("Unregistered Renderer chunk: " + asset);
   }
+  for (const name of await startScripts(html, assetsPath)) {
+    if (onDemandChunk.test(name))
+      throw new Error(
+        `the interface fetches ${name} at every start; it is for Office documents alone`,
+      );
+  }
+  const renderWorker = assets.find((name) => name.startsWith("render-worker"));
+  if (renderWorker)
+    throw new Error(
+      "unused Office render worker in the build: " + renderWorker,
+    );
   const styleText = (
     await Promise.all(
       assets
