@@ -3397,7 +3397,9 @@ const ProcessFixture = if (builtin.is_test) struct {
     /// never does: no case is about that time.
     const start_ms = 60_000;
     const echo = "require('node:readline').createInterface({input:process.stdin}).on('line',line=>process.stdout.write(line+'\\n'));";
-    const hold = "process.stdin.resume();process.stdin.on('data',()=>process.stdout.write('waiting\\n'));";
+    // Keep the child alive after deinit closes stdin; the test releases it by
+    // PID, and this final timer bounds its lifetime if the test exits early.
+    const hold = "setTimeout(()=>process.exit(0),30000);process.stdin.resume();process.stdin.on('data',()=>process.stdout.write('waiting\\n'));";
     /// The same once it said that it is up.
     const ready_and_hold = "process.stdout.write('ready\\n');" ++ hold;
     var cancellation: std.atomic.Value(bool) = .init(false);
@@ -3451,6 +3453,14 @@ const CloseLimitFixture = if (builtin.is_test) struct {
         if (builtin.os.tag == .macos) {
             std.posix.kill(-pid, .KILL) catch {};
         }
+    }
+
+    fn childExists(pid: TestPid) bool {
+        if (builtin.os.tag == .macos) {
+            std.posix.kill(pid, @enumFromInt(0)) catch return false;
+            return true;
+        }
+        return false;
     }
 
     fn waitForReap(io: std.Io, before: usize) !void {
@@ -3670,7 +3680,14 @@ test "MCP STDIO close returns and a late child exit is reaped" {
     const timeout_deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 500;
     while (slot.snapshot().fact != .close_timed_out and std.Io.Clock.awake.now(io).toMilliseconds() < timeout_deadline)
         std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }, io) catch {};
-    try std.testing.expectEqual(mcp_configuration.ProcessFact.close_timed_out, slot.snapshot().fact);
+    const fact = slot.snapshot().fact;
+    if (fact != .close_timed_out) {
+        std.debug.print("late MCP close: pid={d} exists={} fact={s} reports_open={} shutdown_deadline={d} active_reapers={d}\n", .{ pid, CloseLimitFixture.childExists(pid), @tagName(fact), child_reaper.reportsEnabled(), shutdown_close_deadline_ms.load(.acquire), child_reaper.activeCount() });
+        needs_release = false;
+        CloseLimitFixture.releaseChild(pid);
+        try CloseLimitFixture.waitForReap(io, before);
+    }
+    try std.testing.expectEqual(mcp_configuration.ProcessFact.close_timed_out, fact);
     needs_release = false;
     CloseLimitFixture.releaseChild(pid);
     try CloseLimitFixture.waitForReap(io, before);
