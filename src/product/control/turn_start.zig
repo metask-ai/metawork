@@ -759,9 +759,9 @@ test "a disconnected directory is isolated before catalog discovery" {
         release: std.Io.Event = .unset,
         scans: std.atomic.Value(u32) = .init(0),
 
-        fn read(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, path: []const u8, _: ?[]const u8) anyerror!instructions.SourceResult {
+        fn read(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, root: ?[]const u8) anyerror!instructions.SourceResult {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            if (std.mem.eql(u8, path, "/unreachable/AGENTS.md")) {
+            if (root != null and std.mem.eql(u8, root.?, "/unreachable")) {
                 self.blocked.set(io);
                 self.release.waitUncancelable(io);
             }
@@ -806,9 +806,9 @@ test "a stuck home file does not mark the working directory as stuck" {
         blocked: std.Io.Event = .unset,
         release: std.Io.Event = .unset,
 
-        fn read(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, path: []const u8, _: ?[]const u8) anyerror!instructions.SourceResult {
+        fn read(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, path: []const u8, root: ?[]const u8) anyerror!instructions.SourceResult {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            if (std.mem.eql(u8, path, "/home/.metawork/AGENTS.md")) {
+            if (root == null and std.mem.eql(u8, std.fs.path.basename(std.fs.path.dirname(path) orelse ""), ".metawork")) {
                 self.blocked.set(io);
                 self.release.waitUncancelable(io);
             }
@@ -931,6 +931,7 @@ test "a late catalog query blocks new queries until it returns" {
     const Harness = struct {
         started: std.Io.Event = .unset,
         release: std.Io.Event = .unset,
+        returned: std.Io.Event = .unset,
 
         fn discover(_: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, _: []const u8, _: ?[]const u8) anyerror!sources.Discovery {
             return .{ .allocator = allocator, .default_user = .missing, .default_workspace = .missing };
@@ -939,6 +940,7 @@ test "a late catalog query blocks new queries until it returns" {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.started.set(std.testing.io);
             self.release.waitUncancelable(std.testing.io);
+            self.returned.set(std.testing.io);
         }
         fn cancel(_: *anyopaque) void {}
     };
@@ -957,6 +959,8 @@ test "a late catalog query blocks new queries until it returns" {
     manager.noteDeadline(deadline_ms + 1);
     try std.testing.expect(manager.query_blocked);
     harness.release.set(std.testing.io);
+    try waitEventWithin(&harness.returned, std.testing.io);
+    job.skipQuery();
     try waitEventWithin(&job.finished, std.testing.io);
     manager.reap();
     try std.testing.expect(!manager.query_blocked);
