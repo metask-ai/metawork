@@ -5602,6 +5602,30 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         }
         try std.testing.expect(mcp_platform.testing.ignored_close_count.load(.acquire) != 0);
         try expectStuckCloseWarning(&restarted_control, &runtime_build, server_id);
+        const task = restarted_control.testTask(fresh_task_id).?;
+        const stop_limit_ms: i64 = 5_000;
+        const stop_wait_started = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+        var stopped_in_time = false;
+        while (std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - stop_wait_started < stop_limit_ms) {
+            try restarted_control.drainAgentEvents();
+            restarted_control.syncLifecycle();
+            if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) {
+                if (product_task.testing.state_module.findRun(task.durable.runs, run_id)) |run_record| {
+                    if (product_task.testing.state_module.productTerminalFacts(run_record)) |terminal| {
+                        try std.testing.expectEqual(.cancelled, terminal.outcome);
+                        stopped_in_time = true;
+                        break;
+                    }
+                }
+            }
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+        }
+        if (!stopped_in_time) {
+            mcp_platform.testing.releaseIgnoredClose();
+        }
+        try std.testing.expect(stopped_in_time);
+        const next_run_id = try @import("lifecycle_fixture").runPreparedTask(&restarted_control, fresh_task_id, .{ .text = "Follow-up after stop." });
+        try std.testing.expect(next_run_id > run_id);
         mcp_platform.testing.releaseIgnoredClose();
         return;
     }
