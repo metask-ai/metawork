@@ -415,7 +415,8 @@ summary::-webkit-details-marker {
 .sidebar-action,
 .settings-back,
 .task-project-heading,
-.task-list-item {
+.task-list-item,
+.task-list-heading > button {
   display: grid;
   min-height: 32px;
   align-items: center;
@@ -425,7 +426,8 @@ summary::-webkit-details-marker {
   .sidebar-action,
   .settings-back,
   .task-project-heading,
-  .task-list-item {
+  .task-list-item,
+  .task-list-heading > button {
     min-height: 44px;
   }
 }
@@ -7154,10 +7156,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   height: 28px;
 }
 
-.task-list .section-label {
-  padding-left: 10px;
-}
-
 .task-list-heading {
   display: flex;
   align-items: center;
@@ -7165,9 +7163,19 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   gap: 8px;
 }
 
-.task-list-heading > span {
-  color: var(--ui-content-muted);
-  font-size: var(--text-micro);
+.task-list-heading .section-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+}
+
+.task-list-heading .section-label:hover {
+  color: var(--ui-content-primary);
+  background: var(--ui-action-hover-surface);
 }
 
 .task-project[data-drop-target="true"],
@@ -13331,25 +13339,6 @@ button.run-output-file,
 .mcp-authorization-failure code {
   font-size: inherit;
   white-space: pre-wrap;
-}
-
-.task-projects-heading .section-label,
-.task-recent-heading .section-label {
-  margin-inline-end: auto;
-}
-.task-projects-heading button[aria-expanded] svg,
-.task-recent-heading button svg {
-  transition: transform 160ms ease;
-}
-.task-projects-heading button[aria-expanded="false"] svg,
-.task-recent-heading button[aria-expanded="false"] svg {
-  transform: rotate(-90deg);
-}
-@media (prefers-reduced-motion: reduce) {
-  .task-projects-heading button[aria-expanded] svg,
-  .task-recent-heading button svg {
-    transition: none;
-  }
 }
 
 /* Skills and connectors share the Plugins entry and page navigation. */

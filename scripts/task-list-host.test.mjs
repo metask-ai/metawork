@@ -346,6 +346,33 @@ function expectCurrentRow(row) {
   if (row) assert.ok(current[0] === row);
 }
 
+test("each sidebar group toggles from its label, chevron and keyboard", async (ctx) => {
+  const { user } = await renderApp(ctx, {
+    setup(snapshot) {
+      snapshot.tasks[0].pinned = true;
+    },
+  });
+  for (const group of ["pinned", "projects", "recent"]) {
+    const toggle = screen.getByRole("button", {
+      name: t(`task.collapse_${group}`),
+    });
+    const items = document.getElementById(toggle.getAttribute("aria-controls"));
+    const label = screen.getByText(t(`task.${group}`), { selector: "button" });
+    assert.ok(label === toggle);
+    await user.click(label);
+    assert.equal(toggle.getAttribute("aria-expanded"), "false");
+    assert.equal(items.getAttribute("aria-hidden"), "true");
+    await user.click(toggle.querySelector("svg"));
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.equal(items.getAttribute("aria-hidden"), "false");
+    toggle.focus();
+    await user.keyboard("{Enter}");
+    assert.equal(toggle.getAttribute("aria-expanded"), "false");
+    await user.keyboard(" ");
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  }
+});
+
 test("only the chosen task entry is current, with a visible fallback while folded", async (ctx) => {
   const app = await renderApp(ctx, {
     setup(snapshot) {
