@@ -828,7 +828,7 @@ export function useComposer(input: ComposerInput) {
     (file: ConversationFile) => Promise<FileReferenceResult>
   >(async () => "edit_unavailable");
   const turnStart =
-    snapshot.taskPage?.task.id === activeTask?.id
+    snapshot.taskPage && snapshot.taskPage.task.id === activeTask?.id
       ? snapshot.taskPage.turnStart
       : null;
   const returned = newTaskDraftActive
