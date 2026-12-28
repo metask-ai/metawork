@@ -611,7 +611,8 @@ export const zhCN: Record<MessageId, string> = {
   "account.error.bind": "无法在这台设备上接收登录结果，请重试。",
   "account.error.browser": "无法打开登录页面，请重试。",
   "account.error.authorization": "这次授权没有成功，请重新登录。",
-  "account.error.refresh": "未能完成登录刷新，请重新登录。",
+  "account.error.refresh":
+    "续期登录时没能确认结果。为保护账号安全，已退出登录，请重新登录。",
   "account.error.service": "Metask 暂时不可用，请检查网络或服务状态。",
   "account.error.metask_access": "Metask 已拒绝此登录凭据，请重新登录。",
   "account.error.credentials": "MetaWork 无法确认这台设备上的凭据更新结果。",
