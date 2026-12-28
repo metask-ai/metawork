@@ -143,6 +143,13 @@ const nativeSdkPackage = "@native-sdk/cli";
 export const nativeSdkImportExceptions = ["native-sdk.d.ts"];
 
 /**
+ * R13: the component that draws Office documents. One module names it, types
+ * included, so that another can take its place there alone.
+ */
+const officeComponentPackage = "@silurus/ooxml";
+export const officeComponentModule = "features/task-panel/office-document.ts";
+
+/**
  * R7: the Host access points. Getting the client, whether through
  * `useHostClient` or by importing services/client.ts for a value, is for a
  * feature's hooks (`features/<x>/hooks.ts` or `features/<x>/hooks/`) and
@@ -545,6 +552,17 @@ export function checkBoundaries(files, options = {}) {
             path,
             specifier,
             `only services/ imports ${nativeSdkPackage}, types included`,
+          );
+        if (
+          (specifier === officeComponentPackage ||
+            specifier.startsWith(`${officeComponentPackage}/`)) &&
+          path !== officeComponentModule
+        )
+          report(
+            "R13",
+            path,
+            specifier,
+            `only ${officeComponentModule} imports ${officeComponentPackage}, types included`,
           );
         continue;
       }

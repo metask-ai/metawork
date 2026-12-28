@@ -12948,6 +12948,73 @@ button.file-card:hover {
 .task-panel-preview-audio {
   max-width: 480px;
 }
+/* An Office document (features/task-panel/office-document.ts). The component
+ * scrolls and sizes itself within this box, and paints pages as the document
+ * says: only what is around them takes the theme. */
+.task-panel-office-document {
+  --ooxml-xlsx-chrome-background: var(--ui-surface-panel);
+  --ooxml-xlsx-chrome-surface: var(--ui-surface-content);
+  --ooxml-xlsx-chrome-surface-muted: var(--ui-surface-panel-2);
+  --ooxml-xlsx-chrome-text: var(--ui-content-primary);
+  --ooxml-xlsx-chrome-text-muted: var(--ui-content-muted);
+  --ooxml-xlsx-chrome-border: var(--ui-border);
+  --ooxml-xlsx-focus-ring: var(--ui-content-muted);
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+/* The component writes these rules into the page itself, which the page's
+ * policy refuses. */
+.task-panel-office-document .xlsx-tab-strip::-webkit-scrollbar {
+  display: none;
+}
+.task-panel-office-document [data-xlsx-viewport-input]:focus {
+  outline: none;
+}
+.task-panel-office-document [data-xlsx-viewport-input]:focus-visible {
+  outline: 2px solid var(--ooxml-xlsx-focus-ring);
+  outline-offset: -2px;
+}
+.task-panel-office-document .xlsx-tab-nav {
+  background: transparent;
+}
+.task-panel-office-document .xlsx-tab-nav:hover {
+  background: var(--ui-action-hover-surface);
+}
+.task-panel-office-document .xlsx-zoom-slider {
+  height: 15px;
+  margin: 0;
+  appearance: none;
+  background: transparent;
+}
+.task-panel-office-document .xlsx-zoom-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--ui-border);
+}
+.task-panel-office-document .xlsx-zoom-slider::-webkit-slider-thumb {
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border-radius: 50%;
+  appearance: none;
+  background: var(--ui-content-muted);
+  cursor: pointer;
+}
+/* Chinese text that names no Chinese face falls back, in the component's fixed
+ * order, to these two: a Japanese and a Traditional Chinese one. */
+@font-face {
+  font-family: "MS Gothic";
+  src:
+    local("Microsoft YaHei"), local("PingFang SC"), local("PingFangSC-Regular");
+}
+@font-face {
+  font-family: "Microsoft JhengHei";
+  src:
+    local("Microsoft YaHei"), local("PingFang SC"), local("PingFangSC-Regular");
+}
 .task-panel-preview-video {
   display: block;
   width: 100%;
