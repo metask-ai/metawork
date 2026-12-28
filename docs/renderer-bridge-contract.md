@@ -193,7 +193,7 @@ Run snapshot 已在 revision 1 内原地 hard cut 删除自由文本 `assistant`
 
 共享会话里没有这一轮、模型因此不记得它时，Run 另有 `leftConversation = rewound | not_saved`，其余时候没有这个字段。`rewound` 表示存进去过，后来被回退，在别的应用里或在这里编辑重发时；`not_saved` 表示一直没存进去，另一个应用已经接着往下写。还没存上、以后仍可能补存的一轮没有这个字段，已被后面的轮次接过或还能继续的也没有。它和 `conversationCoverage` 无关，两个取值下都可能出现；和 `forgotten` 同时出现时只显示它的原因。Task 改成只在 MetaWork 以后，只有后面有一轮存进过共享会话时才保留。答案改变时推进该 Run 的 `contentVersion`。
 
-已结束的 Run 还有没拿到的视频或音频时，另有 `mediaJobs = { video: { making, lost }, audio: { making, lost } }`，其余时候没有这个字段；进行中的 Run 带它是合同错误。`making` 是网关还在做、做完会成为这一轮成果的个数，`lost` 是没能取回的个数。它不带任务 ID、网址或原因。个数改变时推进该 Run 的 `contentVersion`，取到的文件同时出现在 `outputs`。
+已结束的 Run 还有没拿到的视频或音频时，另有 `mediaJobs = { video: { making, lost, waitingForWorkspace, savedWaitingForWorkspace }, audio: { making, lost, waitingForWorkspace, savedWaitingForWorkspace } }`，其余时候没有这个字段；进行中的 Run 带它是合同错误。四个值都是非负整数、互斥计数：普通待取、没能取回、已确认根目录缺失而待取、已落盘但根目录缺失而待登记。后两种只由本次运行的目录检查结果产生，不写入历史；未知、排队和断网仍计入 `making`。它不带任务 ID、网址或原因。个数改变时推进该 Run 的 `contentVersion`，取到的文件同时出现在 `outputs`。
 
 `compact_conversation` 对应 failed/stopped 的 `conversation_too_large` 和 failed 的 `admission_budget_unknown`。准入拒收且 Host 有原始输入时可带 `retryUnsent:true`。执行中的单项超限使用 `checkpoint_item_too_large`，轮数触顶使用 `max_turns`。已确认的本次输入拒绝可在 sendInput 回执携带 `inputSize:{measured,limit}`，两个值均为正十进制字节数字符串且 measured 大于 limit。Task 保存超限时增加 `checkpointLimitAtRun`，可空的十进制 Run ID，null 表示尚无已保存位置。
 

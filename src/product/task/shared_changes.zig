@@ -638,4 +638,5 @@ fn sharesNothing(self: *Runtime, task: *Task) void {
     for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.refusedInput() != null) self.releaseUnsentInput(run);
     task.shared_progress = .{};
     task.shared_tail = null;
+    task.shared_unconfirmed = null;
 }

@@ -8,6 +8,7 @@ const file_preview = @import("product_control_file_preview");
 const product_task = @import("metawork_product_task");
 const product_workspace = @import("metawork_product_workspace");
 const product_control = @import("metawork_product_control");
+const control_ports = @import("metawork_product_control_ports");
 const models_contract = @import("metawork_product_models_contract");
 const models_ports = @import("product_models_ports");
 const mcp_configuration = @import("metawork_product_mcp").contract;
@@ -188,6 +189,7 @@ const FrozenFileDelivery = struct {
     io: std.Io,
     main_thread_id: std.Thread.Id,
     root: []u8,
+    refs: std.atomic.Value(usize) = .init(1),
     /// A Run may inspect through one delivery from two workers; only the
     /// file actions, which inspect once per delivery, read this back.
     last_error: std.atomic.Value(ErrorCode) = .init(0),
@@ -202,7 +204,13 @@ const FrozenFileDelivery = struct {
             return null;
         };
         self.* = .{ .io = io, .main_thread_id = main_thread_id, .root = owned };
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError, .stamp_fn = stamp, .files_of_size_fn = filesOfSize, .inode_fn = inodeOf };
+        return .{
+            .input = .{ .context = self, .inspect_fn = inspect },
+            .release_fn = release,
+            .last_error_fn = lastError,
+            .stamp_fn = stamp,
+            .rename_search = .{ .retain_fn = retain, .files_of_size_fn = filesOfSize, .inode_fn = inodeOf },
+        };
     }
 
     fn inodeOf(context: *anyopaque, path: []const u8, facts: *const product_task.OwnedFileDelivery.Facts) ?std.Io.File.INode {
@@ -267,10 +275,60 @@ const FrozenFileDelivery = struct {
         } };
     }
 
+    fn retain(context: *anyopaque) void {
+        const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
+        _ = self.refs.fetchAdd(1, .acq_rel);
+    }
+
     fn release(context: *anyopaque) void {
         const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
-        std.debug.assert(std.Thread.getCurrentId() == self.main_thread_id);
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         self.readings.deinit();
+        std.heap.c_allocator.free(self.root);
+        std.heap.c_allocator.destroy(self);
+    }
+};
+
+/// A detached directory probe owns only its path. It cannot refer to App or
+/// the main Io, because a disconnected volume may outlive shutdown.
+const FrozenMediaWorkspaceProbe = struct {
+    root: []u8,
+    main_thread_id: std.Thread.Id,
+
+    fn prepare(context: *anyopaque, authority: product_workspace.TaskAuthority) ?control_ports.MediaWorkspaceProbe {
+        const self: *App = @ptrCast(@alignCast(context));
+        if (std.Thread.getCurrentId() != self.main_thread_id) return null;
+        const allocator = std.heap.c_allocator;
+        const root = allocator.dupe(u8, authority.canonical_root) catch return null;
+        const probe = allocator.create(FrozenMediaWorkspaceProbe) catch {
+            allocator.free(root);
+            return null;
+        };
+        probe.* = .{ .root = root, .main_thread_id = self.main_thread_id };
+        return .{ .context = probe, .check_fn = check, .release_fn = release };
+    }
+
+    fn check(context: *anyopaque) control_ports.MediaWorkspaceState {
+        const self: *FrozenMediaWorkspaceProbe = @ptrCast(@alignCast(context));
+        std.debug.assert(std.Thread.getCurrentId() != self.main_thread_id);
+        // This instance belongs to this detached thread; the global single-
+        // threaded instance explicitly does not support concurrent callers.
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        defer threaded.deinit();
+        const io = threaded.io();
+        // openRoot's inferred error set varies by target; the matching error
+        // names still have the same meaning on either platform.
+        var root = output_file.openRoot(io, self.root) catch |err| return switch (@as(anyerror, err)) {
+            error.FileNotFound, error.NetworkNotFound => .missing,
+            error.NotDir, error.InvalidWorkspaceRoot, error.SymLinkLoop, error.AccessDenied, error.PermissionDenied => .unwritable,
+            else => .unknown,
+        };
+        root.close(io);
+        return .ready;
+    }
+
+    fn release(context: *anyopaque) void {
+        const self: *FrozenMediaWorkspaceProbe = @ptrCast(@alignCast(context));
         std.heap.c_allocator.free(self.root);
         std.heap.c_allocator.destroy(self);
     }
@@ -591,6 +649,7 @@ const App = struct {
         control_storage.setAccountUnauthorizedReport(account.unauthorizedReport());
         models_management.setUnauthorizedReport(account.unauthorizedReport());
         control_storage.setFileDeliveryPreparation(.{ .context = self, .prepare_fn = prepareFileDelivery, .validate_path_fn = output_file.validatePath });
+        control_storage.setMediaWorkspaceProbePreparation(.{ .context = self, .prepare_fn = FrozenMediaWorkspaceProbe.prepare });
         control_storage.setFileEffects(self.platform.fileEffects());
         control_storage.setFileSave(self.platform.fileSave());
         control_storage.setWorkspaceRevocation(.{ .context = self, .revoke_fn = workspaceRevoked });
@@ -1151,10 +1210,9 @@ const App = struct {
     }
 
     /// What is left to close once the runner returns, in the one order every
-    /// exit takes. Product Control is composed last and reads Account until
-    /// its own teardown ends, so it closes first and Account is released only
-    /// after it. True when Account left a worker running: its Runtime is
-    /// kept, and the process has to end without waiting for that thread.
+    /// exit takes. A detached file scan owns its frozen source and Io backend
+    /// until the OS call returns. If one remains after Run workers join, end
+    /// the process before run() returns and its Io backend can be released.
     fn closeAfterRunner(self: *App, account_runtime: *account_api.Runtime) bool {
         if (self.mcp_management) |*coordinator| {
             coordinator.deinit();
@@ -1166,6 +1224,7 @@ const App = struct {
         }
         const control: ?*product_control.Runtime = if (self.control_initialized) self.control_storage.? else null;
         if (control) |initialized| initialized.shutdownExecutor();
+        const rename_scan_detached = if (control) |initialized| initialized.renameScanDetached() else false;
         // Ending the link is the execution process's shutdown, and it cannot
         // fail: whatever Sessions the process held end with it.
         if (!self.agent_shutdown) {
@@ -1189,7 +1248,7 @@ const App = struct {
         if (account_runtime.detached()) return true;
         account_runtime.deinit();
         std.heap.c_allocator.destroy(account_runtime);
-        return false;
+        return rename_scan_detached;
     }
 
     /// Product no longer lets the Workspace at `root` be read: nothing is
@@ -1890,15 +1949,14 @@ pub fn run(init: std.process.Init) !void {
     var launch_report: instance.LaunchReport = .{};
     var log_arbitration_failure = true;
     errdefer |err| if (log_arbitration_failure) logSecondary(init.io, launch, &launch_report, err);
-    // Closing may leave an Account request running that no cancel reaches.
-    // What it uses lives on the heap and is not freed then, and once every
-    // other part of closing has run the process ends here: returning would
-    // wait for that thread, which may still touch what this frame held.
-    var account_detached = false;
-    defer if (account_detached) std.process.exit(0);
-    errdefer if (account_detached) std.process.exit(1);
+    // Closing may leave an Account request or a file scan in an OS call that
+    // cancellation cannot wake. Their owned sources survive close; after
+    // other cleanup the process exits here, before init.io can be torn down.
+    var background_detached = false;
+    defer if (background_detached) std.process.exit(0);
+    errdefer if (background_detached) std.process.exit(1);
     const http_engine = try std.heap.c_allocator.create(@import("metawork_http_transport").Engine);
-    defer if (!account_detached) std.heap.c_allocator.destroy(http_engine);
+    defer if (!background_detached) std.heap.c_allocator.destroy(http_engine);
     var app = App{
         .env_map = init.environ_map,
         .io = init.io,
@@ -2031,7 +2089,7 @@ pub fn run(init: std.process.Init) !void {
     }
     http_engine.init(std.heap.c_allocator, init.io);
     http_engine.log_sink = logging.sink();
-    defer if (!account_detached) http_engine.deinit();
+    defer if (!background_detached) http_engine.deinit();
     errdefer app.exit_reason = .startup_failed;
 
     // Fault capture belongs to the instance that owns the data root, and only
@@ -2200,6 +2258,10 @@ pub fn run(init: std.process.Init) !void {
             .context = &app.platform,
             .wake = app_platform.Adapter.notifyMainLoop,
         },
+        .media_probe_notifier = .{
+            .context = &app.platform,
+            .wake = app_platform.Adapter.notifyAgentEvents,
+        },
         .directories = .{
             .canonical_user_home = paths_state.canonical_user_home,
             .product_data_root = paths_state.dataDir(),
@@ -2349,7 +2411,7 @@ pub fn run(init: std.process.Init) !void {
     // so it is released after it: Control reads Account until it is gone.
     const account_http = try std.heap.c_allocator.create(metask_http_transport.Adapter);
     account_http.* = .{ .http = http_engine };
-    defer if (!account_detached) std.heap.c_allocator.destroy(account_http);
+    defer if (!background_detached) std.heap.c_allocator.destroy(account_http);
     var account_loopback = oauth_loopback_transport.Adapter.init(init.io);
     defer account_loopback.deinit();
     const account_runtime = try std.heap.c_allocator.create(account_api.Runtime);
@@ -2365,7 +2427,7 @@ pub fn run(init: std.process.Init) !void {
         },
     );
     account_runtime.log_sink = logging.sink();
-    defer account_detached = app.closeAfterRunner(account_runtime);
+    defer background_detached = app.closeAfterRunner(account_runtime);
 
     var account_coordinator_state = account_coordinator.Coordinator.init(
         account_runtime,
@@ -2508,6 +2570,37 @@ test "a generated file's clock reads the system's own time and zone on a worker"
     try std.testing.expect(reading.unix_seconds >= before);
     const zone: product_control.SystemTimeZone = .{ .context = &platform, .read_fn = app_platform.Adapter.systemTimeZone };
     try std.testing.expectEqual(zone.utcOffsetSeconds(reading.unix_seconds), reading.utc_offset_seconds);
+}
+
+test "media Workspace probe distinguishes an absent root, a file, and a replacement directory" {
+    const Check = struct {
+        fn run(probe: *FrozenMediaWorkspaceProbe, result: *control_ports.MediaWorkspaceState) void {
+            result.* = FrozenMediaWorkspaceProbe.check(probe);
+        }
+        fn state(probe: *FrozenMediaWorkspaceProbe) !control_ports.MediaWorkspaceState {
+            var result: control_ports.MediaWorkspaceState = undefined;
+            (try std.Thread.spawn(.{}, @This().run, .{ probe, &result })).join();
+            return result;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });
+    defer std.testing.allocator.free(root);
+    var probe = FrozenMediaWorkspaceProbe{ .root = root, .main_thread_id = std.Thread.getCurrentId() };
+    try std.testing.expectEqual(control_ports.MediaWorkspaceState.missing, try Check.state(&probe));
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+    // The generated-videos child is absent; save will create it.
+    try std.testing.expectEqual(control_ports.MediaWorkspaceState.ready, try Check.state(&probe));
+    try tmp.dir.deleteDir(std.testing.io, "workspace");
+    const file = try tmp.dir.createFile(std.testing.io, "workspace", .{});
+    file.close(std.testing.io);
+    try std.testing.expectEqual(control_ports.MediaWorkspaceState.unwritable, try Check.state(&probe));
+    try tmp.dir.deleteFile(std.testing.io, "workspace");
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+    try std.testing.expectEqual(control_ports.MediaWorkspaceState.ready, try Check.state(&probe));
 }
 
 test "Application canonical paths test roots" {
@@ -3481,7 +3574,6 @@ test "main-loop wake consumes catalog completion and fairly schedules MCP recove
     const fixture = @import("lifecycle_fixture");
     fixture.fake_core.reset();
     const mcp = @import("metawork_product_mcp");
-    const control_ports = @import("metawork_product_control_ports");
     const Effects = struct {
         now_ms: u64 = 0,
         maintenances: usize = 0,

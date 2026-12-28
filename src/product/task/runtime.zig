@@ -1327,7 +1327,20 @@ pub fn findTaskConst(self: *const Runtime, task_id: u64) ?*const task_state.Task
     return self.findConst(task_id);
 }
 
+fn forgetSettledPresentAtRunStart(task: *task_state.Task, tracked: []const task_state.TrackedOutput) void {
+    for (tracked) |output| if (output.rename_settled and output.before != null) {
+        if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, output.id)) |index|
+            _ = task.settled_missing_output_ids.swapRemove(index);
+    };
+}
+
 pub const Runtime = struct {
+    /// Called after Run workers have joined; a remaining scan owns only its
+    /// retained file source and Io backend, not a Task or Runtime reference.
+    pub fn renameScanDetached(_: *const Runtime, io: std.Io) bool {
+        return task_execution.missing_outputs.hasDetachedScans(io);
+    }
+
     log_sink: ?log.Sink = null,
     log_clock: RunClock = .{},
     process_number_for_session: ?*const fn (u64) ?u32 = null,
@@ -2526,6 +2539,9 @@ pub const Runtime = struct {
         last_run: ?u64,
         /// `task_policy.anythingSaid`.
         anything_said: bool,
+        /// Whether a saved version is waiting to be confirmed (`shared_tail` or
+        /// `shared_unconfirmed`).
+        has_unconfirmed: bool,
         /// What others wrote that the history has taken in.
         segments: []const task_state.shared_session.Segment,
     };
@@ -2540,6 +2556,7 @@ pub const Runtime = struct {
         return .{
             .last_run = last_run,
             .anything_said = task_policy.anythingSaid(task),
+            .has_unconfirmed = task.shared_unconfirmed != null or task.shared_tail != null,
             .segments = task.durable.foreign_segments.items,
             .task_id = task_id,
             .workspace = task.durable.workspace_root,
@@ -2583,6 +2600,34 @@ pub const Runtime = struct {
     /// `sharing_runtime.leastCount`. Goes through the Runs, so not for every pass.
     pub fn sharedLeast(self: *const Runtime, task_id: u64) u64 {
         return sharing_runtime.leastCount(self.findConst(task_id) orelse return 0);
+    }
+
+    /// `sharing_runtime.placeRead`. Reuses `adoption.adopt` on read-only viewings.
+    pub fn placeSharedRead(
+        self: *const Runtime,
+        allocator: std.mem.Allocator,
+        task_id: u64,
+        content_id: []const u8,
+        count: u64,
+        first: u64,
+        before_digest: ?[32]u8,
+        turns: []const task_sharing.adoption.Turn,
+    ) std.mem.Allocator.Error!?sharing_runtime.ReadPlacement {
+        const task = self.findConst(task_id) orelse return null;
+        return sharing_runtime.placeRead(allocator, task, content_id, count, first, before_digest, turns);
+    }
+
+    /// Finishes confirming a previously unread saved version when a read-only
+    /// pass reads the exact same version and its tail digest. Uses the exact
+    /// same checks as `noteSharedTail` (`task_policy.confirmSharedCopy`).
+    pub fn confirmUnconfirmedShared(self: *Runtime, task_id: u64, content_id: []const u8, count: u64, digest: [32]u8) bool {
+        const task = self.find(task_id) orelse return false;
+        const unconfirmed = task.shared_unconfirmed orelse return false;
+        if (task.sharing != .viewer) return false;
+        if (!std.mem.eql(u8, unconfirmed.content_id.slice(), content_id) or unconfirmed.count != count) return false;
+        if (!task_policy.confirmSharedCopy(self.allocator, task, &unconfirmed, digest)) return false;
+        task.shared_unconfirmed = null;
+        return true;
     }
 
     /// The Task after `after` that shares a conversation; 0 starts over.
@@ -2716,7 +2761,11 @@ pub const Runtime = struct {
         const wanted = task.shared_tail orelse return false;
         if (!wanted.asked) return false;
         task.shared_tail = null;
-        if (digest) |found| if (task_policy.confirmSharedCopy(self.allocator, task, tail, found)) return true;
+        if (digest) |found| if (task_policy.confirmSharedCopy(self.allocator, task, tail, found)) {
+            task.shared_unconfirmed = null;
+            return true;
+        };
+        task.shared_unconfirmed = tail.*;
         recordSharedCopy(self, task, tail.run_id, .tail_unread, null);
         return false;
     }
@@ -4046,8 +4095,36 @@ pub const Runtime = struct {
         return media_jobs.sync(self, now_unix_ms);
     }
 
-    pub fn nextMediaJob(self: *Runtime, now_ms: u64, interval_ms: u64) ?media_jobs.Due {
-        return media_jobs.next(self, now_ms, interval_ms);
+    pub fn nextMediaJob(self: *Runtime, cursor: *media_jobs.Cursor, now_ms: u64, now_unix_ms: ?u64, interval_ms: u64, saved_missing_interval_ms: u64) ?media_jobs.Due {
+        return media_jobs.next(self, cursor, now_ms, now_unix_ms, interval_ms, saved_missing_interval_ms);
+    }
+
+    pub fn markMediaJobLooked(self: *Runtime, due: *const media_jobs.Due, now_ms: u64) void {
+        media_jobs.markLooked(self, due, now_ms);
+    }
+
+    pub fn beginMediaJobFetch(self: *Runtime, due: *const media_jobs.Due, now_ms: u64, now_unix_ms: ?u64) bool {
+        return media_jobs.beginFetch(self, due, now_ms, now_unix_ms);
+    }
+
+    pub fn mediaInspectionFailed(self: *Runtime, due: *const media_jobs.Due, receipt: agent.MediaJobReceipt, probe_serial: u64) void {
+        media_jobs.inspectionFailed(self, due, receipt, probe_serial);
+    }
+
+    pub fn resolveMediaInspectionFailure(self: *Runtime, due: *const media_jobs.Due, probe_serial: u64, root_present: bool) bool {
+        return media_jobs.resolveInspectionFailure(self, due, probe_serial, root_present);
+    }
+
+    pub fn mediaWorkspaceMissing(self: *Runtime, workspace_id: u64, workspace_epoch: u64, missing: bool) bool {
+        return media_jobs.workspaceMissing(self, workspace_id, workspace_epoch, missing);
+    }
+
+    pub fn mediaTaskWaitsForWorkspace(self: *const Runtime, task_id: u64, workspace_id: u64, workspace_epoch: u64) bool {
+        return media_jobs.taskWaitsForWorkspace(self, task_id, workspace_id, workspace_epoch);
+    }
+
+    pub fn retryMissingMediaWorkspace(self: *Runtime, workspace_id: u64, workspace_epoch: u64) void {
+        media_jobs.retryMissingWorkspace(self, workspace_id, workspace_epoch);
     }
 
     pub fn mediaJobWanted(self: *const Runtime, due: *const media_jobs.Due) bool {
@@ -4967,8 +5044,22 @@ pub const Runtime = struct {
         for (execution.terminal_receipts.shown.items) |*receipt| {
             if (try refreshOutput(run, receipt)) changed = true;
         }
+        // A file seen at the start may have disappeared again by the end.
+        // Even an interrupted or timed-out rename search must not preserve
+        // the old negative cache after that definite observation.
+        forgetSettledPresentAtRunStart(task, execution.tracked_outputs);
         // Last, those whose files were no longer where they were shown.
-        if (task_events.adoptMissingOutputs(&context, task, run, execution.missing_outputs.items)) changed = true;
+        if (run.pending_termination.load(.acquire) == .none) {
+            if (task_events.adoptMissingOutputs(&context, task, run, execution.missing_outputs.items)) changed = true;
+            for (execution.missing_outputs.recovered_ids) |id| {
+                if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id)) |index|
+                    _ = task.settled_missing_output_ids.swapRemove(index);
+            }
+            for (execution.missing_outputs.settled_ids) |id| {
+                if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id) == null)
+                    task.settled_missing_output_ids.append(self.allocator, id) catch {};
+            }
+        }
         execution.terminal_receipts.deinit(execution.allocator);
         return changed;
     }
@@ -8934,6 +9025,7 @@ pub fn deinitTask(
     }
     task.input_submissions.deinit(self.allocator);
     task.input_submissions = .empty;
+    task.settled_missing_output_ids.deinit(self.allocator);
     if (task.initial_personal_catalog) |catalog| self.allocator.free(catalog.revision);
     releaseAttachmentNoFail(self, task, effects, .cold_start);
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
@@ -8975,8 +9067,10 @@ fn recordSavedCopy(self: *const Runtime, task: *const task_state.Task, run_id: ?
 /// of one, and lets go of it. Its last message is still to be read.
 fn takeSharedCopy(self: *Runtime, task: *task_state.Task, run_id: ?u64, slot: *?task_state.SharedCopyReading) void {
     const reading = if (slot.*) |*value| value else return;
-    if (task_policy.noteSharedCopy(self.allocator, task, reading))
+    if (task_policy.noteSharedCopy(self.allocator, task, reading)) {
         task.shared_tail = .of(task.durable.shared.bindingConst().?, reading, run_id);
+        task.shared_unconfirmed = null;
+    }
     reading.deinit(self.allocator);
     slot.* = null;
 }
@@ -12688,6 +12782,60 @@ test "checking an output compares the file with what its path last showed" {
     try std.testing.expectEqual(@as(u64, 11), runtime.outputFileReference(1, 1, @splat(1)).?.size_bytes.?);
 }
 
+test "a complete negative rename search skips the old output until restart" {
+    var task = testModelIntentTask();
+    defer task.settled_missing_output_ids.deinit(std.testing.allocator);
+    const base: task_state.RunRecord = .{ .id = 1, .generation = 1, .execution_generation = 1, .execution_protocol = .anthropic_messages, .execution_model = "m", .permission_profile = .approval_required, .permission_interaction = .interactive, .input = .{ .text = .{ .value = &.{} } }, .commentary_ends = &.{}, .tools = &.{}, .terminal_diagnostic = &.{} };
+    var output = [_]task_state.OutputRecord{.{ .id = @splat(1), .locator = @constCast("gone.txt"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 4, .sha256 = @splat(1) } }};
+    var runs = [_]?task_state.RunRecord{base};
+    runs[0].?.outputs = .fromOwnedSlice(&output);
+    task.durable.runs = &runs;
+    const first = try captureTrackedOutputs(std.testing.allocator, &task);
+    defer freeTrackedOutputs(std.testing.allocator, first);
+    try std.testing.expectEqual(@as(usize, 1), first.len);
+    try task.settled_missing_output_ids.append(std.testing.allocator, first[0].id);
+    const next = try captureTrackedOutputs(std.testing.allocator, &task);
+    defer freeTrackedOutputs(std.testing.allocator, next);
+    try std.testing.expectEqual(@as(usize, 1), next.len);
+    try std.testing.expect(next[0].rename_settled);
+    task.settled_missing_output_ids.deinit(std.testing.allocator);
+    task.settled_missing_output_ids = .empty;
+    const after_restart = try captureTrackedOutputs(std.testing.allocator, &task);
+    defer freeTrackedOutputs(std.testing.allocator, after_restart);
+    try std.testing.expectEqual(@as(usize, 1), after_restart.len);
+    try std.testing.expect(!after_restart[0].rename_settled);
+    try task.settled_missing_output_ids.append(std.testing.allocator, first[0].id);
+    var seen_at_run_start = [_]task_state.TrackedOutput{next[0]};
+    seen_at_run_start[0].before = .{ .size_bytes = 4, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 };
+    forgetSettledPresentAtRunStart(&task, &seen_at_run_start);
+    try std.testing.expectEqual(@as(usize, 0), task.settled_missing_output_ids.items.len);
+}
+
+test "editing away a Run discards only its settled missing output ids" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    defer task.settled_missing_output_ids.deinit(std.testing.allocator);
+    var first = reviewHistoryTestRun(1, "first");
+    first.conversation_position = 1;
+    first.coverage = .covered;
+    var second = reviewHistoryTestRun(2, "second");
+    second.conversation_position = 0;
+    second.coverage = .covered;
+    var first_output = [_]task_state.OutputRecord{.{ .id = @splat(1), .locator = @constCast("first.txt"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 4, .sha256 = @splat(1) } }};
+    var second_output = [_]task_state.OutputRecord{.{ .id = @splat(2), .locator = @constCast("second.txt"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 4, .sha256 = @splat(2) } }};
+    first.outputs = .fromOwnedSlice(&first_output);
+    second.outputs = .fromOwnedSlice(&second_output);
+    var runs = [_]?task_state.RunRecord{ first, second };
+    task.durable.runs = &runs;
+    const first_id = std.fmt.bytesToHex(first_output[0].id, .lower);
+    const second_id = std.fmt.bytesToHex(second_output[0].id, .lower);
+    try task.settled_missing_output_ids.appendSlice(std.testing.allocator, &.{ first_id, second_id });
+    run_admission.supersedeFrom(&runtime, &task, 1, 1, 3, false);
+    try std.testing.expectEqual(@as(usize, 1), task.settled_missing_output_ids.items.len);
+    try std.testing.expectEqualSlices(u8, &second_id, &task.settled_missing_output_ids.items[0]);
+}
+
 test "an output takes its place in the Task's order and a path shown again moves to its latest place" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
@@ -15247,7 +15395,8 @@ test "a file fetched after the conversation went on elsewhere joins its own turn
         }
         const wanted = now == .shared or now == .only_here;
         try std.testing.expectEqual(wanted, runtime.syncMediaJobs(2).waiting);
-        const due = runtime.nextMediaJob(10, 30_000);
+        var cursor: media_jobs.Cursor = .{};
+        const due = runtime.nextMediaJob(&cursor, 10, 2, 30_000, 600_000);
         try std.testing.expectEqual(wanted, due != null);
         if (due) |*job| {
             try std.testing.expectEqual(@as(u64, 1), job.run_id);
@@ -16041,6 +16190,142 @@ test "MetaWork's last turn is compared only where what was typed is all there wa
     runs[1].?.input = typed;
 }
 
+test "a viewer places an unconfirmed saved turn only from facts bound to the version read" {
+    const allocator = std.testing.allocator;
+    const digest = agent.saved_session.textInputDigest;
+    const Turn = task_sharing.adoption.Turn;
+    const original = digest("ORIGINAL");
+    const other = digest("OTHER");
+    const v1 = "120:ab:cd";
+    const v2 = "240:ef:01";
+    const v3 = "360:02:03";
+    const tail_one: [32]u8 = @splat(7);
+    const wrong_tail: [32]u8 = @splat(9);
+
+    var task = testModelIntentTask();
+    var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "ORIGINAL"), reviewHistoryTestRun(2, "SECOND") };
+    for (&runs, [_]u64{ 1, 3 }) |*slot, position| {
+        const run = &slot.*.?;
+        run.terminal_payload = .{
+            .exclude_on_product_terminal = false,
+            .phase = .completed,
+            .outcome = .completed,
+            .cause = null,
+            .session_disposition_at_completion = .reusable,
+        };
+        run.terminal_publication = .init(.published);
+        run.conversation_position = position;
+        run.coverage = .covered;
+        run.shared_copy = .saved;
+        run.core_handoff = .init(.handed);
+    }
+    task.durable.runs = runs[0..1];
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(allocator);
+    defer task.durable.foreign_segments.deinit(allocator);
+    const binding = task.durable.shared.binding().?;
+    binding.published = true;
+
+    var reading_one = task_state.SharedCopyReading.from(allocator, v1, 2).?;
+    defer reading_one.deinit(allocator);
+    task.shared_unconfirmed = task_state.SharedTail.of(binding, &reading_one, 1).?;
+
+    // Exact match with MetaWork's unconfirmed save: recognized, nothing shown twice.
+    const one_turn = [_]Turn{.{ .at = 0, .input = original }};
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 2, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, v1, 2, 0, null, &one_turn),
+    );
+    // Different content_id (someone replaced or regenerated the answer, even with
+    // the same question): never trust a stale writer; the answer is shown.
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 1, .after_run = 1 }),
+        try sharing_runtime.placeRead(allocator, &task, v2, 2, 0, null, &one_turn),
+    );
+    // Someone else added a turn after the unconfirmed one: only theirs is shown.
+    const two_turns = [_]Turn{ .{ .at = 0, .input = original }, .{ .at = 2, .input = other } };
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 2, .after_run = 1 }),
+        try sharing_runtime.placeRead(allocator, &task, v2, 4, 0, null, &two_turns),
+    );
+    // Different question in the same place: shown in full from message 0.
+    const replaced = [_]Turn{.{ .at = 0, .input = other }};
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 0, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, v2, 2, 0, null, &replaced),
+    );
+    // Unclear input in the shared copy: never hidden.
+    const unclear = [_]Turn{.{ .at = 0, .input = null }};
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 0, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, v1, 2, 0, null, &unclear),
+    );
+    // Incomplete reading that does not start at own_count: leave as read.
+    try std.testing.expectEqual(
+        @as(?sharing_runtime.ReadPlacement, null),
+        try sharing_runtime.placeRead(allocator, &task, v1, 2, 1, null, &.{}),
+    );
+
+    // An interrupted turn keeps its recovery notice even on an exact version match.
+    runs[0].?.terminal_payload.phase = .interrupted;
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 0, .after_run = 1 }),
+        try sharing_runtime.placeRead(allocator, &task, v1, 2, 0, null, &one_turn),
+    );
+    runs[0].?.terminal_payload.phase = .completed;
+
+    // A redacted turn is recognized on an exact version match, and shows its answer
+    // once the version no longer matches.
+    const saved_input = runs[0].?.input;
+    runs[0].?.input.text.redacted = true;
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 2, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, v1, 2, 0, null, &one_turn),
+    );
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 1, .after_run = 1 }),
+        try sharing_runtime.placeRead(allocator, &task, v2, 2, 0, null, &one_turn),
+    );
+    runs[0].?.input = saved_input;
+
+    // After a restart (no in-memory unconfirmed version): own question is
+    // recognized, and the answer is shown once because last writer is unknown.
+    task.shared_unconfirmed = null;
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 1, .after_run = 1 }),
+        try sharing_runtime.placeRead(allocator, &task, v1, 2, 0, null, &one_turn),
+    );
+
+    // Turn 1 confirmed, Turn 2 saved but unconfirmed.
+    task.durable.runs = &runs;
+    try binding.setOwn(allocator, v1, 2, tail_one);
+    var reading_two = task_state.SharedCopyReading.from(allocator, v2, 4).?;
+    defer reading_two.deinit(allocator);
+    task.shared_unconfirmed = task_state.SharedTail.of(binding, &reading_two, 2).?;
+    const second_turn = [_]Turn{.{ .at = 2, .input = digest("SECOND") }};
+    // Exact unconfirmed version match.
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 4, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, v2, 4, 2, tail_one, &second_turn),
+    );
+    // Different version without a real checked digest from disk: do not trim.
+    try std.testing.expectEqual(
+        @as(?sharing_runtime.ReadPlacement, null),
+        try sharing_runtime.placeRead(allocator, &task, v3, 4, 2, null, &second_turn),
+    );
+    // Different version with a wrong checked digest: do not trim.
+    try std.testing.expectEqual(
+        @as(?sharing_runtime.ReadPlacement, null),
+        try sharing_runtime.placeRead(allocator, &task, v3, 4, 2, wrong_tail, &second_turn),
+    );
+    // Already confirmed task (no unconfirmed version): fast path skips placement.
+    task.shared_unconfirmed = null;
+    try std.testing.expectEqual(
+        @as(?sharing_runtime.ReadPlacement, null),
+        try sharing_runtime.placeRead(allocator, &task, v2, 4, 2, tail_one, &second_turn),
+    );
+}
+
 test "a conversation as long as it was, and with the same end, is MetaWork's own only while every turn of it is there" {
     const allocator = std.testing.allocator;
     const digest = agent.saved_session.textInputDigest;
@@ -16743,7 +17028,8 @@ test "a file fetched for an ended turn puts off no reading of the shared copy, n
         task.shared_tail = task_state.SharedTail.of(task.durable.shared.bindingConst().?, &reading, run.id).?;
         runtime.passSharedTails(0);
         try std.testing.expect(runtime.syncMediaJobs(2).waiting);
-        const job = runtime.nextMediaJob(0, 30_000) orelse return error.NothingToFetch;
+        var cursor: media_jobs.Cursor = .{};
+        const job = runtime.nextMediaJob(&cursor, 0, 2, 30_000, 600_000) orelse return error.NothingToFetch;
         try std.testing.expect(runtime.takeWantedSharedTail(false) == null);
 
         const receipt = try agent.OutputReceipt.init(@splat(1), "generated-videos/one.mp4", .{ .size_bytes = 28, .sha256 = @splat(2), .kind = .video, .modified_ns = 0 });

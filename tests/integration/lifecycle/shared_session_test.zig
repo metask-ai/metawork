@@ -482,62 +482,86 @@ const Studio = struct {
     }
 
     /// What reads the files of one Run, as the application has one for each.
-    const Delivery = struct {
-        workspace: []const u8,
-        readings: output_file.Readings = .init(allocator),
-
-        fn deinit(self: *Delivery) void {
-            self.readings.deinit();
-        }
-
-        fn at(self: *const Delivery, path: []const u8) output_file.Request {
-            return .{ .workspace_root = self.workspace, .relative_path = path, .main_thread_id = main_thread };
-        }
-    };
-
     fn delivery(context: *anyopaque, _: Authority) ?task_api.OwnedFileDelivery {
         const self: *const Studio = @ptrCast(@alignCast(context));
-        const owned = place(Delivery, .{ .workspace = self.workspace }) orelse return null;
-        return .{ .input = .{ .context = owned, .inspect_fn = inspect }, .release_fn = release(Delivery), .stamp_fn = stamp, .files_of_size_fn = filesOfSize, .inode_fn = inodeOf };
-    }
-
-    fn inodeOf(context: *anyopaque, path: []const u8, facts: *const task_api.OwnedFileDelivery.Facts) ?std.Io.File.INode {
-        const self: *Delivery = @ptrCast(@alignCast(context));
-        return self.readings.inodeOf(io, path, &.{ .size_bytes = facts.size_bytes, .modified_ns = facts.modified_ns, .sha256 = facts.sha256 });
-    }
-
-    fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) task_api.OwnedFileDelivery.OutputStamp {
-        const self: *const Delivery = @ptrCast(@alignCast(context));
-        const proof = output_file.locate(io, self.at(path), cancelled) catch |err|
-            return if (output_file.isGone(io, self.workspace, err)) .gone else .unknown;
-        return .{ .file = .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds } };
-    }
-
-    fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ?[]const []const u8 {
-        const self: *const Delivery = @ptrCast(@alignCast(context));
-        return output_file.filesOfSize(io, arena, self.at(folder), sizes, cancelled) catch null;
-    }
-
-    fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) f.lifecycle.FileDeliveryInspection {
-        const self: *Delivery = @ptrCast(@alignCast(context));
-        const found = output_file.inspect(io, self.at(path), cancelled) catch |err| return .{ .failed = switch (err) {
-            error.FileNotFound => .missing,
-            error.Cancelled => .cancelled,
-            else => .read_failed,
-        } };
-        self.readings.add(io, path, &found);
-        return .{ .verified = .{
-            .size_bytes = found.size_bytes,
-            .sha256 = found.sha256,
-            .kind = switch (@import("product_control_file_preview").outputKind(found.headerView(), found.size_bytes)) {
-                .image => .image,
-                .video => .video,
-                .audio => .audio,
-                .file => .file,
+        const source = std.heap.page_allocator.create(FileSource) catch return null;
+        const root = std.heap.page_allocator.dupe(u8, self.workspace) catch {
+            std.heap.page_allocator.destroy(source);
+            return null;
+        };
+        source.* = .{ .workspace = root };
+        return .{
+            .input = .{ .context = source, .inspect_fn = FileSource.inspect },
+            .release_fn = FileSource.release,
+            .stamp_fn = FileSource.stamp,
+            .rename_search = .{
+                .retain_fn = FileSource.retain,
+                .files_of_size_fn = FileSource.filesOfSize,
+                .inode_fn = FileSource.inodeOf,
             },
-            .modified_ns = found.modified.nanoseconds,
-        } };
+        };
     }
+
+    const FileSource = struct {
+        workspace: []u8,
+        readings: output_file.Readings = .init(std.heap.page_allocator),
+        refs: std.atomic.Value(usize) = .init(1),
+
+        fn retain(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            _ = self.refs.fetchAdd(1, .acq_rel);
+        }
+
+        fn release(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            self.readings.deinit();
+            std.heap.page_allocator.free(self.workspace);
+            std.heap.page_allocator.destroy(self);
+        }
+
+        fn at(self: *const @This(), path: []const u8) output_file.Request {
+            return .{ .workspace_root = self.workspace, .relative_path = path, .main_thread_id = main_thread };
+        }
+
+        fn inodeOf(context: *anyopaque, path: []const u8, facts: *const task_api.OwnedFileDelivery.Facts) ?std.Io.File.INode {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return self.readings.inodeOf(io, path, &.{ .size_bytes = facts.size_bytes, .modified_ns = facts.modified_ns, .sha256 = facts.sha256 });
+        }
+
+        fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) task_api.OwnedFileDelivery.OutputStamp {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            const proof = output_file.locate(io, self.at(path), cancelled) catch |err|
+                return if (output_file.isGone(io, self.workspace, err)) .gone else .unknown;
+            return .{ .file = .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds } };
+        }
+
+        fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ?[]const []const u8 {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            return output_file.filesOfSize(io, arena, self.at(folder), sizes, cancelled) catch null;
+        }
+
+        fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) f.lifecycle.FileDeliveryInspection {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const found = output_file.inspect(io, self.at(path), cancelled) catch |err| return .{ .failed = switch (err) {
+                error.FileNotFound => .missing,
+                error.Cancelled => .cancelled,
+                else => .read_failed,
+            } };
+            self.readings.add(io, path, &found);
+            return .{ .verified = .{
+                .size_bytes = found.size_bytes,
+                .sha256 = found.sha256,
+                .kind = switch (@import("product_control_file_preview").outputKind(found.headerView(), found.size_bytes)) {
+                    .image => .image,
+                    .video => .video,
+                    .audio => .audio,
+                    .file => .file,
+                },
+                .modified_ns = found.modified.nanoseconds,
+            } };
+        }
+    };
 
     /// Where the app runs, which is where a file is not read.
     var main_thread: std.Thread.Id = undefined;
@@ -3584,7 +3608,10 @@ const Rig = struct {
         while (try walker.next(io)) |entry| switch (entry.kind) {
             .directory => try target.createDirPath(io, entry.path),
             // The database makes its shared memory anew from its log.
-            .file => if (!std.mem.endsWith(u8, entry.path, "-shm")) try source.copyFile(entry.path, target, entry.path, io, .{}),
+            .file => if (!std.mem.endsWith(u8, entry.path, "-shm")) source.copyFile(entry.path, target, entry.path, io, .{}) catch |err| {
+                std.debug.print("copyStore failed: from={s} path={s} err={t}\n", .{ from, entry.path, err });
+                return err;
+            },
             else => {},
         };
     }
@@ -12790,4 +12817,199 @@ test "AgentCore says which directory MetaCodes keeps its sessions in" {
         .fell_back => {},
         .unknown => return error.NotTold,
     }
+}
+
+test "an unconfirmed first turn is not shown twice after archiving while its folder is away" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.waitsToRead();
+    rig.readsNoneByItself();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+
+    try rig.say(task_id, "Turn 01");
+    try std.testing.expectEqual(.saved, rig.runOf(task_id, Rig.latestRun(rig.task(task_id))).shared_copy);
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+    try std.testing.expect(rig.task(task_id).shared_tail != null);
+
+    // Move the workspace away before the tail read completes, then archive and
+    // restore while it is missing.
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try std.testing.expect(try rig.archive(task_id));
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+    try rig.host.control.setTaskArchived(task_id, false);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(shown.content != null);
+    try std.testing.expectEqual(2, shown.content.?.total);
+    try std.testing.expectEqual(2, shown.content.?.begins);
+    try std.testing.expectEqual(0, shown.loaded);
+    try std.testing.expect(rig.binding(task_id).?.own != null);
+    try std.testing.expect(rig.task(task_id).shared_unconfirmed == null);
+
+    rig.readsAsUsual();
+    try rig.say(task_id, "Turn 02");
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+    try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+}
+
+test "another application continuing after an unconfirmed first turn is shown without repeating the first turn" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.waitsToRead();
+    rig.readsNoneByItself();
+
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    const first_run = Rig.latestRun(rig.task(task_id));
+    try rig.say(task_id, "ORIGINAL");
+    const run_id = Rig.latestRun(rig.task(task_id));
+    try std.testing.expect(run_id != first_run);
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try std.testing.expect(try rig.archive(task_id));
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+    try rig.host.control.setTaskArchived(task_id, false);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    try std.testing.expectEqual(wire.STATUS_OK, try metacodes.open(&id, .transcript, false));
+    try metacodes.beginRun(1, "ELSEWHERE");
+    try metacodes.endRun();
+    try metacodes.close();
+    try metacodes.finish();
+
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(shown.content != null);
+    try std.testing.expectEqual(4, shown.content.?.total);
+    try std.testing.expectEqual(2, shown.content.?.begins);
+    try std.testing.expectEqual(run_id, shown.content.?.after_run);
+    try rig.expectText(task_id, shown.content.?.version, &.{"ELSEWHERE"}, &.{"ORIGINAL"});
+}
+
+test "after restarting MetaWork an unconfirmed first turn shows the answer once without hiding it" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.waitsToRead();
+    rig.readsNoneByItself();
+
+    const task_id = try rig.create();
+    const run_id = Rig.latestRun(rig.task(task_id));
+    try rig.say(task_id, "ORIGINAL");
+    const saved_run = Rig.latestRun(rig.task(task_id));
+    try std.testing.expect(saved_run != run_id);
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try std.testing.expect(try rig.archive(task_id));
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+    try rig.host.control.setTaskArchived(task_id, false);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    // Restart clears in-memory `shared_unconfirmed`, so the last writer is no
+    // longer bound to the version read.
+    try rig.restart();
+    try std.testing.expect(rig.task(task_id).shared_unconfirmed == null);
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(shown.content != null);
+    try std.testing.expectEqual(2, shown.content.?.total);
+    try std.testing.expectEqual(1, shown.content.?.begins);
+    try std.testing.expectEqual(saved_run, shown.content.?.after_run);
+}
+
+test "a confirmed first turn is not duplicated after archiving while its folder is away" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    try rig.untilRead(task_id);
+    try std.testing.expect(rig.binding(task_id).?.own != null);
+
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try std.testing.expect(try rig.archive(task_id));
+    try rig.host.control.setTaskArchived(task_id, false);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(shown.content == null or shown.content.?.begins == shown.content.?.total);
+    try std.testing.expectEqual(0, shown.loaded);
+
+    try rig.say(task_id, "Turn 02");
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+    try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+}
+
+test "moving the folder away and back without archiving does not duplicate the turn" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    try rig.untilRead(task_id);
+
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    const shown = try rig.watch(task_id, struct {
+        fn held(value: *const Shown) bool {
+            return value.state == .idle and value.controls.send;
+        }
+    }.held);
+    try std.testing.expect(shown.content == null or shown.content.?.begins == shown.content.?.total);
+    try std.testing.expectEqual(0, shown.loaded);
+
+    try rig.say(task_id, "Turn 02");
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+    try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+}
+
+test "an unconfirmed turn replaced with the same question before viewing is not hidden" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.waitsToRead();
+    rig.readsNoneByItself();
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    const before = Rig.latestRun(rig.task(task_id));
+    try rig.say(task_id, "ORIGINAL");
+    const run_id = Rig.latestRun(rig.task(task_id));
+    try std.testing.expect(run_id != before);
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try std.testing.expect(try rig.archive(task_id));
+    try rig.host.control.setTaskArchived(task_id, false);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    // Replace the assistant reply with a different answer while keeping the exact
+    // same question so the file's content_id changes (otherwise the peer writes
+    // the exact same bytes and answer as MetaWork).
+    const transcript_path = try std.fs.path.join(arena, &.{ try rig.sessionDirectory(arena, &id), "transcript.jsonl" });
+    const original_text = try rig.dir.readFileAlloc(io, transcript_path, arena, .limited(1024 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, original_text, "Answered.") != null);
+    const rewritten = try std.mem.replaceOwned(u8, arena, original_text, "Answered.", "Replied.");
+    try rig.dir.writeFile(io, .{ .sub_path = transcript_path, .data = rewritten });
+
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(shown.content != null);
+    try std.testing.expectEqual(2, shown.content.?.total);
+    try std.testing.expectEqual(1, shown.content.?.begins);
+    try std.testing.expectEqual(run_id, shown.content.?.after_run);
+    try rig.expectText(task_id, shown.content.?.version, &.{"Replied."}, &.{"ORIGINAL"});
 }

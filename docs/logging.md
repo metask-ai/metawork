@@ -124,6 +124,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 
 产品代码通过 Foundation 的有类型 Sink 写入注册事件。代码守卫检查产品源码中的旧日志 scope。标准库和依赖的 `std.log` 使用 Zig 默认输出。
 
+改名查找占满四个在途名额且等到本轮 2 秒截止仍没有空位时记 `run.output_rename_capacity_timeout`（info），只含 Task、Run、Workspace 内部数字 id、等待毫秒数与名额数，不记路径；正常等待、单个查找超时和停止均不记。
+
 会话限额事件 `run.budget_limit` 标记宿主输入、追加、准入或执行阶段，用 Task/Run 身份关联，记录该阶段可获得的宿主输入字节数、单轮上限、Core status、stop reason、checkpoint outcome 及持久用量和所需字节数。准入的 required 可为占位值。Core 未发布序列化请求大小和 Skill 展开大小。checkpoint 导出超限使用 `task.checkpoint_limit`，记录上次成功保存的 Run。
 
 共享任务没有完整进入共享会话目录时记 `task.shared_copy_degraded`（warn），任务照常使用：`task_id`、`run_id`、`kind`（`not_saved` 是这一轮或这次压缩没存进去，`details_behind` 是对话已经存下、只有标题等信息还没更新，`not_shared` 是新任务建不了共享会话、改为只在 MetaWork 保存，`tail_unread` 是存好以后没能读回最后一条消息，或读回来时已经不能确定它还属于当时那一版），这两种带 `failure`。不带路径、会话编号和内容。

@@ -1772,6 +1772,10 @@ export const enUS = {
   "media.making":
     "Still generating. Once submitted it can't be stopped; it will appear here when done, charged as usual",
   "media.lost": "Couldn't be retrieved",
+  "media.waitingForWorkspace":
+    "The workspace folder can't be found, so this can't be saved yet. Put it back and it will be fetched automatically. After 24 hours from submission it can no longer be fetched.",
+  "media.savedWaitingForWorkspace":
+    "The workspace folder can't be found. The file is already saved. Put the folder back before you quit MetaWork and it will show up automatically.",
   "media.reason.insufficient_balance": "Insufficient balance",
   "media.reason.quota_exhausted": "Authorized quota used up",
   "media.reason.content_rejected":
