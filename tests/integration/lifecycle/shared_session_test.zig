@@ -164,6 +164,12 @@ const Provider = struct {
         allocator.free(try self.tell("hold"));
     }
 
+    /// The same once `count` more were answered.
+    fn holdAfter(self: *Provider, count: usize) !void {
+        var command: [32]u8 = undefined;
+        allocator.free(try self.ask(try std.fmt.bufPrint(&command, "hold {d}", .{count})));
+    }
+
     fn release(self: *Provider) !void {
         allocator.free(try self.tell("release"));
     }
@@ -3694,7 +3700,7 @@ const Rig = struct {
 };
 
 /// The interface in a process of its own (tests/fixtures/renderer_app.mjs, or
-/// its client alone in renderer_commands.mjs), over the Bridge's own table of commands. What it asks for is answered by the
+/// its client alone in renderer_commands.mjs and renderer_pages.mjs), over the Bridge's own table of commands. What it asks for is answered by the
 /// application's Dispatcher, and it is told of changes as the window is.
 const Interface = struct {
     rig: *Rig,
@@ -3978,6 +3984,196 @@ test "the interface has every command about a new shared Task answered as about 
             try std.testing.expect(!one[1].bool and other[1].bool);
         } else try std.testing.expectEqualStrings(wanted, got);
     }
+}
+
+/// Every page of the Task as the interface reads it, the latest turns first and
+/// each page in its own order: `expected` has a line for each turn.
+fn expectPages(rig: *Rig, task_id: u64, expected: []const []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var interface: Interface = undefined;
+    const report = try interface.serve(rig, renderer_options.pages_path, &.{try std.fmt.allocPrint(arena, "{d}", .{task_id})});
+    defer report.deinit();
+    var read: std.ArrayList([]const u8) = .empty;
+    for (report.value.outcomes) |turn| {
+        const page = try std.json.parseFromValueLeaky(struct {
+            page: []const u8,
+            phase: []const u8,
+            groups: []const struct { calls: usize, read: usize },
+            added: []const []const u8,
+            waits: bool,
+            approvals: usize,
+        }, arena, turn[1], .{});
+        var line: std.Io.Writer.Allocating = .init(arena);
+        try line.writer.print("{s} {s} {s}", .{ page.page, turn[0], page.phase });
+        // Every call a group counts is there once it is opened.
+        for (page.groups) |group| {
+            try std.testing.expectEqual(group.calls, group.read);
+            try line.writer.print(", {d} calls", .{group.calls});
+        }
+        for (page.added) |became| try line.writer.print(", added {s}", .{became});
+        if (page.approvals != 0) try line.writer.print(", {d} asked", .{page.approvals});
+        if (page.waits) try line.writer.writeAll(", asks");
+        try read.append(arena, line.written());
+    }
+    errdefer for (read.items) |line| std.debug.print("  {s}\n", .{line});
+    try std.testing.expectEqual(expected.len, read.items.len);
+    for (expected, read.items) |wanted, line| try std.testing.expectEqualStrings(wanted, line);
+}
+
+test "the interface reads a turn of any number of calls while it works, once it ended and on an earlier page" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.new_tasks_share = false;
+    const task_id = try rig.create();
+    try rig.dir.writeFile(io, .{ .sub_path = "workspace/page.html", .data = "<p>line</p>\n" ** 60 });
+    const path = try std.fs.path.join(allocator, &.{ rig.root, "workspace", "page.html" });
+    defer allocator.free(path);
+    // Nothing is said between the calls of a turn, so they are one group. Each
+    // reads one line more: AgentCore stops a turn whose calls all find the same.
+    const readsOf = struct {
+        fn queue(provider: *Provider, file: []const u8, count: usize) !void {
+            for (0..count) |index| {
+                const input = try std.json.Stringify.valueAlloc(allocator, .{ .file_path = file, .limit = index + 1 }, .{});
+                defer allocator.free(input);
+                if (index == 0) try provider.call("Read", input) else try provider.then("Read", input);
+            }
+        }
+    }.queue;
+
+    try readsOf(&rig.provider, path, 21);
+    try rig.say(task_id, "Turn 01");
+    try expectPages(&rig, task_id, &.{"latest Turn 01 completed, 21 calls"});
+
+    // All its calls are done, and the model has not answered yet.
+    try readsOf(&rig.provider, path, 60);
+    try rig.provider.holdAfter(60);
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("long", task_id, .{ .text = "Turn 02" })).outcome);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (true) : (try rig.passSince(began, task_id, "the calls to be made")) {
+        const run_id = rig.runSaying(task_id, "Turn 02") orelse continue;
+        var done: usize = 0;
+        for (rig.runOf(task_id, run_id).tools) |*slot| if (slot.*) |*tool| {
+            done += @intFromBool(tool.state == .completed);
+        };
+        if (done == 60) break;
+    }
+    try expectPages(&rig, task_id, &.{ "latest Turn 01 completed, 21 calls", "latest Turn 02 running, 60 calls" });
+    try rig.provider.release();
+    _ = try rig.untilTurn(task_id, "Turn 02");
+    try expectPages(&rig, task_id, &.{ "latest Turn 01 completed, 21 calls", "latest Turn 02 completed, 60 calls" });
+
+    for ([_][]const u8{ "Turn 03", "Turn 04", "Turn 05", "Turn 06" }) |text| try rig.say(task_id, text);
+    const pages = [_][]const u8{
+        "latest Turn 03 completed",
+        "latest Turn 04 completed",
+        "latest Turn 05 completed",
+        "latest Turn 06 completed",
+        "earlier Turn 01 completed, 21 calls",
+        "earlier Turn 02 completed, 60 calls",
+    };
+    try expectPages(&rig, task_id, &pages);
+    try rig.restart();
+    try expectPages(&rig, task_id, &pages);
+}
+
+/// Sends a turn the model is asked for and does not answer until `release`.
+/// The Run it has.
+fn beginTurn(rig: *Rig, task_id: u64, operation_id: []const u8, text: []const u8) !u64 {
+    try rig.provider.hold();
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput(operation_id, task_id, .{ .text = text })).outcome);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (rig.runSaying(task_id, text) == null) try rig.passSince(began, task_id, "the turn to begin");
+    try rig.provider.untilAsked(text);
+    return rig.runSaying(task_id, text).?;
+}
+
+/// Passes until nothing works in the Task any more, however its last turn ended.
+fn untilOver(rig: *Rig, task_id: u64, text: []const u8) !void {
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (rig.runSaying(task_id, text) == null or rig.task(task_id).runtime.active_operation != .none or rig.task(task_id).runtime.worker_leases.hasLive())
+        try rig.passSince(began, task_id, "the turn to be over");
+}
+
+/// The latest turn asks for approval, is given it, and ends.
+fn allowOnce(rig: *Rig, task_id: u64, text: []const u8) !void {
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (rig.task(task_id).runtime.pending_ui_request_id == 0) try rig.passSince(began, task_id, "the step to ask for approval");
+    try rig.host.control.respondUi(task_id, rig.runSaying(task_id, text).?, rig.task(task_id).runtime.pending_ui_request_id, .{ .permission = .allow_once });
+    try untilOver(rig, task_id, text);
+}
+
+test "the interface reads a Task after a turn that took over an added message, and asked for approval, was edited" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.new_tasks_share = false;
+    const task_id = try rig.createIn(.manual);
+    const asked = try std.fs.path.join(allocator, &.{ rig.root, "asked.txt" });
+    defer allocator.free(asked);
+    // The answer was on its way already, so the message goes on in a turn of
+    // its own, which writes a file.
+    _ = try beginTurn(&rig, task_id, "first", "Turn 01");
+    try rig.insert(task_id, "added", "Turn 02");
+    try rig.provider.write(asked);
+    try rig.provider.release();
+    try allowOnce(&rig, task_id, "Turn 02");
+    try expectPages(&rig, task_id, &.{ "latest Turn 01 completed, added transferred", "latest Turn 02 completed, 1 calls, 1 asked" });
+
+    // The edited turn is gone from the conversation, and what it asked with
+    // it. What the new one asks still waits for its answer.
+    try rig.provider.write(asked);
+    try std.testing.expectEqual(.accepted, (try rig.host.control.editTaskInput("edited", task_id, rig.runSaying(task_id, "Turn 02").?, .{ .text = "Edited 02" })).outcome);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (rig.task(task_id).runtime.pending_ui_request_id == 0) try rig.passSince(began, task_id, "the edited turn to ask");
+    try expectPages(&rig, task_id, &.{ "latest Turn 01 completed, added transferred", "latest Edited 02 waiting_ui, asks" });
+    try allowOnce(&rig, task_id, "Edited 02");
+    try expectPages(&rig, task_id, &.{ "latest Turn 01 completed, added transferred", "latest Edited 02 completed, 1 calls, 1 asked" });
+}
+
+test "the interface reads turns however they ended" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.new_tasks_share = false;
+    const task_id = try rig.create();
+    try rig.say(task_id, "Turn 01");
+    allocator.free(try rig.provider.tell("fail"));
+    _ = try rig.sayAndFail(task_id, "fails", "Turn 02");
+    allocator.free(try rig.provider.tell("answer"));
+
+    // Every call finds the same, which AgentCore does not let go on.
+    try rig.dir.writeFile(io, .{ .sub_path = "workspace/page.html", .data = "<p>line</p>\n" });
+    const path = try std.fs.path.join(allocator, &.{ rig.root, "workspace", "page.html" });
+    defer allocator.free(path);
+    const input = try std.json.Stringify.valueAlloc(allocator, .{ .file_path = path }, .{});
+    defer allocator.free(input);
+    try rig.provider.call("Read", input);
+    for (0..30) |_| try rig.provider.then("Read", input);
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("goes-nowhere", task_id, .{ .text = "Turn 03" })).outcome);
+    try untilOver(&rig, task_id, "Turn 03");
+    // How many it lets pass is AgentCore's to say.
+    var made: usize = 0;
+    for (rig.runOf(task_id, rig.runSaying(task_id, "Turn 03").?).tools) |tool| made += @intFromBool(tool != null);
+    const stopped = try std.fmt.allocPrint(allocator, "latest Turn 03 stopped, {d} calls", .{made});
+    defer allocator.free(stopped);
+
+    // One the user stops, and one the app is closed on.
+    try rig.stopFor(task_id, try beginTurn(&rig, task_id, "stopped", "Turn 04"), null);
+    try untilOver(&rig, task_id, "Turn 04");
+    try rig.provider.release();
+    _ = try beginTurn(&rig, task_id, "left", "Turn 05");
+    try rig.restart();
+    try rig.provider.release();
+    try expectPages(&rig, task_id, &.{
+        "latest Turn 02 failed",
+        stopped,
+        "latest Turn 04 cancelled",
+        "latest Turn 05 interrupted",
+        "earlier Turn 01 completed",
+    });
 }
 
 test "a shared Task's session is made under the id its history already had, also after a crash in between" {
