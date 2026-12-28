@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import type { MarkdownWebLink } from "../../components/ai/Markdown.tsx";
-import { Tabs } from "../../components/ui/tabs.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { useStore } from "../../stores/react/use-store.ts";
 import { FileChangesView } from "./FileChangesView.tsx";
@@ -150,7 +149,18 @@ export function TaskSidePanel({
           fileOf={panel.treeFile}
         />
       }
-      fileOf={taskPanelFile}
+      fileOf={(tab) => {
+        const file = taskPanelFile(tab);
+        const html = htmlFileTab(tab);
+        if (!file || !html || tab.tabId !== target.activeTab?.tabId)
+          return file;
+        return {
+          ...file,
+          viewHtml: shownPage
+            ? { mode: "source", open: () => panel.showSource(html) }
+            : { mode: "page", open: () => panel.showWebPage(html) },
+        };
+      }}
       webPageOf={(tab) => webPages[panel.webPageShown(tab) ?? ""]}
       onOpenWebPage={
         panel.webPagesAvailable
@@ -181,34 +191,6 @@ export function TaskSidePanel({
         outputs
       ) : panelTarget.kind === "empty" ? (
         <p className="task-panel-empty">{t("task_panel.empty")}</p>
-      ) : htmlTab && (page || filePreview) ? (
-        <Tabs.Root
-          key={htmlTab.tabId}
-          render={<section />}
-          className="task-panel-resource-view"
-          value={page ? "page" : "source"}
-          onValueChange={(value) =>
-            value === "page"
-              ? panel.showWebPage(htmlTab)
-              : panel.showSource(htmlTab)
-          }
-        >
-          <Tabs.List
-            className="task-panel-preview-modes"
-            aria-label={t("file_preview.mode")}
-          >
-            <Tabs.Tab value="page">{t("web_page.title")}</Tabs.Tab>
-            <Tabs.Tab value="source">{t("file_preview.source")}</Tabs.Tab>
-          </Tabs.List>
-          {/* One panel, whatever it shows: a second one still leaving would
-              take half of the page's room. */}
-          <Tabs.Panel
-            value={page ? "page" : "source"}
-            className="min-h-0 flex-1 pt-0"
-          >
-            {page || filePreview}
-          </Tabs.Panel>
-        </Tabs.Root>
       ) : page ? (
         page
       ) : filePreview ? (

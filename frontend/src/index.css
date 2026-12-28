@@ -415,7 +415,8 @@ summary::-webkit-details-marker {
 .sidebar-action,
 .settings-back,
 .task-project-heading,
-.task-list-item {
+.task-list-item,
+.task-list-heading > button {
   display: grid;
   min-height: 32px;
   align-items: center;
@@ -425,7 +426,8 @@ summary::-webkit-details-marker {
   .sidebar-action,
   .settings-back,
   .task-project-heading,
-  .task-list-item {
+  .task-list-item,
+  .task-list-heading > button {
     min-height: 44px;
   }
 }
@@ -2840,14 +2842,23 @@ summary::-webkit-details-marker {
   }
 }
 
-.message-info-bar {
+/* The current action and the finished reply share the same text baseline
+   and leading space for the status icon or copy button. */
+.message-info-bar,
+.run-line {
   display: flex;
   min-width: 0;
-  max-width: 100%;
   min-height: 32px;
+  gap: 6px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-control);
+  line-height: 20px;
+}
+
+.message-info-bar {
+  max-width: 100%;
   flex-wrap: wrap;
   align-items: flex-start;
-  gap: 6px;
   opacity: 0;
   transition: opacity 120ms ease;
 }
@@ -2867,7 +2878,7 @@ summary::-webkit-details-marker {
 }
 
 .message-info-bar[data-role="assistant"] {
-  margin-top: 4px;
+  margin-top: 6px;
 }
 
 .message-info-metadata {
@@ -2877,11 +2888,8 @@ summary::-webkit-details-marker {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding-block: calc((32px - 1.4em) / 2);
-  color: var(--ui-content-muted);
-  font-size: var(--text-micro);
+  padding-block: 6px;
   font-variant-numeric: tabular-nums;
-  line-height: 1.4;
 }
 
 .message-info-metadata time {
@@ -3387,21 +3395,14 @@ summary::-webkit-details-marker {
  * Its height never changes, so nothing around it moves as steps follow. */
 .run-line {
   position: relative;
-  display: flex;
-  min-width: 0;
-  min-height: 28px;
   align-items: center;
-  gap: 8px;
-  color: var(--ui-content-muted);
-  font-size: var(--text-control);
-  line-height: 20px;
 }
 
 .run-line-body {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 8px;
+  gap: inherit;
 }
 
 /* The whole line opens; a file it names is a target of its own above that. */
@@ -3421,7 +3422,7 @@ summary::-webkit-details-marker {
 
 .run-line-icon {
   display: inline-flex;
-  width: 16px;
+  width: 32px;
   flex: none;
   justify-content: center;
   font-size: 14px;
@@ -3484,18 +3485,6 @@ summary::-webkit-details-marker {
   transform: rotate(90deg);
 }
 
-/* Right after a text a step usually starts at once: the line waits for it
- * in place, and says the Run works only when none came. */
-.run-stage[data-quiet="true"] > * {
-  animation: run-line-in 160ms ease-out 800ms backwards;
-}
-
-.run-stage[data-quiet="true"] > .run-line-text[data-live="true"] {
-  animation:
-    run-line-in 160ms ease-out 800ms backwards,
-    run-line-sweep 2.4s linear infinite;
-}
-
 @keyframes run-line-in {
   from {
     opacity: 0;
@@ -3528,7 +3517,7 @@ summary::-webkit-details-marker {
 }
 
 .run-steps {
-  margin: 2px 0 6px 7px;
+  margin: 2px 0 6px 15px;
   padding-left: 16px;
   border-left: 1px solid var(--ui-border);
 }
@@ -3537,6 +3526,15 @@ summary::-webkit-details-marker {
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.run-step {
+  min-height: 28px;
+  gap: 8px;
+}
+
+.run-step > .run-line-icon {
+  width: 16px;
 }
 
 .run-step-failed,
@@ -3580,13 +3578,11 @@ summary::-webkit-details-marker {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .run-line-body > .run-line-text,
-  .run-stage[data-quiet="true"] > * {
+  .run-line-body > .run-line-text {
     animation: none;
   }
 
-  .run-line-text[data-live="true"],
-  .run-stage[data-quiet="true"] > .run-line-text[data-live="true"] {
+  .run-line-text[data-live="true"] {
     color: inherit;
     background: none;
     animation: none;
@@ -7160,10 +7156,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   height: 28px;
 }
 
-.task-list .section-label {
-  padding-left: 10px;
-}
-
 .task-list-heading {
   display: flex;
   align-items: center;
@@ -7171,9 +7163,19 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   gap: 8px;
 }
 
-.task-list-heading > span {
-  color: var(--ui-content-muted);
-  font-size: var(--text-micro);
+.task-list-heading .section-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+}
+
+.task-list-heading .section-label:hover {
+  color: var(--ui-content-primary);
+  background: var(--ui-action-hover-surface);
 }
 
 .task-project[data-drop-target="true"],
@@ -11313,6 +11315,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-height: 0;
   flex: 1;
   overflow: hidden;
+  background: var(--ui-surface-content);
 }
 
 .task-panel-resource-view {
@@ -11321,7 +11324,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-width: 0;
   min-height: 0;
   flex-direction: column;
-  background: var(--ui-surface-canvas);
 }
 
 .task-panel-code {
@@ -11338,6 +11340,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .task-panel-preview-modes {
   padding: 0 12px;
+  background: var(--ui-surface-canvas);
 }
 
 .task-panel-preview-document,
@@ -11346,7 +11349,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-height: 0;
   flex: 1;
   overflow: auto;
-  background: var(--ui-surface-canvas);
 }
 
 .task-panel-preview-document {
@@ -11419,7 +11421,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   padding: 16px 8px;
   border-right: 1px solid var(--ui-border);
   color: var(--ui-content-muted);
-  background: var(--ui-surface-canvas);
+  background: var(--ui-surface-content);
   text-align: right;
   user-select: none;
 }
@@ -11538,7 +11540,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   flex: 1;
   overflow: auto;
   color: var(--ui-content-primary);
-  background: var(--ui-surface-canvas);
   font-size: var(--text-control);
   line-height: 1.75;
   tab-size: 4;
@@ -11550,7 +11551,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
-  background: var(--ui-surface-canvas);
 }
 
 .panel-scrim {
@@ -11686,7 +11686,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   height: 100%;
   min-width: 0;
   flex-direction: column;
-  background: var(--ui-surface-canvas);
 }
 .web-page-toolbar {
   display: flex;
@@ -11696,12 +11695,22 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   gap: 2px;
   padding: 6px 8px;
   border-bottom: 1px solid var(--ui-border);
+  background: var(--ui-surface-canvas);
 }
-/* Beside an open file tree it takes a line of its own, where its text shows. */
-.web-page-address {
+/* Beside an open file tree the location can take a line of its own. */
+.web-page-address,
+.web-page-file {
   min-width: 0;
   flex: 1 1 104px;
   margin: 0 4px;
+}
+.web-page-file {
+  overflow: hidden;
+  padding-inline: 12px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .web-page-notice {
   flex: none;
@@ -12575,9 +12584,8 @@ button.file-card:hover {
     var(--ui-content-muted) 75%,
     var(--ui-action-primary)
   );
-  --output-paper: light-dark(white, var(--ui-surface-panel));
+  --output-paper: var(--ui-surface-content);
   --output-hover: color-mix(in srgb, var(--output-ink) 7%, var(--output-paper));
-  background: var(--output-paper);
 }
 .task-panel-frame[data-list-search] .task-panel-header,
 .output-browser-body {
@@ -12764,12 +12772,11 @@ button.file-card:hover {
 /* Empty file panel: keep the tree control available above the launchers. */
 .task-panel-frame:has(.output-browser-empty)
   .task-panel-header:not(:has(.task-panel-tabs)) {
-  background: var(--ui-surface-panel);
+  background: var(--ui-surface-content);
   border-color: transparent;
 }
 
 .output-browser-empty {
-  --output-paper: var(--ui-surface-panel);
   --output-ink: var(--ui-content-muted);
   display: flex;
   flex-direction: column;
@@ -13332,25 +13339,6 @@ button.run-output-file,
 .mcp-authorization-failure code {
   font-size: inherit;
   white-space: pre-wrap;
-}
-
-.task-projects-heading .section-label,
-.task-recent-heading .section-label {
-  margin-inline-end: auto;
-}
-.task-projects-heading button[aria-expanded] svg,
-.task-recent-heading button svg {
-  transition: transform 160ms ease;
-}
-.task-projects-heading button[aria-expanded="false"] svg,
-.task-recent-heading button[aria-expanded="false"] svg {
-  transform: rotate(-90deg);
-}
-@media (prefers-reduced-motion: reduce) {
-  .task-projects-heading button[aria-expanded] svg,
-  .task-recent-heading button svg {
-    transition: none;
-  }
 }
 
 /* Skills and connectors share the Plugins entry and page navigation. */

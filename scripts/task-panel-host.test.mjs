@@ -663,26 +663,7 @@ const htmlTabs = () =>
   [
     ...document.querySelectorAll("#task-panel button[data-task-panel-tab-id]"),
   ].map((tab) => tab.textContent.trim());
-const views = () =>
-  Object.fromEntries(
-    [
-      ...document.querySelectorAll(
-        "#task-panel .task-panel-resource-view [role=tab]",
-      ),
-    ].map((tab) => [tab.textContent, tab.getAttribute("aria-selected")]),
-  );
-const view = (name) =>
-  act(async () =>
-    fireEvent.click(
-      [
-        ...document.querySelectorAll(
-          "#task-panel .task-panel-resource-view [role=tab]",
-        ),
-      ].find((tab) => tab.textContent === name),
-    ),
-  );
-const pageField = () =>
-  document.querySelector("#task-panel .web-page-address input");
+const pageFile = () => document.querySelector("#task-panel .web-page-file");
 
 /** The App with the outputs list open and its HTML file described. */
 async function renderOutputs(ctx) {
@@ -735,10 +716,10 @@ test("an HTML output opens as the web page it is, by its identity, and its tab f
   assert.equal("url" in request, false);
   // Nothing reads the source to show the page.
   assert.equal(app.named(command.preview).length, 0);
-  assert.deepEqual(views(), {
-    [t("web_page.title")]: "true",
-    [t("file_preview.source")]: "false",
-  });
+  assert.equal(
+    document.querySelector("#task-panel .task-panel-preview-modes") !== null,
+    false,
+  );
   await app.answer(command.openFilePage, {
     generation: "1",
     operationId: request.operationId,
@@ -759,8 +740,10 @@ test("an HTML output opens as the web page it is, by its identity, and its tab f
     problem: null,
   };
   await app.page(state);
-  assert.equal(pageField().value, "report.html");
-  assert.equal(pageField().readOnly, true);
+  assert.equal(pageFile()?.tagName, "SPAN");
+  assert.equal(pageFile()?.textContent, "report.html");
+  assert.equal(pageFile()?.title, "site/report.html");
+  assert.equal(addressField() !== null, false);
   assert.ok(htmlTabs().includes("report.html"));
 
   // The system browser gets the file by its identity, not an address.
@@ -783,8 +766,9 @@ test("an HTML output opens as the web page it is, by its identity, and its tab f
     file: null,
     title: "Sign in",
   });
-  assert.equal(pageField().value, "https://example.com/login");
-  assert.equal(pageField().readOnly, false);
+  assert.equal(pageFile() !== null, false);
+  assert.equal(addressField()?.value, "https://example.com/login");
+  assert.equal(addressField()?.readOnly, false);
   assert.ok(htmlTabs().includes("Sign in"));
   assert.ok(!htmlTabs().includes("report.html"));
 
@@ -792,7 +776,8 @@ test("an HTML output opens as the web page it is, by its identity, and its tab f
   await act(async () => fireEvent.click(await fileLink("the report")));
   await waitFor(() => assert.equal(app.named(command.openFilePage).length, 2));
   assert.equal(app.named(command.openFilePage)[1][1].pageId, request.pageId);
-  assert.equal(pageField().value, "report.html");
+  assert.equal(pageFile()?.textContent, "report.html");
+  assert.equal(addressField() !== null, false);
 
   // A window the page asks for on another file is that file's own tab.
   await app.answer(command.openFilePage, {
@@ -905,23 +890,35 @@ test("the source of an HTML output is read without opening its page", async (ctx
   await act(async () =>
     fireEvent.click(document.querySelector("#task-panel .run-output-more")),
   );
-  const source = await waitFor(() => {
-    const item = [...document.querySelectorAll('[role="menuitem"]')].find(
-      (entry) => entry.textContent === t("outputs.view_source"),
+  async function chooseMenuItem(label) {
+    const item = await waitFor(() => {
+      const found = [...document.querySelectorAll('[role="menuitem"]')].find(
+        (entry) => entry.textContent === t(label),
+      );
+      assert.ok(found);
+      return found;
+    });
+    await act(async () => fireEvent.click(item));
+  }
+  async function chooseTabMenuItem(label) {
+    const tab = document.querySelector(
+      '#task-panel [role="tab"][aria-selected="true"]',
     );
-    assert.ok(item);
-    return item;
-  });
-  await act(async () => fireEvent.click(source));
+    await act(async () =>
+      fireEvent.contextMenu(tab, { clientX: 5, clientY: 5 }),
+    );
+    await chooseMenuItem(label);
+  }
+  await chooseMenuItem("outputs.view_source");
   await waitFor(() => assert.equal(app.named(command.preview).length, 1));
-  assert.deepEqual(views(), {
-    [t("web_page.title")]: "false",
-    [t("file_preview.source")]: "true",
-  });
+  assert.equal(
+    document.querySelector("#task-panel .task-panel-preview-modes") !== null,
+    false,
+  );
   assert.equal(app.named(command.openFilePage).length, 0);
   // Asked for, the page opens; back at the source, the page stays as it is
   // and the source is read again.
-  await view(t("web_page.title"));
+  await chooseTabMenuItem("web_page.view");
   await waitFor(() => assert.equal(app.named(command.openFilePage).length, 1));
   const [, request] = app.named(command.openFilePage)[0];
   await app.answer(command.openFilePage, {
@@ -929,11 +926,12 @@ test("the source of an HTML output is read without opening its page", async (ctx
     operationId: request.operationId,
     state: "opened",
   });
-  await view(t("file_preview.source"));
-  assert.ok(pageField() === null);
+  await chooseTabMenuItem("outputs.view_source");
+  await waitFor(() => assert.equal(app.named(command.preview).length, 2));
+  assert.ok(pageFile() === null);
   assert.deepEqual(app.named(command.placePage).at(-1)[1].bounds, null);
-  await view(t("web_page.title"));
-  assert.ok(pageField() !== null);
+  await chooseTabMenuItem("web_page.view");
+  assert.equal(pageFile()?.textContent, "report.html");
   assert.equal(app.named(command.openFilePage).length, 1);
   assert.equal(app.named(command.closePage).length, 0);
 });

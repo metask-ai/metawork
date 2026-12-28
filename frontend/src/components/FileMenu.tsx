@@ -28,7 +28,9 @@ export type MenuFile = {
   /** False when the Host said it does not open it. Nobody asked when absent. */
   openable?: boolean;
   /** The delivery list can compare this file with the recorded delivery. */
-  delivery?: { opensInBrowser: boolean; viewSource?: () => void };
+  delivery?: { opensInBrowser: boolean };
+  /** Shows an HTML file in the requested mode in the Task Panel. */
+  viewHtml?: { mode: "page" | "source"; open: () => void };
   /**
    * Copies the image it is shown as, from what the interface already holds.
    * Null while there is none to copy, absent for anything but an image.
@@ -400,25 +402,37 @@ export function FileMenuScope({
                   </Menu.Item>
                 </>
               )}
-              {menu?.file.delivery && (
+              {menu && (menu.file.viewHtml || menu.file.delivery) && (
                 <>
                   <Menu.Separator />
-                  {menu.file.delivery.viewSource && (
+                  {menu.file.viewHtml && (
                     <Menu.Item
                       disabled={disabled(menu.file, "check")}
-                      onClick={menu.file.delivery.viewSource}
+                      onClick={menu.file.viewHtml.open}
                     >
-                      <Icon name="skill-file" />
-                      {t("outputs.view_source")}
+                      <Icon
+                        name={
+                          menu.file.viewHtml.mode === "source"
+                            ? "skill-file"
+                            : "globe"
+                        }
+                      />
+                      {t(
+                        menu.file.viewHtml.mode === "source"
+                          ? "outputs.view_source"
+                          : "web_page.view",
+                      )}
                     </Menu.Item>
                   )}
-                  <Menu.Item
-                    disabled={disabled(menu.file, "check")}
-                    onClick={() => void perform(menu.file, "check")}
-                  >
-                    <Icon name="check" />
-                    {t("outputs.check")}
-                  </Menu.Item>
+                  {menu.file.delivery && (
+                    <Menu.Item
+                      disabled={disabled(menu.file, "check")}
+                      onClick={() => void perform(menu.file, "check")}
+                    >
+                      <Icon name="check" />
+                      {t("outputs.check")}
+                    </Menu.Item>
+                  )}
                 </>
               )}
               {menu && pending.has(menu.file.displayPath) && (

@@ -98,5 +98,28 @@
     "contentTruncated": false,
     "redacted": false,
     "fileRefs": []
+  },
+  "skillTool": {
+    "id": "skill-1",
+    "order": "1",
+    "afterOutputCount": 0,
+    "name": "Skill",
+    "mcpToolName": null,
+    "connectorNamespace": null,
+    "approvalRequestId": null,
+    "bash": null,
+    "presentation": { "kind": "skill", "target": "frontend-design" },
+    "errorDetail": null,
+    "input": "{\"name\":\"frontend-design\",\"values\":[\"argument\"]}",
+    "progress": "",
+    "content": "Skill contents",
+    "state": "completed",
+    "isError": false,
+    "elapsedMs": "0",
+    "inputTruncated": false,
+    "progressTruncated": false,
+    "contentTruncated": false,
+    "redacted": false,
+    "fileRefs": []
   }
 }

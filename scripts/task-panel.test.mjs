@@ -1,7 +1,11 @@
 import { initialAppState, appReducer } from "../frontend/src/stores/store.ts";
-import { decodeProductStateFixture } from "./test-support/decode-product-state-fixture.mjs";
+import {
+  decodeProductStateFixture,
+  decodeRunToolsFixture,
+} from "./test-support/decode-product-state-fixture.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import {
+  processToolsFixture,
   runToolsCacheFor,
   runToolsLoaderFor,
   withToolSummaries,
@@ -3653,7 +3657,7 @@ const earlierOutput = {
   runId: "2",
 };
 
-test("inline reply files precede the all-outputs link, which leads only to outputs the reply does not show", () => {
+test("completed replies link to all outputs below their files, even for a single output", () => {
   const file = {
     id: "output-1",
     displayPath: "result.png",
@@ -3667,7 +3671,6 @@ test("inline reply files precede the all-outputs link, which leads only to outpu
     conversationOutputs: [earlierOutput, { ...file, runId: completed.id }],
   });
   const options = { outputsEnabled: true, onShowOutputs() {} };
-  // All there is shows in the reply already: the list would repeat it.
   const alone = render(
     taskContentElement(
       { ...value, conversationOutputs: value.conversationOutputs.slice(1) },
@@ -3676,9 +3679,12 @@ test("inline reply files precede the all-outputs link, which leads only to outpu
     ),
   );
   assert.ok(alone.container.querySelector("[data-output-id]"));
-  assert.ok(alone.container.querySelector(".run-outputs-link") === null);
+  assert.equal(
+    alone.container.querySelector(".run-outputs-link")?.textContent,
+    "View all outputs (1)",
+  );
   cleanup();
-  // A working turn has no link either, whatever came before it.
+  // A working turn has no link, whatever came before it.
   const working = render(
     taskContentElement(
       {
@@ -9090,24 +9096,9 @@ test("typed Run activity uses safe localized labels", () => {
   // Thinking and waiting read as one: the words do not switch between them.
   assert.match(thinkingContent, />正在处理</);
 
-  const writingTask = task({
-    currentRunId: "9",
-    currentRunPhase: "running",
-    runs: [
-      run({
-        phase: "running",
-        activity: { kind: "writing_response" },
-        terminal: null,
-      }),
-    ],
-  });
-  // Streaming text is its own progress: no action line beneath it.
-  const writingContent = renderTaskContent(writingTask, "zh-CN");
-  assert.doesNotMatch(writingContent, />正在输出内容</);
-  assert.doesNotMatch(writingContent, /run-stage/);
-
   for (const [activity, expected] of [
     [{ kind: "starting" }, "正在准备"],
+    [{ kind: "writing_response" }, "正在处理"],
     [{ kind: "executing_tools", inFlight: "2" }, "正在处理"],
     [
       { kind: "retrying_provider", attempt: "1", max: "2", delayMs: "50" },
@@ -9123,7 +9114,7 @@ test("typed Run activity uses safe localized labels", () => {
     });
     assert.match(
       renderTaskContent(activityTask, "zh-CN"),
-      new RegExp(`>${expected}<`),
+      new RegExp(`class="run-line-text" data-live="true">${expected}<`),
     );
     if (activity.kind === "retrying_provider") {
       assert.match(
@@ -9246,6 +9237,54 @@ test("an expanded group distinguishes MCP management from calling a server tool"
     ),
     ["管理 MCP 服务", "使用 连接器工具"],
   );
+});
+
+test("Skill names appear in the live line, summary and individual steps", () => {
+  const [skill] = decodeRunToolsFixture([processToolsFixture.skillTool]);
+  const group = (value) =>
+    localizedView(
+      createElement(RunProcess, {
+        ...runProcessProps(value),
+        expanded: true,
+        expandedToolIds: new Set([skill.id]),
+      }),
+      "zh-CN",
+    );
+  const view = render(group(run({ tools: [skill] })));
+  const lines = () =>
+    [...view.container.querySelectorAll(".run-line-text")].map(
+      (line) => line.textContent,
+    );
+  const words = "使用技能 frontend-design";
+  assert.deepEqual(lines(), [words, words]);
+  const detail = view.container.querySelector(".run-process-tool-detail");
+  assert.ok(detail.textContent.includes("argument"));
+  assert.ok(detail.textContent.includes("Skill contents"));
+
+  view.rerender(
+    group(
+      run({
+        phase: "running",
+        terminal: null,
+        activity: { kind: "executing_tools", inFlight: "1" },
+        tools: [{ ...skill, state: "running", content: "" }],
+      }),
+    ),
+  );
+  assert.equal(liveLine(), words);
+
+  const second = {
+    ...skill,
+    id: "skill-2",
+    order: "2",
+    input: '{"name":"review"}',
+    presentation: { kind: "skill", target: "review" },
+  };
+  view.rerender(group(run({ tools: [skill, second] })));
+  assert.deepEqual(lines(), ["使用技能 2 次", words, "使用技能 review"]);
+  view.rerender(group(run({ tools: [{ ...skill, presentation: null }] })));
+  assert.deepEqual(lines(), ["使用技能 1 次", "使用技能"]);
+  view.unmount();
 });
 
 /** A call of a connector's tool, as its record is kept. */
@@ -13101,7 +13140,6 @@ test("the conversation outputs link shows the file list without tabs until a pre
   };
   fixture.snapshot.capabilities.typedOutputs = true;
   fixture.snapshot.tasks[0].conversationOutputs = [
-    earlierOutput,
     { ...output, runId: fixture.snapshot.tasks[0].runs[0].id },
   ];
   fixture.snapshot.tasks[0].runs[0].outputs = [output];
@@ -13112,7 +13150,7 @@ test("the conversation outputs link shows the file list without tabs until a pre
     screen.queryByRole("button", { name: "Browse working directory files" }),
     null,
   );
-  fireEvent.click(screen.getByRole("button", { name: "View all outputs (2)" }));
+  fireEvent.click(screen.getByRole("button", { name: "View all outputs (1)" }));
   const panel = within(document.getElementById("task-panel"));
   assertOutputsWithoutTabs(panel);
   assert.equal(listings, 0);
@@ -19266,6 +19304,8 @@ test("a long tool run after commentary stays one line, then folds behind the ans
   // Minutes of tool progress after the commentary: every revision shows the
   // commentary and, below it, one line that says what goes on.
   const view = render(element(working(1), "1"));
+  const replyBar = () =>
+    view.container.querySelector('.message-info-bar[data-role="assistant"]');
   for (let minute = 1; minute <= 4; minute += 1) {
     if (minute > 1) view.rerender(element(working(minute), String(minute)));
     const said = screen.getByText(commentary);
@@ -19277,29 +19317,46 @@ test("a long tool run after commentary stays one line, then folds behind the ans
       "false",
     );
     assert.ok(view.container.querySelector(".run-stage") === null);
+    assert.equal(replyBar(), null);
     assert.ok(
       said.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING,
     );
   }
 
-  // While the answer streams, the text is the progress: no action line.
-  view.rerender(
-    element(
-      runWithProcess([finished], {
-        phase: "running",
-        terminal: null,
-        activity: { kind: "writing_response" },
-        output: { ...output, provisional: answer },
-      }),
-      "5",
-    ),
-  );
-  assert.ok(screen.getByText(answer));
-  assert.equal(
-    view.container.querySelector(".run-process-group").textContent,
-    "1 command run · 1 file read",
-  );
-  assert.ok(!view.container.querySelector(".run-stage"));
+  // The group settles. One live line stays below the text even if it stops
+  // growing while the model works or the Host finishes the turn.
+  let stage;
+  for (const [revision, kind, expected] of [
+    ["5", "writing_response", "Working"],
+    ["6", "waiting_model", "Working"],
+    ["7", "finalizing", "Finishing"],
+  ]) {
+    view.rerender(
+      element(
+        runWithProcess([finished], {
+          phase: "running",
+          terminal: null,
+          activity: { kind },
+          output: { ...output, provisional: answer },
+        }),
+        revision,
+      ),
+    );
+    assert.equal(
+      view.container.querySelector(".run-process-group").textContent,
+      "1 command run · 1 file read",
+    );
+    const line = view.container.querySelector(".run-stage");
+    assert.ok(line);
+    assert.equal(replyBar(), null);
+    stage ??= line;
+    assert.equal(line, stage);
+    assert.equal(liveLine(), expected);
+    assert.ok(
+      screen.getByText(answer).compareDocumentPosition(line) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  }
 
   // The finished Run folds the commentary and the group behind the answer.
   view.rerender(
@@ -19307,10 +19364,15 @@ test("a long tool run after commentary stays one line, then folds behind the ans
       runWithProcess([finished], {
         output: { ...output, response: answer, responseKind: "final" },
       }),
-      "6",
+      "8",
     ),
   );
   assert.ok(!view.container.querySelector(".run-stage"));
+  assert.ok(replyBar().querySelector(".message-info-copy"));
+  assert.equal(
+    replyBar().querySelector(".message-info-model").textContent,
+    "fixture-model",
+  );
   const fold = screen.getByRole("button", { name: /^Completed/ });
   assert.equal(fold.getAttribute("aria-expanded"), "false");
   assert.ok(!view.container.querySelector(".run-process-group"));

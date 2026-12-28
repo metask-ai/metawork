@@ -76,8 +76,8 @@ function ToolbarButton({
  * page is native and stands above the interface, so what this says about it
  * stays outside that room or takes the page's place.
  *
- * While the page shows a file the address field has the file's name, and is
- * not one to type in: the file has no address to give.
+ * While the page shows a file the toolbar displays its name. Web and empty
+ * tabs use an address field in the same spot.
  */
 export function WebPageView({
   pages,
@@ -135,8 +135,15 @@ export function WebPageView({
     return () => window.cancelAnimationFrame(focus);
   }, []);
 
+  const file = page?.file ?? null;
+  useEffect(() => {
+    if (file === null) return;
+    setTyped(null);
+    setNotAddress(false);
+  }, [file]);
+
   if (!page) return null;
-  const { address, file } = page;
+  const { address } = page;
   const shown = address !== null || file !== null;
   const openInBrowser = () => {
     setBrowserFailure(null);
@@ -200,56 +207,55 @@ export function WebPageView({
             <Icon name="refresh" />
           </ToolbarButton>
         )}
-        <form
-          className="web-page-address"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (file !== null) return;
-            const next = typedWebAddress(typed ?? address ?? "");
-            setNotAddress(next === null);
-            if (next === null) return;
-            setTyped(null);
-            setBrowserFailure(null);
-            pages.navigate(pageId, next);
-          }}
-        >
-          <Input
-            ref={field}
-            type="text"
-            inputMode="url"
-            autoComplete="off"
-            autoCapitalize="off"
-            spellCheck={false}
-            className="h-8 text-xs"
-            aria-label={t(file !== null ? "web_page.file" : "web_page.address")}
-            aria-invalid={notAddress || undefined}
-            placeholder={t("web_page.address_placeholder")}
-            readOnly={file !== null}
-            title={file ?? undefined}
-            value={
-              file !== null
-                ? (file.split("/").at(-1) ?? file)
-                : (typed ?? address ?? "")
-            }
-            onFocus={(event) => event.currentTarget.select()}
-            onChange={(event) => {
-              setTyped(event.target.value);
-              setNotAddress(false);
-            }}
-            onBlur={() => {
-              if (address === null) return;
-              setTyped(null);
-              setNotAddress(false);
-            }}
-            onKeyDown={(event) => {
-              // Escape first gives up what was typed, then closes the panel.
-              if (event.key !== "Escape" || typed === null) return;
+        {file !== null ? (
+          <span className="web-page-file" title={file}>
+            {file.split("/").at(-1) ?? file}
+          </span>
+        ) : (
+          <form
+            className="web-page-address"
+            onSubmit={(event) => {
               event.preventDefault();
+              const next = typedWebAddress(typed ?? address ?? "");
+              setNotAddress(next === null);
+              if (next === null) return;
               setTyped(null);
-              setNotAddress(false);
+              setBrowserFailure(null);
+              pages.navigate(pageId, next);
             }}
-          />
-        </form>
+          >
+            <Input
+              ref={field}
+              type="text"
+              inputMode="url"
+              autoComplete="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              className="h-8 text-xs"
+              aria-label={t("web_page.address")}
+              aria-invalid={notAddress || undefined}
+              placeholder={t("web_page.address_placeholder")}
+              value={typed ?? address ?? ""}
+              onFocus={(event) => event.currentTarget.select()}
+              onChange={(event) => {
+                setTyped(event.target.value);
+                setNotAddress(false);
+              }}
+              onBlur={() => {
+                if (address === null) return;
+                setTyped(null);
+                setNotAddress(false);
+              }}
+              onKeyDown={(event) => {
+                // Escape first gives up what was typed, then closes the panel.
+                if (event.key !== "Escape" || typed === null) return;
+                event.preventDefault();
+                setTyped(null);
+                setNotAddress(false);
+              }}
+            />
+          </form>
+        )}
         <ToolbarButton
           label={t("web_page.open_in_browser")}
           disabled={!shown}
