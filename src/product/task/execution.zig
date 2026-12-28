@@ -290,7 +290,7 @@ pub fn executeRun(context: *anyopaque) void {
 }
 
 /// Finds where the files of the Task's outputs went that are no longer at
-/// their paths, by the content each was last known with: so before the files
+/// their paths, by the file each was when it was shown: so before the files
 /// this Run showed are read again. Cut short, it says nothing of any.
 fn findMissingOutputs(run: *state.RunRecord, shown: []const agent.OutputReceipt, exiting: *const std.atomic.Value(bool)) void {
     const delivery = run.file_delivery orelse return;
