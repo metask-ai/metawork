@@ -8645,7 +8645,7 @@ test "an offscreen handover observed as handing over closes without a false unta
     try rig.host.control.watchShared(null, &.{});
     try std.testing.expect(rig.task(task_id).sharing == .closed);
     try std.testing.expect(!timer.armed and !rig.host.control.shared_watch.armed);
-    try metacodes.close();
+    // MetaCodes asked and never opened it: there is no Session to close.
     try metacodes.finish();
 }
 
