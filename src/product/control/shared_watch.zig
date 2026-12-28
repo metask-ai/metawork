@@ -84,6 +84,8 @@ const Entry = struct {
     /// The last look fell into a change of MetaWork's own and was not taken in.
     missed: bool = false,
     reading: bool = false,
+    /// Invalidates reads queued before this Task last closed.
+    opening_generation: u64 = 0,
     read_wanted: bool = false,
     read_not_before: i64 = 0,
     /// The hint of the last look, which a reading started now belongs to.
@@ -235,6 +237,7 @@ const Job = struct {
         },
         read: struct {
             target: Target,
+            opening_generation: u64,
             plan: reading.Plan,
             hint: facts.Hint,
             took_ms: i64 = 0,
@@ -242,6 +245,7 @@ const Job = struct {
         },
         adopted: struct {
             target: Target,
+            opening_generation: u64,
             places: Places,
             plan: reading.RangePlan,
             messages: reading.RangeError![]const access.Message = error.SessionUnreadable,
@@ -665,7 +669,10 @@ fn startLook(self: *Runtime, task_ids: []const u64) !void {
 /// asked for.
 pub fn read(self: *Runtime, task_id: u64) bool {
     const entry = self.shared_watch.entryOf(self.allocator, task_id) catch return false;
-    if (entry.reading) return true;
+    if (entry.reading) {
+        entry.read_wanted = true;
+        return true;
+    }
     // Opening waits for what it reads, and has a time limit.
     const opening = if (self.task_runtime.sharedTarget(task_id)) |target| target.state.* == .writer else false;
     if (!opening and shared_tasks.nowMs(self) < entry.read_not_before) {
@@ -686,6 +693,7 @@ pub fn read(self: *Runtime, task_id: u64) bool {
     };
     const queued = queue(self, arena, .{ .read = .{
         .target = .{ .task_id = task_id, .session_id = target.session_id.* },
+        .opening_generation = entry.opening_generation,
         .hint = entry.hint,
         .plan = .{
             .workspace = copied[0],
@@ -882,9 +890,12 @@ fn settle(self: *Runtime, job: *Job) bool {
         .read => |*done| {
             const entry = watch.entries.getPtr(done.target.task_id) orelse return false;
             entry.reading = false;
-            entry.read_not_before = readAgainAt(job.started_ms, done.took_ms);
+            if (entry.opening_generation != done.opening_generation) {
+                if (watch.screen == done.target.task_id and entry.read_wanted) _ = read(self, done.target.task_id);
+                return false;
+            }
             const now = current(self, done.target) orelse return false;
-            if (now.role == .closed) return false;
+            entry.read_not_before = readAgainAt(job.started_ms, done.took_ms);
             const content = if (done.content) |*value| value else null;
             const shown = if (content) |value| facts.ContentId.of(value.content_id) else null;
             if (shown == null) {
@@ -906,7 +917,7 @@ fn settle(self: *Runtime, job: *Job) bool {
             const entry = watch.entries.getPtr(done.target.task_id) orelse return false;
             entry.adopted.reading = false;
             const now = current(self, done.target);
-            const kept = now != null and now.?.role != .closed and
+            const kept = entry.opening_generation == done.opening_generation and now != null and
                 std.meta.eql(entry.adopted.places, @as(?Places, done.places)) and
                 keepAdopted(self, &entry.adopted, job.arena.state, done.messages);
             publish(self, done.target.task_id);
@@ -1061,7 +1072,7 @@ fn followAdopted(self: *Runtime, entry: *Entry, target: *const SharedTarget) voi
         adopted.not_before = 0;
     }
     if (!adopted.wanted or adopted.reading or watch.screen != target.task_id or shared_tasks.nowMs(self) < adopted.not_before) return;
-    if (readAdopted(self, target, places)) {
+    if (readAdopted(self, target, places, entry.opening_generation)) {
         adopted.wanted = false;
         adopted.reading = true;
     } else {
@@ -1070,7 +1081,7 @@ fn followAdopted(self: *Runtime, entry: *Entry, target: *const SharedTarget) voi
     }
 }
 
-fn readAdopted(self: *Runtime, target: *const SharedTarget, places: Places) bool {
+fn readAdopted(self: *Runtime, target: *const SharedTarget, places: Places, opening_generation: u64) bool {
     var arena: std.heap.ArenaAllocator = .init(self.allocator);
     const plan = planAdopted(arena.allocator(), target) catch {
         arena.deinit();
@@ -1078,6 +1089,7 @@ fn readAdopted(self: *Runtime, target: *const SharedTarget, places: Places) bool
     };
     return queue(self, arena, .{ .adopted = .{
         .target = .{ .task_id = target.task_id, .session_id = target.session_id.* },
+        .opening_generation = opening_generation,
         .places = places,
         .plan = plan,
     } });
@@ -1167,6 +1179,9 @@ pub fn leave(self: *Runtime, task_id: u64) void {
     if (self.task_runtime.sharedTarget(task_id).?.role != .closed) return;
     publishRow(self, task_id, remote);
     const entry = self.shared_watch.entries.getPtr(task_id) orelse return;
+    entry.opening_generation +%= 1;
+    entry.read_not_before = 0;
+    entry.read_wanted = false;
     if (entry.content) |*content| content.deinit(self.allocator);
     entry.content = null;
     entry.loaded = 0;

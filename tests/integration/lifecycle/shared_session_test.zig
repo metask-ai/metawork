@@ -8594,6 +8594,58 @@ test "a completed shared read after closing is discarded and a new view reads ag
     try metacodes.finish();
 }
 
+test "a read from before closing cannot fill a reopened view or delay its new read" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    try rig.takeElsewhere(&metacodes, &id);
+    try metacodes.run(1, "Turn 02");
+    stuck.hold_shared_read.store(true, .release);
+    defer stuck.shared_read_goes.set(io);
+    defer stuck.look_goes.set(io);
+    try rig.host.control.watchShared(task_id, &.{});
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (!stuck.shared_read_waiting.load(.acquire)) {
+        try rig.passWithoutTimers();
+        if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.ReadNeverStarted;
+    }
+    const entry = rig.host.control.shared_watch.entries.getPtr(task_id).?;
+    try rig.host.control.watchShared(null, &.{});
+    try std.testing.expect(rig.task(task_id).sharing == .closed);
+    try std.testing.expectEqual(@as(i64, 0), entry.read_not_before);
+    try metacodes.run(2, "Turn 03");
+    stuck.look_waiting.store(false, .release);
+    stuck.hold_look.store(true, .release);
+    try rig.host.control.watchShared(task_id, &.{});
+    // The reopened view needs a fresh read while the old one still owns the slot.
+    entry.read_wanted = true;
+    const previous_reads = stuck.shared_reads.load(.acquire);
+    stuck.hold_shared_read.store(false, .release);
+    stuck.shared_read_goes.set(io);
+    while (!stuck.look_waiting.load(.acquire) or (entry.reading and entry.read_wanted)) {
+        try rig.passWithoutTimers();
+        if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.StaleReadNeverReturned;
+    }
+    try std.testing.expect(!entry.read_wanted);
+    try std.testing.expect(entry.reading);
+    try std.testing.expect(entry.content == null);
+    try std.testing.expectEqual(@as(i64, 0), entry.read_not_before);
+    stuck.hold_look.store(false, .release);
+    stuck.look_goes.set(io);
+    while (stuck.shared_reads.load(.acquire) == previous_reads or entry.content == null) {
+        try rig.passWithoutTimers();
+        if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.NewReadNeverReturned;
+    }
+    try rig.expectText(task_id, entry.content.?.version, &.{"Turn 03"}, &.{});
+    try metacodes.close();
+    try metacodes.finish();
+}
+
 test "a shared Task left before release closes even when its one look comes back late" {
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
