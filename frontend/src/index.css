@@ -2840,14 +2840,23 @@ summary::-webkit-details-marker {
   }
 }
 
-.message-info-bar {
+/* The current action and the finished reply share the same text baseline
+   and leading space for the status icon or copy button. */
+.message-info-bar,
+.run-line {
   display: flex;
   min-width: 0;
-  max-width: 100%;
   min-height: 32px;
+  gap: 6px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-control);
+  line-height: 20px;
+}
+
+.message-info-bar {
+  max-width: 100%;
   flex-wrap: wrap;
   align-items: flex-start;
-  gap: 6px;
   opacity: 0;
   transition: opacity 120ms ease;
 }
@@ -2867,7 +2876,7 @@ summary::-webkit-details-marker {
 }
 
 .message-info-bar[data-role="assistant"] {
-  margin-top: 4px;
+  margin-top: 6px;
 }
 
 .message-info-metadata {
@@ -2877,11 +2886,8 @@ summary::-webkit-details-marker {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding-block: calc((32px - 1.4em) / 2);
-  color: var(--ui-content-muted);
-  font-size: var(--text-micro);
+  padding-block: 6px;
   font-variant-numeric: tabular-nums;
-  line-height: 1.4;
 }
 
 .message-info-metadata time {
@@ -3387,21 +3393,14 @@ summary::-webkit-details-marker {
  * Its height never changes, so nothing around it moves as steps follow. */
 .run-line {
   position: relative;
-  display: flex;
-  min-width: 0;
-  min-height: 28px;
   align-items: center;
-  gap: 8px;
-  color: var(--ui-content-muted);
-  font-size: var(--text-control);
-  line-height: 20px;
 }
 
 .run-line-body {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 8px;
+  gap: inherit;
 }
 
 /* The whole line opens; a file it names is a target of its own above that. */
@@ -3421,7 +3420,7 @@ summary::-webkit-details-marker {
 
 .run-line-icon {
   display: inline-flex;
-  width: 16px;
+  width: 32px;
   flex: none;
   justify-content: center;
   font-size: 14px;
@@ -3484,18 +3483,6 @@ summary::-webkit-details-marker {
   transform: rotate(90deg);
 }
 
-/* Right after a text a step usually starts at once: the line waits for it
- * in place, and says the Run works only when none came. */
-.run-stage[data-quiet="true"] > * {
-  animation: run-line-in 160ms ease-out 800ms backwards;
-}
-
-.run-stage[data-quiet="true"] > .run-line-text[data-live="true"] {
-  animation:
-    run-line-in 160ms ease-out 800ms backwards,
-    run-line-sweep 2.4s linear infinite;
-}
-
 @keyframes run-line-in {
   from {
     opacity: 0;
@@ -3528,7 +3515,7 @@ summary::-webkit-details-marker {
 }
 
 .run-steps {
-  margin: 2px 0 6px 7px;
+  margin: 2px 0 6px 15px;
   padding-left: 16px;
   border-left: 1px solid var(--ui-border);
 }
@@ -3537,6 +3524,15 @@ summary::-webkit-details-marker {
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.run-step {
+  min-height: 28px;
+  gap: 8px;
+}
+
+.run-step > .run-line-icon {
+  width: 16px;
 }
 
 .run-step-failed,
@@ -3580,13 +3576,11 @@ summary::-webkit-details-marker {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .run-line-body > .run-line-text,
-  .run-stage[data-quiet="true"] > * {
+  .run-line-body > .run-line-text {
     animation: none;
   }
 
-  .run-line-text[data-live="true"],
-  .run-stage[data-quiet="true"] > .run-line-text[data-live="true"] {
+  .run-line-text[data-live="true"] {
     color: inherit;
     background: none;
     animation: none;

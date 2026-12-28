@@ -9096,24 +9096,9 @@ test("typed Run activity uses safe localized labels", () => {
   // Thinking and waiting read as one: the words do not switch between them.
   assert.match(thinkingContent, />正在处理</);
 
-  const writingTask = task({
-    currentRunId: "9",
-    currentRunPhase: "running",
-    runs: [
-      run({
-        phase: "running",
-        activity: { kind: "writing_response" },
-        terminal: null,
-      }),
-    ],
-  });
-  // Streaming text is its own progress: no action line beneath it.
-  const writingContent = renderTaskContent(writingTask, "zh-CN");
-  assert.doesNotMatch(writingContent, />正在输出内容</);
-  assert.doesNotMatch(writingContent, /run-stage/);
-
   for (const [activity, expected] of [
     [{ kind: "starting" }, "正在准备"],
+    [{ kind: "writing_response" }, "正在处理"],
     [{ kind: "executing_tools", inFlight: "2" }, "正在处理"],
     [
       { kind: "retrying_provider", attempt: "1", max: "2", delayMs: "50" },
@@ -9129,7 +9114,7 @@ test("typed Run activity uses safe localized labels", () => {
     });
     assert.match(
       renderTaskContent(activityTask, "zh-CN"),
-      new RegExp(`>${expected}<`),
+      new RegExp(`class="run-line-text" data-live="true">${expected}<`),
     );
     if (activity.kind === "retrying_provider") {
       assert.match(
@@ -19319,6 +19304,8 @@ test("a long tool run after commentary stays one line, then folds behind the ans
   // Minutes of tool progress after the commentary: every revision shows the
   // commentary and, below it, one line that says what goes on.
   const view = render(element(working(1), "1"));
+  const replyBar = () =>
+    view.container.querySelector('.message-info-bar[data-role="assistant"]');
   for (let minute = 1; minute <= 4; minute += 1) {
     if (minute > 1) view.rerender(element(working(minute), String(minute)));
     const said = screen.getByText(commentary);
@@ -19330,29 +19317,46 @@ test("a long tool run after commentary stays one line, then folds behind the ans
       "false",
     );
     assert.ok(view.container.querySelector(".run-stage") === null);
+    assert.equal(replyBar(), null);
     assert.ok(
       said.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING,
     );
   }
 
-  // While the answer streams, the text is the progress: no action line.
-  view.rerender(
-    element(
-      runWithProcess([finished], {
-        phase: "running",
-        terminal: null,
-        activity: { kind: "writing_response" },
-        output: { ...output, provisional: answer },
-      }),
-      "5",
-    ),
-  );
-  assert.ok(screen.getByText(answer));
-  assert.equal(
-    view.container.querySelector(".run-process-group").textContent,
-    "1 command run · 1 file read",
-  );
-  assert.ok(!view.container.querySelector(".run-stage"));
+  // The group settles. One live line stays below the text even if it stops
+  // growing while the model works or the Host finishes the turn.
+  let stage;
+  for (const [revision, kind, expected] of [
+    ["5", "writing_response", "Working"],
+    ["6", "waiting_model", "Working"],
+    ["7", "finalizing", "Finishing"],
+  ]) {
+    view.rerender(
+      element(
+        runWithProcess([finished], {
+          phase: "running",
+          terminal: null,
+          activity: { kind },
+          output: { ...output, provisional: answer },
+        }),
+        revision,
+      ),
+    );
+    assert.equal(
+      view.container.querySelector(".run-process-group").textContent,
+      "1 command run · 1 file read",
+    );
+    const line = view.container.querySelector(".run-stage");
+    assert.ok(line);
+    assert.equal(replyBar(), null);
+    stage ??= line;
+    assert.equal(line, stage);
+    assert.equal(liveLine(), expected);
+    assert.ok(
+      screen.getByText(answer).compareDocumentPosition(line) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  }
 
   // The finished Run folds the commentary and the group behind the answer.
   view.rerender(
@@ -19360,10 +19364,15 @@ test("a long tool run after commentary stays one line, then folds behind the ans
       runWithProcess([finished], {
         output: { ...output, response: answer, responseKind: "final" },
       }),
-      "6",
+      "8",
     ),
   );
   assert.ok(!view.container.querySelector(".run-stage"));
+  assert.ok(replyBar().querySelector(".message-info-copy"));
+  assert.equal(
+    replyBar().querySelector(".message-info-model").textContent,
+    "fixture-model",
+  );
   const fold = screen.getByRole("button", { name: /^Completed/ });
   assert.equal(fold.getAttribute("aria-expanded"), "false");
   assert.ok(!view.container.querySelector(".run-process-group"));
