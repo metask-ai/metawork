@@ -1716,6 +1716,11 @@ pub const MissingOutputs = struct {
     }
 };
 
+pub fn settledMissingIndex(ids: []const [32]u8, needle: [32]u8) ?usize {
+    for (ids, 0..) |id, index| if (std.mem.eql(u8, id[0..], needle[0..])) return index;
+    return null;
+}
+
 pub const TrackedOutput = struct {
     id: [32]u8,
     locator: []u8,

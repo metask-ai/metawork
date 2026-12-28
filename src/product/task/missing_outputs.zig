@@ -13,12 +13,16 @@ pub const search_stop_check_ms: u64 = 10;
 pub const max_inflight_rename_scans: usize = 4;
 
 pub const Budget = struct {
-    context: *anyopaque,
-    now_fn: *const fn (*anyopaque) u64,
+    io: std.Io,
     deadline_ns: u64,
+    /// Deterministic time only in tests; production always uses the Io clock.
+    test_now_ns: ?*const u64 = null,
 
     fn expired(self: Budget) bool {
-        return self.now_fn(self.context) >= self.deadline_ns;
+        if (@import("builtin").is_test) {
+            if (self.test_now_ns) |now| return now.* >= self.deadline_ns;
+        }
+        return clockNs(self.io) >= self.deadline_ns;
     }
 };
 
@@ -188,16 +192,10 @@ const Background = struct {
     taken: bool = false,
     result: Result = .{},
 
-    fn now(context: *anyopaque) u64 {
-        const self: *Background = @ptrCast(@alignCast(context));
-        return clockNs(self.io);
-    }
-
     fn run(self: *Background) void {
         defer self.release();
         self.result = findWithBudget(self.arena.allocator(), &self.delivery, self.shown, self.tracked, &self.cancelled, .{
-            .context = self,
-            .now_fn = now,
+            .io = self.io,
             .deadline_ns = self.deadline_ns,
         }) catch .{};
         self.delivery.deinit();
@@ -607,10 +605,6 @@ test "what cannot be read is not taken for missing, and may be what is looked fo
 test "one deadline covers every missing output and leaves uncertain records alone" {
     const Clock = struct {
         now: u64 = 0,
-        fn read(context: *anyopaque) u64 {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            return self.now;
-        }
     };
     const Source = struct {
         clock: *Clock,
@@ -644,14 +638,14 @@ test "one deadline covers every missing output and leaves uncertain records alon
     const cancelled: Cancelled = .init(false);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const result = try findWithBudget(arena.allocator(), &delivery, &receipts, &.{}, &cancelled, .{ .context = &clock, .now_fn = Clock.read, .deadline_ns = 2_000_000_000 });
+    const result = try findWithBudget(arena.allocator(), &delivery, &receipts, &.{}, &cancelled, .{ .io = std.testing.io, .test_now_ns = &clock.now, .deadline_ns = 2_000_000_000 });
     try std.testing.expectEqual(@as(usize, 2), source.lists);
     try std.testing.expectEqual(@as(usize, 0), result.items.len);
     // A later Run starts from the beginning; both folders can then be proved
     // empty, with the same shared clock for the two outputs.
     clock.now = 0;
     source.advance = false;
-    const retry = try findWithBudget(arena.allocator(), &delivery, &receipts, &.{}, &cancelled, .{ .context = &clock, .now_fn = Clock.read, .deadline_ns = 2_000_000_000 });
+    const retry = try findWithBudget(arena.allocator(), &delivery, &receipts, &.{}, &cancelled, .{ .io = std.testing.io, .test_now_ns = &clock.now, .deadline_ns = 2_000_000_000 });
     try std.testing.expectEqual(@as(usize, 4), source.lists);
     try std.testing.expectEqual(@as(usize, 2), retry.items.len);
     try std.testing.expectEqualStrings("one/new.png", retry.items[0].now.?);
@@ -704,19 +698,14 @@ test "settled absence still stamps the original path and a restored file can be 
 }
 
 test "a renamed output is still found within the shared deadline" {
-    const Clock = struct {
-        fn read(_: *anyopaque) u64 {
-            return 0;
-        }
-    };
-    var clock: u8 = 0;
+    const now_ns: u64 = 0;
     var disk: Disk = .{ .files = &.{.{ .path = "images/new.png", .byte = 1 }} };
     const delivery = disk.delivery();
     const shown = [_]agent.OutputReceipt{try .init(@splat(1), "images/old.png", .{ .size_bytes = 4, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 })};
     const cancelled: Cancelled = .init(false);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const found = try findWithBudget(arena.allocator(), &delivery, &shown, &.{}, &cancelled, .{ .context = &clock, .now_fn = Clock.read, .deadline_ns = search_limit_ns });
+    const found = try findWithBudget(arena.allocator(), &delivery, &shown, &.{}, &cancelled, .{ .io = std.testing.io, .test_now_ns = &now_ns, .deadline_ns = search_limit_ns });
     try std.testing.expectEqual(@as(usize, 1), found.items.len);
     try std.testing.expectEqualStrings("images/new.png", found.items[0].now.?);
 }

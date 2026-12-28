@@ -968,7 +968,7 @@ pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edit
         // negative rename markers no longer have a record to describe.
         for (run.outputs.items) |output| {
             const id = std.fmt.bytesToHex(output.id, .lower);
-            if (std.mem.indexOfScalar([32]u8, task.settled_missing_output_ids.items, id)) |index|
+            if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id)) |index|
                 _ = task.settled_missing_output_ids.swapRemove(index);
         }
         // The one explicit resend a retired message gets is offered in its own

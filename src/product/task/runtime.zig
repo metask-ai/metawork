@@ -1329,7 +1329,7 @@ pub fn findTaskConst(self: *const Runtime, task_id: u64) ?*const task_state.Task
 
 fn forgetSettledPresentAtRunStart(task: *task_state.Task, tracked: []const task_state.TrackedOutput) void {
     for (tracked) |output| if (output.rename_settled and output.before != null) {
-        if (std.mem.indexOfScalar([32]u8, task.settled_missing_output_ids.items, output.id)) |index|
+        if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, output.id)) |index|
             _ = task.settled_missing_output_ids.swapRemove(index);
     };
 }
@@ -4976,11 +4976,11 @@ pub const Runtime = struct {
         if (run.pending_termination.load(.acquire) == .none) {
             if (task_events.adoptMissingOutputs(&context, task, run, execution.missing_outputs.items)) changed = true;
             for (execution.missing_outputs.recovered_ids) |id| {
-                if (std.mem.indexOfScalar([32]u8, task.settled_missing_output_ids.items, id)) |index|
+                if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id)) |index|
                     _ = task.settled_missing_output_ids.swapRemove(index);
             }
             for (execution.missing_outputs.settled_ids) |id| {
-                if (std.mem.indexOfScalar([32]u8, task.settled_missing_output_ids.items, id) == null)
+                if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id) == null)
                     task.settled_missing_output_ids.append(self.allocator, id) catch {};
             }
         }

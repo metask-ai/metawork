@@ -310,7 +310,7 @@ fn forgetSettledAt(task: *task_state.Task, path: []const u8) void {
     for (task.durable.runs) |*slot| if (slot.*) |*run| for (run.outputs.items) |*output| {
         if (output.redacted or !std.mem.eql(u8, output.locator, path)) continue;
         const id = std.fmt.bytesToHex(output.id, .lower);
-        if (std.mem.indexOfScalar([32]u8, task.settled_missing_output_ids.items, id)) |index|
+        if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id)) |index|
             _ = task.settled_missing_output_ids.swapRemove(index);
     };
 }
