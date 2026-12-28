@@ -603,6 +603,17 @@ test("the General section says in one row whether new Tasks are shared, where, o
     said.getByText(place);
     assert.equal(said.queryByRole("button"), null);
   }
+  // Nobody knows yet whether it can be used, and a folder on a share never is:
+  // nothing is promised of the next Tasks.
+  for (const reason of ["confirming", "unconfirmed"])
+    for (const [locale, promise] of [
+      ["en-US", /are shared\b/],
+      ["zh-CN", /会共享/],
+    ])
+      assert.doesNotMatch(
+        translate(locale, `settings.new_tasks_not_shared.${reason}_help`),
+        promise,
+      );
   // Turned off, the Tasks shared already are said to stay so.
   assert.match(
     text("settings.new_tasks_not_shared.turned_off"),

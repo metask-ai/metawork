@@ -8,6 +8,7 @@ import { createElement } from "react";
 import { createServer } from "vite";
 
 import { decodeAppSnapshot } from "../frontend/src/contracts/decode-contracts.ts";
+import { hostFixture } from "./test-support/host-fixture.mjs";
 import {
   productStateFixture,
   productViewFixture,
@@ -1564,6 +1565,20 @@ test("Stop and send that comes too late says so and moves nothing", async (ctx) 
   await app.publish();
   assert.equal(view.top(), 300);
   assert.equal(jumpShown(), true);
+});
+
+test("Stop and send says why the Run goes on while the last save is unconfirmed", async (ctx) => {
+  const { app, buttons } = await queuedBehindRun(ctx);
+  // The view is from before the Host lost track of a save.
+  fireEvent.click(buttons()[1]);
+  await waitFor(() =>
+    assert.equal(app.named(command.interruptWithInput).length, 1),
+  );
+  await app.answer(
+    command.interruptWithInput,
+    hostFixture("refused-meanwhile").interrupt,
+  );
+  await screen.findAllByText(t("queue.interrupt_history_unconfirmed"));
 });
 
 test("Stop and send is offered for a message that cannot be inserted, and not for a waiting retry", async (ctx) => {

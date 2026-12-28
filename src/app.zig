@@ -1398,6 +1398,7 @@ const App = struct {
                         control.drainFileChangeCompletions(
                             dispatcher.fileChangeDiffSink(),
                         );
+                        dispatcher.deliverModelChoices();
                     };
                 if (self.dispatcher) |dispatcher| if (dispatcher.connectedWindow() != null) {
                     try dispatcher.emitProductChanged();

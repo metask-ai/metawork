@@ -296,6 +296,10 @@ test("every reason an archive came to nothing is said, and only an archive's", (
     sharedArchiveRefusal(copy("archive", "in_use")),
     "shared.archive_refused.in_use",
   );
+  assert.equal(
+    sharedArchiveRefusal(copy("archive", "workspace_missing")),
+    "shared.archive_refused.workspace_missing",
+  );
 });
 
 test("going on from the shared copy is told until it is dismissed", () => {

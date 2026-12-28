@@ -150,11 +150,20 @@ pub fn planOpening(self: *const Runtime, task_id: u64, from_copy: bool) sharing.
 }
 
 /// Every Run that ended is known to be in the shared copy, but for what an
-/// edited message there replaced and what AgentCore took nothing of in.
+/// edited message there replaced, what AgentCore took nothing of in, and what it
+/// never had.
 pub fn allSaved(task: *const task_state.Task) bool {
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
-        if (run.refusedInput() == null and run.shared_copy != .saved and !task_policy.replacedInCopy(task, run)) return false;
+        if (run.refusedInput() == null and run.shared_copy != .saved and !task_policy.replacedInCopy(task, run) and !leftNoTrace(task, run)) return false;
     };
+    return true;
+}
+
+/// Whether AgentCore never had the Run, and the conversation is as it was. An
+/// edit had taken turns out of it by then: a checkpoint may still have those.
+fn leftNoTrace(task: *const task_state.Task, run: *const task_state.RunRecord) bool {
+    if (run.core_handoff.load(.acquire) != .not_handed) return false;
+    for (task.durable.runs) |*entry| if (entry.*) |*other| if (other.superseded_by_run_id == run.id) return false;
     return true;
 }
 
@@ -247,6 +256,7 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
             .input = inputDigest(run),
             .retries = run.input == .retry,
             .finished = terminal.phase != .interrupted,
+            .unbegun = run.core_handoff.load(.acquire) == .not_handed,
             .covered = run.coverage == .covered,
             .copy = run.shared_copy,
             .added = try addedDigests(arena.allocator(), run),
@@ -302,6 +312,7 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
     try task.durable.foreign_segments.ensureUnusedCapacity(allocator, result.segments.len);
     // What fails has failed; from here on everything is taken.
     task.shared_tail = null;
+    task.shared_tail_unread_ms = null;
     task.shared_boundary_before = null;
     if (turns.count != 0 or way != .fresh)
         try binding.setOwn(allocator, turns.content_id.slice(), result.own_count, turns.last_digest);

@@ -643,6 +643,44 @@ test("a native Workspace picker remains user-controlled instead of command-timed
   assert.deepEqual(await client.workspaces.choose(), { selected: false });
 });
 
+test("a Task's model and effort are waited for longer than a command, as the Host may keep them", async () => {
+  const kimi = { sourceId: "metask", modelId: "kimi-k3.1-pro" };
+  const client = new BridgeClient({
+    bridge: bridgeWith(
+      (command) =>
+        new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve(
+                command === "metawork.tasks.selectModel"
+                  ? {
+                      accepted: true,
+                      taskId: "11",
+                      selectionRevision: "2",
+                      reason: null,
+                    }
+                  : { accepted: false, taskId: "11", reason: "history_busy" },
+              ),
+            25,
+          ),
+        ),
+    ),
+    commandTimeoutMs: 5,
+  });
+  assert.equal(
+    (await client.tasks.selectModel("11", "1", kimi, "3", "4")).accepted,
+    true,
+  );
+  assert.equal(
+    (await client.tasks.setReasoningEffort("11", kimi, "low")).reason,
+    "history_busy",
+  );
+  await assert.rejects(
+    client.tasks.compact("11", "1"),
+    BridgeCommandTimeoutError,
+  );
+});
+
 test("MCP native approval remains user-controlled instead of command-timed", async () => {
   const client = new BridgeClient({
     bridge: bridgeWith(

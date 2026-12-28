@@ -7,6 +7,10 @@ import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
 
+import {
+  decodedTaskFields,
+  hostFixture,
+} from "./test-support/host-fixture.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 
 // The Composer's commands as the whole App runs them (features/composer):
@@ -107,6 +111,9 @@ const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
 const { AppConnection } = await vite.ssrLoadModule(
   "/src/services/connection.ts",
 );
+const { modelChangeTiming } = await vite.ssrLoadModule(
+  "/src/features/composer/TaskComposer.tsx",
+);
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
 
@@ -123,6 +130,7 @@ test.after(async () => {
 const t = (id, values) => translate("en-US", id, values);
 const command = {
   selectModel: "metawork.tasks.selectModel",
+  selectEffort: "metawork.tasks.setReasoningEffort",
   refreshWorkspaceCatalog: "metawork.workspaces.refreshSkillCatalog",
   archive: "metawork.tasks.archive",
   stop: "metawork.tasks.stop",
@@ -136,6 +144,7 @@ const fileCommand = {
   draftsWrite: "metawork.drafts.write",
   beginAdd: "metawork.attachments.beginAdd",
   cancelAdd: "metawork.attachments.cancelAdd",
+  release: "metawork.attachments.release",
   deleteInput: "metawork.tasks.deleteInput",
 };
 
@@ -421,6 +430,113 @@ test("a Task's model choice: a refusal reads the view before it says why; an acc
     reason: null,
   });
   assert.equal(app.refreshes.length, second + 1);
+});
+
+const modelTrigger = () => screen.getByRole("combobox", { name: "Model" });
+
+test("a model choice that waits for the Host says so on the button, which keeps the model that applies", async (ctx) => {
+  const delay = modelChangeTiming.delayMs;
+  modelChangeTiming.delayMs = 0;
+  ctx.after(() => (modelChangeTiming.delayMs = delay));
+  const app = await renderApp(ctx, { setup: secondModel });
+  const shown = modelTrigger().textContent;
+  await chooseModel("Second model");
+  await waitFor(() =>
+    assert.equal(modelTrigger().getAttribute("aria-busy"), "true"),
+  );
+  assert.equal(modelTrigger().title, t("task.model.changing"));
+  assert.equal(modelTrigger().textContent, shown);
+  // Nothing else can be chosen meanwhile, and the button keeps the focus.
+  assert.equal(modelTrigger().disabled, false);
+  await userEvent.setup({ document }).click(modelTrigger());
+  assert.equal(modelTrigger().getAttribute("aria-expanded"), "false");
+  assert.equal(app.named(command.selectModel).length, 1);
+
+  await app.viewsRead();
+  await app.answer(command.selectModel, modelRefused("history_busy"));
+  await app.viewsRead();
+  await waitFor(() =>
+    assert.equal(modelTrigger().getAttribute("aria-busy"), null),
+  );
+  assert.equal(modelTrigger().textContent, shown);
+  assert.ok(notices(t("mutation.reason.history_busy")) > 0, "told why");
+});
+
+for (const refused of hostFixture("refused-meanwhile").model)
+  test(`a model that is refused with ${refused.reason} says so, as the Host writes it`, async (ctx) => {
+    const app = await renderApp(ctx, { setup: secondModel });
+    await chooseModel("Second model");
+    await app.viewsRead();
+    await app.answer(command.selectModel, refused);
+    await app.viewsRead();
+    const why = t(`mutation.reason.${refused.reason}`);
+    await waitFor(() => assert.ok(notices(why) > 0, why));
+  });
+
+test("a file can be taken out of the draft while a model choice waits for the Host", async (ctx) => {
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (task, snapshot) => {
+      snapshot.capabilities.attachments.enabled = true;
+      task.runs = [finishedRun()];
+      secondModel(task, snapshot);
+    },
+  });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  const user = userEvent.setup({ document });
+  const names = ["one.txt", "two.txt"];
+  await user.click(screen.getByRole("button", { name: t("composer.add") }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: t("attachment.add") }),
+  );
+  await app.sent(fileCommand.beginAdd);
+  await app.answer(fileCommand.beginAdd, {
+    status: "ready",
+    attachments: names.map((displayName, index) => ({
+      token: `${index}`.repeat(48),
+      kind: "file",
+      displayName,
+      sizeBytes: "3",
+    })),
+  });
+  const remove = (name) =>
+    screen.queryByRole("button", { name: t("attachment.remove", { name }) });
+  await until(() => names.every((name) => remove(name) !== null), "the files");
+
+  await chooseModel("Second model");
+  await app.sent(command.selectModel);
+  await user.click(remove("one.txt"));
+  await app.sent(fileCommand.release);
+  assert.equal(app.named(fileCommand.release)[0][1].token, "0".repeat(48));
+  await app.answer(fileCommand.release, { released: true });
+  await until(() => remove("one.txt") === null, "the file to go");
+  assert.ok(remove("two.txt") !== null, "the other file stays");
+  assert.equal(app.named(command.selectModel).length, 1);
+});
+
+test("a model choice the Host answers soon shows no wait", async (ctx) => {
+  const delay = modelChangeTiming.delayMs;
+  modelChangeTiming.delayMs = 1_000_000;
+  ctx.after(() => (modelChangeTiming.delayMs = delay));
+  const app = await renderApp(ctx, { setup: secondModel });
+  await chooseModel("Second model");
+  await waitFor(() => assert.equal(app.named(command.selectModel).length, 1));
+  assert.equal(modelTrigger().getAttribute("aria-busy"), null);
+  await app.viewsRead();
+  await app.answer(command.selectModel, {
+    accepted: true,
+    taskId: "3",
+    selectionRevision: "2",
+    reason: null,
+  });
+  await app.viewsRead();
+  assert.equal(modelTrigger().getAttribute("aria-busy"), null);
 });
 
 test("a model choice whose answer is lost reads the view, then says it is unconfirmed", async (ctx) => {
@@ -883,6 +999,294 @@ test("an edit that can replace nothing any more comes back to the input, and the
     operationId: "edit",
   });
   assert.equal(composerInput().value, "as it was edited");
+});
+
+test("messages whose model was not taken come back to the input in their order, and it says that nothing was sent", async (ctx) => {
+  // Two of them as the Host writes them, and as the connection reads that.
+  const [one, two] = decodedTaskFields({
+    inputSubmissions: hostFixture("messages-returned"),
+  }).inputSubmissions;
+  const text = (value) => ({ kind: "text", text: value, redacted: false });
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (task) => {
+      task.runs = [finishedRun({ id: "9", input: text("before") })];
+      task.inputSubmissions = [
+        one,
+        {
+          ...one,
+          submission: { ...one.submission, operationId: "file" },
+          input: {
+            kind: "multimodal",
+            text: "with a file",
+            redacted: false,
+            skill: null,
+            attachments: [
+              {
+                kind: "file",
+                displayName: "one.txt",
+                sizeBytes: "3",
+                redacted: false,
+                canReference: false,
+              },
+            ],
+          },
+        },
+        two,
+      ];
+    },
+  });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  await until(
+    () => composerInput().value === "first\n\nsecond",
+    "both texts, in their order",
+  );
+  // The one with a file stays in the conversation, and says why.
+  assert.ok(
+    screen.queryAllByText(t("mutation.reason.model_not_changed")).length > 0,
+  );
+  await app.sent(fileCommand.draftsWrite);
+  const write = app.named(fileCommand.draftsWrite)[0][1];
+  await app.answer(fileCommand.draftsWrite, {
+    requestId: write.requestId,
+    outcome: "saved",
+  });
+  for (const [index, operationId] of ["one", "two"].entries()) {
+    await app.sent(fileCommand.deleteInput, index + 1);
+    assert.deepEqual(app.named(fileCommand.deleteInput)[index][1], {
+      taskId: "3",
+      operationId,
+    });
+    await app.answer(fileCommand.deleteInput, {
+      taskId: "3",
+      operationId,
+      deleted: true,
+      reason: null,
+    });
+  }
+  await until(
+    () => notices(t("task.model.messages_returned")) === 1,
+    "that nothing was sent",
+  );
+  assert.equal(app.named(fileCommand.deleteInput).length, 2);
+});
+
+test("an edit whose model was not taken comes back to the input, and it says that the original message stays", async (ctx) => {
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (task) => {
+      task.runs = [
+        finishedRun({
+          id: "9",
+          input: { kind: "text", text: "as it was", redacted: false },
+        }),
+      ];
+      // As the Host writes it, and as the connection reads that.
+      task.inputSubmissions = decodedTaskFields({
+        inputSubmissions: hostFixture("messages-returned"),
+      }).inputSubmissions.filter(
+        ({ reason }) => reason === "edit_model_not_changed",
+      );
+    },
+  });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  await until(
+    () => composerInput().value === "as it was edited",
+    "the edited text",
+  );
+  await app.sent(fileCommand.draftsWrite);
+  const write = app.named(fileCommand.draftsWrite)[0][1];
+  await app.answer(fileCommand.draftsWrite, {
+    requestId: write.requestId,
+    outcome: "saved",
+  });
+  await app.sent(fileCommand.deleteInput);
+  await app.answer(fileCommand.deleteInput, {
+    taskId: "3",
+    operationId: "edit",
+    deleted: true,
+    reason: null,
+  });
+  await until(
+    () => notices(t("task.model.edit_returned")) === 1,
+    "that the original message stays",
+  );
+});
+
+test("why the model stays and that nothing was sent with it are both told, until another model is chosen", async (ctx) => {
+  const app = await renderApp(ctx, { files: true, setup: secondModel });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  await chooseModel("Second model");
+  await app.sent(command.selectModel);
+  await app.answer(command.selectModel, modelRefused("history_busy"));
+  await app.viewsRead();
+  const why = () => notices(t("mutation.reason.history_busy"));
+  const nothingSent = () => notices(t("task.model.messages_returned"));
+  await until(() => why() === 1, "why the model stays");
+  assert.equal(nothingSent(), 0);
+
+  app.task.inputSubmissions = [
+    {
+      submission: {
+        operationId: "one",
+        receivedAtUnixMs: null,
+        presentationOrder: null,
+        anchorRunId: null,
+        afterOutputCount: 0,
+      },
+      input: { kind: "text", text: "first", redacted: false },
+      state: "failed",
+      reason: "model_not_changed",
+      retryAvailable: true,
+    },
+  ];
+  await app.publish();
+  await until(() => composerInput().value === "first", "its text");
+  await app.sent(fileCommand.draftsWrite);
+  const write = app.named(fileCommand.draftsWrite)[0][1];
+  await app.answer(fileCommand.draftsWrite, {
+    requestId: write.requestId,
+    outcome: "saved",
+  });
+  await app.sent(fileCommand.deleteInput);
+  await app.answer(fileCommand.deleteInput, {
+    taskId: "3",
+    operationId: "one",
+    deleted: true,
+    reason: null,
+  });
+  await until(() => nothingSent() === 1, "that nothing was sent");
+  assert.equal(why(), 1);
+
+  app.task.inputSubmissions = [];
+  await app.publish();
+  await app.viewsRead();
+  await chooseModel("Second model");
+  await app.sent(command.selectModel, 2);
+  await until(() => nothingSent() === 0, "the old notice to go");
+});
+
+test("that nothing was sent is told again after it was dismissed and another effort was not taken", async (ctx) => {
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (task, snapshot) => {
+      snapshot.models.providers[0].models[0].reasoningEffort = {
+        efforts: ["low", "high"],
+        selected: "high",
+      };
+      task.modelIntent = {
+        modelRef: { sourceId: "metask", modelId: "fixture-model" },
+        selectionRevision: "1",
+        state: "committed",
+      };
+      task.reasoningEffort = "high";
+    },
+  });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  const why = () => notices(t("model_picker.effort_history_busy"));
+  const nothingSent = () => notices(t("task.model.messages_returned"));
+  const user = userEvent.setup({ document });
+  /** Chooses the low effort, which the Host does not take. */
+  const refuseEffort = async (count) => {
+    act(() => modelTrigger().focus());
+    await user.keyboard("{ArrowDown}");
+    await user.click(
+      await screen.findByRole("button", { name: t("model_picker.details") }),
+    );
+    await user.click(await screen.findByRole("radio", { name: "Low" }));
+    await app.sent(command.selectEffort, count);
+    await until(() => nothingSent() === 0, "nothing of the last choice");
+    await app.answer(command.selectEffort, {
+      accepted: false,
+      taskId: "3",
+      reason: "history_busy",
+    });
+    await app.viewsRead();
+    await until(() => why() === 1, "why the effort stays");
+    await user.keyboard("{Escape}");
+    await until(
+      () => modelTrigger().getAttribute("aria-expanded") === "false",
+      "the menu to close",
+    );
+  };
+  /** The Host gives a message back for it, and lets go of its copy. */
+  const giveBack = async (operationId, count) => {
+    app.task.inputSubmissions = [
+      {
+        submission: {
+          operationId,
+          receivedAtUnixMs: null,
+          presentationOrder: null,
+          anchorRunId: null,
+          afterOutputCount: 0,
+        },
+        input: { kind: "text", text: operationId, redacted: false },
+        state: "failed",
+        reason: "model_not_changed",
+        retryAvailable: true,
+      },
+    ];
+    const written = app.named(fileCommand.draftsWrite).length;
+    await app.publish();
+    await app.sent(fileCommand.draftsWrite, written + 1);
+    const write = app.named(fileCommand.draftsWrite).at(-1)[1];
+    await app.answer(fileCommand.draftsWrite, {
+      requestId: write.requestId,
+      outcome: "saved",
+    });
+    await app.sent(fileCommand.deleteInput, count);
+    await app.answer(fileCommand.deleteInput, {
+      taskId: "3",
+      operationId,
+      deleted: true,
+      reason: null,
+    });
+    await until(() => nothingSent() === 1, "that nothing was sent");
+    app.task.inputSubmissions = [];
+    await app.publish();
+    await app.viewsRead();
+  };
+  await refuseEffort(1);
+  await giveBack("one", 1);
+  fireEvent.click(
+    [...document.querySelectorAll(".feedback-notice")]
+      .find((notice) =>
+        notice.textContent.includes(t("task.model.messages_returned")),
+      )
+      .querySelector(`button[aria-label="${t("feedback.dismiss")}"]`),
+  );
+  await until(() => nothingSent() === 0, "the dismissed notice to go");
+  // The input has the focus back a frame later, and would take the next key.
+  await until(
+    () => document.activeElement === composerInput(),
+    "the input to have the focus",
+  );
+  await refuseEffort(2);
+  await giveBack("two", 2);
 });
 
 test("a message that was too long waits for a Skill draft to go, then comes back", async (ctx) => {

@@ -136,6 +136,9 @@ pub const ModelSelectionReason = enum {
     model_changed,
     task_unavailable,
     task_busy,
+    history_busy,
+    history_unconfirmed,
+    approval_mode_changing,
     shutting_down,
     capacity_reached,
 };
@@ -149,6 +152,9 @@ pub fn modelSelectionReason(err: anyerror) ?ModelSelectionReason {
         error.TaskModelMismatch => .model_changed,
         error.UnknownTask, error.TaskClosing => .task_unavailable,
         error.TaskBusy, error.SessionNotIdle => .task_busy,
+        error.HistoryBusy => .history_busy,
+        error.HistoryUnconfirmed => .history_unconfirmed,
+        error.ApprovalModeChanging => .approval_mode_changing,
         error.ExecutorShuttingDown => .shutting_down,
         error.ProjectionCapacity, error.OutOfMemory => .capacity_reached,
         else => null,
@@ -265,7 +271,7 @@ pub fn failure(command: Command, err: anyerror) ?bool {
         .select_model => switch (modelSelectionReason(err) orelse return null) {
             // A store already unusable was recorded when it became so.
             .persistence_failed, .capacity_reached => true,
-            .persistence_unavailable, .persistence_outcome_unknown, .model_selection_changed, .model_changed, .task_unavailable, .task_busy, .shutting_down => false,
+            .persistence_unavailable, .persistence_outcome_unknown, .model_selection_changed, .model_changed, .task_unavailable, .task_busy, .history_busy, .history_unconfirmed, .approval_mode_changing, .shutting_down => false,
         },
         .compact => switch (compactReason(err) orelse return null) {
             .capacity_reached => true,

@@ -433,6 +433,7 @@ pub fn build(b: *std.Build) void {
     shared_sessions.addImport("lifecycle_fixture", lifecycle_fixture);
     const shared_restore_options = b.addOptions();
     shared_restore_options.addOptionPath("peer_path", shared_peer.getEmittedBin());
+    shared_restore_options.addOption([]const u8, "conversation_lost", @embedFile("frontend/src/contracts/__fixtures__/conversation-lost.fixture"));
     shared_restore_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the shared restore provider fixture"));
     shared_restore_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/edit_after_restore_provider.mjs"));
     shared_restore_options.addOption([]const u8, "connector_path", b.pathFromRoot("tests/fixtures/mcp_server.mjs"));
@@ -3992,6 +3993,8 @@ fn wireAgentCore(
     product_control_contract_fixture.addOption([]const u8, "output_action", @embedFile("frontend/src/contracts/__fixtures__/output-action.fixture"));
     product_control_contract_fixture.addOption([]const u8, "run_output", @embedFile("frontend/src/contracts/__fixtures__/run-output.fixture"));
     product_control_contract_fixture.addOption([]const u8, "history_unconfirmed", @embedFile("frontend/src/contracts/__fixtures__/history-unconfirmed.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "refused_meanwhile", @embedFile("frontend/src/contracts/__fixtures__/refused-meanwhile.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "messages_returned", @embedFile("frontend/src/contracts/__fixtures__/messages-returned.fixture"));
     product_control_contract_fixture.addOption([]const u8, "shared_folder", @embedFile("frontend/src/contracts/__fixtures__/shared-folder.fixture"));
     product_control_contract_fixture.addOption([]const u8, "product_view", @embedFile("frontend/src/contracts/__fixtures__/product-view.fixture"));
     product_control_contract_fixture.addOption([]const u8, "conversation_context", @embedFile("frontend/src/contracts/__fixtures__/conversation-context.fixture"));

@@ -13,13 +13,15 @@ type Returned = {
   submission: { operationId: string };
   input: RunView["input"];
   refusedInput?: RunView["refusedInput"];
+  reason?: WaitingInputView["reason"];
 };
 
 /**
  * Messages that belong back in the input, oldest first: those the Host did not
  * send because the conversation had gone on elsewhere, which the user sends
  * again after reading what is new, edits that can no longer replace their
- * message, and those the model has no room for, which the user shortens.
+ * message, those whose model was not taken, which the user sends again with one
+ * or the other, and those the model has no room for, which the user shortens.
  */
 export function returnedMessages(task: TaskView | null): Returned[] {
   const refused = (task?.runs ?? []).flatMap((run) =>
@@ -37,7 +39,9 @@ export function returnedMessages(task: TaskView | null): Returned[] {
     (record) =>
       record.state === "failed" &&
       (record.reason === "conversation_moved_on" ||
-        record.reason === "edit_continued_elsewhere"),
+        record.reason === "edit_continued_elsewhere" ||
+        record.reason === "model_not_changed" ||
+        record.reason === "edit_model_not_changed"),
   );
   return [...refused, ...moved];
 }

@@ -245,6 +245,17 @@ pub const Writer = struct {
         };
     }
 
+    /// When a model selection may be written, for one that would wait. The
+    /// writes in the way are those `blocked` names: one under way ends by
+    /// itself, one whose outcome is unknown may not.
+    pub fn modelIntentTurn(self: *const Writer) enum { now, after_write, selection_unknown, unknown } {
+        if (!self.blocked()) return .now;
+        const tasks = &self.controlConst().task_runtime;
+        if (tasks.modelIntentPending()) return .selection_unknown;
+        if (self.ordinary_unknown != null or self.background_unknown != null or tasks.approvalHistoryUnknown()) return .unknown;
+        return .after_write;
+    }
+
     /// An ordinary write, or a handoff that waits on it, has no known outcome.
     fn ordinaryPending(self: *const Writer) bool {
         return self.ordinary_unknown != null or self.pending_handoff != null;
@@ -261,6 +272,20 @@ pub const Writer = struct {
     /// before an opportunistic projection.
     pub fn requiredBlocked(self: *const Writer) bool {
         return self.backgroundBlocked() or self.ordinaryPending();
+    }
+
+    /// When a required commit may be made, for one that would wait. A write
+    /// under way ends by itself, one whose outcome is unknown may not.
+    pub fn requiredTurn(self: *const Writer) enum { now, after_write, unknown } {
+        if (!self.requiredBlocked()) return .now;
+        return if (self.outcomeUnknown()) .unknown else .after_write;
+    }
+
+    /// Whether nobody can tell yet if a write reached the store. No message
+    /// begins a Run before that is known.
+    pub fn outcomeUnknown(self: *const Writer) bool {
+        return self.ordinaryPending() or self.background_unknown != null or
+            self.controlConst().task_runtime.approvalHistoryUnknown();
     }
 
     /// The readback of `ordinary_unknown` decided: the write landed or it did
@@ -518,6 +543,9 @@ pub const Writer = struct {
     pub fn flushProjection(self: *Writer) void {
         self.pumpReadback();
         if (self.gate(.background_projection) != .open) return;
+        // A file added to the outputs waited for the lane. It is saved first,
+        // by the drain that follows this pass, and the rest with it.
+        if (self.controlConst().file_actions.waitsForHistory()) return;
         self.queueProjection() catch |err| switch (err) {
             error.QueueFull, error.TaskBusy => {},
             else => self.markWriteFailed(.unknown),

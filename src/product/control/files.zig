@@ -446,7 +446,8 @@ pub fn registrationLocation(self: *const Runtime, registration: file_action.Subj
 
 pub fn beginOutputRegistration(self: *Runtime, completion_id: u64, task_id: u64, run_id: u64, change_id: []const u8) FileActionAdmission {
     var ids: FileOperationIds = .{ .completion_id = completion_id, .task_id = task_id, .run_id = run_id };
-    if (self.history_writer.requiredBlocked()) return refuseFileAction(self, .register, ids, null, .busy, null);
+    // Behind a write under way it can wait, once the file is checked.
+    if (self.history_writer.requiredTurn() == .unknown) return refuseFileAction(self, .register, ids, null, .busy, null);
     const registration: file_action.Subject.Registration = .{ .task_id = task_id, .run_id = run_id, .change_id = change_id };
     const location = registrationLocation(self, registration) catch |err|
         return refuseFileAction(self, .register, ids, null, fileActionAuthorityState(err), .{ .stage = .authority, .err = err });
@@ -630,6 +631,8 @@ pub fn hasFileActions(self: *const Runtime) bool {
 }
 
 pub fn drainFileActions(self: *Runtime, sink: FileActionSink) void {
+    const waited = self.file_actions.waitsForHistory();
+    self.file_actions.resumeWaiting();
     self.file_actions.expire(self.io);
     while (self.file_actions.awaitingPublication()) |publication| {
         const state = if (!sink.request_active_fn(sink.context, publication.completion_id)) FileActionState.cancelled else if (revalidateFileAction(self, publication.input)) |_| FileActionState.ready else |err| fileActionAuthorityState(err);
@@ -646,6 +649,10 @@ pub fn drainFileActions(self: *Runtime, sink: FileActionSink) void {
                 state = fileActionAuthorityState(err);
                 failure = .{ .stage = .authority, .err = err };
             }
+        }
+        if (state == .ready and taken.input.subject == .registration and self.history_writer.requiredTurn() == .after_write) {
+            if (self.file_actions.waitForHistory(self.io, taken)) continue;
+            state = .busy;
         }
         if (state == .ready) state = switch (taken.input.subject) {
             .registration => registerInspectedOutput(self, taken.input, taken.job.inspected.?, &failure),
@@ -671,6 +678,8 @@ pub fn drainFileActions(self: *Runtime, sink: FileActionSink) void {
         self.file_actions.release(taken);
         sink.complete_fn(sink.context, .{ .completion_id = completion_id, .state = state, .committed = taken.committed });
     }
+    // The writer left its own write until this was over.
+    if (waited and !self.file_actions.waitsForHistory()) _ = self.change_notifier.notify();
 }
 
 pub fn fileSaveCommitted(self: *const Runtime, completion_id: u64) bool {

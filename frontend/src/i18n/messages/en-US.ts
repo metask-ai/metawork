@@ -54,6 +54,12 @@ export const enUS = {
     "The reasoning effort wasn't saved; the previous one still applies.",
   "model_picker.effort_unconfirmed":
     "It isn't confirmed that the reasoning effort was saved. Recover the task history before you send.",
+  "model_picker.effort_history_busy":
+    "The task history is still being saved, so the reasoning effort wasn't changed. Try again.",
+  "model_picker.effort_history_unconfirmed":
+    "It isn't confirmed that the task history was saved, so the reasoning effort wasn't changed. Recover the task history first.",
+  "model_picker.effort_approval_changing":
+    "The approval mode is being changed, so the reasoning effort wasn't. Try again when that is done.",
   "model_picker.effort_read_failed":
     "Your saved reasoning effort cannot be read right now, so it cannot be changed. The original file was not changed. Restart MetaWork to try again.",
   "task.project_change_body":
@@ -1467,6 +1473,8 @@ export const enUS = {
   "run.placeholder_archived": "Restore this task to continue",
   "run.placeholder_closing": "This task is ending",
   "run.placeholder_unavailable": "This task cannot continue right now",
+  "run.placeholder_conversation_lost":
+    "This task's conversation can't be recovered, so it can't go on. You can still view and copy it; start a new task to continue",
   "run.placeholder_execution_rebind_required":
     "The current execution cannot run this conversation. Switch to an account or connection that supports the task model",
   "run.placeholder_history_read_only":
@@ -1487,6 +1495,8 @@ export const enUS = {
   "queue.insert_now_shortcut": "Insert now ({shortcut})",
   "queue.interrupt": "Stop and send",
   "queue.interrupt_run_changed": "The run you wanted to stop has ended",
+  "queue.interrupt_history_unconfirmed":
+    "The last save is still being confirmed. This message could not be sent before that, so the run goes on",
   "queue.inserting": "Inserting…",
   "queue.starting": "Starting…",
   "queue.sending": "Sending…",
@@ -2393,7 +2403,7 @@ export const enUS = {
     "Browser profiles (cookies, passwords, history)",
   "approval.place.os_credentials": "System credential store",
   "approval.place.metawork_data":
-    "MetaWork data (other tasks' records, settings and logs)",
+    "MetaWork or MetaCodes data (records of other conversations, settings and logs)",
   "approval.why_again": "Why MetaWork is asking again",
   "approval.reason_allowed_once":
     "The previous approval applied only to that request.",
@@ -2569,11 +2579,11 @@ export const enUS = {
   "settings.new_tasks_not_shared.confirming":
     "MetaWork is still checking whether the shared folder can be used:",
   "settings.new_tasks_not_shared.confirming_help":
-    "Once it can, the tasks you create from then on are shared. Those created before that are not. Tasks that are already shared can go on from then too.",
+    "New tasks work as usual. Those you create now are kept in MetaWork alone. Tasks that are already shared can go on once it is found to be usable.",
   "settings.new_tasks_not_shared.unconfirmed":
     "The shared folder could not be checked in time. MetaWork is not using it for now:",
   "settings.new_tasks_not_shared.unconfirmed_help":
-    "Reopen MetaWork. Once the shared folder can be used, the tasks you create from then on are shared. Those created before that are not.",
+    "Reopen MetaWork to have it checked again. New tasks work as usual. Those you create now are kept in MetaWork alone.",
   "settings.new_tasks_not_shared.network_path":
     "The shared folder is on a network location. MetaWork does not use it:",
   "settings.new_tasks_not_shared.network_path_help":
@@ -2908,6 +2918,21 @@ export const enUS = {
   "mutation.reason.persistence_outcome_unknown":
     "The model selection save is unconfirmed. Recover task history before sending.",
   "mutation.reason.task_busy": "This task is already working.",
+  "mutation.reason.history_busy":
+    "The task history is still being saved, so the model wasn't changed. Try again.",
+  "mutation.reason.history_unconfirmed":
+    "It isn't confirmed that the task history was saved, so the model wasn't changed. Recover the task history first.",
+  "mutation.reason.approval_mode_changing":
+    "The approval mode is being changed, so the model wasn't. Try again when that is done.",
+  "task.model.changing": "Changing the model…",
+  "task.model.messages_returned":
+    "The model or effort was not changed, so the waiting messages were not sent. Their text is back in the input.",
+  "task.model.edit_returned":
+    "The model or effort was not changed, so the waiting messages were not sent. Their text is back in the input. The original message was not changed: to replace it, edit it again.",
+  "mutation.reason.model_not_changed":
+    "The model or effort was not changed, so this message was not sent. You can send it again.",
+  "mutation.reason.edit_model_not_changed":
+    "The model or effort was not changed, so this edit was not sent. The original message was not changed: to replace it, edit it again. Sent again, this one is a new message.",
   "mutation.reason.no_history": "Run this task once before compacting context.",
   "mutation.reason.catalog_loading":
     "Capabilities are refreshing. Please wait a moment and try again.",
@@ -3452,6 +3477,8 @@ export const enUS = {
     "Not archived: this conversation is busy. Try again in a moment.",
   "shared.archive_refused.folder":
     "Not archived: the shared conversation folder is unavailable. Try again when it is back.",
+  "shared.archive_refused.workspace_missing":
+    "Not archived: the task's working folder is gone. Put the folder back and try again.",
   "shared.archive_refused.failed":
     "Not archived: the shared conversation folder could not be written. Try again.",
   "shared.messages.metacodes": "Continued in MetaCodes",

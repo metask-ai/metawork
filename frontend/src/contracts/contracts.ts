@@ -1759,6 +1759,8 @@ export const sendInputReasons = [
   "conversation_moved_on",
   "edit_continued_elsewhere",
   "shared_conversation_unavailable",
+  "model_not_changed",
+  "edit_model_not_changed",
 ] as const;
 export type SendInputReason = (typeof sendInputReasons)[number];
 /** What the user chose for a message sent while a Run is running. */
@@ -1797,7 +1799,11 @@ export type InterruptInputResult = { taskId: string; operationId: string } & (
   | { accepted: true; reason: null }
   | {
       accepted: false;
-      reason: InsertBlocker | "run_changed" | "task_unavailable";
+      reason:
+        | InsertBlocker
+        | "run_changed"
+        | "history_unconfirmed"
+        | "task_unavailable";
     }
 );
 export const withdrawInputReasons = [
@@ -2181,6 +2187,8 @@ export type TaskView = {
     | "authority_unavailable"
     | "runtime_unavailable"
     | "history_read_only"
+    /** Nothing has the conversation any more: it never goes on. */
+    | "conversation_lost"
     | null;
   continuationRecoveryAvailable: boolean;
   archived: boolean;
@@ -3283,6 +3291,10 @@ export type TaskModelSelectionReason =
   | "model_selection_changed"
   | "task_unavailable"
   | "task_busy"
+  /** The history was still being saved when the choice had waited its limit. */
+  | "history_busy"
+  | "history_unconfirmed"
+  | "approval_mode_changing"
   | "shutting_down"
   | "capacity_reached";
 export type TaskModelSelectionResult =

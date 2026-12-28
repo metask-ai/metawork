@@ -50,6 +50,12 @@ export const zhCN: Record<MessageId, string> = {
   "model_picker.effort_not_saved": "推理强度没有保存，仍按原来的设置。",
   "model_picker.effort_unconfirmed":
     "推理强度的保存结果尚未确认，请恢复任务历史后再发送。",
+  "model_picker.effort_history_busy":
+    "任务历史还在保存，推理强度没有改，请再试一次。",
+  "model_picker.effort_history_unconfirmed":
+    "上一次保存任务历史的结果还没有确认，推理强度没有改。请先恢复任务历史。",
+  "model_picker.effort_approval_changing":
+    "正在切换审批模式，推理强度没有改，请等切换完成后再试。",
   "model_picker.effort_read_failed":
     "暂时无法读取已保存的推理强度，这次不能更改。原文件没有改动，请重启 MetaWork 再试。",
   "task.project_change_body": "更改所属项目会保留这条会话的工作目录。",
@@ -1300,6 +1306,8 @@ export const zhCN: Record<MessageId, string> = {
   "run.placeholder_archived": "恢复此任务后才能继续",
   "run.placeholder_closing": "此任务正在结束",
   "run.placeholder_unavailable": "当前任务暂时无法继续",
+  "run.placeholder_conversation_lost":
+    "此任务的对话已无法恢复，不能继续发送；之前的内容仍可查看和复制，请新建任务继续",
   "run.placeholder_execution_rebind_required":
     "当前执行配置无法承载此会话，请切换到支持该任务模型的账号或连接",
   "run.placeholder_history_read_only":
@@ -1316,6 +1324,8 @@ export const zhCN: Record<MessageId, string> = {
   "queue.insert_now_shortcut": "立即插入 ({shortcut})",
   "queue.interrupt": "停止本轮并发送",
   "queue.interrupt_run_changed": "你要停的那一轮已经结束",
+  "queue.interrupt_history_unconfirmed":
+    "正在确认上一次保存，确认前这条发不出去，所以先不停止这一轮",
   "queue.inserting": "正在插入…",
   "queue.starting": "正在开始…",
   "queue.sending": "发送中…",
@@ -2109,7 +2119,7 @@ export const zhCN: Record<MessageId, string> = {
   "approval.place.browser_profiles": "浏览器资料（Cookie、密码、浏览记录）",
   "approval.place.os_credentials": "系统凭据库",
   "approval.place.metawork_data":
-    "MetaWork 的数据（其他任务的记录、设置和日志）",
+    "MetaWork 或 MetaCodes 的数据（其他对话的记录、设置和日志）",
   "approval.why_again": "为什么 MetaWork 再次询问",
   "approval.reason_allowed_once": "上次批准仅对当次请求有效。",
   "approval.reason_denied_once": "上次拒绝仅对当次请求有效。",
@@ -2269,11 +2279,11 @@ export const zhCN: Record<MessageId, string> = {
   "settings.new_tasks_not_shared.confirming":
     "MetaWork 正在确认共享文件夹能不能用：",
   "settings.new_tasks_not_shared.confirming_help":
-    "确认能用以后，新建的任务会共享；在那之前新建的任务不会。已经共享的任务也要等到那时才能继续。",
+    "新任务照常能用，现在新建的只保存在 MetaWork。已经共享的任务要等确认能用后才能继续。",
   "settings.new_tasks_not_shared.unconfirmed":
     "共享文件夹没有及时确认好，MetaWork 这次先不使用它：",
   "settings.new_tasks_not_shared.unconfirmed_help":
-    "请重新打开 MetaWork。共享文件夹能用以后，新建的任务会共享；在那之前新建的任务不会。",
+    "重新打开 MetaWork 会再确认一次。新任务照常能用，现在新建的只保存在 MetaWork。",
   "settings.new_tasks_not_shared.network_path":
     "共享文件夹在网络位置，MetaWork 不使用它：",
   "settings.new_tasks_not_shared.network_path_help":
@@ -2566,6 +2576,21 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.persistence_outcome_unknown":
     "模型选择的保存结果尚未确认，请恢复任务历史后再发送。",
   "mutation.reason.task_busy": "该任务正在执行中。",
+  "mutation.reason.history_busy":
+    "任务历史还在保存，模型没有换成，请再试一次。",
+  "mutation.reason.history_unconfirmed":
+    "上一次保存任务历史的结果还没有确认，模型没有换成。请先恢复任务历史。",
+  "mutation.reason.approval_mode_changing":
+    "正在切换审批模式，模型没有换成，请等切换完成后再试。",
+  "task.model.changing": "正在换模型…",
+  "task.model.messages_returned":
+    "模型或推理强度没有换成，等着的消息没有发出，文字已放回输入框。",
+  "task.model.edit_returned":
+    "模型或推理强度没有换成，等着的消息没有发出，文字已放回输入框。原消息没有改动，要替换请重新编辑。",
+  "mutation.reason.model_not_changed":
+    "模型或推理强度没有换成，这条消息没有发出，可以重发。",
+  "mutation.reason.edit_model_not_changed":
+    "模型或推理强度没有换成，改好的这条没有发出。原消息没有改动，要替换请重新编辑；重发会成为一条新消息。",
   "mutation.reason.no_history": "请先运行一次任务，再压缩上下文。",
   "mutation.reason.catalog_loading": "相关能力目录正在刷新，请稍后重试。",
   "mutation.reason.catalog_unavailable": "当前工作区或任务无法使用技能。",
@@ -3037,6 +3062,8 @@ export const zhCN: Record<MessageId, string> = {
   "shared.archive_refused.busy": "没有归档：这条会话正忙。请稍后再试。",
   "shared.archive_refused.folder":
     "没有归档：共享会话目录不可用。目录恢复后再试。",
+  "shared.archive_refused.workspace_missing":
+    "没有归档：任务的工作目录不在了。把文件夹放回原处再试。",
   "shared.archive_refused.failed":
     "没有归档：没能写进共享会话目录。请再试一次。",
   "shared.messages.metacodes": "在 MetaCodes 里继续的内容",

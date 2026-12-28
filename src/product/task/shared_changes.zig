@@ -10,7 +10,8 @@
 //! What may be interrupted, and what the next start then does:
 //! - a deletion, by its mark in the history: it goes on;
 //! - a title, by differing from the one both sides agreed on: it is written;
-//! - an archive mark the shared copy has and the Task has not: it is taken.
+//! - an archive mark the shared copy has and the Task has not: it is taken;
+//! - one only the Task has, as its Workspace was gone: it is written, once.
 
 const std = @import("std");
 const agent = @import("metawork_agent_contract");
@@ -88,7 +89,8 @@ fn whyNow(task: *const Task) manage.Why {
         .viewer => |viewer| switch (viewer.remote) {
             // Until somebody has looked, it may have been MetaWork itself.
             .held => if (viewer.observed_at_ms == null) .busy else .in_use,
-            .unobserved => .in_use,
+            // It is being opened, or changed already.
+            .unobserved => .busy,
             .handing_over => .handing_over,
             .deleted => .deleted,
             .root => |problem| manage.whyRoot(problem),
@@ -129,7 +131,8 @@ pub const ArchiveRequest = enum {
 pub fn requestArchive(task: *Task, archived: bool) ArchiveRequest {
     if (task.durable.shared.bindingConst() == null) return .not_shared;
     const progress = &task.shared_progress;
-    if (progress.asking != null and progress.asking.?.change == .archive or !manage.allowed(task.sharing, .archive, clock(task))) {
+    const asked = if (progress.asking) |asking| asking.change == .archive and !asking.by_itself else false;
+    if (asked or !manage.allowed(task.sharing, .archive, clock(task))) {
         progress.refused = .{ .change = .archive, .why = whyNow(task) };
         return .refused;
     }
@@ -183,6 +186,34 @@ pub fn prepareNext(self: *Runtime, now_ms: i64) ?Prepared {
             .delete => .delete,
         }, .when = .of(task.sharing) };
         task.shared_progress.asked = prepared.serial;
+        return prepared;
+    }
+    return prepareLateArchive(self);
+}
+
+/// An archive mark only the Task had when MetaWork last ended: its Workspace was
+/// gone then. AgentCore is asked once after the start, for one Task at a time and
+/// behind everything somebody waits for. Off screen only: a Task on screen is
+/// looked at, and that has it written (`follow`). Whatever the shared copy has by
+/// now, the mark is what it lacks: of two marks only one can be another.
+fn prepareLateArchive(self: *Runtime) ?Prepared {
+    for (self.tasks) |entry| if (entry) |task| if (task.shared_progress.asking != null) return null;
+    for (self.tasks) |entry| {
+        const task = entry orelse continue;
+        const progress = &task.shared_progress;
+        if (!progress.archive_unasked) continue;
+        const binding = task.durable.shared.bindingConst() orelse continue;
+        const synced = binding.synced orelse continue;
+        if (synced.archived == task.durable.archived) {
+            progress.archive_unasked = false;
+            continue;
+        }
+        if (!binding.published or binding.deleting or task.deletion != .idle or task.read_only_history != null or
+            progress.archive != null or task.sharing != .closed or task.runtime.hasAttachedSession() or task.runtime.hasClosingSession()) continue;
+        const prepared = prepare(self, task, binding, .{ .set_archived = task.durable.archived }) catch return null;
+        progress.archive_unasked = false;
+        progress.asking = .{ .serial = prepared.serial, .change = .archive, .by_itself = true };
+        progress.asked = prepared.serial;
         return prepared;
     }
     return null;
@@ -371,9 +402,18 @@ pub fn settle(self: *Runtime, prepared: *const Prepared, outcome: saved_change.O
     switch (prepared.change) {
         .delete => |*version| return settleDeletion(task, binding, answer, ContentId.of(version.slice()).?),
         .set_archived => |archived| {
+            if (asking.by_itself) {
+                // The Workspace is still gone, or somebody has the conversation:
+                // the next start asks again, or a look has it written. What the
+                // user asked for since goes next.
+                const synced = if (binding.synced) |*value| value else return .{};
+                if (answer != .done) return .{};
+                synced.archived = archived;
+                return .{ .durable = true };
+            }
             if (progress.archive != archived) return .{};
             progress.archive = null;
-            switch (manage.afterArchive(answer)) {
+            switch (manage.afterArchive(answer, binding.synced != null or !prepared.published)) {
                 .refuse => |why| {
                     progress.refused = .{ .change = .archive, .why = why };
                     return .{};

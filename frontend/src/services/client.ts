@@ -244,7 +244,14 @@ export class BridgeClient {
    * process page takes this connection's identity and request count.
    */
   readonly tasks = new TaskRequests(
-    (command, payload) => this.invoke(command, payload),
+    (command, payload, atLeastMs = 0) =>
+      this.invoke(
+        command,
+        payload,
+        this.commandTimeoutMs <= 0
+          ? 0
+          : Math.max(atLeastMs, this.commandTimeoutMs),
+      ),
     () => this.nextRunProcessIdentity(),
   );
   /** The `metawork.workspaces` requests. */

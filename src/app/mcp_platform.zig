@@ -3158,10 +3158,53 @@ pub const testing = if (builtin.is_test) struct {
     }
 } else struct {};
 
+/// Says where a case is that does not end, before the runner gives it up: what
+/// the case waits for, and how far the other side of a connection has come.
+const Watch = if (builtin.is_test) struct {
+    /// Longer than anything a case waits for, and well within the runner's limit.
+    const patience_s = 120;
+
+    step: std.atomic.Value([*:0]const u8) = .init("not begun"),
+    peer: std.atomic.Value([*:0]const u8) = .init("none"),
+
+    fn at(self: *Watch, step: [*:0]const u8) void {
+        self.step.store(step, .release);
+    }
+
+    fn peerAt(self: *Watch, step: [*:0]const u8) void {
+        self.peer.store(step, .release);
+    }
+
+    fn tell(self: *const Watch, what: []const u8) void {
+        std.debug.print("{s}; the case: {s}; its peer: {s}\n", .{ what, self.step.load(.acquire), self.peer.load(.acquire) });
+    }
+
+    /// Runs beside the case until that cancels it.
+    fn run(self: *const Watch) void {
+        std.Io.sleep(std.testing.io, .fromSeconds(patience_s), .awake) catch return;
+        self.tell("still going on after " ++ std.fmt.comptimePrint("{d}", .{patience_s}) ++ " s");
+    }
+} else struct {};
+
 const ProcessFixture = if (builtin.is_test) struct {
+    /// How long node may take to start and answer. It only bounds a child that
+    /// never does: no case is about that time.
+    const start_ms = 60_000;
     const echo = "require('node:readline').createInterface({input:process.stdin}).on('line',line=>process.stdout.write(line+'\\n'));";
     const hold = "process.stdin.resume();process.stdin.on('data',()=>process.stdout.write('waiting\\n'));";
+    /// The same once it said that it is up.
+    const ready_and_hold = "process.stdout.write('ready\\n');" ++ hold;
     var cancellation: std.atomic.Value(bool) = .init(false);
+
+    /// Waits until a `ready_and_hold` child is up.
+    fn expectReady(self: *StdioContext, connection: *StdioContext.Connection) !void {
+        const began: std.Io.Timestamp = .now(std.testing.io, .awake);
+        var sink: agent.McpStdioResponseSink = .{ .context = self, .feed_fn = feed, .finish_fn = finish };
+        const outcome = StdioContext.exchange(self, connection, .{ .fragments = &.{}, .timeout_ms = start_ms, .cancellation = .{} }, &sink);
+        const took_ms = began.untilNow(std.testing.io, .awake).toMilliseconds();
+        if (outcome != .completed or took_ms >= 5_000) std.debug.print("the child {s} after {d} ms\n", .{ if (outcome == .completed) "was up" else "was not up", took_ms });
+        try std.testing.expect(outcome == .completed);
+    }
 
     fn context(io: std.Io, argv: []const []const u8) !StdioContext {
         var environment = std.process.Environ.Map.init(std.testing.allocator);
@@ -3210,7 +3253,7 @@ test "MCP real process exchange and notify progress without async capacity" {
     defer connection.deinit();
     try std.testing.expectEqual(@as(u32, 1), spawns);
     var sink: agent.McpStdioResponseSink = .{ .context = &context, .feed_fn = ProcessFixture.feed, .finish_fn = ProcessFixture.finish };
-    const write: agent.McpStdioWrite = .{ .fragments = &.{"{}\n"}, .timeout_ms = 5000, .cancellation = .{} };
+    const write: agent.McpStdioWrite = .{ .fragments = &.{"{}\n"}, .timeout_ms = ProcessFixture.start_ms, .cancellation = .{} };
     try std.testing.expect(StdioContext.exchange(&context, connection, write, &sink) == .completed);
     try std.testing.expectEqual(@as(?agent.McpStdioPortFailure, null), StdioContext.notify(&context, connection, write));
     try std.testing.expect(!connection.dead.load(.acquire));
@@ -3263,7 +3306,7 @@ test "MCP concurrent connections close independently" {
     one.deinit();
     const two = try second.await(io);
     var sink: agent.McpStdioResponseSink = .{ .context = &context, .feed_fn = ProcessFixture.feed, .finish_fn = ProcessFixture.finish };
-    try std.testing.expect(StdioContext.exchange(&context, two, .{ .fragments = &.{"{}\n"}, .timeout_ms = 5000, .cancellation = .{} }, &sink) == .completed);
+    try std.testing.expect(StdioContext.exchange(&context, two, .{ .fragments = &.{"{}\n"}, .timeout_ms = ProcessFixture.start_ms, .cancellation = .{} }, &sink) == .completed);
 }
 
 test "MCP failed stderr task creation releases process resources" {
@@ -3319,7 +3362,7 @@ test "MCP Windows close terminates descendants after their launcher exits" {
     defer if (connection_open) connection.deinit();
     var probe: Probe = .{};
     var sink: agent.McpStdioResponseSink = .{ .context = &probe, .feed_fn = Probe.feed, .finish_fn = ProcessFixture.finish };
-    try std.testing.expect(StdioContext.exchange(&context, connection, .{ .fragments = &.{}, .timeout_ms = 5000, .cancellation = .{} }, &sink) == .completed);
+    try std.testing.expect(StdioContext.exchange(&context, connection, .{ .fragments = &.{}, .timeout_ms = ProcessFixture.start_ms, .cancellation = .{} }, &sink) == .completed);
     const pid = try std.fmt.parseInt(u32, std.mem.trim(u8, probe.bytes[0..probe.len], "\r\n"), 10);
     const process = Probe.OpenProcess(0x00100001, 0, pid) orelse return error.TestUnexpectedResult;
     defer std.os.windows.CloseHandle(process);
@@ -3406,18 +3449,29 @@ test "MCP Windows close cancels stderr while an unrelated process holds its writ
 
 test "MCP real process cancellation and deadline terminate blocked exchange" {
     for ([_]bool{ false, true }) |cancel| {
+        var watch: Watch = .{};
+        var watching = try std.testing.io.concurrent(Watch.run, .{&watch});
+        defer watching.cancel(std.testing.io);
         var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
         defer threaded.deinit();
         ProcessFixture.cancellation.store(false, .release);
-        const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+        const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.ready_and_hold };
         var context = try ProcessFixture.context(threaded.io(), &argv);
         defer context.arena.deinit();
         defer context.environment.deinit();
+        watch.at("start the child");
         const connection = try context.openConnection();
         defer connection.deinit();
+        defer watch.at("close the connection");
+        errdefer watch.tell(if (cancel) "to be cancelled" else "to reach its deadline");
+        watch.at("wait for the child to be up");
+        try ProcessFixture.expectReady(&context, connection);
         var sink: agent.McpStdioResponseSink = .{ .context = &context, .feed_fn = if (cancel) ProcessFixture.cancelOnResponse else ProcessFixture.feed, .finish_fn = ProcessFixture.finish };
         // A deadline case sends no input, so the child keeps stdout open silently.
-        const write: agent.McpStdioWrite = .{ .fragments = if (cancel) &.{"{}\n"} else &.{}, .timeout_ms = if (cancel) 5000 else 100, .cancellation = .{ .is_cancelled_fn = ProcessFixture.cancelled } };
+        // The other is cancelled by the child's word that it has the input and
+        // says nothing more; its deadline only bounds a child that never does.
+        watch.at("exchange with a child that holds it");
+        const write: agent.McpStdioWrite = .{ .fragments = if (cancel) &.{"{}\n"} else &.{}, .timeout_ms = if (cancel) ProcessFixture.start_ms else 100, .cancellation = .{ .is_cancelled_fn = ProcessFixture.cancelled } };
         const result = StdioContext.exchange(&context, connection, write, &sink);
         try std.testing.expectEqual(@as(agent.McpStdioPortFailure, if (cancel) .cancelled else .timeout), result.failure);
         try std.testing.expect(connection.dead.load(.acquire));
@@ -3564,15 +3618,31 @@ test "MCP reports incomplete HTTP JSON and a reset while reading as network fail
 
 test "MCP HTTP cancellation deadline and partial startup failure close the request" {
     const Fixture = struct {
+        /// The request reaches its deadline when the server says so, once it
+        /// holds the request. On its own it only bounds one that never gets there.
+        const deadline_ms = 30_000;
+        /// How long it may take to come back. All of these together stay within
+        /// what the runner gives the case.
+        const return_s = 45;
+        /// How long the server may take then to see the connection end, and the
+        /// request to notice that the server ended it.
+        const settle_s = 10;
+        const Transport = @FieldType(agent.McpTransportOwner, "transport");
+        const Outcome = @typeInfo(@typeInfo(@FieldType(Transport, "request_fn")).pointer.child).@"fn".return_type.?;
         const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
         var io: std.Io = undefined;
         var registered: usize = 0;
         var fail_at: ?usize = null;
-        var received: std.Io.Event = .unset;
         var cancellation: std.atomic.Value(bool) = .init(false);
         listener: *std.Io.net.Server,
         cancel: bool,
+        watch: *Watch,
+        done: std.Io.Event = .unset,
         failure: ?anyerror = null,
+        transport: Transport,
+        connection: *anyopaque,
+        returned: std.Io.Event = .unset,
+        outcome: ?Outcome = null,
 
         fn concurrent(userdata: ?*anyopaque, group: *std.Io.Group, bytes: []const u8, alignment: std.mem.Alignment, start_fn: *const fn (*const anyopaque) void) std.Io.ConcurrentError!void {
             const index = registered;
@@ -3587,13 +3657,25 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
             return cancellation.load(.acquire);
         }
 
+        fn ask(self: *@This()) void {
+            self.outcome = self.transport.request_fn(self.connection, std.testing.allocator, rpc, deadline_ms, .{ .is_cancelled_fn = cancelled });
+            self.returned.set(std.testing.io);
+        }
+
+        fn wait(event: *std.Io.Event, seconds: i64) bool {
+            event.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(seconds), .clock = .awake } }) catch return false;
+            return true;
+        }
+
         fn run(self: *@This()) void {
             self.serve() catch |err| {
                 self.failure = err;
             };
+            self.done.set(std.testing.io);
         }
 
         fn serve(self: *@This()) !void {
+            self.watch.peerAt("accept the connection");
             var connection = try self.listener.accept(std.testing.io);
             defer connection.close(std.testing.io);
             var reads: [4096]u8 = undefined;
@@ -3601,12 +3683,13 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
             var reader = connection.reader(std.testing.io, &reads);
             var writer = connection.writer(std.testing.io, &writes);
             var server = std.http.Server.init(&reader.interface, &writer.interface);
+            self.watch.peerAt("read the request");
             var request = try server.receiveHead();
             const body = request.readerExpectNone(&.{});
             var data: [rpc.len]u8 = undefined;
             try body.readSliceAll(&data);
-            received.set(std.testing.io);
-            if (self.cancel) cancellation.store(true, .release);
+            self.watch.peerAt("wait for the connection to end");
+            if (self.cancel) cancellation.store(true, .release) else testing.Clock.skip(deadline_ms);
             // EOF proves the failed/cancelled fetch has released its socket.
             _ = reader.interface.takeByte() catch |err| switch (err) {
                 error.EndOfStream => return,
@@ -3616,12 +3699,17 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
         }
     };
     for (0..4) |mode| {
+        var watch: Watch = .{};
+        var watching = try std.testing.io.concurrent(Watch.run, .{&watch});
+        defer watching.cancel(std.testing.io);
+        errdefer std.debug.print("mode {d}\n", .{mode});
+        errdefer watch.tell("failed");
         var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
         defer threaded.deinit();
-        Fixture.io = threaded.io();
+        var clock: testing.Clock = undefined;
+        Fixture.io = clock.start(threaded.io());
         Fixture.registered = 0;
         Fixture.fail_at = if (mode >= 2) mode - 1 else null;
-        Fixture.received = .unset;
         Fixture.cancellation.store(false, .release);
         var vtable = Fixture.io.vtable.*;
         vtable.groupConcurrent = Fixture.concurrent;
@@ -3629,7 +3717,6 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
         const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var listener = try address.listen(std.testing.io, .{ .kernel_backlog = 1 });
         defer listener.deinit(std.testing.io);
-        var fixture: Fixture = .{ .listener = &listener, .cancel = mode == 0 };
         const url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/mcp", .{listener.socket.address.getPort()});
         defer std.testing.allocator.free(url);
         var engine: http_execution.Engine = undefined;
@@ -3645,9 +3732,34 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
             .failure => return error.TestUnexpectedResult,
         };
         defer transport.close_fn(connection);
-        const thread = if (mode < 2) try std.Thread.spawn(.{}, Fixture.run, .{&fixture}) else null;
-        const result = transport.request_fn(connection, std.testing.allocator, Fixture.rpc, if (mode == 1) 500 else 5000, .{ .is_cancelled_fn = Fixture.cancelled });
-        if (thread) |started| started.join();
+        var fixture: Fixture = .{ .listener = &listener, .cancel = mode == 0, .watch = &watch, .transport = transport, .connection = connection };
+        watch.at("wait for the request to come back");
+        const began: std.Io.Timestamp = .now(std.testing.io, .awake);
+        const asking = try std.Thread.spawn(.{}, Fixture.ask, .{&fixture});
+        defer asking.join();
+        var serving = if (mode < 2) try std.testing.io.concurrent(Fixture.run, .{&fixture}) else null;
+        defer if (serving) |*task| task.cancel(std.testing.io);
+        if (!Fixture.wait(&fixture.returned, Fixture.return_s)) {
+            std.debug.print("MetaWork's request has not come back after {d} ms\n", .{began.untilNow(std.testing.io, .awake).toMilliseconds()});
+            watch.tell("the server ends the connection now");
+            if (serving) |*task| task.cancel(std.testing.io);
+            if (!Fixture.wait(&fixture.returned, Fixture.settle_s)) {
+                // Its thread cannot be ended, and closing the connection would
+                // wait for it as well. It goes on using what is this case's, so
+                // the program ends here; the runner goes on with the other cases.
+                std.debug.print("nor has it {d} s after that: the test program ends with it\n", .{Fixture.settle_s});
+                std.process.exit(1);
+            }
+            return error.RequestNotReturned;
+        }
+        const result = fixture.outcome.?;
+        const took_ms = began.untilNow(std.testing.io, .awake).toMilliseconds();
+        watch.at("the request came back");
+        // One that ends before it got here leaves the server waiting for it.
+        if (serving != null and !Fixture.wait(&fixture.done, Fixture.settle_s)) {
+            std.debug.print("the request came back after {d} ms, {any}; the test's server goes on waiting, {d} ms since\n", .{ took_ms, result, began.untilNow(std.testing.io, .awake).toMilliseconds() - took_ms });
+            return error.PeerNotDone;
+        }
         try std.testing.expectEqual(@as(?anyerror, null), fixture.failure);
         try std.testing.expectEqual(@as(agent.McpTransportFailure, switch (mode) {
             0 => .cancelled,

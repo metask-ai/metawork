@@ -7,6 +7,10 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import {
+  decodedTaskFields,
+  hostFixture,
+} from "./test-support/host-fixture.mjs";
 
 const vite = await createServer({
   root: join(process.cwd(), "frontend"),
@@ -1329,6 +1333,31 @@ test("a poisoned Session shows a neutral unavailable Composer placeholder", () =
   assert.doesNotMatch(markup, /End this task and start a new one/);
 });
 
+test("a Conversation that is lost says so in the Composer, and one that only cannot go on now does not", () => {
+  const lost =
+    /This task(?:'|&#x27;)s conversation can(?:'|&#x27;)t be recovered, so it can(?:'|&#x27;)t go on\. You can still view and copy it; start a new task to continue/;
+  const placeholder = (unavailableReason) =>
+    render({ unavailable: true, unavailableReason }).match(
+      /<textarea[^>]*>/,
+    )?.[0] ?? "";
+  const { continuationUnavailableReason: reported } = decodedTaskFields(
+    hostFixture("conversation-lost"),
+    { atRest: true },
+  );
+  assert.match(placeholder(reported), lost);
+  assert.doesNotMatch(placeholder(reported), /right now/);
+  for (const reason of [
+    "checkpoint_unavailable",
+    "persistence_unavailable",
+    "runtime_unavailable",
+    "authority_unavailable",
+    "workspace_unavailable",
+  ]) {
+    assert.match(placeholder(reason), /This task cannot continue right now/);
+    assert.doesNotMatch(placeholder(reason), lost);
+  }
+});
+
 test("execution target incompatibility does not mislabel the Conversation as lost", () => {
   const markup = render({
     unavailable: true,
@@ -1970,7 +1999,7 @@ test("a waiting retry reads as Retry in the queue and can only be removed", () =
 });
 
 test("the first queued message says that it waits for the history, where that is what it waits for", () => {
-  const list = (historyUnconfirmed, phase = "queued") =>
+  const list = (historyUnconfirmed, phase = "queued", runInFlight = false) =>
     renderToStaticMarkup(
       createElement(
         I18nContext.Provider,
@@ -1998,6 +2027,7 @@ test("the first queued message says that it waits for the history, where that is
           draft: { kind: "text", quotes: [], text: "" },
           draftOf: () => null,
           historyUnconfirmed,
+          runInFlight,
           onAction() {},
         }),
       ),
@@ -2007,8 +2037,30 @@ test("the first queued message says that it waits for the history, where that is
   assert.equal(said.length, 2);
   assert.match(said[0], />first</);
   assert.doesNotMatch(said[0], />second</);
-  for (const html of [list(false), list(true, "starting")])
+  for (const html of [
+    list(false),
+    list(true, "starting"),
+    list(true, "queued", true),
+  ])
     assert.ok(!html.includes(note));
+  // While a Run is in flight, that is why it is not stopped for one of them.
+  const interrupts = (html) =>
+    html
+      .match(/<button[^>]*>/g)
+      .filter((button) =>
+        button.includes(
+          `aria-label="${translate("en-US", "queue.interrupt")}"`,
+        ),
+      );
+  const held = translate("en-US", "queue.interrupt_history_unconfirmed");
+  for (const unconfirmed of [false, true]) {
+    const buttons = interrupts(list(unconfirmed, "queued", true));
+    assert.equal(buttons.length, 2);
+    for (const button of buttons) {
+      assert.equal(button.includes(`title="${held}"`), unconfirmed);
+      assert.equal(/ disabled(=|\s|>)/.test(button), unconfirmed);
+    }
+  }
 });
 
 test("A failed queued resume names the Task blocking its Session", () => {

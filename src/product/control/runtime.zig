@@ -39,6 +39,7 @@ pub const shared_tasks = @import("shared_tasks.zig");
 pub const shared_watch = @import("shared_watch.zig");
 const shared_holder = @import("shared_holder.zig");
 const shared_tail = @import("shared_tail.zig");
+const model_choices = @import("model_choices.zig");
 const shared_page = @import("shared_page.zig");
 const title_job = @import("title_job.zig");
 const shared_change_job = @import("shared_change_job.zig");
@@ -123,6 +124,12 @@ pub const Error = view_plan.Error || view_cache.Error || task_runtime.RunError |
     TaskPersistenceUnavailable,
     TaskPersistenceFailed,
     TaskPersistenceOutcomeUnknown,
+    /// The history was being written for as long as a model choice waits.
+    HistoryBusy,
+    /// What became of an earlier write of the history is not known yet.
+    HistoryUnconfirmed,
+    /// The Task's approval mode is being changed.
+    ApprovalModeChanging,
     BindingEpochExhausted,
     RunGenerationExhausted,
     ExecutorShuttingDown,
@@ -2157,6 +2164,7 @@ pub const Runtime = struct {
     shared_holder: shared_holder.Holder = .{},
     /// Reading how much of each shared conversation is MetaWork's own.
     shared_tails: shared_tail.Tails = .{},
+    model_choices: model_choices.Choices = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// What the timer is armed at, so a pass that changes nothing re-arms
     /// nothing. Cleared when it fires.
@@ -4203,7 +4211,7 @@ pub const Runtime = struct {
     /// Records once a Task command refused because it failed. A refusal
     /// that answers the request is not one, and an error with no reason is
     /// the Bridge's to fail the command with and record.
-    fn recordCommandRejected(self: *const Runtime, command: task_rejection.Command, err: anyerror, task_id: u64) void {
+    pub fn recordCommandRejected(self: *const Runtime, command: task_rejection.Command, err: anyerror, task_id: u64) void {
         if (!(task_rejection.failure(command, err) orelse return)) return;
         const sink = self.log_sink orelse return;
         switch (command) {
@@ -5088,7 +5096,7 @@ pub const Runtime = struct {
     pub fn interruptWithTaskInput(self: *Runtime, task_id: u64, run_id: u64, operation_id: []const u8) Error!InterruptOutcome {
         _ = self.syncLifecycleFacts();
         defer self.reconcileMcpInstallation(null);
-        const outcome = try self.task_runtime.interruptWithInput(task_id, run_id, operation_id, self.taskRuntimeOperationEffects());
+        const outcome = try self.task_runtime.interruptWithInput(task_id, run_id, operation_id, self.history_writer.outcomeUnknown(), self.taskRuntimeOperationEffects());
         if (outcome != .accepted) return outcome;
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -5549,6 +5557,7 @@ pub const Runtime = struct {
     /// Commits only the next-Run intent. Installed execution and the active
     /// Run retain their own authority until a later execution admission.
     // guard: reentry-root
+    /// Without waiting: refused while the history is being written.
     pub fn selectTaskModel(
         self: *Runtime,
         task_id: u64,
@@ -5567,6 +5576,10 @@ pub const Runtime = struct {
     ) Error!u64 {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
+        return self.installTaskModel(task_id, input);
+    }
+
+    fn checkTaskModelSelection(self: *Runtime, input: TaskModelSelectionInput) Error!void {
         if (!input.target.valid() or input.expected_source_generation == 0 or
             input.expected_catalog_generation == 0 or
             self.containsKnownCredential(input.target.source_id) or
@@ -5578,6 +5591,10 @@ pub const Runtime = struct {
             .expected_catalog_generation = input.expected_catalog_generation,
         }) == null)
             return error.ModelSelectionChanged;
+    }
+
+    fn installTaskModel(self: *Runtime, task_id: u64, input: TaskModelSelectionInput) Error!u64 {
+        try self.checkTaskModelSelection(input);
         // Task decides the intent is confirmed before it is installed; the
         // writer decides whether that write may start.
         const gate = self.history_writer.gate(.model_intent);
@@ -5601,16 +5618,56 @@ pub const Runtime = struct {
     fn selectTaskReasoningEffortUnrecorded(self: *Runtime, task_id: u64, target: models_contract.ModelRef, effort: models_contract.ReasoningEffort) Error!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
+        return self.installTaskReasoningEffort(task_id, target, effort);
+    }
+
+    fn installTaskReasoningEffort(self: *Runtime, task_id: u64, target: models_contract.ModelRef, effort: models_contract.ReasoningEffort) Error!void {
         const gate = self.history_writer.gate(.model_intent);
         if (gate == .busy) return error.TaskBusy;
         // Task says first whether the model is still its own: an effort for
         // the model just left is refused, whatever that one offers.
         try self.task_runtime.prepareReasoningEffort(task_id, target, effort);
         if (!self.custom_providers.offersReasoningEffort(target, effort)) {
-            _ = self.task_runtime.settleModelIntent(.failed);
+            _ = self.task_runtime.settleModelIntent(.refused);
             return error.ModelSelectionChanged;
         }
         try self.commitPreparedModelIntent(gate);
+    }
+
+    pub const ModelChoice = model_choices.Choice;
+
+    /// The user chooses a model for the Task, or an effort for its model. While
+    /// the history is being written the choice waits for that, and whoever asked
+    /// is told later (`takeModelChoiceAnswer`).
+    // guard: reentry-root
+    pub fn chooseTaskModel(self: *Runtime, task_id: u64, choice: ModelChoice) Error!model_choices.Outcome {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        self.syncLifecycle();
+        return model_choices.choose(self, task_id, choice) catch |err| {
+            self.recordCommandRejected(.select_model, err, task_id);
+            return err;
+        };
+    }
+
+    pub fn takeModelChoiceAnswer(self: *Runtime) ?model_choices.Answer {
+        return model_choices.takeAnswer(self);
+    }
+
+    /// What of a choice does not come right by waiting.
+    pub fn checkModelChoice(self: *Runtime, task_id: u64, choice: ModelChoice) Error!void {
+        if (!self.task_runtime.taskExists(task_id)) return error.UnknownTask;
+        if (self.task_runtime.modelSelectionScope(task_id) == .unavailable) return error.TaskClosing;
+        if (choice == .model) try self.checkTaskModelSelection(choice.model);
+    }
+
+    pub fn installModelChoice(self: *Runtime, task_id: u64, choice: ModelChoice) Error!model_choices.Installed {
+        switch (choice) {
+            .model => |input| return self.installTaskModel(task_id, input),
+            .effort => |chosen| {
+                try self.installTaskReasoningEffort(task_id, chosen.target, chosen.effort);
+                return 0;
+            },
+        }
     }
 
     /// Writes what `task_runtime` holds prepared, and settles it by what the
@@ -6245,8 +6302,10 @@ pub const Runtime = struct {
         if (closes.ran_out and !self.shutting_down) _ = self.change_notifier.notify();
         const timer = self.unattended_wait_timer;
         if (!timer.enabled) return;
-        const wait_due = self.task_runtime.earliestUnattendedExpiry();
-        const due = if (self.shutting_down) null else if (wait_due) |at| @min(at, closes.due_unix_ms orelse at) else closes.due_unix_ms;
+        var due: ?u64 = null;
+        if (!self.shutting_down) for ([_]?u64{ self.task_runtime.earliestUnattendedExpiry(), closes.due_unix_ms, self.model_choices.dueUnixMs() }) |candidate| if (candidate) |at| {
+            due = @min(due orelse at, at);
+        };
         if (due == self.unattended_wait_armed_at) return;
         if (due) |at| {
             // A timer the platform refused is tried again on every pass: the
@@ -7758,6 +7817,7 @@ pub const Runtime = struct {
         self.successor_due_tasks.deinit(self.allocator);
         self.schedule_dues.deinit(self.allocator);
         self.plan_dues.deinit(self.allocator);
+        self.model_choices.deinit(self.allocator);
         if (self.unattended_wait_timer.enabled) self.unattended_wait_timer.cancel(self.unattended_wait_timer.context);
         self.history_writer.cancelTimer();
         self.inbox.deinit();
@@ -15149,6 +15209,186 @@ test "a checkpoint finds the writer busy behind a write under way, not behind an
     defer control.testTask(3).?.approval_change = null;
     try std.testing.expectEqual(.busy, control.history_writer.gate(.projection));
     try std.testing.expectEqual(.committed, control.history_writer.commitCheckpoint(null));
+}
+
+/// A history whose writes on the approval lane do not come back before
+/// `released`, as while a large one is written.
+const TestHeldLane = struct {
+    released: std.Io.Event = .unset,
+    main_thread: std.Thread.Id = 0,
+    /// The main thread's own confirmed writes, and what they come to.
+    confirmed: usize = 0,
+    result: TaskPersistenceCommit = .committed,
+
+    fn commit(_: ?*anyopaque, _: *task_persistence.Candidate) TaskPersistenceCommit {
+        return .committed;
+    }
+
+    fn confirm(context: ?*anyopaque, _: *task_persistence.Candidate) TaskPersistenceCommit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (std.Thread.getCurrentId() == self.main_thread) {
+            self.confirmed += 1;
+            return self.result;
+        }
+        self.released.waitUncancelable(std.testing.io);
+        return .committed;
+    }
+
+    /// Has the lane write, for no Task in particular.
+    fn hold(self: *@This(), control: *Runtime) !void {
+        const models = [_]models_contract.ModelView{
+            .{ .id = "fixture-model", .display_name = "Fixture model" },
+            .{ .id = "fixture-model-2", .display_name = "Fixture model 2" },
+        };
+        try TestSupport.replaceMetaskCatalog(control, &models, "fixture-model");
+        self.main_thread = std.Thread.getCurrentId();
+        control.task_persistence = .{ .context = self, .enabled = true, .commit_fn = commit, .confirmed_commit_fn = confirm };
+        control.history_writer.health = .ready;
+        control.history_writer.noteDurableChange();
+        control.syncLifecycle();
+        try std.testing.expect(control.task_runtime.approvalHistoryWorkerActive());
+    }
+};
+
+fn testModelChoice(control: *Runtime, expected_revision: u64, target_model: []const u8) Runtime.ModelChoice {
+    return .{ .model = testTaskModelSelectionInput(control, expected_revision, target_model) };
+}
+
+/// Lifecycle passes until a model choice that waited has its answer.
+fn waitTestModelChoice(control: *Runtime) !model_choices.Answer {
+    var wait = beginTestControlWait(control);
+    while (true) : (try wait.next()) {
+        control.syncLifecycle();
+        if (control.takeModelChoiceAnswer()) |answer| return answer;
+    }
+}
+
+test "a model chosen while the history is being written is taken as soon as that is over" {
+    var lane: TestHeldLane = .{};
+    var control = try testRuntime();
+    defer control.deinit();
+    defer lane.released.set(std.testing.io);
+    try lane.hold(&control);
+    const task = control.testTask(3).?;
+    const chosen = try control.chooseTaskModel(3, testModelChoice(&control, 0, "fixture-model-2"));
+    try std.testing.expect(chosen == .waiting);
+    // What is not written yet is not shown, and nobody is told meanwhile.
+    for (0..3) |_| control.syncLifecycle();
+    try std.testing.expect(task.durable.model_intent == null);
+    try std.testing.expect(control.takeModelChoiceAnswer() == null);
+    try std.testing.expectEqual(@as(usize, 0), lane.confirmed);
+
+    lane.released.set(std.testing.io);
+    const answer = try waitTestModelChoice(&control);
+    try std.testing.expectEqual(chosen.waiting, answer.ticket);
+    try std.testing.expectEqual(@as(u64, 3), answer.task_id);
+    try std.testing.expectEqual(@as(u64, 1), try answer.result);
+    try std.testing.expectEqualStrings("fixture-model-2", task.durable.model_intent.?.model_id);
+    try std.testing.expect(!task.model_choice_waits);
+    try std.testing.expect(control.takeModelChoiceAnswer() == null);
+
+    // With nothing in the way it is taken at once, as ever.
+    try settleTestHistoryWriter(&control);
+    const next = try control.chooseTaskModel(3, testModelChoice(&control, 1, "fixture-model"));
+    try std.testing.expectEqual(@as(u64, 2), next.done);
+}
+
+test "of two models chosen while the history is being written the later one counts" {
+    var lane: TestHeldLane = .{};
+    var control = try testRuntime();
+    defer control.deinit();
+    defer lane.released.set(std.testing.io);
+    try lane.hold(&control);
+    const task = control.testTask(3).?;
+    const first = try control.chooseTaskModel(3, testModelChoice(&control, 0, "fixture-model-2"));
+    const second = try control.chooseTaskModel(3, testModelChoice(&control, 0, "fixture-model"));
+    const passed_over = control.takeModelChoiceAnswer() orelse return error.NotAnswered;
+    try std.testing.expectEqual(first.waiting, passed_over.ticket);
+    try std.testing.expectError(error.TaskModelMismatch, passed_over.result);
+    try std.testing.expect(task.model_choice_waits);
+
+    lane.released.set(std.testing.io);
+    const answer = try waitTestModelChoice(&control);
+    try std.testing.expectEqual(second.waiting, answer.ticket);
+    try std.testing.expectEqual(@as(u64, 1), try answer.result);
+    try std.testing.expectEqualStrings("fixture-model", task.durable.model_intent.?.model_id);
+    // The first was never written.
+    try std.testing.expectEqual(@as(usize, 1), lane.confirmed);
+}
+
+test "a model choice that waits ends with a reason: too long, the Task closed, its approval mode changing, or not written" {
+    const Ends = enum { waited_out, archived, mode_changes, catalog_changed, not_written };
+    for (std.enums.values(Ends)) |ends| {
+        errdefer std.debug.print("ends: {t}\n", .{ends});
+        var lane: TestHeldLane = .{};
+        var clock: TestMillisecondClock = .{};
+        var control = try testRuntimeWith(.{ .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now } });
+        defer control.deinit();
+        defer lane.released.set(std.testing.io);
+        try lane.hold(&control);
+        const task = control.testTask(3).?;
+        try std.testing.expect(try control.chooseTaskModel(3, testModelChoice(&control, 0, "fixture-model-2")) == .waiting);
+        clock.now_ms += model_choices.limit_ms - 1;
+        control.syncLifecycle();
+        try std.testing.expect(control.takeModelChoiceAnswer() == null);
+        const expected: Error = switch (ends) {
+            .waited_out => reason: {
+                clock.now_ms += 1;
+                break :reason error.HistoryBusy;
+            },
+            .archived => reason: {
+                task.durable.archived = true;
+                break :reason error.TaskClosing;
+            },
+            .mode_changes => reason: {
+                // It has a mode to write, and the lane is not free for that.
+                task.approval_change = .{ .revision = 2, .target = .full_access, .phase = .mode_commit };
+                break :reason error.ApprovalModeChanging;
+            },
+            .catalog_changed => reason: {
+                try TestSupport.replaceMetaskCatalog(&control, &.{.{ .id = "fixture-model", .display_name = "Fixture model" }}, "fixture-model");
+                break :reason error.ModelSelectionChanged;
+            },
+            .not_written => reason: {
+                lane.result = .failed;
+                lane.released.set(std.testing.io);
+                break :reason error.TaskPersistenceFailed;
+            },
+        };
+        defer {
+            task.approval_change = null;
+            task.durable.archived = false;
+        }
+        const answer = try waitTestModelChoice(&control);
+        try std.testing.expectError(expected, answer.result);
+        // The Task has the model it had, and its messages wait for nothing here.
+        try std.testing.expect(task.durable.model_intent == null);
+        try std.testing.expect(!task.model_choice_waits and !task.model_intent_prepared);
+        try std.testing.expect(task_rejection.modelSelectionReason(expected) != null);
+    }
+}
+
+test "a model is not waited for behind a write whose outcome is unknown, nor behind a change of the approval mode" {
+    for (history_unknown_dispositions.rows) |row| {
+        errdefer std.debug.print("history unknown row {s}\n", .{@tagName(row.write)});
+        var history: TestUnknownHistory = .{ .main_thread = std.Thread.getCurrentId() };
+        var control = try testRuntime();
+        defer control.deinit();
+        control.task_persistence = history.capability();
+        control.history_writer.health = .ready;
+        try history_unknown_dispositions.leaveUnknown(&control, row.write);
+        const expected: Error = switch (row.write) {
+            .ordinary, .background_projection, .required, .handoff => error.HistoryUnconfirmed,
+            .model_intent => error.TaskPersistenceOutcomeUnknown,
+            .approval => error.ApprovalModeChanging,
+        };
+        try std.testing.expectError(expected, control.chooseTaskModel(3, testModelChoice(&control, 1, "fixture-model")));
+        try std.testing.expect(control.takeModelChoiceAnswer() == null);
+        try std.testing.expect(!control.testTask(3).?.model_choice_waits);
+        // Its readback is on the lane then: that is no write that ends soon.
+        try settleTestHistoryWriter(&control);
+        try std.testing.expectError(expected, control.chooseTaskModel(3, testModelChoice(&control, 1, "fixture-model")));
+    }
 }
 
 test "a readback that finds an unknown write did not land stops the writer writing on its own" {
@@ -29251,6 +29491,165 @@ test "Output registration waits for terminal receipt drain, deduplicates, and pe
     try std.testing.expectEqual(@as([32]u8, @splat(9)), output.sha256.?);
 }
 
+/// A finished turn with a file to add to its outputs, over a history whose
+/// writes on the approval lane do not come back before `released`.
+const RegistrationHarness = struct {
+    files: FileActionHarness,
+    released: std.Io.Event = .unset,
+    lane_result: TaskPersistenceCommit = .committed,
+    lane_writes: std.atomic.Value(usize) = .init(0),
+    /// The main thread's own writes, and what they come to.
+    saves: usize = 0,
+    save_result: TaskPersistenceCommit = .committed,
+
+    fn commit(context: ?*anyopaque, _: *task_persistence.Candidate) TaskPersistenceCommit {
+        const self: *RegistrationHarness = @ptrCast(@alignCast(context.?));
+        self.saves += 1;
+        return self.save_result;
+    }
+
+    fn confirm(context: ?*anyopaque, candidate: *task_persistence.Candidate) TaskPersistenceCommit {
+        const self: *RegistrationHarness = @ptrCast(@alignCast(context.?));
+        self.released.waitUncancelable(std.testing.io);
+        _ = self.lane_writes.fetchAdd(1, .acq_rel);
+        candidate.token = @splat(37);
+        return self.lane_result;
+    }
+
+    fn validate(_: []const u8) error{InvalidOutputPath}!void {}
+
+    fn run(control: *Runtime) *TestRunRecord {
+        return &control.testTask(3).?.durable.runs[0].?;
+    }
+
+    /// The lane writes, and the file is asked for and checked meanwhile.
+    fn begin(self: *RegistrationHarness, control: *Runtime) !void {
+        control.setFileDeliveryPreparation(.{ .context = &self.files, .prepare_fn = FileActionHarness.prepare, .validate_path_fn = validate });
+        var event = try testEnvelope(3, 7, "{\"file_changes\":{\"id\":\"tool-1\",\"name\":\"Edit\",\"changes\":[{\"locator\":{\"workspace_path\":\"results/年度报告.docx\"},\"kind\":\"modified\",\"status\":\"applied\",\"tool\":\"Edit\",\"tool_use_id\":\"tool-1\",\"agent_depth\":0,\"before_bytes\":42,\"after_bytes\":51,\"diff_complete\":true}],\"overflow\":false,\"lost\":false}}");
+        defer event.deinit();
+        try control.applyEvent(&event);
+        try std.testing.expect(commitTerminal(run(control), .completed, .completed, null, .reusable, "", false));
+        control.markTerminalRunsBeforeEventDrain();
+        finalizeTestTerminalDrain(control);
+        try settleTestHistoryWriter(control);
+
+        control.task_persistence = .{ .context = self, .enabled = true, .commit_fn = commit, .confirmed_commit_fn = confirm };
+        control.history_writer.health = .ready;
+        control.history_writer.noteDurableChange();
+        control.syncLifecycle();
+        try std.testing.expect(control.task_runtime.approvalHistoryWorkerActive());
+        try std.testing.expect(control.beginOutputRegistration(1, 3, 7, run(control).file_changes[0].?.id) == .queued);
+        for (0..5000) |_| {
+            control.drainFileActions(self.files.sink());
+            if (control.file_actions.waitsForHistory()) break;
+            try std.testing.expectEqual(@as(usize, 0), self.files.count);
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        } else return error.TestTimeout;
+        self.saves = 0;
+    }
+};
+
+test "a file added to the outputs while the history is being written is saved once that is over, before its next write" {
+    var harness: RegistrationHarness = .{ .files = .{ .main_thread_id = std.Thread.getCurrentId() } };
+    var control = try testRuntime();
+    defer control.deinit();
+    defer harness.released.set(std.testing.io);
+    try harness.begin(&control);
+    // It is not shown before it is saved, and nobody is told meanwhile.
+    for (0..3) |_| control.drainFileActions(harness.files.sink());
+    try std.testing.expectEqual(@as(usize, 0), harness.files.count);
+    try std.testing.expectEqual(@as(usize, 0), RegistrationHarness.run(&control).outputs.items.len);
+
+    // There is more to write by the time the lane is free.
+    control.history_writer.noteDurableChange();
+    harness.released.set(std.testing.io);
+    try settleTestHistoryWriter(&control);
+    try std.testing.expectEqual(@as(usize, 1), harness.lane_writes.load(.acquire));
+    control.drainFileActions(harness.files.sink());
+    try std.testing.expectEqual(@as(usize, 1), harness.files.count);
+    try std.testing.expectEqual(FileActionState.registered, harness.files.lastState());
+    try std.testing.expectEqual(@as(usize, 1), RegistrationHarness.run(&control).outputs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), harness.saves);
+    // That write took the rest with it.
+    try settleTestHistoryWriter(&control);
+    try std.testing.expectEqual(@as(usize, 1), harness.lane_writes.load(.acquire));
+    try std.testing.expect(!control.hasFileActions());
+    try std.testing.expectEqual(harness.files.prepares, harness.files.releases);
+}
+
+test "a file that waits for the history is not added once that takes too long, it is cancelled, its Task goes, MetaWork quits, or the write fails" {
+    const Ends = enum { waited_out, cancelled, connection_gone, task_deleted, quitting, outcome_unknown, not_saved };
+    for (std.enums.values(Ends)) |ends| {
+        errdefer std.debug.print("ends: {t}\n", .{ends});
+        var harness: RegistrationHarness = .{ .files = .{ .main_thread_id = std.Thread.getCurrentId() } };
+        var control = try testRuntime();
+        defer control.deinit();
+        defer harness.released.set(std.testing.io);
+        try harness.begin(&control);
+        const task = control.testTask(3).?;
+        defer task.deletion = .idle;
+        const waiting = control.file_actions.jobs[0].?;
+        const expected: FileActionState = switch (ends) {
+            .waited_out => state: {
+                waiting.history_since.?.nanoseconds -= file_action.history_wait_ns;
+                break :state .busy;
+            },
+            .cancelled => state: {
+                try std.testing.expectEqual(FileActionCancel.job_cancelling, control.cancelFileAction(1));
+                break :state .cancelled;
+            },
+            .connection_gone => state: {
+                harness.files.requester_active = false;
+                break :state .cancelled;
+            },
+            .task_deleted => state: {
+                task.deletion = .deleting;
+                break :state .restricted;
+            },
+            .quitting => state: {
+                control.shutdownFileActions();
+                break :state .cancelled;
+            },
+            .outcome_unknown => state: {
+                harness.lane_result = .outcome_unknown;
+                harness.released.set(std.testing.io);
+                try settleTestHistoryWriter(&control);
+                break :state .busy;
+            },
+            .not_saved => state: {
+                harness.save_result = .failed;
+                harness.released.set(std.testing.io);
+                try settleTestHistoryWriter(&control);
+                break :state .failed;
+            },
+        };
+        control.drainFileActions(harness.files.sink());
+        try std.testing.expectEqual(@as(usize, 1), harness.files.count);
+        try std.testing.expectEqual(expected, harness.files.lastState());
+        try std.testing.expectEqual(@as(usize, 0), RegistrationHarness.run(&control).outputs.items.len);
+        try std.testing.expectEqual(@as(usize, @intFromBool(ends == .not_saved)), harness.saves);
+        try std.testing.expect(!control.hasFileActions() and !control.file_actions.waitsForHistory());
+        try std.testing.expectEqual(harness.files.prepares, harness.files.releases);
+    }
+}
+
+test "a file is not added behind a write whose outcome is unknown, and is told so at once" {
+    for (history_unknown_dispositions.rows) |row| {
+        errdefer std.debug.print("history unknown row {s}\n", .{@tagName(row.write)});
+        var history: TestUnknownHistory = .{ .main_thread = std.Thread.getCurrentId() };
+        var control = try testRuntime();
+        defer control.deinit();
+        control.task_persistence = history.capability();
+        control.history_writer.health = .ready;
+        try history_unknown_dispositions.leaveUnknown(&control, row.write);
+        try std.testing.expectEqual(FileActionState.busy, control.beginOutputRegistration(1, 3, 7, "change").immediate);
+        // The readback the lane does next is no write that ends the wait.
+        control.syncLifecycle();
+        try std.testing.expectEqual(FileActionState.busy, control.beginOutputRegistration(2, 3, 7, "change").immediate);
+        try std.testing.expect(!control.hasFileActions());
+    }
+}
+
 /// A Run's callbacks and the gateway behind Task 3, Run 7: what the Run noted
 /// of its videos, and what looking at one from outside the Run comes to.
 const MediaFetchHarness = struct {
@@ -29523,6 +29922,112 @@ test "media fetch: a Run that ended without one of its videos gets it later, onc
     try std.testing.expectEqual(armed, harness.armed);
     try std.testing.expectEqual([3]usize{ 0, 2, 1 }, harness.requests());
     try std.testing.expectEqual(harness.requests()[1], harness.released);
+}
+
+test "media fetch: a file and what was read of a shared conversation are both in the history, whichever comes back first" {
+    const Reading = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        const vtable: lifecycle.RuntimePort.VTable = vtable: {
+            var copy = lifecycle.RuntimePort.quiet.vtable.*;
+            copy.read_shared = read;
+            break :vtable copy;
+        };
+        const Port = @typeInfo(@typeInfo(@FieldType(lifecycle.RuntimePort.VTable, "read_shared")).pointer.child).@"fn";
+        const messages = [_]lifecycle.shared_access.Message{.{ .index = 3, .role = .assistant, .digest = @splat(9), .starts_turn = false, .parts = &.{}, .truncated = false }};
+
+        fn read(context: ?*anyopaque, _: std.mem.Allocator, _: Port.params[2].type.?) Port.return_type.? {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.entered.set(std.testing.io);
+            self.release.waitUncancelable(std.testing.io);
+            return .{ .page = .{ .content_id = "240:cd:ef", .total = 4, .next_offset = null, .compact_boundary = 0, .messages = &messages } };
+        }
+    };
+    const file = "generated-videos/video-1.mp4";
+    const read_digest = "09" ** 32;
+    for ([_]enum { file_first, reading_first, same_pass }{ .file_first, .reading_first, .same_pass }) |order| {
+        errdefer std.debug.print("{t}\n", .{order});
+        var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .held_file };
+        defer harness.deinit();
+        var storage: [256 * 1024]u8 = undefined;
+        var history = TestTaskPersistence{ .storage = &storage };
+        var reading: Reading = .{};
+        var control = try testRuntimeWith(harness.configuration(&history, null));
+        defer control.deinit();
+        defer reading.release.set(std.testing.io);
+        defer harness.release.set(std.testing.io);
+        control.agent_runtime.* = .{ .context = &reading, .vtable = &Reading.vtable };
+        try harness.start(&control);
+        const task = control.testTask(3).?;
+        const run = &task.durable.runs[0].?;
+        try harness.submitted("video_one");
+        control.syncLifecycle();
+        try harness.finish(&control);
+        // The turn is in the shared copy, and of that nothing was read yet.
+        task.durable.shared = .{ .shared = try .init(control.allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+        const binding = task.durable.shared.binding().?;
+        binding.published = true;
+        try binding.setOwn(control.allocator, "120:ab:cd", 2, @splat(1));
+        var saved = task_test_state.SharedCopyReading.from(control.allocator, "240:cd:ef", 4).?;
+        defer saved.deinit(control.allocator);
+        task.shared_tail = task_test_state.SharedTail.of(binding, &saved, run.id).?;
+        // Both are under way, and all there was to write is written.
+        try settleTestHistoryWriter(&control);
+        harness.entered.waitUncancelable(std.testing.io);
+        reading.entered.waitUncancelable(std.testing.io);
+        const Stored = struct {
+            fn expect(kept: *const TestTaskPersistence, has_file: bool, has_reading: bool) !void {
+                const bytes = kept.storage[0..kept.len];
+                try std.testing.expectEqual(has_file, std.mem.indexOf(u8, bytes, file) != null);
+                try std.testing.expectEqual(has_reading, std.mem.indexOf(u8, bytes, read_digest) != null);
+            }
+        };
+        try Stored.expect(&history, false, false);
+        switch (order) {
+            .file_first => {
+                harness.release.set(std.testing.io);
+                try harness.settle(&control);
+                try settleTestHistoryWriter(&control);
+                try Stored.expect(&history, true, false);
+            },
+            .reading_first => {
+                reading.release.set(std.testing.io);
+                var wait = beginTestControlWait(&control);
+                while (true) : (try wait.next()) {
+                    control.syncLifecycle();
+                    if (!task.shared_tail_reading) break;
+                }
+                try settleTestHistoryWriter(&control);
+                try Stored.expect(&history, false, true);
+            },
+            // Nobody passes before both are back.
+            .same_pass => {
+                harness.release.set(std.testing.io);
+                reading.release.set(std.testing.io);
+                const looked = for (&control.media_fetch.jobs.jobs) |entry| {
+                    if (entry) |job| break job;
+                } else return error.NothingIsFetched;
+                const read = control.shared_tails.jobs.items[0];
+                for (0..5_000) |_| {
+                    if (looked.done.load(.acquire) and read.done.load(.acquire)) break;
+                    try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+                } else return error.TestTimeout;
+                control.syncLifecycle();
+                try std.testing.expect(!task.shared_tail_reading and run.media_jobs.items.len == 0);
+            },
+        }
+        harness.release.set(std.testing.io);
+        reading.release.set(std.testing.io);
+        var wait = beginTestControlWait(&control);
+        while (true) : (try wait.next()) {
+            control.syncLifecycle();
+            if (!task.shared_tail_reading and run.media_jobs.items.len == 0) break;
+        }
+        try settleTestHistoryWriter(&control);
+        try Stored.expect(&history, true, true);
+        try std.testing.expectEqual(4, task.durable.shared.bindingConst().?.own.?.count);
+    }
 }
 
 test "media fetch: a saved video's job is kept until its receipt comes, and goes with it" {
@@ -30710,6 +31215,32 @@ test "Product view queued recovery failure preserves the shared Session blocker 
     try std.testing.expectEqualStrings(wanted, writer.buffered());
     try std.testing.expectEqual(.session_releasing, task_policy_testing.refusalReason(error.SessionReleasing));
     try std.testing.expectEqual(.session_capacity, task_policy_testing.refusalReason(error.SessionCapacity));
+}
+
+test "messages given back for a model that was not taken are told as the independent Renderer fixture has them" {
+    const allocator = std.testing.allocator;
+    var control = try testRuntime();
+    defer control.deinit();
+    const task = control.testTask(3).?;
+    const before = task.input_submissions.items.len;
+    for ([_][2][]const u8{ .{ "one", "first" }, .{ "two", "second" }, .{ "edit", "as it was edited" } }) |message|
+        _ = try control.task_runtime.receiveInput(3, message[0], .{ .text = message[1] }, control.taskRuntimeOperationEffects());
+    task.input_submissions.items[before + 2].edited_run_id = task.durable.runs[0].?.id;
+    control.task_runtime.returnInputsForModel(3);
+    for (task.input_submissions.items[before..]) |*record| {
+        // As in the fixture of a Session that did not close.
+        record.submission.received_at_unix_ms = null;
+        record.submission.presentation_order = null;
+        record.submission.anchor_run_id = null;
+        record.submission.after_output_count = 0;
+    }
+    var output: [96 * 1024]u8 = undefined;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, try control.writeViewFixture(&output, .{ .task_id = 3 }), .{});
+    defer parsed.deinit();
+    const records = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("inputSubmissions").?.array.items;
+    const told = try std.json.Stringify.valueAlloc(allocator, records[before..], .{});
+    defer allocator.free(told);
+    try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.messages_returned, "\r\n"), told);
 }
 
 test "Product view says where each queued message stands and what an insert would meet" {

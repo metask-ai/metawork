@@ -312,6 +312,7 @@ pub const Holder = struct {
                     for (poll.held[0..polled.len], polled) |held, found| {
                         if (found.poll != .request) continue;
                         const request = found.poll.request;
+                        if (control.task_runtime.sharedTailGoesFirst(held.task_id, request.id)) continue;
                         _ = shared_tasks.send(control, held.task_id, .{
                             .requested = .{
                                 .id = request.id,

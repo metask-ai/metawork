@@ -349,9 +349,16 @@ const Examined = union(enum) {
     closed: [][]u8,
     /// The last two as `Resolution.Unavailable` has them.
     objection: struct { why: Reason, real: ?[]u8 = null, holds_data: bool = false },
+};
 
-    fn refusedAt(allocator: std.mem.Allocator, place: []const u8, why: Reason) std.mem.Allocator.Error!Examined {
-        return .{ .objection = .{ .why = why, .real = try allocator.dupe(u8, place) } };
+/// Where the directory really is, for whatever then refuses it.
+const Examination = struct {
+    allocator: std.mem.Allocator,
+    place: []const u8,
+    holds_data: bool,
+
+    fn refuse(self: Examination, why: Reason) std.mem.Allocator.Error!Examined {
+        return .{ .objection = .{ .why = why, .real = try self.allocator.dupe(u8, self.place), .holds_data = self.holds_data } };
     }
 };
 
@@ -361,25 +368,29 @@ fn examine(io: std.Io, allocator: std.mem.Allocator, candidate: Candidate, place
     if (path.len > execution_host.max_root_bytes) return .{ .objection = .{ .why = .path_too_long } };
     if (onShare(path)) return .{ .objection = .{ .why = .network_path } };
     // Windows tells a mapped drive by its letter, without asking its server.
-    if (builtin.os.tag == .windows and path.len >= 2 and path[1] == ':') {
-        if (refusedVolume(volume_of(path))) |why| return .{ .objection = .{ .why = why } };
-    }
-    var place = try finalPlace(io, allocator, path) orelse return .{ .objection = .{ .why = .unresolved } };
+    // Where that leads is asked all the same: a file opened there is named by
+    // its server and share, never by the letter.
+    const mapped = if (builtin.os.tag == .windows and path.len >= 2 and path[1] == ':') refusedVolume(volume_of(path)) else null;
+    var place = try finalPlace(io, allocator, path) orelse return .{ .objection = .{ .why = mapped orelse .unresolved } };
     defer place.deinit(allocator);
-    if (onShare(place.path)) return Examined.refusedAt(allocator, place.path, .network_path);
-    if (refusedVolume(volume_of(place.existing()))) |why| return Examined.refusedAt(allocator, place.path, why);
-    if (place.path.len > execution_host.max_root_bytes) return Examined.refusedAt(allocator, place.path, .path_too_long);
+    // Before anything refuses it: that is so whatever the reason is.
+    const holds_data = if (try finalPlace(io, allocator, places.data_root)) |found| held: {
+        var data = found;
+        defer data.deinit(allocator);
+        break :held holds(place.path, data.path);
+    } else false;
+    const examination: Examination = .{ .allocator = allocator, .place = place.path, .holds_data = holds_data };
+    if (mapped) |why| return examination.refuse(why);
+    if (onShare(place.path)) return examination.refuse(.network_path);
+    if (refusedVolume(volume_of(place.existing()))) |why| return examination.refuse(why);
+    if (place.path.len > execution_host.max_root_bytes) return examination.refuse(.path_too_long);
     if (candidate != .isolated) for ([_]struct { ?[]const u8, Reason }{
         .{ places.data_root, .overlaps_data },
         .{ places.installation, .overlaps_installation },
     }) |entry| {
-        var other = try finalPlace(io, allocator, entry[0] orelse continue) orelse return Examined.refusedAt(allocator, place.path, .unresolved);
+        var other = try finalPlace(io, allocator, entry[0] orelse continue) orelse return examination.refuse(.unresolved);
         defer other.deinit(allocator);
-        const holds_other = holds(place.path, other.path);
-        if (!holds_other and !holds(other.path, place.path)) continue;
-        var refusal: Examined = try Examined.refusedAt(allocator, place.path, entry[1]);
-        refusal.objection.holds_data = holds_other and entry[1] == .overlaps_data;
-        return refusal;
+        if (holds(place.path, other.path) or holds(other.path, place.path)) return examination.refuse(entry[1]);
     };
     const patterns = try patternsFor(allocator, path, place.path);
     errdefer data_directories.freePatterns(allocator, patterns);
@@ -389,7 +400,7 @@ fn examine(io: std.Io, allocator: std.mem.Allocator, candidate: Candidate, place
         .too_large => .write_rules_too_large,
     };
     if (why) |reason| {
-        const refusal: Examined = try Examined.refusedAt(allocator, place.path, reason);
+        const refusal = try examination.refuse(reason);
         data_directories.freePatterns(allocator, patterns);
         return refusal;
     }
@@ -417,21 +428,33 @@ fn onShare(path: []const u8) bool {
     return builtin.os.tag == .windows and path.len >= 2 and isSeparator(path[0]) and isSeparator(path[1]);
 }
 
+/// Whether `path` starts with a drive letter that is not one of this machine's
+/// own disks now: it is mapped, or nothing yet. Windows says so without asking
+/// any server, and at every call, as a drive may be connected later.
+fn maybeShare(path: []const u8) bool {
+    return builtin.os.tag == .windows and path.len >= 2 and path[1] == ':' and volume.kindOf(path) != .local;
+}
+
 fn isSeparator(byte: u8) bool {
     return byte == '/' or (builtin.os.tag == .windows and byte == '\\');
 }
 
-/// Whether `inner` is `outer` or lies in it. Both are final names, so the
-/// parts that exist are spelled as the disk has them; the rest is compared
-/// without case where the platform's disks usually ignore it.
+/// Whether `inner` is `outer` or lies in it. Of final names the parts that
+/// exist are spelled as the disk has them; the rest is compared without case
+/// where the platform's disks usually ignore it, and any separator is one.
 fn holds(outer: []const u8, inner: []const u8) bool {
-    const root = std.mem.trimEnd(u8, outer, "/");
-    if (inner.len < root.len) return false;
-    const same = switch (builtin.os.tag) {
-        .windows, .macos => std.ascii.eqlIgnoreCase(inner[0..root.len], root),
-        else => std.mem.eql(u8, inner[0..root.len], root),
-    };
-    return same and (inner.len == root.len or inner[root.len] == '/');
+    var length = outer.len;
+    while (length > 0 and isSeparator(outer[length - 1])) length -= 1;
+    if (inner.len < length) return false;
+    for (outer[0..length], inner[0..length]) |left, right| {
+        if (isSeparator(left) and isSeparator(right)) continue;
+        const same = switch (builtin.os.tag) {
+            .windows, .macos => std.ascii.toLower(left) == std.ascii.toLower(right),
+            else => left == right,
+        };
+        if (!same) return false;
+    }
+    return inner.len == length or isSeparator(inner[length]);
 }
 
 const Place = struct {
@@ -829,7 +852,15 @@ pub const Decision = struct {
     pub fn directoryNames(self: *Decision) product_control.SharedDirectory {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const known = if (self.late) |*value| value else if (self.conclusion) |*value| value else return .{ .expected = if (self.candidate) |candidate| candidate.path() else self.expected };
+        var names = self.namesNow();
+        if (names.real == null) if (names.named orelse names.expected) |path| {
+            names.maybe_share = maybeShare(path);
+        };
+        return names;
+    }
+
+    fn namesNow(self: *const Decision) product_control.SharedDirectory {
+        const known = if (self.late) |*value| value else if (self.conclusion) |*value| value else return .{ .expected = self.apart(if (self.candidate) |candidate| candidate.path() else self.expected) };
         return switch (known.outcome) {
             .shared => |value| .{ .named = value.directory, .real = known.realDirectory() },
             .unavailable => |value| switch (value.reason) {
@@ -840,11 +871,17 @@ pub const Decision = struct {
                 else => if (value.holds_data)
                     .{}
                 else if (self.askedFor(value)) |name|
-                    .{ .named = name, .real = value.real }
+                    (if (self.apart(name) == null) .{} else .{ .named = name, .real = value.real })
                 else
-                    .{ .expected = self.expected },
+                    .{ .expected = self.apart(self.expected) },
             },
         };
+    }
+
+    /// `path`, unless by its spelling it is or holds the data directory, which
+    /// `holds_data` tells only once the disk has answered.
+    fn apart(self: *const Decision, path: ?[]const u8) ?[]const u8 {
+        return if (holds(path orelse return null, self.data_root)) null else path;
     }
 
     /// The directory as a person is shown it, once it is known to be usable.
@@ -1298,6 +1335,9 @@ test "shared sessions: a disk that does not answer in time is not shared, and it
     // Tasks may be in it: it is named, though not where it really is.
     try testing.expectEqualStrings(wanted, decision.directoryNames().named.?);
     try testing.expect(decision.directoryNames().real == null);
+    // On Windows its letter is no disk of this machine: what is on a share may be
+    // in it.
+    try testing.expectEqual(builtin.os.tag == .windows, decision.directoryNames().maybe_share);
 
     HeldDisk.answer.set(testing.io);
     waitForThread(decision);
@@ -1309,6 +1349,7 @@ test "shared sessions: a disk that does not answer in time is not shared, and it
 
     // Its names count at once: that takes nothing from anybody.
     try testing.expect(decision.directoryNames().real != null);
+    try testing.expect(!decision.directoryNames().maybe_share);
     // Then it counts for everything, and what was lent before is still there.
     const late = decision.lateAnswer().?;
     decision.adopt();
@@ -1371,7 +1412,11 @@ test "shared sessions: a directory AgentCore did not name in time is known by ME
             .limit_ms = 20,
             .judge_fn = HeldDisk.judgeHeld,
         }).?;
-        defer decision.release();
+        defer {
+            Slow.answer.set(testing.io);
+            HeldDisk.tell(decision, true);
+            decision.release();
+        }
         // The first Run's process starts without it.
         try testing.expect(Decision.settleShared(decision) == null);
         const chose = case.named != null and std.fs.path.isAbsolute(case.named.?);
@@ -1737,6 +1782,7 @@ test "shared sessions: only this machine's own disk is shared" {
     const allocator = disk.arena.allocator();
     const places: Places = .{ .data_root = try disk.path(&.{"data"}), .installation = null };
     const path = try disk.path(&.{ "metask", "sessions" });
+    const real = try std.fmt.allocPrint(allocator, "{s}/sessions", .{(try agent.permission_facts.finalName(allocator, try disk.path(&.{"metask"}))).?});
     const Answers = struct {
         var asked: []const u8 = "";
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -1758,8 +1804,109 @@ test "shared sessions: only this machine's own disk is shared" {
         try testing.expectEqualStrings(path, network.outcome.unavailable.path.?);
         // The part that exists is asked about, on Windows the drive at first.
         if (builtin.os.tag != .windows) try testing.expectEqualStrings(try disk.path(&.{"metask"}), Answers.asked);
-        try testing.expectEqual(Reason.unresolved, (try judge(testing.io, allocator, candidate, places, Answers.unknown)).reason().?);
+        const unknown = try judge(testing.io, allocator, candidate, places, Answers.unknown);
+        try testing.expectEqual(Reason.unresolved, unknown.reason().?);
+        // Where it really is stays known, refused by its letter or later.
+        for ([_]Resolution{ network, unknown }) |refused| try testing.expectEqualStrings(real, refused.outcome.unavailable.real.?);
         try testing.expect((try judge(testing.io, allocator, candidate, places, onLocalDisk)).directory() != null);
+    }
+    // By its letter this disk is the machine's own, and a share has none.
+    for ([_][]const u8{ path, "\\\\server\\share\\sessions" }) |own| try testing.expect(!maybeShare(own));
+    // Both names reach whoever keeps the model from reading it.
+    const Mapped = struct {
+        fn judgeMapped(memory: std.mem.Allocator, io: std.Io, candidate: Candidate, known: Places) std.mem.Allocator.Error!Resolution {
+            return judge(io, memory, candidate, known, Answers.network);
+        }
+    };
+    var environment = std.process.Environ.Map.init(testing.allocator);
+    defer environment.deinit();
+    try environment.put("METASK_HOME", try disk.path(&.{"metask"}));
+    const decision = Decision.begin(testing.allocator, testing.io, .{
+        .kind = .release,
+        .environment = &environment,
+        .describe = answerFrom(&environment),
+        .core_directory = "/data/agentcore",
+        .data_root = places.data_root,
+        .sink = null,
+        .limit_ms = 60_000,
+        .judge_fn = Mapped.judgeMapped,
+    }).?;
+    defer decision.release();
+    waitForThread(decision);
+    try testing.expectEqual(Reason.network_path, decision.settle().reason().?);
+    try testing.expectEqualStrings(path, decision.directoryNames().named.?);
+    try testing.expectEqualStrings(real, decision.directoryNames().real.?);
+}
+
+test "shared sessions: a directory that is or holds the data directory is not named, whatever else refuses it" {
+    var disk = try Disk.init(&.{ "metask/sessions/data", "metask/sessions-old" });
+    defer disk.deinit();
+    const allocator = disk.arena.allocator();
+    const Answers = struct {
+        var kind: volume.Kind = undefined;
+        fn answer(_: []const u8) volume.Kind {
+            return kind;
+        }
+    };
+    const path = try disk.path(&.{ "metask", "sessions" });
+    for ([_]struct { data: []const u8, held: bool }{
+        .{ .data = path, .held = true },
+        .{ .data = try disk.path(&.{ "metask", "sessions", "data" }), .held = true },
+        .{ .data = try disk.path(&.{ "metask", "sessions-old" }), .held = false },
+    }) |case| for ([_]volume.Kind{ .network, .unknown }) |kind| {
+        errdefer std.debug.print("{t}, data in {s}\n", .{ kind, case.data });
+        Answers.kind = kind;
+        const refused = try judge(testing.io, allocator, .{ .metask_home = path }, .{ .data_root = case.data, .installation = null }, Answers.answer);
+        try testing.expectEqual(if (kind == .network) Reason.network_path else .unresolved, refused.reason().?);
+        try testing.expectEqual(case.held, refused.outcome.unavailable.holds_data);
+    };
+
+    // While its disk does not answer, how both are spelled has to do. The
+    // system and the environment need not agree on separators and case.
+    const windows = builtin.os.tag == .windows;
+    const metask = if (windows) "Z:\\Gone" else "/Volumes/gone";
+    for ([_]struct { data: []const u8, held: bool }{
+        .{ .data = if (windows) "z:/gone/sessions" else "/Volumes/gone/sessions", .held = true },
+        .{ .data = if (windows) "z:/gone/sessions/MetaWork" else "/Volumes/gone/sessions/MetaWork", .held = true },
+        .{ .data = if (windows) "z:/gone/sessions-old" else "/Volumes/gone/sessions-old", .held = false },
+        .{ .data = if (windows) "z:/gone" else "/Volumes/gone", .held = false },
+    }) |case| {
+        errdefer std.debug.print("data in {s}\n", .{case.data});
+        HeldDisk.reset();
+        var environment = std.process.Environ.Map.init(testing.allocator);
+        defer environment.deinit();
+        try environment.put("METASK_HOME", metask);
+        const decision = Decision.begin(testing.allocator, testing.io, .{
+            .kind = .release,
+            .environment = &environment,
+            .describe = answerFrom(&environment),
+            .core_directory = "/data/agentcore",
+            .data_root = case.data,
+            .sink = null,
+            .limit_ms = 20,
+            .judge_fn = HeldDisk.judgeHeld,
+        }).?;
+        // Also where this ends early: a thread left on the disk would go on in
+        // the next test that has it answer.
+        defer {
+            HeldDisk.tell(decision, false);
+            decision.release();
+        }
+        HeldDisk.asked.waitUncancelable(testing.io);
+        // Nobody has asked for the conclusion yet, then without the disk, and
+        // with an answer that does not say where it is.
+        for ([_]enum { none, without, told }{ .none, .without, .told }) |known| {
+            errdefer std.debug.print("known: {t}\n", .{known});
+            switch (known) {
+                .none => {},
+                .without => _ = decision.settle(),
+                .told => HeldDisk.tell(decision, false),
+            }
+            const given = decision.directoryNames();
+            const name = if (known == .none) given.expected else given.named;
+            try testing.expectEqual(case.held, name == null);
+            try testing.expect(given.real == null);
+        }
     }
 }
 
@@ -1979,8 +2126,13 @@ test "shared sessions: the window is told once there is a reason to show, and wa
             .limit_ms = 60_000,
             .judge_fn = SlowDisk.judgeLater,
         }).?;
-        defer decision.release();
         var wakes: Wakes = .{};
+        defer {
+            decision.notify(null);
+            SlowDisk.answer.set(testing.io);
+            waitForThread(decision);
+            decision.release();
+        }
         decision.notify(.{ .context = &wakes, .notify_fn = Wakes.notify });
         try testing.expect(decision.shownReason() == null);
         try testing.expect(decision.directoryNames().named == null);
@@ -2001,7 +2153,6 @@ test "shared sessions: the window is told once there is a reason to show, and wa
         const shown = decision.shownReason().?;
         try testing.expectEqual(case[1], shown.reason);
         try testing.expectEqualStrings(own, shown.path.?);
-        decision.notify(null);
     }
 }
 

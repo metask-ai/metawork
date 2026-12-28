@@ -1051,7 +1051,9 @@ export function ComposerFooter({
                             ? "run.placeholder_execution_rebind_required"
                             : unavailableReason === "history_read_only"
                               ? "run.placeholder_history_read_only"
-                              : "run.placeholder_unavailable",
+                              : unavailableReason === "conversation_lost"
+                                ? "run.placeholder_conversation_lost"
+                                : "run.placeholder_unavailable",
                       )
                     : archived
                       ? t("run.placeholder_archived")

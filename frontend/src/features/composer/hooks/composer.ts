@@ -197,6 +197,9 @@ export type ComposerInput = {
   ): void;
 };
 
+/** Under which it is told that a model not taken left the messages unsent. */
+const returnedForModelKey = (taskId: string) => `task-model-returned:${taskId}`;
+
 /**
  * The Composer: what the next message is, which model and
  * approval mode it goes with, the files it holds, whether it can be sent,
@@ -484,6 +487,11 @@ export function useComposer(input: ComposerInput) {
       key: `task:${task.id}`,
     });
   }
+  /** Another model or effort is chosen: what the last one left behind is over. */
+  function forgetReturnedForModel() {
+    if (activeTask)
+      observeLocalFeedback(returnedForModelKey(activeTask.id), null);
+  }
   async function sendTaskModelChoice(
     task: NonNullable<typeof activeTask>,
     option: (typeof taskModelState.options)[number],
@@ -492,6 +500,7 @@ export function useComposer(input: ComposerInput) {
       scope: "task",
       taskId: task.id,
     });
+    forgetReturnedForModel();
     try {
       const result = await client.tasks.selectModel(
         task.id,
@@ -656,8 +665,9 @@ export function useComposer(input: ComposerInput) {
           result.accepted || result.reason === "task_unavailable"
             ? null
             : attentionStatus(
-                result.reason === "run_changed"
-                  ? "queue.interrupt_run_changed"
+                result.reason === "run_changed" ||
+                  result.reason === "history_unconfirmed"
+                  ? `queue.interrupt_${result.reason}`
                   : `queue.insert_blocker.${result.reason}`,
                 audience,
               ),
@@ -761,7 +771,8 @@ export function useComposer(input: ComposerInput) {
 
   /**
    * Messages the Host gave back, because another application had written
-   * meanwhile or the model has no room for them, go back into the input, before what was typed since. As with a
+   * meanwhile, the model chosen for them was not taken, or the model has no
+   * room for them, go back into the input, before what was typed since. As with a
    * stopped message, the copy in the conversation goes only once the Host has
    * recorded the draft: a failure in between leaves the text twice, never not
    * at all.
@@ -812,6 +823,27 @@ export function useComposer(input: ComposerInput) {
         await client.tasks
           .deleteInput(taskId, operationId)
           .catch(() => undefined);
+      // Why the model stays is told by the choice itself. That nothing was
+      // sent with it is told here, beside that and never in place of it. Sent
+      // again an edit is a message like any other, and that is told too.
+      const reasons = waiting
+        .filter(({ submission }) =>
+          next.operationIds.includes(submission.operationId),
+        )
+        .map(({ reason }) => reason);
+      const edited = reasons.includes("edit_model_not_changed");
+      if (edited || reasons.includes("model_not_changed")) {
+        const audience: StatusAudience = { scope: "task", taskId };
+        observeLocalFeedback(
+          returnedForModelKey(taskId),
+          attentionStatus(
+            edited
+              ? "task.model.edit_returned"
+              : "task.model.messages_returned",
+            audience,
+          ),
+        );
+      }
       await refreshSnapshot().catch(() => undefined);
     })();
     // The key names the messages; the rest of them follows the key.
@@ -1247,6 +1279,7 @@ export function useComposer(input: ComposerInput) {
     attachmentAudience,
     taskCanCompose,
     taskOperationInFlight,
+    choosingModel: taskOperation.pending,
     taskDraftAction,
     taskDraftActionContext,
     attachmentView,
@@ -1280,6 +1313,7 @@ export function useComposer(input: ComposerInput) {
     selectedModelLabel,
     taskModelLabel,
     selectModelForTask,
+    forgetReturnedForModel,
     beginDraftContextChange,
     reportDraftPreserved,
     retireUnknownDraftSubmission,

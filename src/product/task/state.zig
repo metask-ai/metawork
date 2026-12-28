@@ -1127,6 +1127,13 @@ pub const SendInputReason = enum {
     edit_continued_elsewhere,
     /// The shared conversation could not be opened or was in use. Runtime-only.
     shared_conversation_unavailable,
+    /// The model, or the effort for it, that the user chose was not taken. The
+    /// message is not sent with the one the Task has instead; its text goes back
+    /// into the input. Runtime-only.
+    model_not_changed,
+    /// The same of an edit: the message it was to replace is as it was, and what
+    /// is sent again replaces nothing. Runtime-only.
+    edit_model_not_changed,
 };
 
 pub const SendInputResult = struct {
@@ -1338,6 +1345,11 @@ pub const SharedTail = struct {
     before: ?Known,
     /// It is being read. One that took its place meanwhile is not.
     asked: bool = false,
+    /// When the turn it is of had been saved, on the clock of
+    /// `Task.shared_tail_unread_ms`. Null until the next pass.
+    saved_ms: ?i64 = null,
+    /// It waits for no quiet moment any more.
+    now: bool = false,
 
     pub const Known = struct { content_id: sharing.ContentId, count: u64, tail_digest: ?[32]u8 };
 
@@ -2465,6 +2477,9 @@ pub const Task = struct {
     runtime: RuntimeAttachment,
     /// One synchronous model-intent history overlay may own this Task at a time.
     model_intent_prepared: bool = false,
+    /// Product Control has a model choice for this Task that waits for the
+    /// history. Its messages wait for that.
+    model_choice_waits: bool = false,
     /// Main-thread observation used to refresh action projections on worker wakes.
     observed_live_workers: bool = false,
     /// A bounded correlation receipt, never a deferred input.
@@ -2541,6 +2556,12 @@ pub const Task = struct {
     /// being read, not whether it waits for that (control/shared_tail.zig).
     shared_tail: ?SharedTail = null,
     shared_tail_reading: bool = false,
+    /// Since when a saved turn is there of which nothing was read, and when the
+    /// reading under way began (`Runtime.shared_tail_ms`).
+    shared_tail_unread_ms: ?i64 = null,
+    shared_tail_began_ms: i64 = 0,
+    /// The request that waits for a reading, or did, and since when.
+    shared_tail_waited: ?struct { by: sharing.facts.RequestId, since_ms: i64 } = null,
     /// Up to where the shared copy was compacted in the version the binding
     /// names, once opening it has put what is there now into
     /// `durable.compact_boundary`. Until that is sorted, and the binding names

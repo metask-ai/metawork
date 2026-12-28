@@ -6,6 +6,8 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
+import { decodeTaskReasoningEffortResult } from "../frontend/src/contracts/decode-contracts.ts";
+import { hostFixture } from "./test-support/host-fixture.mjs";
 import { loadSettingsPage } from "./test-support/settings-page.mjs";
 
 // The model configuration commands and the reasoning effort as the app runs
@@ -164,6 +166,13 @@ function hostHarness(ctx) {
         },
       ]),
     ),
+    tasks: {
+      setReasoningEffort(...values) {
+        const reply = deferred();
+        sent.push({ name: "tasks.setReasoningEffort", values, reply });
+        return reply.promise;
+      },
+    },
   };
   const wrapper = ({ children }) =>
     createElement(
@@ -258,6 +267,35 @@ const kimi = {
   modelRef: { sourceId: "metask", modelId: "kimi" },
   reasoningEffort: { efforts: ["low", "high"], selected: "high" },
 };
+
+test("a Task's effort that could not be set while its history or its approval mode was in the way says which", async (ctx) => {
+  const app = await renderModels(ctx);
+  const told = {
+    history_busy: "model_picker.effort_history_busy",
+    history_unconfirmed: "model_picker.effort_history_unconfirmed",
+    approval_mode_changing: "model_picker.effort_approval_changing",
+  };
+  const refusals = hostFixture("refused-meanwhile").effort;
+  assert.deepEqual(
+    refusals.map(({ reason }) => reason),
+    Object.keys(told),
+  );
+  for (const refused of refusals) {
+    await act(async () => {
+      void app.view.result.current.effort.select(kimi, "low", "3");
+    });
+    const { name, reply } = app.sent.at(-1);
+    assert.equal(name, "tasks.setReasoningEffort");
+    assert.equal(app.view.result.current.effort.pending, true);
+    await act(async () =>
+      // As the Host writes it, and as the client reads that.
+      reply.resolve(decodeTaskReasoningEffortResult(refused, "3")),
+    );
+    await act(async () => app.refreshes.at(-1).resolve());
+    assert.equal(feedbackEntry("task-model:3")?.id, told[refused.reason]);
+    assert.equal(app.view.result.current.effort.pending, false);
+  }
+});
 
 test("a configuration command holds models.configuration, not account, and one runs at a time", async (ctx) => {
   const app = await renderModels(ctx);

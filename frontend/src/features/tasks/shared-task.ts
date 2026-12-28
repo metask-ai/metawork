@@ -250,6 +250,7 @@ const archiveRefusals: Partial<Record<SharedChangeRefusal, MessageId>> = {
   root_unavailable: "shared.archive_refused.folder",
   root_moved: "shared.archive_refused.folder",
   root_emptied: "shared.archive_refused.folder",
+  workspace_missing: "shared.archive_refused.workspace_missing",
 };
 
 /** Whether the last deletion of a Task came to nothing. */

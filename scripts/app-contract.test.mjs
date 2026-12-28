@@ -1,6 +1,10 @@
 import { decodeAppSnapshot as decodeScopedSnapshot } from "../frontend/src/contracts/decode-contracts.ts";
 import { productViewFixture } from "./test-support/product-view-fixture.mjs";
 import {
+  decodedTaskFields,
+  hostFixture,
+} from "./test-support/host-fixture.mjs";
+import {
   initialViewScope,
   modelErrorCategories,
   sharedStates,
@@ -7044,6 +7048,13 @@ test("insert, withdraw and delete results name the message and say why not", () 
       assert.throws(() => decode(invalid, "3", "op-1"));
 });
 
+test("nothing of what the Host says of messages it gave back, or of a conversation that is lost, is lost", () => {
+  const returned = { inputSubmissions: hostFixture("messages-returned") };
+  assert.deepEqual(decodedTaskFields(returned), returned);
+  const gone = hostFixture("conversation-lost");
+  assert.deepEqual(decodedTaskFields(gone, { atRest: true }), gone);
+});
+
 test("a message asked for in place of a Run is accepted, or says why that Run goes on", () => {
   const identity = { taskId: "3", operationId: "op-1" };
   const decode = (result) =>
@@ -7055,6 +7066,7 @@ test("a message asked for in place of a Run is accepted, or says why that Run go
   });
   for (const reason of [
     "run_changed",
+    "history_unconfirmed",
     "run_finishing",
     "not_waiting",
     "task_unavailable",
@@ -7068,14 +7080,15 @@ test("a message asked for in place of a Run is accepted, or says why that Run go
     { accepted: true, reason: null, runId: "4" },
   ])
     assert.throws(() => decode(invalid));
-  // An insert names no Run, so none can have changed.
-  assert.throws(() =>
-    decodeInsertInputResult(
-      { ...identity, accepted: false, reason: "run_changed" },
-      "3",
-      "op-1",
-    ),
-  );
+  // An insert names no Run, so none can have changed, and stops none either.
+  for (const reason of ["run_changed", "history_unconfirmed"])
+    assert.throws(() =>
+      decodeInsertInputResult(
+        { ...identity, accepted: false, reason },
+        "3",
+        "op-1",
+      ),
+    );
 });
 
 test("a continuation is answered like any message, and refused when the turn cannot be continued", () => {

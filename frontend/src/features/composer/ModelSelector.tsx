@@ -168,6 +168,7 @@ export function ModelSelector({
       open={open}
       value={selectedId}
       disabled={disabled}
+      readOnly={pending}
       onOpenChange={(open) => {
         setOpen(open);
         if (open) {

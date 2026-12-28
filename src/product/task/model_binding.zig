@@ -14,6 +14,7 @@ const task_persistence = @import("product_task_persistence");
 const task_execution = @import("product_task_execution");
 const owned_task_execution = @import("product_task_execution_binding");
 const protocol = @import("protocol.zig");
+const input_queue = @import("input_queue.zig");
 const runtime_module = @import("runtime.zig");
 const Runtime = runtime_module.Runtime;
 const find = runtime_module.findTask;
@@ -154,6 +155,8 @@ pub fn reasoningEffortChoice(self: *const Runtime, task_id: u64) ?models_contrac
 pub const ModelIntentWrite = union(enum) {
     committed,
     failed,
+    /// It was not tried: the choice was no good.
+    refused,
     /// Its outcome is unknown: the intent stays prepared, frozen, until a
     /// readback of this token decides it (§1.5).
     unknown: task_persistence.CommitToken,
@@ -172,9 +175,10 @@ pub fn settleModelIntent(self: *Runtime, write: ModelIntentWrite) ?InstalledMode
     var pending = self.pending_model_intent orelse return null;
     switch (write) {
         .committed => {},
-        .failed => {
+        .failed, .refused => {
             self.pending_model_intent = null;
             pending.rollback();
+            if (write == .failed) input_queue.returnInputsForModel(self, pending.task.durable.id);
             return null;
         },
         .unknown => |token| {

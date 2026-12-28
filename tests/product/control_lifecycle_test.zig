@@ -6674,6 +6674,13 @@ test "a checkpoint that cannot be used leaves the other Tasks their conversation
             fake_core.setRestoredLogicalId(self.logical_ids[task_id - 1]);
         }
 
+        /// Whether the view of `task_id` says that its conversation is lost.
+        fn saidLost(self: *@This(), task_id: u64) !bool {
+            var buffer: [256 * 1024]u8 = undefined;
+            const view = try self.control.writeViewFixture(&buffer, .{ .task_id = task_id });
+            return std.mem.indexOf(u8, view, "\"continuationUnavailableReason\":\"conversation_lost\"") != null;
+        }
+
         /// Sends a message to `task_id`; why it was not sent, or null once
         /// its Run ended.
         fn send(self: *@This(), operation: []const u8, task_id: u64) !?task_state.SendInputReason {
@@ -6759,7 +6766,11 @@ test "a checkpoint that cannot be used leaves the other Tasks their conversation
             }
             try std.testing.expect(task.runtime.hasAttachedSession());
         }
+        // A file that only cannot be read now says nothing of what is in it,
+        // also once a message has tried.
+        try std.testing.expectEqual(fault != .unreadable, try saved.saidLost(1));
         try std.testing.expectEqual(.checkpoint_unavailable, (try saved.send("before", 1)).?);
+        try std.testing.expectEqual(fault != .unreadable, try saved.saidLost(1));
         if (held) |*blob| {
             blob.release();
             try std.testing.expectEqual(null, try saved.send("after", 1));
@@ -11030,6 +11041,391 @@ test "an effort chosen while a Run goes on is the next Run's, and a queued messa
     try waitTaskRunSettled(&control, task_id, 1);
     try std.testing.expectEqual(@as(usize, 2), reasoningEffortUpdates());
     try std.testing.expectEqualStrings("low", fakeSessionEffort(0).?);
+}
+
+/// `TaskPersistenceProbe`, whose writes on the approval lane do not come back
+/// while `held`.
+const HeldHistoryProbe = struct {
+    probe: TaskPersistenceProbe = .{},
+    main_thread: std.Thread.Id,
+    held: std.atomic.Value(bool) = .init(false),
+    released: std.Io.Event = .unset,
+
+    fn commit(context: ?*anyopaque, input: *product_task.history.Candidate) product_task.history.Commit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        return TaskPersistenceProbe.commit(&self.probe, input);
+    }
+
+    fn confirm(context: ?*anyopaque, input: *product_task.history.Candidate) product_task.history.Commit {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (std.Thread.getCurrentId() != self.main_thread and self.held.load(.acquire)) self.released.waitUncancelable(std.testing.io);
+        return TaskPersistenceProbe.commit(&self.probe, input);
+    }
+
+    fn release(self: *@This()) void {
+        self.held.store(false, .release);
+        self.released.set(std.testing.io);
+    }
+
+    /// Has the lane write, as after a turn, once it is free.
+    fn hold(self: *@This(), control: *product_control.Runtime) !void {
+        var wait = beginControlWait(control);
+        while (true) : (try wait.next()) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (!control.task_runtime.approvalHistoryWorkerActive()) break;
+        }
+        self.held.store(true, .release);
+        control.history_writer.noteDurableChange();
+        control.syncLifecycle();
+        try std.testing.expect(control.task_runtime.approvalHistoryWorkerActive());
+    }
+};
+
+/// These messages, in this order, were given back whole for a model that was not
+/// taken.
+fn expectReturnedForModel(task: *task_state.Task, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, task.input_submissions.items.len);
+    var shown: ?u64 = null;
+    for (task.input_submissions.items, expected) |*record, text| {
+        try std.testing.expectEqualStrings(text, record.submission.operationId());
+        try std.testing.expectEqual(.failed, record.state);
+        try std.testing.expectEqual(@as(?task_state.SendInputReason, .model_not_changed), record.reason);
+        try std.testing.expectEqualStrings(text, record.input.text.value);
+        try std.testing.expect(record.retry_payload != null);
+        if (shown) |before| try std.testing.expect(record.submission.presentation_order.? > before);
+        shown = record.submission.presentation_order;
+    }
+}
+
+test "messages sent after a model was chosen run with that one, and are given back where it could not be changed" {
+    for ([_]bool{ true, false }) |in_time| {
+        errdefer std.debug.print("in time: {}\n", .{in_time});
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var history: HeldHistoryProbe = .{ .main_thread = std.Thread.getCurrentId() };
+        var clock_ms: u64 = 1_000;
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = .{ .context = &history, .enabled = true, .commit_fn = HeldHistoryProbe.commit, .confirmed_commit_fn = HeldHistoryProbe.confirm, .recover_fn = HeldHistoryProbe.commit };
+        configuration.run_clock = .{ .context = &clock_ms, .now_ms_fn = readOperationClock };
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 1,
+            .max_tasks = 1,
+            .max_runs_per_task = 2,
+        }, configuration);
+        defer control.deinit();
+        defer history.release();
+        try installControlExecution(&control);
+        installTwoModelCatalog(&control);
+        const task_id = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+        const task = control.testTask(task_id).?;
+        try history.hold(&control);
+        try std.testing.expect(try control.chooseTaskModel(task_id, .{ .model = taskModelSelectionInput(&control, 1, "fixture-model-2") }) == .waiting);
+        const messages = [_][]const u8{ "one", "two" };
+        for (messages) |message| try std.testing.expectEqual(.accepted, (try control.sendInput(message, task_id, .{ .text = message })).outcome);
+        for (0..3) |_| {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+        }
+        try std.testing.expect(task.durable.runs[0] == null);
+        if (!in_time) {
+            clock_ms += 10_000;
+            control.syncLifecycle();
+            try std.testing.expectError(error.HistoryBusy, (control.takeModelChoiceAnswer() orelse return error.NotAnswered).result);
+            try expectReturnedForModel(task, &messages);
+        }
+
+        history.release();
+        if (!in_time) {
+            // Nothing goes out by itself with the model that stayed.
+            for (0..10) |_| {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+            }
+            try std.testing.expect(task.durable.runs[0] == null);
+            try expectReturnedForModel(task, &messages);
+            // The user sends one again, knowing that.
+            try std.testing.expectEqual(.accepted, (try control.retryTaskInput(task_id, "one", "again")).outcome);
+        }
+        try waitTaskRunSettled(&control, task_id, 0);
+        if (in_time) try waitTaskRunSettled(&control, task_id, 1);
+        if (in_time) try std.testing.expectEqual(@as(u64, 2), try (control.takeModelChoiceAnswer() orelse return error.NotAnswered).result);
+        try std.testing.expect(control.takeModelChoiceAnswer() == null);
+        const expected = if (in_time) "fixture-model-2" else "fixture-model";
+        try std.testing.expectEqualStrings(expected, task.durable.model_intent.?.model_id);
+        try expectFakeSessionModel(0, expected);
+    }
+}
+
+test "messages that wait behind a Run are given back where the model chosen for them was not saved, also where that is known only later" {
+    for ([_]product_task.history.Commit{ .failed, .outcome_unknown }) |write| {
+        errdefer std.debug.print("the write: {t}\n", .{write});
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var persistence: TaskPersistenceProbe = .{};
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = persistence.capability();
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 3,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        installTwoModelCatalog(&control);
+        const task_id = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+        const task = control.testTask(task_id).?;
+        fake_core.setSessionPlan(.controlled);
+        fake_core.rearmControlled();
+        defer fake_core.releaseControlled();
+        _ = try runPreparedTask(&control, task_id, .{ .text = "first" });
+        try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
+        const messages = [_][]const u8{ "one", "two" };
+        for (messages) |message| try std.testing.expectEqual(.accepted, (try control.sendInput(message, task_id, .{ .text = message })).outcome);
+        // Nothing else is left to be written then.
+        var quiet = beginControlWait(&control);
+        while (true) : (try quiet.next()) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (!control.history_writer.dirty and !control.task_runtime.approvalHistoryWorkerActive()) break;
+        }
+        persistence.result = write;
+        const failed = control.selectTaskModel(task_id, taskModelSelectionInput(&control, 1, "fixture-model-2"));
+        persistence.result = .committed;
+        if (write == .outcome_unknown) {
+            try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, failed);
+            // Until it is read back it may have been saved.
+            for (messages) |message| try std.testing.expectEqual(.waiting, (findSubmission(task, message) orelse return error.MessageNotThere).state);
+            _ = control.recoverTaskHistory(control.currentRevision());
+            var wait = beginControlWait(&control);
+            while (true) : (try wait.next()) {
+                control.syncLifecycle();
+                if (!control.task_runtime.modelIntentPending()) break;
+            }
+        } else try std.testing.expectError(error.TaskPersistenceFailed, failed);
+        try expectReturnedForModel(task, &messages);
+
+        fake_core.releaseControlled();
+        try waitTaskRunSettled(&control, task_id, 0);
+        for (0..5) |_| {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+        }
+        try std.testing.expect(task.durable.runs[1] == null);
+        try std.testing.expectEqualStrings("fixture-model", task.durable.model_intent.?.model_id);
+        try expectReturnedForModel(task, &messages);
+    }
+}
+
+test "a message to be inserted that the Run in flight has not taken in begins none of its own where its model was not changed" {
+    // This Run takes no message in.
+    const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 3, .controlled, false, .manual, "\"currentRunPhase\":\"running\"");
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const control = &scenario.control;
+    const id = scenario.task_id;
+    const task = control.testTask(id).?;
+    const run_id = task.runtime.active_run_id;
+    try std.testing.expectEqual(.accepted, (try control.sendInput("inserted", id, .{ .text = "inserted" })).outcome);
+    try insertQueued(control, id, "inserted");
+    for (0..3) |_| {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+    }
+    const record = findSubmission(task, "inserted") orelse return error.MessageNotThere;
+    try std.testing.expect(record.state == .waiting and record.delivery.insertsInto(run_id));
+    control.task_runtime.returnInputsForModel(id);
+    try expectReturnedForModel(task, &.{"inserted"});
+
+    fake_core.setSessionPlan(.immediate);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try expectReturnedForModel(task, &.{"inserted"});
+    try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+    const run = task_state.findRun(task.durable.runs, run_id) orelse return error.RunNotThere;
+    for (run.additional_inputs) |message| try std.testing.expect(message == null);
+}
+
+test "a message AgentCore was handed is not given back where its model was not changed, taken in or not known to be" {
+    for ([_]bool{ true, false }) |taken| {
+        errdefer std.debug.print("taken in: {}\n", .{taken});
+        const scenario = try ReviewScenario.initConfigured(productControlConfiguration(), 3, .controlled, true);
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        const control = &scenario.control;
+        const id = scenario.task_id;
+        const task = control.testTask(id).?;
+        const run_id = task.runtime.active_run_id;
+        try std.testing.expectEqual(.accepted, (try control.sendInput("inserted", id, .{ .text = "inserted" })).outcome);
+        try std.testing.expectEqual(1, task.input_submissions.items.len);
+        // An answer that is no refusal leaves open whether it was taken in.
+        if (taken) fake_core.adopt_input_before_receipt = true else fake_core.forced_input_status = wire.STATUS_CORE_ERROR;
+        defer fake_core.forced_input_status = null;
+        try insertQueued(control, id, "inserted");
+
+        // Right after it was handed over, and again once the Run is over.
+        for ([_]bool{ false, true }) |over| {
+            errdefer std.debug.print("the Run is over: {}\n", .{over});
+            if (over) {
+                fake_core.releaseControlled();
+                try settleInputScenario(scenario);
+            }
+            control.task_runtime.returnInputsForModel(id);
+            // Only what is in the queue goes back into the input.
+            try std.testing.expectEqual(0, task.input_submissions.items.len);
+            const run = task_state.findRun(task.durable.runs, run_id) orelse return error.RunNotThere;
+            try std.testing.expect(run.additional_inputs.len != 0);
+            const message = if (run.additional_inputs[0]) |*first| first else return error.MessageNotThere;
+            const submission = message.submission orelse return error.MessageNotThere;
+            try std.testing.expectEqualStrings("inserted", submission.operationId());
+            try std.testing.expectEqualStrings("inserted", message.text);
+            for (run.additional_inputs[1..]) |other| try std.testing.expect(other == null);
+            if (!taken) try std.testing.expectEqual(.unknown, message.state);
+        }
+        for (0..5) |_| {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+        }
+        const ended = task_state.findRun(task.durable.runs, run_id) orelse return error.RunNotThere;
+        try std.testing.expect(ended.additional_inputs.len != 0);
+        const message = if (ended.additional_inputs[0]) |*first| first else return error.MessageNotThere;
+        try std.testing.expectEqual(if (taken) task_state.AdditionalInputState.adopted else .unknown, message.state);
+        try std.testing.expect(message.raw_input == null and message.retry_input == null);
+        try std.testing.expectEqual(0, task.input_submissions.items.len);
+        try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+        for (task.durable.runs) |entry| if (entry) |run| try std.testing.expectEqual(run_id, run.id);
+    }
+}
+
+test "an edit, a continue and a retry given back for a model leave their turn as it was, and it can be taken up again" {
+    const Kind = enum { edit, @"continue", retry };
+    for ([_]Kind{ .edit, .@"continue", .retry }) |kind| {
+        errdefer std.debug.print("{t}\n", .{kind});
+        var checkpoints: RecoveryStore = undefined;
+        try checkpoints.init();
+        defer checkpoints.deinit();
+        const scenario = if (kind == .retry)
+            try failedAtModel(checkpoints.configuration(), 3, "the turn")
+        else
+            try ReviewScenario.initConfigured(checkpoints.configuration(), 3, .controlled, true);
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        const control = &scenario.control;
+        const id = scenario.task_id;
+        const task = control.testTask(id).?;
+        const source_id = task.durable.runs[0].?.id;
+        switch (kind) {
+            .edit => {
+                fake_core.releaseControlled();
+                _ = try settleRecoverySource(scenario, source_id);
+            },
+            .@"continue" => {
+                try control.stopTask(id);
+                _ = try settleRecoverySource(scenario, source_id);
+                fake_core.releaseControlled();
+            },
+            .retry => {},
+        }
+        const calls = fake_core.run_calls;
+        const Ask = struct {
+            fn again(control_: *product_control.Runtime, task_id: u64, run_id: u64, what: Kind, operation_id: []const u8) !void {
+                const answer = switch (what) {
+                    .edit => try control_.editTaskInput(operation_id, task_id, run_id, .{ .text = "edited" }),
+                    .@"continue" => try control_.recoverTaskRun(task_id, run_id, operation_id, .{ .@"continue" = "Continue" }),
+                    .retry => try control_.recoverTaskRun(task_id, run_id, operation_id, .retry),
+                };
+                try std.testing.expectEqual(.accepted, answer.outcome);
+                try std.testing.expectEqualStrings(operation_id, answer.operation_id[0..answer.operation_id_len]);
+            }
+        };
+        control.task_runtime.holdInputsForModel(id, true);
+        try Ask.again(control, id, source_id, kind, "first");
+        for (0..3) |_| {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+        }
+        try std.testing.expectEqual(.waiting, (findSubmission(task, "first") orelse return error.MessageNotThere).state);
+        control.task_runtime.returnInputsForModel(id);
+        control.task_runtime.holdInputsForModel(id, false);
+        try settleInputScenario(scenario);
+        const record = findSubmission(task, "first") orelse return error.MessageNotThere;
+        try std.testing.expectEqual(.failed, record.state);
+        try std.testing.expectEqual(@as(?task_state.SendInputReason, if (kind == .edit) .edit_model_not_changed else .model_not_changed), record.reason);
+        // What a continue or a retry says is nothing without its turn.
+        try std.testing.expectEqual(kind == .edit, record.retry_payload != null);
+        // Nothing went out, and the turn is as it was.
+        try std.testing.expectEqual(calls, fake_core.run_calls);
+        try std.testing.expect(task.durable.runs[1] == null);
+        try std.testing.expectEqual(null, task.durable.runs[0].?.superseded_by_run_id);
+
+        fake_core.setSessionPlan(.immediate);
+        try Ask.again(control, id, source_id, kind, "again");
+        try settleInputScenario(scenario);
+        try std.testing.expectEqual(calls + 1, fake_core.run_calls);
+        const next = if (task.durable.runs[1]) |*run| run else return error.RunNotThere;
+        switch (kind) {
+            .edit => {
+                try std.testing.expectEqualStrings("edited", next.input.text.value);
+                try std.testing.expectEqual(@as(?u64, next.id), task.durable.runs[0].?.superseded_by_run_id);
+            },
+            .@"continue", .retry => try std.testing.expectEqual(@as(?u64, source_id), next.recovery_source_run_id),
+        }
+    }
+}
+
+test "an effort chosen while the history is being written is the Task's as soon as that is over" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var history: HeldHistoryProbe = .{ .main_thread = std.Thread.getCurrentId() };
+    var configuration = productControlConfiguration();
+    configuration.task_persistence = .{ .context = &history, .enabled = true, .commit_fn = HeldHistoryProbe.commit, .confirmed_commit_fn = HeldHistoryProbe.confirm, .recover_fn = HeldHistoryProbe.commit };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_tasks = 1,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer control.deinit();
+    defer history.release();
+    var vault: TaskModelsVault = .{};
+    try control.startCustomProviders(fixture.models_ports.testing.files(root), vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    try installReasoningCatalog(&control);
+    const model: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+    const task_id = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+    try history.hold(&control);
+    const chosen = try control.chooseTaskModel(task_id, .{ .effort = .{ .target = model, .effort = .low } });
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .max), control.taskReasoningEffort(task_id));
+
+    history.release();
+    var wait = beginControlWait(&control);
+    const answer = while (true) : (try wait.next()) {
+        control.syncLifecycle();
+        if (control.takeModelChoiceAnswer()) |answer| break answer;
+    };
+    try std.testing.expectEqual(chosen.waiting, answer.ticket);
+    _ = try answer.result;
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), control.taskReasoningEffort(task_id));
 }
 
 test "a Task's effort that was not written is not chosen, and one nobody can confirm holds the next Run" {
@@ -17836,6 +18232,32 @@ test "asking for a queued message in place of a Run that is over stops nothing" 
     try std.testing.expect(try startedTurn(scenario, "middle") < try startedTurn(scenario, "last"));
     try std.testing.expectEqual(@as(usize, 4), fake_core.run_calls);
     try std.testing.expectEqual(.not_waiting, (try control.interruptWithTaskInput(id, head_id, "last")).blocked);
+}
+
+test "a Run goes on while nobody can tell whether the last change was saved, and makes way for a queued message after that" {
+    const scenario = try ReviewScenario.initConfigured(productControlConfiguration(), 8, .controlled, true);
+    defer scenario.deinit();
+    const control = &scenario.control;
+    const id = scenario.task_id;
+    const task = control.testTask(id).?;
+    const run_id = task.runtime.active_run_id;
+    for ([_][]const u8{ "first", "second" }) |message| _ = try control.sendInput(message, id, .{ .text = message });
+    const writer = &control.history_writer;
+    // Not read back yet either.
+    writer.background_unknown = @splat(23);
+    writer.readback_due_ms = std.math.maxInt(u64);
+    try std.testing.expect(try control.interruptWithTaskInput(id, run_id, "second") == .history_unconfirmed);
+    try std.testing.expectEqual(.none, task_state.findRun(task.durable.runs, run_id).?.pending_termination.load(.acquire));
+    try std.testing.expect(!task.runtime.cancel_requested);
+    try expectWaiting(task, &.{ "first", "second" });
+
+    writer.background_unknown = null;
+    writer.readback_due_ms = null;
+    fake_core.setSessionPlan(.immediate);
+    try interruptWithQueued(control, id, "second");
+    try expectWaiting(task, &.{ "second", "first" });
+    try settleInputScenario(scenario);
+    try std.testing.expect(try startedTurn(scenario, "second") < try startedTurn(scenario, "first"));
 }
 
 test "a Run that fails while it stops for a queued message sends none of them" {

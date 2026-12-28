@@ -462,11 +462,12 @@ pub fn queueStep(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts,
 /// then the restore or the admission it needs.
 fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const protocol.TaskFacts, leaves: Leaves, out: *run_admission.Out) ?protocol.Step {
     const task = find(self, task_id) orelse return .idle;
-    if (task.model_intent_prepared) return waitStep(self, task_id, index, .model_selection_preparing);
+    if (task.model_intent_prepared or task.model_choice_waits) return waitStep(self, task_id, index, .model_selection_preparing);
     if (task.approval_change != null) return waitStep(self, task_id, index, .approval_mode_change);
     if (facts.history_blocked) return waitStep(self, task_id, index, .history_blocked);
     // `sharing` opens the conversation and gives the message back if it has to.
     if (task_policy.sharedInputWaits(task)) return waitStep(self, task_id, index, .session_recovering);
+    if (task.input_submissions.items[index].edited_run_id != null and self.editWaitsForSharedTail(task)) return waitStep(self, task_id, index, .session_recovering);
     const authority = facts.authority;
     const continuation = self.recoveryProjectionWithAuthority(task, authority).continuation;
     if (!authority.shutting_down and task_policy.taskLifecycle(task) == .open and
@@ -518,7 +519,7 @@ fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const p
         };
         const reason: SendInputReason = if (continuation == .unavailable) switch (continuation.unavailable) {
             .session_poisoned => .session_poisoned,
-            .checkpoint_unavailable => .checkpoint_unavailable,
+            .checkpoint_unavailable, .conversation_lost => .checkpoint_unavailable,
             .execution_rebind_required => .execution_rebind_required,
             .workspace_unavailable => .workspace_unavailable,
             // The Session has to be made anew, and was not given up.
@@ -671,11 +672,15 @@ pub fn retrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8) ?
 pub const DeleteOutcome = enum { deleted, not_stopped, task_unavailable };
 
 /// One the user stopped, or one given back because the conversation went on
-/// elsewhere: once the input has its text, its copy here can go.
+/// elsewhere or its model was not taken: once the input has its text, its copy
+/// here can go.
 fn deletable(record: *const task_state.InputSubmission) bool {
     return switch (record.state) {
         .cancelled => true,
-        .failed => record.reason == .conversation_moved_on or record.reason == .edit_continued_elsewhere,
+        .failed => switch (record.reason orelse return false) {
+            .conversation_moved_on, .edit_continued_elsewhere, .model_not_changed, .edit_model_not_changed => true,
+            else => false,
+        },
         else => false,
     };
 }
@@ -928,14 +933,18 @@ pub const InterruptOutcome = union(enum) {
     /// The Run the user saw is not the one in flight any more: nothing is
     /// stopped in its place.
     run_changed,
+    /// Nobody can tell yet whether the last change of the history was saved,
+    /// and the message could not go before that: the Run goes on.
+    history_unconfirmed,
     task_unavailable,
 };
 
 /// The user asks for this queued message to go next, in place of `run_id`,
 /// the Run they saw in flight. That Run stops as Stop stops it; the message
 /// goes to the front of the queue, and what else waits stays behind it in its
-/// order. A stop that fails leaves the queue as it was.
-pub fn interruptWithInput(self: *Runtime, task_id: u64, run_id: u64, operation_id: []const u8, effects: OperationEffects) ControlError!InterruptOutcome {
+/// order. A stop that fails leaves the queue as it was. `history_unknown`:
+/// nobody can tell whether the last change of the history was saved.
+pub fn interruptWithInput(self: *Runtime, task_id: u64, run_id: u64, operation_id: []const u8, history_unknown: bool, effects: OperationEffects) ControlError!InterruptOutcome {
     const task = find(self, task_id) orelse return .task_unavailable;
     if (!acceptsOrdinaryInput(task)) return .task_unavailable;
     const index = queuedIndexOf(task, operation_id) orelse return .{ .blocked = .not_waiting };
@@ -948,6 +957,7 @@ pub fn interruptWithInput(self: *Runtime, task_id: u64, run_id: u64, operation_i
         // These keep a message out of this Run, not from a Run of its own.
         .unsupported_input, .skill_run, .capacity_reached => {},
     };
+    if (history_unknown) return .history_unconfirmed;
     _ = try self.cancelRun(task_id, run_id, .user_cancel, effects);
     // The user settled what this stop does to the queue: it goes on.
     task_state.findRun(task.durable.runs, run_id).?.input_stop_requested = true;
@@ -1087,7 +1097,7 @@ pub fn inputFailureLevel(reason: SendInputReason, cause: ?anyerror) log.Level {
         .admission_failed, .rewind_position_rejected, .rewind_failed, .session_close_failed, .session_poisoned, .schedule_failed, .checkpoint_failed => .@"error",
         .session_releasing, .binding_unavailable, .models_catalog_failed, .metask_connection_unavailable, .workspace_unavailable, .catalog_unavailable, .checkpoint_unavailable => .warn,
         .session_capacity, .binding_changed, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit => .info,
-        .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large, .previous_run_ended, .continue_unavailable, .conversation_moved_on, .edit_continued_elsewhere, .shared_conversation_unavailable => .info,
+        .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large, .previous_run_ended, .continue_unavailable, .conversation_moved_on, .edit_continued_elsewhere, .shared_conversation_unavailable, .model_not_changed, .edit_model_not_changed => .info,
     };
 }
 
@@ -1096,7 +1106,7 @@ pub fn inputFailureOrigin(reason: SendInputReason, cause: ?anyerror) log.Origin 
     return switch (reason) {
         .session_releasing, .session_capacity, .session_close_failed, .session_poisoned, .binding_changed, .binding_unavailable, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit, .admission_failed, .rewind_position_rejected, .rewind_failed, .schedule_failed => .internal,
         .models_catalog_failed => .external_service,
-        .workspace_unavailable, .metask_connection_unavailable, .shared_conversation_unavailable => .environment,
+        .workspace_unavailable, .metask_connection_unavailable, .shared_conversation_unavailable, .model_not_changed, .edit_model_not_changed => .environment,
         .catalog_unavailable, .checkpoint_unavailable, .checkpoint_failed => .unknown,
         .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large, .continue_unavailable, .conversation_moved_on, .edit_continued_elsewhere => .user,
         // Follows the Run that ended; the Run's own record says why.
@@ -1172,6 +1182,21 @@ pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: Inp
     self.recordInputFailed(task_id, failure, null);
     if (reason != .shutting_down and reason != .continuation_cancelled) self.retainRetryInput(record);
     self.releaseSubmissionPayload(record);
+}
+
+/// The model or the effort the user chose was not taken. What waits is given
+/// back, all of it and in its order: it would go out with the model the user
+/// meant to leave, and that may cost more. So is one the user asked to insert and
+/// the Run in flight has not taken in: should that end before, it would begin a
+/// Run of its own. While nobody can tell whether the choice was saved they wait
+/// on.
+pub fn returnInputsForModel(self: *Runtime, task_id: u64) void {
+    const task = find(self, task_id) orelse return;
+    if (task.model_intent_prepared) return;
+    for (0..task.input_submissions.items.len) |index| {
+        const edits = task.input_submissions.items[index].edited_run_id != null;
+        failWaitingInput(self, task_id, index, .{ .reason = if (edits) .edit_model_not_changed else .model_not_changed });
+    }
 }
 
 pub fn takeInputFailureChanges(self: *Runtime) bool {

@@ -1184,6 +1184,58 @@ test("while nobody can tell whether the last change was saved the notice says th
       "that it is checked again",
     ),
   );
+
+  // It was read back, and the change is not there. That is another notice: the
+  // person asked for nothing of what it offers.
+  app.snapshot.capabilities.taskHistoryPersistenceHealth = "write_failed";
+  await app.publish();
+  await waitFor(() =>
+    assert.equal(
+      document.querySelector(".task-persistence-error span")?.textContent,
+      t("task.persistence.write_failed"),
+    ),
+  );
+  await waitFor(() => assertNotShown(deleteDialog(), "any confirmation"));
+  for (const id of [
+    "persistence.recovery.task.title",
+    "persistence.recovery.confirm",
+    "persistence.recheck.begun",
+  ])
+    assertNotShown(screen.queryByText(t(id)), id);
+  // What it offers is asked for on its own.
+  fireEvent.click(
+    within(document.querySelector(".task-persistence-error")).getByRole(
+      "button",
+      { name: t("persistence.recovery.action") },
+    ),
+  );
+  await waitFor(() =>
+    assertShown(
+      screen.queryByText(t("persistence.recovery.task.title")),
+      "the question whether to replace it",
+    ),
+  );
+  assert.equal(app.named(command.recoverHistory).length, 1);
+});
+
+test("a confirmation to check again that is still open goes with what it was for", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(snapshot) {
+      snapshot.capabilities.taskHistoryPersistenceHealth = "outcome_unknown";
+      snapshot.capabilities.taskHistoryRecoveryAvailable = true;
+    },
+  });
+  fireEvent.click(
+    within(document.querySelector(".task-persistence-error")).getByRole(
+      "button",
+      { name: t("persistence.recheck.action") },
+    ),
+  );
+  await waitFor(() => assertShown(deleteDialog(), "the confirmation"));
+  app.snapshot.capabilities.taskHistoryPersistenceHealth = "write_failed";
+  await app.publish();
+  await waitFor(() => assertNotShown(deleteDialog(), "any confirmation"));
+  assert.equal(app.named(command.recoverHistory).length, 0);
 });
 
 // Archive's own generation checks (main's rules): an answer that arrives
