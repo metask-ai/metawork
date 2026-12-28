@@ -7805,7 +7805,6 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
         // not known yet, or a Session still closing or none free.
         @field(commands.Name, commands.run), @field(commands.Name, commands.restore_task) => switch (err) {
             error.RestoreBusy,
-            error.McpRestoreBusy,
             error.TaskPersistenceOutcomeUnknown,
             error.RecoveryUnavailable,
             error.SessionReleasing,

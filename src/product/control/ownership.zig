@@ -204,6 +204,8 @@ pub const task_port = [_]PortMethod{
     .{ .name = "sharedLastTurn", .category = .query },
     .{ .name = "sharedLeast", .category = .query },
     .{ .name = "sharedTarget", .category = .query },
+    // Task decides whether a viewer has any pending work before Control sends unviewed.
+    .{ .name = "sharedViewerMayClose", .category = .query },
     .{ .name = "nextSharedTask", .category = .query },
     .{ .name = "borrowShared", .category = .command },
     .{ .name = "sharedNews", .category = .command },
@@ -732,7 +734,7 @@ const synthetic = struct {
 
     /// Owners of the G7 example. Their public types are what they declare.
     const task_state = struct {
-        pub const InputWaitReason = enum { mcp_apply, history_blocked };
+        pub const InputWaitReason = enum { task_busy, history_blocked };
     };
     const models = struct {
         pub const Lookup = enum { present, missing };

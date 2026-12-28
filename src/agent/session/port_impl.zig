@@ -411,7 +411,6 @@ const runtime_vtable: port.RuntimePort.VTable = .{
             return switch (runtimeOf(context).restoreAdmission(releasing_route_id)) {
                 .available => .available,
                 .capacity_reached => .capacity_reached,
-                .mcp_busy => .mcp_busy,
                 .unavailable => .unavailable,
             };
         }

@@ -4,7 +4,7 @@ import type {
   WaitingInputView,
 } from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
-import { taskHasWork } from "../../stores/selectors.ts";
+import { startingInput, turnUnderWay } from "../../stores/selectors.ts";
 import { composerDraftUnsent, type ComposerDraft } from "./slash.ts";
 
 /**
@@ -14,33 +14,50 @@ import { composerDraftUnsent, type ComposerDraft } from "./slash.ts";
  */
 export type QueuedMessage = WaitingInputView & { queue: WaitingInputQueue };
 
-/** The Task's queued messages, in the order they will run. */
-export function queuedMessages(
-  task: TaskView | null | undefined,
-): QueuedMessage[] {
-  return (task?.inputSubmissions ?? []).filter(
-    (record): record is QueuedMessage => Boolean(record.queue),
-  );
+/** Whether a waiting message is one the user may still take back. */
+export function isQueuedMessage(
+  record: WaitingInputView,
+): record is QueuedMessage {
+  return Boolean(record.queue);
 }
 
 /**
- * Where a message this window is still sending reads until the Host shows
- * it: in the queue when the Task already has work, since that is where the
- * Host will put it, and otherwise at the end of the conversation, where its
- * Run starts. A message the Host answered with anything but acceptance
- * stays in the conversation with its reason.
+ * The messages that wait behind something, in the order they will run. The
+ * one nothing is ahead of reads in the conversation (`startingInput`).
  */
-export function localSubmissionQueued(
+export function queuedMessages(
   task: TaskView | null | undefined,
-  entry: { taskId: string | null; state: string },
-) {
-  return (
+): QueuedMessage[] {
+  const starting = startingInput(task);
+  return (task?.inputSubmissions ?? [])
+    .filter((record) => record !== starting)
+    .filter(isQueuedMessage);
+}
+
+/**
+ * Where the messages this window is still sending read until the Host shows
+ * them, which is where the Host's records of them will: in the queue behind
+ * a turn or another message, and otherwise at the end of the
+ * conversation, where the Run starts. A message the Host answered with
+ * anything but acceptance stays in the conversation with its reason. `task`
+ * is null while the Task itself is still to be made.
+ */
+export function placeLocalSubmissions<Entry extends { state: string }>(
+  task: TaskView | null,
+  entries: readonly Entry[],
+): { visible: Entry[]; queued: Entry[] } {
+  const visible: Entry[] = [];
+  const queued: Entry[] = [];
+  let ahead =
     task !== null &&
-    task !== undefined &&
-    entry.taskId === task.id &&
-    (entry.state === "submitting" || entry.state === "accepted") &&
-    taskHasWork(task)
-  );
+    (turnUnderWay(task) ||
+      task.inputSubmissions.some((record) => record.state === "waiting"));
+  for (const entry of entries) {
+    const pending = entry.state === "submitting" || entry.state === "accepted";
+    (pending && ahead ? queued : visible).push(entry);
+    ahead ||= pending;
+  }
+  return { visible, queued };
 }
 
 /** What a queue row shows of its message. */
