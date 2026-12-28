@@ -10,6 +10,75 @@ const read = (path) => readFileSync(new URL(path, root), "utf8");
 import { enUS } from "../frontend/src/i18n/messages/en-US.ts";
 import { zhCN } from "../frontend/src/i18n/messages/zh-CN.ts";
 
+// A terminal reader may spin while the worker publishes. A copy of a Run or
+// Compact record can keep .publishing forever after the original moves on.
+function copiedTerminalRead(source) {
+  if (
+    /for \([^\n]*\.(?:runs|compacts)\) \|entry\| if \(entry\) \|\*(?:run|compact)\|/.test(
+      source,
+    )
+  )
+    return true;
+  const copyBindings = [
+    /\bif \([^\n]*\) \|(?<name>run|compact)\|/g,
+    /\b(?:const|var) (?<name>run|compact) = (?:slot|entry|run_entry|compact_entry)(?:\.\*| orelse continue|\.\?)/g,
+    /\b(?<name>run|compact): (?:[\w]+\.)?(?:RunRecord|CompactRecord)\b/g,
+  ];
+  for (const pattern of copyBindings)
+    for (const match of source.matchAll(pattern)) {
+      const name = match.groups.name;
+      const after = source.slice(
+        match.index + match[0].length,
+        match.index + 1200,
+      );
+      if (
+        new RegExp(
+          `\\b(?:runPhase|terminalPayload|productTerminalPayload|productTerminalFacts|runProjectionFacts|currentActivity|turnTakenIn|compactTerminalPayload|compactProjectionFacts|activeCompactPhase)\\s*\\(\\s*&${name}\\b`,
+        ).test(after)
+      )
+        return true;
+    }
+  return false;
+}
+
+test("Task terminal readers use original Run and Compact records", () => {
+  const runtime = read("src/product/task/runtime.zig");
+  const inputQueue = read("src/product/task/input_queue.zig");
+  const view = read("src/product/task/view.zig");
+  const sourceAvailability = runtime.slice(
+    runtime.indexOf("pub fn mcpInstallationSourceAvailable("),
+    runtime.indexOf(
+      "/// What Control needs of a Run",
+      runtime.indexOf("pub fn mcpInstallationSourceAvailable("),
+    ),
+  );
+  const receiveRecovery = inputQueue.slice(
+    inputQueue.indexOf("pub fn receiveRecovery("),
+    inputQueue.indexOf("\n}", inputQueue.indexOf("pub fn receiveRecovery(")),
+  );
+  const writeSummary = view.slice(
+    view.indexOf("pub fn writeSummary("),
+    view.indexOf("\n}", view.indexOf("pub fn writeSummary(")),
+  );
+  assert.equal(copiedTerminalRead(sourceAvailability), false);
+  assert.equal(copiedTerminalRead(receiveRecovery), false);
+  assert.equal(copiedTerminalRead(writeSummary), false);
+  for (const bad of [
+    "for (task.durable.runs) |entry| if (entry) |run| { _ = runPhase(&run); };",
+    "for (task.durable.compacts) |entry| if (entry) |*compact| { _ = compactProjectionFacts(compact); };",
+    "if (slot) |compact| { _ = compactTerminalPayload(&compact); }",
+    "const run = slot.*; _ = terminalPayload(&run);",
+    "fn check(run: RunRecord) void { _ = currentActivity(&run); }",
+  ])
+    assert.equal(copiedTerminalRead(bad), true, bad);
+  assert.equal(
+    copiedTerminalRead(
+      "for (task.durable.runs) |entry| if (entry) |run| { _ = run.outputPartCount(); };",
+    ),
+    false,
+  );
+});
+
 test("Attachment owns staging operations through completion and shutdown", () => {
   const control = read("src/product/control/runtime.zig");
   const staging = read("src/product/attachment/staging.zig");

@@ -1813,10 +1813,10 @@ pub fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, s
         if ((record.input == .retry) != (request == .retry)) return error.RunRecoveryUnavailable;
         return .{ .existing = record.submission };
     };
-    for (task.durable.runs) |entry| if (entry) |run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (run.recovery_source_run_id != target.id) continue;
         // One Core never took in stands for the turn again.
-        if (task_state.terminalPayload(&run) != null and !task_policy.turnTakenIn(&run)) continue;
+        if (task_state.terminalPayload(run) != null and !task_policy.turnTakenIn(run)) continue;
         if ((run.input == .retry) != (request == .retry)) return error.RunRecoveryUnavailable;
         if (run.submission) |submission| return .{ .existing = submission };
     };

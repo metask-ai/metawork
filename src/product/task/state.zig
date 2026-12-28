@@ -1919,6 +1919,9 @@ pub const RunRecord = struct {
     file_changes_known_loss: bool = false,
     pending_file_change_artifacts: u32 = 0,
     terminal_publication: std.atomic.Value(TerminalPublication) = .init(.open),
+    /// Test-only handshake for readers that encounter an in-progress terminal.
+    /// The address identifies the record actually observed, including a bad copy.
+    test_terminal_read_address: if (@import("builtin").is_test) ?*std.atomic.Value(usize) else void = if (@import("builtin").is_test) null else {},
     terminal_payload: TerminalPayload = undefined,
     terminal_observed: bool = false,
     terminal_event_drain_marked: bool = false,
@@ -2713,7 +2716,11 @@ pub const CompactProjectionFacts = struct {
 pub fn terminalPayload(run: *const RunRecord) ?*const TerminalPayload {
     while (true) switch (run.terminal_publication.load(.acquire)) {
         .open => return null,
-        .publishing => std.atomic.spinLoopHint(),
+        .publishing => {
+            if (@import("builtin").is_test) if (run.test_terminal_read_address) |address|
+                address.store(@intFromPtr(run), .release);
+            std.atomic.spinLoopHint();
+        },
         .published => return &run.terminal_payload,
     };
 }

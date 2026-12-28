@@ -1763,12 +1763,9 @@ pub const Runtime = struct {
         const task = self.findConst(task_id) orelse return false;
         if (task.deletion != .idle) return false;
         if (task.runtime.active_run_id == run_id and task.runtime.cancel_requested) return false;
-        for (task.durable.runs) |entry| if (entry) |run| {
-            if (run.id != run_id) continue;
-            const phase = task_state.runPhase(&run);
-            return phase != .stopped and phase != .cancelled and phase != .stopping;
-        };
-        return false;
+        const run = task_state.findRunConst(task.durable.runs, run_id) orelse return false;
+        const phase = task_state.runPhase(run);
+        return phase != .stopped and phase != .cancelled and phase != .stopping;
     }
 
     /// What Control needs of a Run to answer its ManageScheduledTasks call.
@@ -9073,6 +9070,131 @@ fn testModelIntentTask() task_state.Task {
         },
         .runtime = .{},
     };
+}
+
+test "MCP installation source reads the original Run across terminal publication" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "install")};
+    var task = testModelIntentTask();
+    task.durable.runs = &runs;
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    const run = &runs[0].?;
+    run.terminal_payload = .{
+        .exclude_on_product_terminal = false,
+        .phase = .stopped,
+        .outcome = .stopped,
+        .cause = null,
+        .session_disposition_at_completion = .reusable,
+    };
+
+    var writer_ready: std.atomic.Value(bool) = .init(false);
+    var release_writer: std.atomic.Value(bool) = .init(false);
+    var reader_done: std.atomic.Value(bool) = .init(false);
+    var reader_result: std.atomic.Value(bool) = .init(false);
+    var observed_address: std.atomic.Value(usize) = .init(0);
+    run.test_terminal_read_address = &observed_address;
+    const writer = try std.Thread.spawn(.{}, struct {
+        fn write(record: *task_state.RunRecord, ready: *std.atomic.Value(bool), release: *std.atomic.Value(bool)) void {
+            record.terminal_publication.store(.publishing, .release);
+            ready.store(true, .release);
+            while (!release.load(.acquire)) std.atomic.spinLoopHint();
+            record.terminal_payload = .{
+                .exclude_on_product_terminal = false,
+                .phase = .stopped,
+                .outcome = .stopped,
+                .cause = null,
+                .session_disposition_at_completion = .reusable,
+            };
+            record.terminal_publication.store(.published, .release);
+        }
+    }.write, .{ run, &writer_ready, &release_writer });
+    var writer_joined = false;
+    defer if (!writer_joined) {
+        release_writer.store(true, .release);
+        writer.join();
+    };
+    for (0..1000) |_| {
+        if (writer_ready.load(.acquire)) break;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expect(writer_ready.load(.acquire));
+    const reader = try std.Thread.spawn(.{}, struct {
+        fn read(source: *const Runtime, done: *std.atomic.Value(bool), result: *std.atomic.Value(bool)) void {
+            result.store(source.mcpInstallationSourceAvailable(1, 9), .release);
+            done.store(true, .release);
+        }
+    }.read, .{ &runtime, &reader_done, &reader_result });
+    for (0..1000) |_| {
+        if (observed_address.load(.acquire) != 0) break;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    const entered_address = observed_address.load(.acquire);
+    release_writer.store(true, .release);
+    writer.join();
+    writer_joined = true;
+    for (0..1000) |_| {
+        if (reader_done.load(.acquire)) break;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    // A regression leaves the copied record in .publishing forever. The
+    // probe names that copy so the test can release and join its reader first.
+    if (!reader_done.load(.acquire) and entered_address != 0 and entered_address != @intFromPtr(run)) {
+        const copied: *task_state.RunRecord = @ptrFromInt(entered_address);
+        copied.terminal_publication.store(.published, .release);
+    }
+    for (0..1000) |_| {
+        if (reader_done.load(.acquire)) break;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    if (!reader_done.load(.acquire)) {
+        std.debug.print("MCP installation source reader did not finish within the test limit\n", .{});
+        std.process.exit(1);
+    }
+    reader.join();
+    try std.testing.expect(entered_address != 0);
+    try std.testing.expectEqual(@intFromPtr(run), entered_address);
+    // The terminal is published, but Product has not finalized the event
+    // stream yet, so this source is still in its finalizing phase.
+    try std.testing.expect(reader_result.load(.acquire));
+}
+
+test "MCP installation source keeps stopped cancelled stopping and missing unavailable" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "install")};
+    var task = testModelIntentTask();
+    task.durable.runs = &runs;
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    const run = &runs[0].?;
+    try std.testing.expect(!runtime.mcpInstallationSourceAvailable(1, 10));
+    try std.testing.expect(!runtime.mcpInstallationSourceAvailable(2, 9));
+    try std.testing.expect(runtime.mcpInstallationSourceAvailable(1, 9));
+    run.active_phase = .stopping;
+    try std.testing.expect(!runtime.mcpInstallationSourceAvailable(1, 9));
+    run.event_stream_finalized = true;
+    for ([_]task_state.RunOutcome{ .stopped, .cancelled, .completed }) |outcome| {
+        const phase: task_state.RunPhase = switch (outcome) {
+            .stopped => .stopped,
+            .cancelled => .cancelled,
+            .completed => .completed,
+            else => unreachable,
+        };
+        run.terminal_payload = .{
+            .exclude_on_product_terminal = false,
+            .phase = phase,
+            .outcome = outcome,
+            .cause = null,
+            .session_disposition_at_completion = .reusable,
+        };
+        run.terminal_publication.store(.published, .release);
+        try std.testing.expectEqual(outcome == .completed, runtime.mcpInstallationSourceAvailable(1, 9));
+    }
+    task.runtime.active_run_id = 9;
+    task.runtime.cancel_requested = true;
+    try std.testing.expect(!runtime.mcpInstallationSourceAvailable(1, 9));
 }
 
 const Sharing = struct {
