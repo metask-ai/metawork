@@ -3451,6 +3451,31 @@ summary::-webkit-details-marker {
   animation: run-line-in 160ms ease-out;
 }
 
+/* A message's own line, where its Run's will be: that one is in a turn of its
+   own, which stands apart from the turn before it. */
+.starting-line {
+  margin-top: 12px;
+}
+
+.run-reading-flow .starting-line {
+  margin-top: 32px;
+}
+
+/* A retry has no message above it. */
+.run-reading-flow .starting-line:first-child {
+  margin-top: 20px;
+}
+
+.starting-line > .run-line-text {
+  white-space: normal;
+}
+
+.starting-line-actions {
+  display: flex;
+  flex: none;
+  gap: 2px;
+}
+
 /* A gray sweep over the words says the step goes on. */
 .run-line-text[data-live="true"] {
   color: transparent;
@@ -9090,7 +9115,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   gap: 2px;
 }
 
-.composer-queue-actions > button {
+.composer-queue-actions > button,
+.starting-line-actions > button {
   width: 28px;
   height: 28px;
   color: var(--ui-content-muted);

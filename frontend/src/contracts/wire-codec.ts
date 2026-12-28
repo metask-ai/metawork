@@ -2,8 +2,22 @@ type JsonObject = Record<string, unknown>;
 
 export class WireDecodeError extends Error {}
 
-export function fail(path: string, message: string): never {
-  throw new WireDecodeError(`Invalid Host contract at ${path}: ${message}`);
+/** Words known when they are written: no string, nor a template around one. */
+type Known<Rule extends string> = {} extends Record<Rule, true> ? never : Rule;
+
+/**
+ * Names the field and the rule it breaks, and nothing of what the field held:
+ * a log may have both. The type refuses a rule with a value in it.
+ */
+export function fail<const Rule extends string>(
+  path: string,
+  rule: Known<Rule>,
+): never {
+  refuse(path, rule);
+}
+
+function refuse(path: string, rule: string): never {
+  throw new WireDecodeError(`Invalid Host contract at ${path}: ${rule}`);
 }
 
 export function record(value: unknown, path: string): JsonObject {
@@ -28,7 +42,7 @@ export function exactKeys(
     // Only expected schema names may enter diagnostics. Unknown keys can
     // themselves contain user content or credentials, so report their count.
     const names = missing.slice(0, 8).join(", ").slice(0, 256);
-    fail(
+    refuse(
       path,
       `expected keys mismatch; missing (${missing.length}): ${names || "none"}${missing.length > 8 ? ", …" : ""}; unexpected fields: ${extra}`,
     );

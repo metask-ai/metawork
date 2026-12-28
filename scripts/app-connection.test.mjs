@@ -627,9 +627,16 @@ test("a rejected Task read commits nothing and only a fresh reduced view restore
   f.notify("4");
   await f.connection.setScope({ ...taskScope, receipts: [] });
   assert.deepEqual(f.scopes.at(-1), { ...reduced, receipts: [] });
+  // The log hears of it once when it is opened and once for a retry, however
+  // much else is read meanwhile.
+  assert.deepEqual(
+    f.faults.map((fault) => fault.taskId),
+    ["3"],
+  );
   f.connection.retryTask("3");
   f.connection.retryTask("3");
   await flush();
+  assert.equal(f.faults.length, 2);
   assert.deepEqual(
     f.scopes.slice(4).map((s) => s.taskId),
     ["3", null],
@@ -639,6 +646,7 @@ test("a rejected Task read commits nothing and only a fresh reduced view restore
   f.connection.retryTask("3");
   await flush();
   assert.equal(f.taskFailures.at(-1), null);
+  assert.equal(f.faults.length, 2);
   assert.deepEqual(f.scopes.at(-1), { ...taskScope, receipts: [] });
   assert.deepEqual(
     f.publications.map((p) => p.revision),

@@ -60,6 +60,7 @@ export function TaskConversation({
   | "workspaceIdentity"
   | "onRespond"
   | "renderPendingUi"
+  | "renderWaitingActions"
   | "onReport"
   | "onRunError"
   | "metaskPages"
@@ -201,6 +202,7 @@ export function TaskConversation({
         onReviewFileChanges={given.onReviewFileChanges}
         onRespond={given.onRespond}
         renderPendingUi={given.renderPendingUi}
+        renderWaitingActions={given.renderWaitingActions}
       />
       {task && metaskPages?.available && !unavailable && (
         <BalanceRechargePrompt

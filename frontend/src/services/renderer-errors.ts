@@ -4,6 +4,7 @@ import {
   type rendererErrorKinds,
 } from "../contracts/generated-wire.ts";
 import { commands } from "../contracts/commands.ts";
+import { TaskDetailContractError } from "../contracts/contract-error.ts";
 import {
   MetaWorkError,
   type OwnedErrorName,
@@ -18,6 +19,7 @@ type Report = {
   location: Position | null;
   messageBytes: number;
   message: string | null;
+  taskId: string | null;
 };
 
 const pending: Report[] = [];
@@ -122,6 +124,7 @@ function describe(
       (kind === "module" ? { file: "main", line: 0, column: 0 } : null),
     messageBytes: encoder.encode(message).length,
     message: publicMessage,
+    taskId: error instanceof TaskDetailContractError ? error.taskId : null,
   };
 }
 
@@ -173,6 +176,7 @@ export function reportRendererError(
       location,
       messageBytes: 0,
       message: null,
+      taskId: null,
     });
   }
   void deliver();

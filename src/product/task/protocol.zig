@@ -166,8 +166,6 @@ pub const TaskFacts = struct {
     workspace: WorkspaceRun,
     /// The history writer cannot take this Task's work now.
     history_blocked: bool,
-    /// MCP is applying its configuration, or holds restores back for it.
-    mcp_applying: bool = false,
     /// The history writer lets a Session be detached for a checkpoint now.
     checkpoint_detach_open: bool,
     /// The Skill catalog of the Task's Workspace, as Skill answers it.
@@ -254,7 +252,7 @@ pub const RestoreCapacity = struct {
     /// collection would yield (`idleReleaseRouteId`) makes room.
     releasable: bool = false,
 
-    pub const Admission = enum { available, mcp_busy, capacity_reached, unavailable };
+    pub const Admission = enum { available, capacity_reached, unavailable };
 };
 
 /// One Account sample and the Models answer for the account it follows:
@@ -368,9 +366,6 @@ pub const RestoreAdmit = struct {
     workspace_epoch: u64,
     /// The new execution generation follows this one.
     source_execution_generation: u64,
-    /// A queued message's restore asks MCP again whether it holds restores
-    /// back (D3): what it answers there is MCP's own refusal.
-    recheck_mcp: bool,
 };
 
 // ---------------------------------------------------------------- outcomes
@@ -613,7 +608,6 @@ pub const RestoreAuthority = struct {
 pub const RestoreFilters = struct {
     skill: ?*agent.SkillRestoreInputs,
     mcp: ?*agent.McpSelection,
-    mcp_catalog_generation: ?u64,
 };
 
 pub const RestoreWorkspace = struct {

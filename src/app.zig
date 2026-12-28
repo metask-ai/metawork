@@ -3852,11 +3852,11 @@ test "Renderer error reports before connect reach ui.log with bounded repeats an
     var bad_window = source;
     bad_window.window_id += 1;
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(first, bad_window, &response), "handler_failed") != null);
-    const unsafe = prefix ++ "{\"kind\":\"error\",\"name\":\"SyntaxError\",\"message\":\"private-log-sentinel\",\"messageBytes\":20,\"location\":null}}";
+    const unsafe = prefix ++ "{\"kind\":\"error\",\"name\":\"SyntaxError\",\"message\":\"private-log-sentinel\",\"messageBytes\":20,\"location\":null,\"taskId\":null}}";
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(unsafe, source, &response), "handler_failed") != null);
     for (0..22) |line| {
         var buf: [512]u8 = undefined;
-        const request = try std.fmt.bufPrint(&buf, "{s}{{\"kind\":\"render\",\"name\":\"TypeError\",\"message\":null,\"messageBytes\":10,\"location\":{{\"file\":\"main\",\"line\":{d},\"column\":1}}}}}}", .{ prefix, line });
+        const request = try std.fmt.bufPrint(&buf, "{s}{{\"kind\":\"render\",\"name\":\"TypeError\",\"message\":null,\"messageBytes\":10,\"location\":{{\"file\":\"main\",\"line\":{d},\"column\":1}},\"taskId\":null}}}}", .{ prefix, line });
         try std.testing.expect(std.mem.indexOf(u8, native.dispatch(request, source, &response), "\"ok\":true") != null);
     }
     // The worker can already write every first occurrence while the Bridge
@@ -3867,9 +3867,17 @@ test "Renderer error reports before connect reach ui.log with bounded repeats an
     try std.testing.expectEqual(20, std.mem.count(u8, early_log, "\"event\":\"renderer.error\""));
     Host.now_ns += std.time.ns_per_min;
     try std.testing.expect(!dispatcher.onTimer(Host.timer_id));
-    const owned = prefix ++ "{\"kind\":\"unhandledrejection\",\"name\":\"BridgeCommandTimeoutError\",\"message\":\"" ++ "a" ** 511 ++ "\",\"messageBytes\":514,\"location\":null}}";
+    const owned = prefix ++ "{\"kind\":\"unhandledrejection\",\"name\":\"BridgeCommandTimeoutError\",\"message\":\"" ++ "a" ** 511 ++ "\",\"messageBytes\":514,\"location\":null,\"taskId\":null}}";
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(owned, source, &response), "\"ok\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(owned, source, &response), "\"ok\":true") != null);
+    // Two Tasks refused at the same place are told apart; again, one is counted.
+    for ([_][]const u8{ "160", "137", "160" }) |task_id| {
+        var buf: [512]u8 = undefined;
+        const refused = try std.fmt.bufPrint(&buf, "{s}{{\"kind\":\"error\",\"name\":\"TaskDetailContractError\",\"message\":\"$.taskPage.task: rule\",\"messageBytes\":21,\"location\":null,\"taskId\":\"{s}\"}}}}", .{ prefix, task_id });
+        try std.testing.expect(std.mem.indexOf(u8, native.dispatch(refused, source, &response), "\"ok\":true") != null);
+    }
+    const unnamed = prefix ++ "{\"kind\":\"error\",\"name\":\"TaskDetailContractError\",\"message\":null,\"messageBytes\":21,\"location\":null,\"taskId\":\"a title\"}}";
+    try std.testing.expect(std.mem.indexOf(u8, native.dispatch(unnamed, source, &response), "handler_failed") != null);
     dispatcher.stopIngress();
     _ = logging.flush(logging.deadline(io, 2000));
     try scanBridgeLogs(path, "--renderer");

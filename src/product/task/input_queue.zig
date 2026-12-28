@@ -503,10 +503,6 @@ fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const p
     {
         if (continuation == .unavailable) switch (continuation.unavailable) {
             .session_recovery_required, .session_recovery_failed, .runtime_unavailable => {
-                // D3 (§7 Q1): while MCP applies its configuration the
-                // Agent admits no restore. The message waits; MCP's apply
-                // ends with a wake, and the next pass restores.
-                if (runtime.runtimeAdmission(authority) == .busy) return waitStep(self, task_id, index, .session_recovering);
                 // A message that waited through a restore that failed for
                 // this intent fails as a capped preparation does.
                 if (!restoreFailedFor(task, &task.input_submissions.items[index]) and beginInputPreparation(self, task_id, index)) {
@@ -1079,8 +1075,8 @@ fn anchorAtTail(task: *task_state.Task, submission: *Submission) void {
 fn admissionFailedLog(cause: ?anyerror) ?struct { level: log.Level, origin: log.Origin } {
     const err = cause orelse return null;
     return switch (task_policy.admissionError(err)) {
-        // A restore under way, or held back while MCP applies.
-        error.RestoreBusy, error.McpRestoreBusy => .{ .level = .info, .origin = .internal },
+        // A restore under way.
+        error.RestoreBusy => .{ .level = .info, .origin = .internal },
         // The history store could not take the write, or its outcome is
         // not known yet.
         error.TaskPersistenceOutcomeUnknown, error.TaskPersistenceUnavailable => .{ .level = .warn, .origin = .environment },

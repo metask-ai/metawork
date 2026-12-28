@@ -34,7 +34,7 @@ pub const Projection = struct {
     recovery_available: bool = false,
 };
 
-pub const RuntimeAdmission = enum { available, busy, capacity_reached, unavailable, shutting_down };
+pub const RuntimeAdmission = enum { available, capacity_reached, unavailable, shutting_down };
 pub const ExecutionAdmission = enum { available, unavailable };
 
 /// Stable Product identities that make a historical Conversation belong to
