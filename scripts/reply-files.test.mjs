@@ -1181,6 +1181,22 @@ test("a reply shows each output by its kind at once and asks only about cards an
   assert.equal(old.getAttribute("style"), null);
 });
 
+test("a card whose file holds an MP4 by now opens it", async () => {
+  const { handler } = handlerFixture();
+  const opened = [];
+  render(
+    filesView(handler, {
+      outputs: [output("text", "results/notes.md")],
+      describe: async () => described.video,
+      onOpen: (path) => opened.push(path),
+    }),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: /^Preview notes\.md/ }),
+  );
+  assert.deepEqual(opened, ["results/notes.md"]);
+});
+
 // The Host's reduced image of a large original: its own pixels, and the
 // original's size. Synthetic, with the sizes of real wallpapers.
 function reducedOf(id, width, height, source) {

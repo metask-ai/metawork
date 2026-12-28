@@ -529,7 +529,7 @@ Tool `fileRefs[]` 精确包含 `{ id, title, displayPath }`，Run `fileReference
 
 #### MP4 preview
 
-Renderer 通过同一个 `metawork.files.preview` 以 `output` 身份请求视频，Host 按当前 Workspace 授权读取 16 字节至 64 MiB 的 MP4，检查容器标识并对完整字节执行有界凭据检查。`output` 身份按内容识别 MP4，Host 生成的视频也一样：16 字节至 64 MiB、`ftyp` 容器，且主品牌为 `isom`、`iso2`、`iso4`、`iso5`、`iso6`、`mp41`、`mp42`、`avc1`、`M4V `、`dash`、`MSNV` 之一；HEIC、AVIF 与 QuickTime 也是 `ftyp`，不算视频；M4A 是音频（见下节）。`workspace` 身份和普通引用不识别视频，MP4 走文本判定，结果为 `unsupported`。文件变化、缺失、受限或格式不支持分别使用既有预览状态。
+Renderer 通过同一个 `metawork.files.preview` 请求视频，Host 按当前 Workspace 授权读取 16 字节至 64 MiB 的 MP4，检查容器标识并对完整字节执行有界凭据检查。`reference`、`output`、`workspace` 三种身份都按内容识别 MP4，Host 生成的视频也一样：16 字节至 64 MiB、`ftyp` 容器，且主品牌为 `isom`、`iso2`、`iso4`、`iso5`、`iso6`、`mp41`、`mp42`、`avc1`、`M4V `、`dash`、`MSNV` 之一；HEIC、AVIF 与 QuickTime 也是 `ftyp`，不算视频；M4A 是音频（见下节）。消息附件只有图片能预览，内容是 MP4 时为 `unsupported`。文件变化、缺失、受限或格式不支持分别使用既有预览状态。
 
 成功响应沿用空正文的 `ready` shape，额外且精确携带 `video: { address, mediaType, sizeBytes, version, securityEpoch }`，其中 mediaType 固定为 `video/mp4`，其余字段与图片相同。Renderer 把地址直接交给播放器，不先收完整个文件。Host 同时只有一份视频、音频或 Office 文档整份读入，视频和音频从读取到写完副本为止，[Office 文档](#office-document-preview)到副本释放为止；这时又来一份就回答 `busy`。交付之后由副本供播放，没有期限，暂停多久都能接着播，也不再占在途名额；视频和音频合计最多 4 份，再多回答 `error` 并带 `reason: "capacity"`。离开保留区域、Task 或引用失效、断连及安全代次改变时释放副本；Renderer 的释放请求没有送达就再发一次。地址与副本都不持久化。
 

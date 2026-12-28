@@ -24020,7 +24020,7 @@ test "file preview delivers nothing when the same target resolves to another fil
     try std.testing.expect(!control.hasFilePreviews());
 }
 
-test "file preview describes and delivers a delivered video in place and leaves a Workspace path as a file" {
+test "file preview describes and delivers a video, as an output and as a Workspace path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -24037,33 +24037,35 @@ test "file preview describes and delivers a delivered video in place and leaves 
     control.preview_lane.copies = copies.copies();
     try recordTestOutput(control, @splat(3), "clip.mp4");
     const output: FileTarget = .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(3) } };
+    const by_path: FileTarget = .{ .workspace = testWorkspacePath(3, 1, "clip.mp4") };
     var capture: PreviewTestCapture = .{};
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileDescription(1, output));
-    try capture.wait(control);
-    try std.testing.expectEqual(FilePreviewState.ready, capture.state);
-    try std.testing.expectEqualDeep(FileDescription{ .size_bytes = bytes.len, .kind = .video }, capture.description.?);
-    try std.testing.expect(capture.image == null and !control.hasFilePreviews());
-    capture = .{};
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileDescription(2, .{ .workspace = testWorkspacePath(3, 1, "clip.mp4") }));
-    try capture.wait(control);
-    try std.testing.expectEqualDeep(FileDescription{ .size_bytes = bytes.len, .kind = .{ .file = .{ .previewable = false } } }, capture.description.?);
+    for ([_]FileTarget{ output, by_path }, 1..) |target, id| {
+        capture = .{};
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileDescription(id, target));
+        try capture.wait(control);
+        try std.testing.expectEqual(FilePreviewState.ready, capture.state);
+        try std.testing.expectEqualDeep(FileDescription{ .size_bytes = bytes.len, .kind = .video }, capture.description.?);
+        try std.testing.expect(capture.image == null and !control.hasFilePreviews());
+    }
     // Delivering it still scans every byte the video holds.
     capture = .{};
     try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(3, output));
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "clip.mp4", .data = bytes[0..24] });
-    capture = .{};
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(4, output));
-    try capture.wait(control);
-    try std.testing.expectEqual(FilePreviewState.ready, capture.state);
-    try std.testing.expectEqualStrings("video/mp4", capture.image.?.media_type);
-    try std.testing.expect(control.releaseFilePreview(4));
+    for ([_]FileTarget{ output, by_path }, 4..) |target, id| {
+        capture = .{};
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(id, target));
+        try capture.wait(control);
+        try std.testing.expectEqual(FilePreviewState.ready, capture.state);
+        try std.testing.expectEqualStrings("video/mp4", capture.image.?.media_type);
+        try std.testing.expect(control.releaseFilePreview(id));
+    }
 
     // A description answers to the same authority as the file itself.
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission{ .immediate = .missing }, control.beginFileDescription(5, .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(4) } }));
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission{ .immediate = .missing }, control.beginFileDescription(6, .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(4) } }));
     capture = .{};
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileDescription(6, output));
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileDescription(7, output));
     product_workspace.testing.setAuthorization(&control.workspace, 2, .removing);
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
