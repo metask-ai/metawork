@@ -11697,11 +11697,20 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   padding: 6px 8px;
   border-bottom: 1px solid var(--ui-border);
 }
-/* Beside an open file tree it takes a line of its own, where its text shows. */
-.web-page-address {
+/* Beside an open file tree the location can take a line of its own. */
+.web-page-address,
+.web-page-file {
   min-width: 0;
   flex: 1 1 104px;
   margin: 0 4px;
+}
+.web-page-file {
+  overflow: hidden;
+  padding-inline: 12px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .web-page-notice {
   flex: none;
