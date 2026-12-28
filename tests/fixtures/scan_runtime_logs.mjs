@@ -75,7 +75,7 @@ async function records(role, filename) {
 const ui = await records("ui", "ui.log");
 if (process.argv[3] === "--renderer") {
   const errors = ui.filter((row) => row.event === "renderer.error");
-  assert.equal(errors.length, 24);
+  assert.equal(errors.length, 27);
   for (const row of errors) {
     assert.equal(row.level, "error");
     assert.equal(row.fields.origin, "internal");
@@ -96,12 +96,21 @@ if (process.argv[3] === "--renderer") {
   assert.equal(errors[22].fields.message, "a".repeat(511));
   assert.equal(errors[22].fields.message_bytes, 514);
   assert.equal(errors[22].fields.truncated, true);
-  assert.deepEqual(errors[23].fields, {
-    origin: "internal",
-    kind: "unhandledrejection",
-    location: null,
-    repeat_count: 1,
-  });
+  assert.deepEqual(
+    errors.slice(23, 25).map(({ fields }) => [fields.task_id, fields.message]),
+    [
+      [160, "$.taskPage.task: rule"],
+      [137, "$.taskPage.task: rule"],
+    ],
+  );
+  const repeated = { origin: "internal", location: null, repeat_count: 1 };
+  assert.deepEqual(
+    errors.slice(25).map(({ fields }) => fields),
+    [
+      { ...repeated, task_id: null, kind: "unhandledrejection" },
+      { ...repeated, task_id: 160, kind: "error" },
+    ],
+  );
   process.exit(0);
 }
 if (process.argv[3] === "--bridge") {

@@ -2425,7 +2425,6 @@ pub const MessageIdentity = @import("product_task_view_contract").MessageIdentit
 
 pub const ApprovalRecoveryWait = union(enum) {
     session_close: u64,
-    mcp_apply,
 };
 
 pub const ApprovalChange = struct {

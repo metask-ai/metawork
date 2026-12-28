@@ -732,7 +732,7 @@ const synthetic = struct {
 
     /// Owners of the G7 example. Their public types are what they declare.
     const task_state = struct {
-        pub const InputWaitReason = enum { mcp_apply, history_blocked };
+        pub const InputWaitReason = enum { task_busy, history_blocked };
     };
     const models = struct {
         pub const Lookup = enum { present, missing };

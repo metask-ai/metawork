@@ -20,6 +20,7 @@ pub const Name = enum {
     PreviewCapacityError,
     PreviewImageSecurityError,
     RendererBridgeContractError,
+    TaskDetailContractError,
     AppScopeSupersededError,
 
     pub const Source = enum { standard, owned_private, owned_public };
@@ -28,7 +29,7 @@ pub const Name = enum {
         return switch (self) {
             .Unknown, .Error, .SyntaxError, .TypeError, .RangeError, .ReferenceError, .URIError, .EvalError, .AggregateError, .AbortError, .DOMException => .standard,
             .RendererBridgeContractError => .owned_private,
-            .AttachmentCleanupError, .BridgeCommandTimeoutError, .PreviewCapacityError, .PreviewImageSecurityError, .AppScopeSupersededError => .owned_public,
+            .AttachmentCleanupError, .BridgeCommandTimeoutError, .PreviewCapacityError, .PreviewImageSecurityError, .TaskDetailContractError, .AppScopeSupersededError => .owned_public,
         };
     }
 };
@@ -39,6 +40,8 @@ pub const Report = struct {
     location: ?log.RendererLocation,
     messageBytes: u32,
     message: ?[]const u8,
+    /// The Task whose content was refused.
+    taskId: ?[]const u8,
 
     pub fn validate(value: Report) !void {
         if (value.message) |text| {
@@ -52,6 +55,7 @@ pub const Report = struct {
 const Entry = struct {
     kind: Kind,
     location: ?log.RendererLocation,
+    task_id: ?u64,
     repeats: u32 = 0,
 };
 
@@ -61,9 +65,9 @@ pub const Window = struct {
     overflow: u32 = 0,
     deadline_ns: u64 = 0,
 
-    pub fn add(self: *Window, sink: log.Sink, value: Report) void {
+    pub fn add(self: *Window, sink: log.Sink, value: Report, task_id: ?u64) void {
         for (self.entries[0..self.len]) |*entry| {
-            if (value.kind == entry.kind and std.meta.eql(value.location, entry.location)) {
+            if (value.kind == entry.kind and std.meta.eql(value.location, entry.location) and task_id == entry.task_id) {
                 entry.repeats +|= 1;
                 return;
             }
@@ -72,7 +76,7 @@ pub const Window = struct {
             self.overflow +|= 1;
             return;
         }
-        self.entries[self.len] = .{ .kind = value.kind, .location = value.location };
+        self.entries[self.len] = .{ .kind = value.kind, .location = value.location, .task_id = task_id };
         self.len += 1;
         const message: ?log.RendererText = if (value.message) |prefix| blk: {
             var text = log.RendererText.init(prefix).?;
@@ -81,6 +85,7 @@ pub const Window = struct {
         } else null;
         sink.record(.@"error", .@"renderer.error", .{
             .origin = log.Origin.internal,
+            .task_id = task_id,
             .kind = value.kind,
             .name = value.name,
             .location = value.location,
@@ -95,6 +100,7 @@ pub const Window = struct {
         for (self.entries[0..self.len]) |entry| {
             if (entry.repeats != 0) sink.record(.@"error", .@"renderer.error", .{
                 .origin = log.Origin.internal,
+                .task_id = entry.task_id,
                 .kind = entry.kind,
                 .location = entry.location,
                 .repeat_count = entry.repeats,
