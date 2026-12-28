@@ -46,7 +46,16 @@ pub fn advance(self: *Runtime) void {
                 .stays => {},
             },
         };
+        closeOffscreenViewer(self, task_id);
     }
+}
+
+/// The only reconciliation point for a viewer that has finished its work
+/// while nobody has its Task on screen. Sending unviewed changes the role to
+/// closed, so the nested send cannot meet this condition again.
+fn closeOffscreenViewer(self: *Runtime, task_id: u64) void {
+    if (self.shared_watch.screen != task_id and self.task_runtime.sharedViewerMayClose(task_id))
+        shared_watch.leave(self, task_id);
 }
 
 /// Opens the conversation through the Task's ordinary restore. Task policy
@@ -120,13 +129,15 @@ fn leave(self: *Runtime, task_id: u64) sharing.machine.Leaving {
 /// Tells the Task what happened and carries out what follows. On the main
 /// thread. True when the Task shares a conversation.
 pub fn send(self: *Runtime, task_id: u64, event: Event) bool {
-    const was_writer = if (self.task_runtime.sharedTarget(task_id)) |target| target.role == .writer else false;
     var queue: [max_immediate]Event = undefined;
     queue[0] = event;
     var len: usize = 1;
     var next: usize = 0;
     while (next < len) : (next += 1) {
-        const actions = self.task_runtime.stepSharing(task_id, queue[next], nowMs(self)) orelse return next != 0;
+        const actions = self.task_runtime.stepSharing(task_id, queue[next], nowMs(self)) orelse {
+            shared_watch.arm(self);
+            return next != 0;
+        };
         const opened: ?sharing.facts.Answer = if (queue[next] == .open_answered) queue[next].open_answered else null;
         if (opened == .done) shared_watch.noteOpened(self, true);
         for (actions.slice()) |action| {
@@ -140,17 +151,7 @@ pub fn send(self: *Runtime, task_id: u64, event: Event) bool {
             len += 1;
         }
     }
-    // Leaving the screen while holding or releasing a Session cannot close it
-    // then. Once every immediate answer has landed, reconcile with the screen
-    // fact through the same unviewed path as an ordinary screen change.
-    if (was_writer and self.shared_watch.screen != task_id) {
-        if (self.task_runtime.sharedTarget(task_id)) |target| {
-            if (target.role == .viewer and !target.waiting_input) {
-                shared_watch.leave(self, task_id);
-                return true;
-            }
-        }
-    }
+    closeOffscreenViewer(self, task_id);
     shared_watch.publish(self, task_id);
     shared_watch.arm(self);
     return true;

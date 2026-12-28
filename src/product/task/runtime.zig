@@ -2523,8 +2523,6 @@ pub const Runtime = struct {
         closing: bool,
         /// Somebody was asked to let go, and has not answered.
         asking: bool,
-        /// A queued message (including an edit) still needs this conversation.
-        waiting_input: bool,
         /// Who has it, for one that is watched.
         remote: ?task_sharing.machine.Remote,
         /// Its last Run: what is new in the conversation now follows it.
@@ -2561,9 +2559,23 @@ pub const Runtime = struct {
             .role = task.sharing,
             .closing = task.runtime.hasClosingSession() and !task.runtime.close_failed and !task.runtime.close_overdue,
             .asking = task.sharing == .viewer and task.sharing.viewer.takeover == .requesting,
-            .waiting_input = hasWaitingInputs(task),
             .remote = if (task.sharing == .viewer) task.sharing.viewer.remote else null,
         };
+    }
+
+    /// A viewer has no unfinished shared transaction or input to protect from
+    /// the screen's ordinary `unviewed` transition. Control supplies the
+    /// separate screen fact; Task owns all of the pending-work facts here.
+    pub fn sharedViewerMayClose(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        if (task.durable.shared.bindingConst() == null or task.sharing != .viewer) return false;
+        const viewer = task.sharing.viewer;
+        if (viewer.opening != null or (viewer.takeover != .none and viewer.takeover != .refused)) return false;
+        // An accepted edit can have left the queue but still be the active Run.
+        if (input_queue.hasInputWork(self, task) or task.runtime.active_operation != .none) return false;
+        return !task.leaves_large_copy and !task.sharing_commit_pending and
+            task.sharing_job == null and task.sharing_answer == null and
+            task.sharing_open_at_ms == null and !task.sharing_open_wanted;
     }
 
     /// `sharing_runtime.lastTurn`. Reads the message, so not for every pass.

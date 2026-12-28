@@ -1790,6 +1790,15 @@ test "an opening or an unanswered takeover keeps its viewer after leaving the sc
     try testing.expect(takeover.state == .viewer);
     try testing.expect(takeover.state.viewer.takeover == .asking);
     try testing.expect(takeover.state.viewer.takeover.asking.cancelled);
+    try takeover.send(.{ .takeover_answered = .{ .refused = .failed } }, &.{.look});
+    try testing.expect(takeover.state.viewer.takeover == .refused);
+    try takeover.send(.unviewed, &.{});
+    try testing.expect(takeover.state == .closed);
+
+    try opening.send(.execution_lost, &.{.look});
+    try testing.expect(opening.state.viewer.opening == null);
+    try opening.send(.unviewed, &.{});
+    try testing.expect(opening.state == .closed);
 }
 
 test "a yield that is not ready goes back to where it came from" {

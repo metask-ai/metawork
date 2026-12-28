@@ -204,6 +204,8 @@ pub const task_port = [_]PortMethod{
     .{ .name = "sharedLastTurn", .category = .query },
     .{ .name = "sharedLeast", .category = .query },
     .{ .name = "sharedTarget", .category = .query },
+    // Task decides whether a viewer has any pending work before Control sends unviewed.
+    .{ .name = "sharedViewerMayClose", .category = .query },
     .{ .name = "nextSharedTask", .category = .query },
     .{ .name = "borrowShared", .category = .command },
     .{ .name = "sharedNews", .category = .command },

@@ -884,6 +884,7 @@ fn settle(self: *Runtime, job: *Job) bool {
             entry.reading = false;
             entry.read_not_before = readAgainAt(job.started_ms, done.took_ms);
             const now = current(self, done.target) orelse return false;
+            if (now.role == .closed) return false;
             const content = if (done.content) |*value| value else null;
             const shown = if (content) |value| facts.ContentId.of(value.content_id) else null;
             if (shown == null) {
@@ -904,7 +905,8 @@ fn settle(self: *Runtime, job: *Job) bool {
         .adopted => |*done| {
             const entry = watch.entries.getPtr(done.target.task_id) orelse return false;
             entry.adopted.reading = false;
-            const kept = current(self, done.target) != null and
+            const now = current(self, done.target);
+            const kept = now != null and now.?.role != .closed and
                 std.meta.eql(entry.adopted.places, @as(?Places, done.places)) and
                 keepAdopted(self, &entry.adopted, job.arena.state, done.messages);
             publish(self, done.target.task_id);
