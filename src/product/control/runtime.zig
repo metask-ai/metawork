@@ -4755,6 +4755,7 @@ pub const Runtime = struct {
         // It would be shared, were it not for the history.
         if (!self.task_runtime.sharesSession(task_id) and self.newSharedRoot(permission) != null) self.task_runtime.noteNotShared(task_id);
         if (permission == .interactive) self.rememberTaskModelPreference(task_id);
+        _ = self.retryExhaustedMcpConnectionsQuiet();
         self.bumpRevision();
         return task_id;
     }
@@ -5428,10 +5429,12 @@ pub const Runtime = struct {
             return err;
         };
         self.syncAutomaticTitleJobs();
-        return commandRunId(result) catch |err| {
+        const run_id = commandRunId(result) catch |err| {
             if (err != error.CatalogLoading) self.turn_start_reads.cancelIdentity(task_id, .command);
             return err;
         };
+        self.retryExhaustedMcpConnectionsNoFail();
+        return run_id;
     }
 
     /// What an explicit Run command reports: the Run, or why there is none.
@@ -5460,6 +5463,7 @@ pub const Runtime = struct {
         };
         result.outcome = .accepted;
         if (!self.turn_start_closed) self.turn_start_reads.clearMissingReference(task_id, null);
+        self.deferMcpExhaustedRetryAfterTaskAdmission(task_id);
         self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
@@ -5556,6 +5560,7 @@ pub const Runtime = struct {
         };
         result.outcome = .accepted;
         if (!self.turn_start_closed) self.turn_start_reads.clearMissingReference(task_id, null);
+        self.deferMcpExhaustedRetryAfterTaskAdmission(task_id);
         self.reapTaskInputResources();
         self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
@@ -5620,6 +5625,7 @@ pub const Runtime = struct {
         };
         result.outcome = .accepted;
         if (!self.turn_start_closed) self.turn_start_reads.clearMissingReference(task_id, original);
+        self.deferMcpExhaustedRetryAfterTaskAdmission(task_id);
         self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
@@ -6169,7 +6175,9 @@ pub const Runtime = struct {
     ) Error!u64 {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
-        return commandRunId(try task_driver.driveCommand(self, task_id, expected_binding_epoch, &input));
+        const run_id = try commandRunId(try task_driver.driveCommand(self, task_id, expected_binding_epoch, &input));
+        self.retryExhaustedMcpConnectionsNoFail();
+        return run_id;
     }
 
     pub const StagedTaskInput = struct {
@@ -6669,6 +6677,7 @@ pub const Runtime = struct {
         const entering = in_front and !self.media_fetch.in_front;
         self.media_fetch.in_front = in_front;
         if (entering) media_fetch.onAttention(self, null);
+        if (in_front) self.retryExhaustedMcpConnectionsNoFail();
     }
 
     /// Opening a Task is already reported by its scoped snapshot request.
@@ -8025,6 +8034,27 @@ pub const Runtime = struct {
         if (self.shutting_down) return;
         if (self.mcp) |*runtime|
             if (runtime.recoverExpiredCatalog()) self.bumpRevision();
+    }
+
+    fn retryExhaustedMcpConnectionsQuiet(self: *Runtime) bool {
+        if (self.shutting_down) return false;
+        if (self.mcp) |*runtime| return runtime.retryExhaustedConnections();
+        return false;
+    }
+
+    fn retryExhaustedMcpConnectionsNoFail(self: *Runtime) void {
+        if (self.retryExhaustedMcpConnectionsQuiet()) self.bumpRevision();
+    }
+
+    fn deferMcpExhaustedRetryAfterTaskAdmission(self: *Runtime, task_id: u64) void {
+        if (self.shutting_down) return;
+        if (self.mcp) |*runtime| runtime.deferRetryAfterTaskAdmission(task_id);
+    }
+
+    pub fn flushDeferredMcpRetryNoFail(self: *Runtime) void {
+        if (self.shutting_down) return;
+        if (self.mcp) |*runtime|
+            if (runtime.flushDeferredRetry()) self.bumpRevision();
     }
 
     fn updateMcpRefreshDeadlineNoFail(self: *Runtime) void {
@@ -33120,4 +33150,873 @@ test "workspace byte boundary audit keeps admitted directories usable" {
     std.debug.print("boundary directories={d} admitted={d} workspaces={d}/{d}/{d} snapshots={d}/{d}/{d}\n", .{
         count, capacity, before, removed, reselected, initial_snapshot, removed_snapshot, reselected_snapshot,
     });
+}
+
+const McpCooldownControlHarness = struct {
+    const server_id = "mcp-0123456789abcdef0123";
+    const oauth_server_id = "mcp-fedcba9876543210fedc";
+    const mcp_limits: mcp_configuration.Limits = .{
+        .max_servers = 8,
+        .max_tools_per_server = 32,
+        .max_namespace_bytes = 128,
+        .max_credential_locators = 64,
+        .max_runtime_secrets_per_server = 128,
+        .max_runtime_secret_bytes_per_server = 16 * 1024,
+    };
+
+    const Effects = struct {
+        fn commit(_: ?*anyopaque, _: []const u8) mcp_configuration.PersistenceEffect {
+            return .committed;
+        }
+        fn clear(_: ?*anyopaque) mcp_configuration.PersistenceEffect {
+            return .committed;
+        }
+        fn probe(_: ?*anyopaque, _: []const u8) mcp_configuration.CredentialPresence {
+            return .missing;
+        }
+        fn create(_: ?*anyopaque, _: []const u8, _: []const u8) bool {
+            return true;
+        }
+        fn delete(_: ?*anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn fill(_: ?*anyopaque, output: *[16]u8) bool {
+            @memset(output, 0xcd);
+            return true;
+        }
+    };
+
+    const CaptureExecutor = struct {
+        enqueues: usize = 0,
+        cancels: usize = 0,
+        queued: ?mcp_ports.Job = null,
+
+        fn enqueue(context: *anyopaque, job: mcp_ports.Job) error{ ExecutorShuttingDown, QueueFull }!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            std.debug.assert(self.queued == null);
+            self.enqueues += 1;
+            self.queued = job;
+        }
+
+        fn cancel(context: *anyopaque, identity: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const job = self.queued orelse return false;
+            if (job.identity != identity) return false;
+            self.queued = null;
+            self.cancels += 1;
+            job.cancel_fn(job.context);
+            return true;
+        }
+    };
+
+    const FakeAgent = struct {
+        control: ?*Runtime = null,
+        capture: *CaptureExecutor,
+        next_route_id: u64 = 100,
+        next_run_id: u64 = 10,
+        runs_prepared: usize = 0,
+        runs_started: std.atomic.Value(usize) = .init(0),
+        mcp_updates: usize = 0,
+        mcp_refresh_rejections: usize = 0,
+        enqueues_at_last_run_prepare: usize = 0,
+        enqueues_at_last_mcp_update: usize = 0,
+        message_count: u64 = 0,
+        rewinds: usize = 0,
+        restores: usize = 0,
+        fail_next_prepare_run: bool = false,
+
+        fn retain(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn release(_: ?*anyopaque) void {}
+        fn stopEvents(_: ?*anyopaque) void {}
+        fn closeOutcome(_: ?*anyopaque, _: lifecycle.ExternalInterruption) lifecycle.CloseOutcome {
+            return .closed;
+        }
+        fn refreshSkill(_: ?*anyopaque, _: *lifecycle.CatalogLease, _: lifecycle.SkillPolicyInput) (lifecycle.Error || std.mem.Allocator.Error)!void {}
+        fn setModel(_: ?*anyopaque, _: []const u8) lifecycle.Error!void {}
+        fn setReasoningEffort(_: ?*anyopaque, _: ?lifecycle.ReasoningEffort) lifecycle.Error!void {}
+        fn clearSkill(_: ?*anyopaque) (lifecycle.Error || std.mem.Allocator.Error)!void {}
+        fn skillMatches(_: ?*anyopaque, _: *lifecycle.CatalogLease, _: lifecycle.SkillPolicyInput) bool {
+            return true;
+        }
+        fn updateMcpSelection(raw: ?*anyopaque, _: ?*const lifecycle.McpSelection) (lifecycle.Error || std.mem.Allocator.Error)!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.control) |ctrl| if (ctrl.mcp) |*mcp| if (mcp.hasRefreshJob()) {
+                self.mcp_refresh_rejections += 1;
+                return error.McpRefreshInProgress;
+            };
+            self.mcp_updates += 1;
+            self.enqueues_at_last_mcp_update = self.capture.enqueues;
+        }
+        fn captureRestore(_: ?*anyopaque) (lifecycle.Error || std.mem.Allocator.Error)!lifecycle.SessionRestoreInputs {
+            return error.SessionClosing;
+        }
+        fn snapshot(_: ?*anyopaque) lifecycle.surface.SessionSnapshot {
+            return .{
+                .session_id = 100,
+                .state = .idle,
+                .workspace_root = "/tmp/metawork-test",
+                .active_run_id = 0,
+                .active_compact_id = 0,
+                .pending_ui_request_id = null,
+            };
+        }
+        fn updatePermissionMode(_: ?*anyopaque, _: lifecycle.PermissionMode, _: lifecycle.PermissionMode) lifecycle.Error!lifecycle.PermissionModeUpdate {
+            return .{ .changed = false, .policy_generation = 1 };
+        }
+        fn conversationBounds(raw: ?*anyopaque) lifecycle.Error!lifecycle.ConversationBounds {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return .{ .message_count = self.message_count, .compact_boundary = 0 };
+        }
+        fn confirmSynced(_: ?*anyopaque, _: []const u8) (lifecycle.Error || std.mem.Allocator.Error)!lifecycle.SyncConfirmation {
+            return .changed_elsewhere;
+        }
+        fn savedTurns(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: u64) (lifecycle.Error || std.mem.Allocator.Error)!?lifecycle.SavedTurns {
+            return null;
+        }
+        fn rewindToUserMessage(raw: ?*anyopaque, position: u64, _: u64) lifecycle.Error!lifecycle.RewindOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.rewinds += 1;
+            if (position > 0 and self.message_count >= position) self.message_count = position - 1;
+            return .{ .rewound = .unkept };
+        }
+        fn setInstructions(_: ?*anyopaque, _: lifecycle.Instructions) lifecycle.Error!lifecycle.InstructionsApplied {
+            return .{};
+        }
+        fn updateCredential(_: ?*anyopaque, _: []const u8) lifecycle.Error!void {}
+        fn requestTermination(_: ?*anyopaque, _: u64, _: lifecycle.TerminationSignal) lifecycle.Error!void {}
+        fn prepareRun(raw: ?*anyopaque, _: lifecycle.RunInput) (lifecycle.Error || std.mem.Allocator.Error)!u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.next_run_id += 1;
+            return self.next_run_id;
+        }
+        fn prepareRunWithTools(
+            raw: ?*anyopaque,
+            _: lifecycle.RunInput,
+            _: ?lifecycle.ImageGenerationRunInput,
+            _: ?lifecycle.FileDeliveryInput,
+            _: ?lifecycle.McpManageInput,
+            _: ?lifecycle.MediaJobInput,
+            _: ?lifecycle.MediaJobInput,
+            _: ?lifecycle.view_image.Input,
+            _: ?lifecycle.read_office.Input,
+            _: ?lifecycle.ScheduledTasksInput,
+            _: ?lifecycle.ManageMemoryInput,
+        ) (lifecycle.Error || std.mem.Allocator.Error)!u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.fail_next_prepare_run) {
+                self.fail_next_prepare_run = false;
+                return error.InvalidRunInput;
+            }
+            self.next_run_id += 1;
+            self.runs_prepared += 1;
+            self.message_count += 2;
+            self.enqueues_at_last_run_prepare = self.capture.enqueues;
+            return self.next_run_id;
+        }
+        fn runExecute(_: ?*anyopaque, _: u64, _: u64) lifecycle.TerminalResult {
+            return .{
+                .allocator = std.testing.allocator,
+                .diagnostic_storage = &.{},
+                .diagnostic_len = 0,
+                .diagnostic_truncated = false,
+                .abi_status = .ok,
+                .raw_status_code = 0,
+                .stop_reason = .end_turn,
+                .raw_stop_reason_code = 0,
+                .abort_status = null,
+                .raw_abort_status_code = null,
+                .termination_signal = null,
+                .failure = null,
+                .session_disposition_at_completion = .reusable,
+            };
+        }
+        const run_vtable: lifecycle.RunPort.VTable = .{ .execute = runExecute };
+        const control_vtable: lifecycle.RunControl.VTable = .{
+            .try_retain = retain,
+            .release = release,
+            .submit_input = struct {
+                fn call(_: ?*anyopaque, _: u64, _: u64, _: u64, _: []const u8) lifecycle.control.InputSubmission {
+                    return .{ .rejected = .not_ready };
+                }
+            }.call,
+            .update_permission_mode = struct {
+                fn call(_: ?*anyopaque, _: u64, _: u64, _: lifecycle.PermissionMode) lifecycle.control.LivePermissionUpdate {
+                    return .rejected;
+                }
+            }.call,
+            .input_observation = struct {
+                fn call(_: ?*anyopaque, _: u64, _: u64) ?lifecycle.control.InputObservation {
+                    return null;
+                }
+            }.call,
+            .request_termination = struct {
+                fn call(_: ?*anyopaque, _: u64, _: u64, _: lifecycle.TerminationSignal) lifecycle.TerminationRequestResult {
+                    return .already_terminal;
+                }
+            }.call,
+        };
+        fn beginRunOutcome(raw: ?*anyopaque, run_id: u64) lifecycle.BeginRunOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.runs_started.fetchAdd(1, .acq_rel);
+            return .{ .run = .{
+                .context = self,
+                .vtable = &run_vtable,
+                .run_id = run_id,
+                .generation = 1,
+                .base_lease = .{ .control = .{
+                    .context = self,
+                    .vtable = &control_vtable,
+                    .run_id = run_id,
+                    .generation = 1,
+                } },
+            } };
+        }
+        fn cancelPreparedRun(_: ?*anyopaque, _: u64) lifecycle.Error!void {}
+        fn prepareCompact(_: ?*anyopaque) (lifecycle.Error || std.mem.Allocator.Error)!u64 {
+            return error.SessionClosing;
+        }
+        fn cancelPreparedCompact(_: ?*anyopaque, _: u64) lifecycle.Error!void {}
+        fn executePreparedCompact(_: ?*anyopaque, _: u64) lifecycle.Error!lifecycle.CompactTerminalResult {
+            return error.SessionClosing;
+        }
+        fn requestCompactCancellation(_: ?*anyopaque, _: u64, _: lifecycle.ExternalInterruption) lifecycle.port.CompactCancellation!void {}
+        fn respondPermission(_: ?*anyopaque, _: u64, _: u64, _: lifecycle.PermissionChoice) (lifecycle.Error || std.mem.Allocator.Error)!void {}
+        fn releaseUiUnanswered(_: ?*anyopaque, _: u64, _: u64) lifecycle.Error!void {}
+        fn cancelUiRequest(_: ?*anyopaque, _: u64, _: u64) lifecycle.Error!void {}
+        fn answerScheduledTasks(_: ?*anyopaque, _: u64, _: u64, _: bool, _: []const u8) (lifecycle.Error || std.mem.Allocator.Error)!void {}
+        fn answerMemory(_: ?*anyopaque, _: u64, _: u64, _: bool, _: []const u8) (lifecycle.Error || std.mem.Allocator.Error)!void {}
+        fn failUiContract(_: ?*anyopaque, _: u64) lifecycle.Error!void {}
+        fn pendingUi(_: ?*anyopaque) ?lifecycle.SessionPort.PendingUiObservation {
+            return null;
+        }
+        fn copyPendingUi(_: ?*anyopaque, _: std.mem.Allocator) (lifecycle.Error || std.mem.Allocator.Error)!lifecycle.PendingUiRequest {
+            return error.NoPendingUiRequest;
+        }
+        fn answerHandoff(_: ?*anyopaque, _: lifecycle.handoff.Answer) lifecycle.Error!lifecycle.handoff.Result {
+            return .done;
+        }
+        fn exportCheckpoint(_: ?*anyopaque, _: lifecycle.CheckpointLimits, _: lifecycle.CheckpointSink, _: u64, _: u64, _: []const u8) lifecycle.Error!lifecycle.CheckpointOutcome {
+            return error.SessionClosing;
+        }
+
+        const session_vtable: lifecycle.SessionPort.VTable = .{
+            .retain_reference = retain,
+            .release_reference = release,
+            .stop_event_delivery = stopEvents,
+            .close_outcome = closeOutcome,
+            .refresh_skill_catalog = refreshSkill,
+            .set_model = setModel,
+            .set_reasoning_effort = setReasoningEffort,
+            .clear_skill_policy = clearSkill,
+            .skill_policy_matches = skillMatches,
+            .update_mcp_selection = updateMcpSelection,
+            .capture_restore_inputs = captureRestore,
+            .snapshot = snapshot,
+            .update_permission_mode = updatePermissionMode,
+            .conversation_bounds = conversationBounds,
+            .confirm_synced = confirmSynced,
+            .saved_turns = savedTurns,
+            .rewind_to_user_message = rewindToUserMessage,
+            .set_instructions = setInstructions,
+            .update_credential = updateCredential,
+            .request_termination = requestTermination,
+            .prepare_run = prepareRun,
+            .prepare_run_with_tools = prepareRunWithTools,
+            .begin_run_outcome = beginRunOutcome,
+            .cancel_prepared_run = cancelPreparedRun,
+            .prepare_compact = prepareCompact,
+            .cancel_prepared_compact = cancelPreparedCompact,
+            .execute_prepared_compact = executePreparedCompact,
+            .request_compact_cancellation = requestCompactCancellation,
+            .respond_permission = respondPermission,
+            .release_ui_unanswered = releaseUiUnanswered,
+            .cancel_ui_request = cancelUiRequest,
+            .answer_scheduled_tasks = answerScheduledTasks,
+            .answer_memory = answerMemory,
+            .fail_ui_request_identity_contract = failUiContract,
+            .pending_ui_observation = pendingUi,
+            .copy_pending_ui_request = copyPendingUi,
+            .answer_handoff = answerHandoff,
+            .export_checkpoint = exportCheckpoint,
+        };
+
+        const OpenRouteResult = @typeInfo(@typeInfo(@FieldType(lifecycle.RuntimePort.VTable, "create_session_route")).pointer.child).@"fn".return_type.?;
+        const ReopenRouteResult = @typeInfo(@typeInfo(@FieldType(lifecycle.RuntimePort.VTable, "restore_session_route")).pointer.child).@"fn".return_type.?;
+
+        fn openTestRoute(raw: ?*anyopaque, _: lifecycle.SessionOpenOptions) OpenRouteResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.next_route_id += 1;
+            return .{
+                .id = self.next_route_id,
+                .session = .{ .context = self, .vtable = &session_vtable },
+            };
+        }
+        fn reopenTestRoute(raw: ?*anyopaque, _: lifecycle.SessionRestoreOptions) ReopenRouteResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.next_route_id += 1;
+            self.restores += 1;
+            return .{
+                .id = self.next_route_id,
+                .session = .{ .context = self, .vtable = &session_vtable },
+                .report = .{
+                    .health = .complete,
+                    .checkpoint_generation = 1,
+                    .policy_generation = 1,
+                    .catalog_generation = 0,
+                    .invalidated_skill_authority = 0,
+                    .restored_permission_rules = 0,
+                    .invalidated_permission_rules = 0,
+                    .invalidated_mcp_bindings = 0,
+                },
+            };
+        }
+        fn releaseTestRoute(_: ?*anyopaque, _: lifecycle.SessionPort) lifecycle.Error!void {}
+        fn restoreAdmission(_: ?*anyopaque, _: ?u64) lifecycle.RuntimePort.RestoreAdmission {
+            return .available;
+        }
+
+        const runtime_vtable: lifecycle.RuntimePort.VTable = blk: {
+            var copy = lifecycle.RuntimePort.quiet.vtable.*;
+            copy.create_session_route = openTestRoute;
+            copy.restore_session_route = reopenTestRoute;
+            copy.release_closed_session = releaseTestRoute;
+            copy.restore_admission = restoreAdmission;
+            break :blk copy;
+        };
+
+        fn port(self: *@This()) lifecycle.RuntimePort {
+            return .{ .context = self, .vtable = &runtime_vtable };
+        }
+    };
+
+    refresh_timer: TestMcpRefreshTimer = .{ .now_ms = 100_000 },
+    capture: CaptureExecutor = .{},
+    agent: FakeAgent = undefined,
+    control: Runtime = undefined,
+    previous_executor: mcp_ports.Executor = undefined,
+    source: [32]u8 = undefined,
+
+    fn init(self: *@This(), include_oauth_server: bool) !void {
+        const oauth_wire: mcp_configuration.OauthAuthorizationWire = .{
+            .status = "consent_required",
+            .registration = .{
+                .kind = "pre_registered",
+                .issuer = null,
+                .client_id = "client",
+                .token_endpoint_auth_method = "none",
+                .client_credential_revision = 1,
+                .client_secret_ref = null,
+            },
+            .consent = null,
+            .grant = null,
+        };
+        var wire: mcp_configuration.ServerWire = .{
+            .id = server_id,
+            .display_name = "Remote MCP",
+            .namespace = "remote_mcp",
+            .enabled = true,
+            .negotiation = "automatic",
+            .timeout_ms = 5000,
+            .transport = .{ .kind = "streamable_http", .url = "https://mcp.example.test/rpc" },
+            .auth = .{ .kind = "none", .oauth = null },
+            .connection_approval = null,
+            .tools = &.{},
+        };
+        const approval_fp = mcp_configuration.connectionFingerprint(wire);
+        wire.connection_approval = .{ .fingerprint = &approval_fp };
+        var oauth_srv: mcp_configuration.ServerWire = .{
+            .id = oauth_server_id,
+            .display_name = "OAuth MCP",
+            .namespace = "oauth_mcp",
+            .enabled = true,
+            .negotiation = "automatic",
+            .timeout_ms = 5000,
+            .transport = .{ .kind = "streamable_http", .url = "https://oauth.example.test/rpc" },
+            .auth = .{ .kind = "oauth", .oauth = oauth_wire },
+            .connection_approval = null,
+            .tools = &.{},
+        };
+        const oauth_fp = mcp_configuration.connectionFingerprint(oauth_srv);
+        oauth_srv.connection_approval = .{ .fingerprint = &oauth_fp };
+        var single_server = [_]mcp_configuration.ServerWire{wire};
+        var two_servers = [_]mcp_configuration.ServerWire{ wire, oauth_srv };
+        const registry: mcp_configuration.RegistryWire = .{
+            .schema_version = mcp_configuration.schema_version,
+            .generation = 1,
+            .oauth_operation = null,
+            .servers = if (include_oauth_server) &two_servers else &single_server,
+        };
+        var encoded_storage: [8192]u8 = undefined;
+        const encoded = try mcp_configuration.encode(&encoded_storage, registry, mcp_limits);
+        var preparation = try mcp_configuration.prepare(std.testing.allocator, encoded, true, false, .{}, mcp_limits);
+        var preparation_owned = true;
+        defer if (preparation_owned) preparation.deinit();
+        var empty_prep = try mcp_configuration.prepare(std.testing.allocator, null, true, false, .{}, mcp_limits);
+        defer empty_prep.deinit();
+        var empty_manifest = (try mcp_configuration.RuntimeManifest.candidate(std.testing.allocator, &empty_prep)) orelse return error.TestUnexpectedResult;
+        var empty_manifest_owned = true;
+        defer if (empty_manifest_owned) empty_manifest.deinit();
+
+        self.agent = .{ .capture = &self.capture };
+        var limits = testLimits();
+        limits.max_tasks = 6;
+        limits.max_runs_per_task = 8;
+        limits.max_snapshot_bytes = 32 * 1024 * 1024;
+        try initTestRuntimeWithLimits(&self.control, limits, .{
+            .mcp_refresh_timer = self.refresh_timer.timer(),
+            .mcp = .{
+                .preparation = &preparation,
+                .management = .{
+                    .persistence = .{
+                        .available = true,
+                        .commit_journal_fn = Effects.commit,
+                        .commit_registry_fn = Effects.commit,
+                        .clear_journal_fn = Effects.clear,
+                    },
+                    .credentials = .{
+                        .available = true,
+                        .probe_fn = Effects.probe,
+                        .create_fn = Effects.create,
+                        .delete_fn = Effects.delete,
+                    },
+                    .locator_generator = .{ .available = true, .fill_fn = Effects.fill },
+                    .identity_generator = .{ .available = true, .fill_fn = Effects.fill },
+                    .limits = mcp_limits,
+                    .runtime_manifest = &empty_manifest,
+                },
+            },
+        });
+        preparation_owned = false;
+        empty_manifest_owned = false;
+        self.agent.control = &self.control;
+        self.control.agent_runtime.* = self.agent.port();
+
+        const mcp = if (self.control.mcp) |*value| value else return error.TestUnexpectedResult;
+        self.previous_executor = mcp.ports.executor;
+        mcp.ports.executor = .{
+            .context = &self.capture,
+            .enqueue_fn = CaptureExecutor.enqueue,
+            .cancel_fn = CaptureExecutor.cancel,
+        };
+
+        var applied_prep = try mcp_configuration.prepare(std.testing.allocator, encoded, true, false, .{}, mcp_limits);
+        var applied_prep_owned = true;
+        defer if (applied_prep_owned) applied_prep.deinit();
+        var applied_manifest = (try mcp_configuration.RuntimeManifest.candidate(std.testing.allocator, &applied_prep)) orelse return error.TestUnexpectedResult;
+        var applied_manifest_owned = true;
+        defer if (applied_manifest_owned) applied_manifest.deinit();
+        try self.control.beginMcpConfigurationApply(1);
+        try std.testing.expect(self.control.completeMcpConfigurationApply(1, &applied_prep, &applied_manifest, null, null, false));
+        applied_prep_owned = false;
+        applied_manifest_owned = false;
+
+        const management = if (mcp_testing.state(mcp).management) |*value| value else return error.TestUnexpectedResult;
+        const desired = management.desiredRegistry() orelse return error.TestUnexpectedResult;
+        self.source = mcp_configuration.runtimeDescriptorFingerprint(desired.servers[0]);
+    }
+
+    fn deinit(self: *@This()) void {
+        if (self.capture.queued) |job| {
+            self.capture.queued = null;
+            job.cancel_fn(job.context);
+        }
+        if (self.control.mcp) |*mcp| {
+            if (mcp_testing.refreshJob(mcp)) |job| {
+                if (job.state.load(.acquire) == .running) {
+                    job.outcome = .empty;
+                    job.state.store(.completed, .release);
+                }
+            }
+            _ = self.control.commitMcpRefreshJobNoFail();
+            mcp.ports.executor = self.previous_executor;
+        }
+        self.control.deinit();
+    }
+
+    fn mcpRuntime(self: *@This()) !*mcp_runtime.Runtime {
+        return if (self.control.mcp) |*value| value else error.TestUnexpectedResult;
+    }
+
+    fn finishRefreshUnavailable(self: *@This()) !void {
+        const mcp = try self.mcpRuntime();
+        const job = mcp_testing.refreshJob(mcp) orelse return error.TestUnexpectedResult;
+        self.capture.queued = null;
+        job.outcome = .{ .unavailable = .{ .activation = .refresh_failed } };
+        job.state.store(.completed, .release);
+        _ = self.control.commitMcpRefreshJobNoFail();
+    }
+
+    fn finishRefreshHealthy(self: *@This()) !void {
+        const Clock = struct {
+            fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+                std.debug.assert(clock == .awake);
+                const timer: *TestMcpRefreshTimer = @ptrCast(@alignCast(context.?));
+                return .{ .nanoseconds = @as(i96, timer.now_ms) * std.time.ns_per_ms };
+            }
+            const vtable = blk: {
+                var v = std.Io.failing.vtable.*;
+                v.now = now;
+                break :blk v;
+            };
+        };
+        const health = [_]lifecycle.mcp.catalog.ActivationServer{.{
+            .id = server_id,
+            .binding_identity = @splat(1),
+            .state = .ready,
+            .configured_tool_count = 0,
+            .selected_tool_count = 0,
+            .issue_count = 0,
+        }};
+        const catalog = [_]lifecycle.McpCatalogServer{.{
+            .binding_identity = @splat(1),
+            .namespace = "remote_mcp",
+            .fresh = true,
+            .ttl_remaining_ms = std.time.ms_per_hour,
+            .tool_offset = 0,
+            .tool_count = 0,
+        }};
+        const activation = try lifecycle.mcp.catalog.activationFromWire(
+            std.testing.allocator,
+            .{ .userdata = &self.refresh_timer, .vtable = &Clock.vtable },
+            .{
+                .registry_generation = 1,
+                .state = .ready,
+                .projection = .{ .owner_id = 1, .generation = 1, .observed_age_ns = 0, .servers = &catalog, .tools = &.{}, .issues = &.{} },
+                .selection = null,
+                .published_servers = &health,
+                .published_tools = &.{},
+            },
+        );
+        const mcp = try self.mcpRuntime();
+        const job = mcp_testing.refreshJob(mcp) orelse return error.TestUnexpectedResult;
+        self.capture.queued = null;
+        job.outcome = .{ .activated = .{ .activation = activation, .selection = null } };
+        job.state.store(.completed, .release);
+        _ = self.control.commitMcpRefreshJobNoFail();
+    }
+
+    /// Drives the real all-servers-down path into consecutive_failures pause
+    /// without manually mutating refresh_failures or refresh_paused.
+    fn driveIntoConsecutiveFailuresPause(self: *@This()) !void {
+        const mcp = try self.mcpRuntime();
+        self.refresh_timer.now_ms += 2_000;
+        try std.testing.expect(try self.control.observeMcpConnectionLoss(server_id, self.source));
+        for (0..5) |index| {
+            if (index > 0) {
+                const due = mcp_testing.state(mcp).refresh_deadline_ms orelse return error.TestUnexpectedResult;
+                self.refresh_timer.now_ms = due;
+                self.control.onMcpRefreshTimer();
+            }
+            try std.testing.expect(mcp.hasRefreshJob());
+            self.refresh_timer.now_ms += 1_000;
+            try self.finishRefreshUnavailable();
+        }
+        try std.testing.expect(mcp_testing.state(mcp).refresh_paused);
+        try std.testing.expectEqual(@as(u8, 5), mcp_testing.state(mcp).refresh_failures);
+    }
+
+    fn waitUntilTaskIdle(self: *@This(), task_id: u64) !void {
+        var wait = beginTestControlWait(&self.control);
+        while (self.control.task_runtime.taskRunInProgress(task_id)) {
+            try self.control.drainAgentEvents();
+            if (!self.control.task_runtime.taskRunInProgress(task_id)) break;
+            try wait.next();
+        }
+        try self.control.drainAgentEvents();
+    }
+};
+
+test "MCP all-servers-down consecutive_failures pause retries on foreground return with 1m/5m/15m cooldown and resets on recovery" {
+    const h = try std.testing.allocator.create(McpCooldownControlHarness);
+    defer std.testing.allocator.destroy(h);
+    h.* = .{};
+    try h.init(false);
+    defer h.deinit();
+
+    const mcp = try h.mcpRuntime();
+    try h.driveIntoConsecutiveFailuresPause();
+    const pause_ended_ms = h.refresh_timer.now_ms;
+    try std.testing.expectEqual(@as(usize, 5), h.capture.enqueues);
+
+    // Before 1m cooldown: does not trigger.
+    h.refresh_timer.now_ms = pause_ended_ms + 59_999;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 5), h.capture.enqueues);
+
+    // At 1m cooldown: allows 1 refresh while paused; failing keeps paused and advances to 5m.
+    h.refresh_timer.now_ms = pause_ended_ms + 60_000;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 6), h.capture.enqueues);
+    try std.testing.expect(mcp.hasRefreshJob());
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 6), h.capture.enqueues);
+    h.refresh_timer.now_ms += 1_000;
+    const retry1_ended_ms = h.refresh_timer.now_ms;
+    try h.finishRefreshUnavailable();
+    try std.testing.expect(mcp_testing.state(mcp).refresh_paused);
+
+    // 5m cooldown: silent at 1m and 299.999s, triggers at 300s.
+    h.refresh_timer.now_ms = retry1_ended_ms + 299_999;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 6), h.capture.enqueues);
+    h.refresh_timer.now_ms = retry1_ended_ms + 300_000;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 7), h.capture.enqueues);
+    h.refresh_timer.now_ms += 1_000;
+    const retry2_ended_ms = h.refresh_timer.now_ms;
+    try h.finishRefreshUnavailable();
+    try std.testing.expect(mcp_testing.state(mcp).refresh_paused);
+
+    // 15m cooldown: silent at 899.999s, triggers at 900s, stays capped at 15m.
+    h.refresh_timer.now_ms = retry2_ended_ms + 899_999;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 7), h.capture.enqueues);
+    h.refresh_timer.now_ms = retry2_ended_ms + 900_000;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 8), h.capture.enqueues);
+    h.refresh_timer.now_ms += 1_000;
+    const retry3_ended_ms = h.refresh_timer.now_ms;
+    try h.finishRefreshUnavailable();
+    try std.testing.expect(mcp_testing.state(mcp).refresh_paused);
+
+    // Still 15m after 3rd failure; this time server recovers and lifts pause.
+    h.refresh_timer.now_ms = retry3_ended_ms + 899_999;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 8), h.capture.enqueues);
+    h.refresh_timer.now_ms = retry3_ended_ms + 900_000;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 9), h.capture.enqueues);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshHealthy();
+    try std.testing.expect(!mcp_testing.state(mcp).refresh_paused);
+    try std.testing.expectEqual(@as(usize, 0), mcp_testing.state(mcp).connection_losses.items.len);
+}
+
+test "MCP sendInput on unrecovered old Task admits and starts Run before triggering cooldown retry" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var store = try checkpoint_store.FileStore.init(std.testing.io, home);
+    defer store.deinit();
+    const history_storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(history_storage);
+    var history: TestTaskPersistence = .{ .storage = history_storage };
+
+    const h = try std.testing.allocator.create(McpCooldownControlHarness);
+    defer std.testing.allocator.destroy(h);
+    h.* = .{};
+    try h.init(false);
+    defer h.deinit();
+    h.control.checkpoint_store = &store;
+    h.control.checkpoint_store_health.store(.ready, .release);
+    h.control.task_persistence = history.capability(null);
+    h.control.history_writer.health = .ready;
+    h.control.canonical_user_home = try h.control.allocator.dupe(u8, home);
+
+    const selection = try TestSupport.fixtureModelSelection(&h.control);
+    const task_id = try h.control.createTaskInWorkspace(1, 1, selection, null, null, .{ .interactive = null });
+    const prior_run_id = try h.control.runTask(task_id, .{ .text = "before restart" });
+    try h.waitUntilTaskIdle(task_id);
+    const runs_before = h.agent.runs_prepared;
+
+    const blob = "old-task-checkpoint";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(blob, &digest, .{});
+    var writer = try store.begin(task_id, blob.len);
+    defer writer.deinit();
+    try writer.write(blob);
+    const identity = try writer.commit(1, digest, blob.len);
+    const task = h.control.testTask(task_id) orelse return error.TestUnexpectedResult;
+    const prior_run = if (task.durable.runs[0]) |*run| run else return error.TestUnexpectedResult;
+    prior_run.coverage = .covered;
+    task.durable.checkpoint_anchor = .available;
+    task.durable.checkpoint = .{
+        .blob = identity,
+        .session = .{
+            .logical_session_id = try h.control.allocator.dupe(u8, "000000000000000000000001"),
+            .last_run_id = prior_run_id,
+            .last_compact_id = 0,
+            .model = try h.control.allocator.dupe(u8, task.durable.execution_model),
+            .message_count = 2,
+        },
+        .anchor = .{ .terminal = .{ .run = prior_run_id }, .binding_epoch = 1 },
+    };
+    detachTaskForTest(&h.control, task);
+
+    const mcp = try h.mcpRuntime();
+    try h.driveIntoConsecutiveFailuresPause();
+    const enqueues_before = h.capture.enqueues;
+    h.refresh_timer.now_ms += 60_000;
+
+    // Sending a message to the unrecovered old Task must NOT enqueue MCP refresh
+    // while recovery is still in flight; the Run must admit and start first.
+    const sent = try h.control.sendInput("old-task-send", task_id, .{ .text = "resume old task" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try std.testing.expectEqual(enqueues_before, h.capture.enqueues);
+    try std.testing.expect(!mcp.hasRefreshJob());
+    try std.testing.expect(task.runtime.restore_job != null);
+
+    var wait = beginTestControlWait(&h.control);
+    while (h.agent.runs_prepared == runs_before) {
+        try h.control.drainAgentEvents();
+        if (h.agent.runs_prepared > runs_before) break;
+        try wait.next();
+    }
+    try std.testing.expectEqual(@as(usize, 1), h.agent.restores);
+    try std.testing.expectEqual(@as(usize, 0), h.agent.mcp_refresh_rejections);
+    try std.testing.expectEqual(runs_before + 1, h.agent.runs_prepared);
+    try std.testing.expectEqual(enqueues_before, h.agent.enqueues_at_last_mcp_update);
+    try std.testing.expectEqual(enqueues_before, h.agent.enqueues_at_last_run_prepare);
+    try std.testing.expectEqual(enqueues_before + 1, h.capture.enqueues);
+    try std.testing.expect(mcp.hasRefreshJob());
+
+    try h.waitUntilTaskIdle(task_id);
+    try std.testing.expect(h.agent.runs_started.load(.acquire) >= runs_before + 1);
+}
+
+test "MCP cooldown retry covers createTask, runTask, sendInput, retryTaskInput, editTaskInput, and running manual refresh" {
+    const h = try std.testing.allocator.create(McpCooldownControlHarness);
+    defer std.testing.allocator.destroy(h);
+    h.* = .{};
+    try h.init(false);
+    defer h.deinit();
+
+    const selection = try TestSupport.fixtureModelSelection(&h.control);
+    const task_id = try h.control.createTaskInWorkspace(1, 1, selection, null, null, .{ .interactive = null });
+    try h.driveIntoConsecutiveFailuresPause();
+    var expected_enqueues = h.capture.enqueues;
+
+    // 1. createTaskInWorkspace triggers after cooldown.
+    h.refresh_timer.now_ms += 60_000;
+    const task2_id = try h.control.createTaskInWorkspace(1, 1, selection, null, null, .{ .interactive = null });
+    try std.testing.expect(task2_id != task_id);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    // Simulate running auto-retry and verify manual refresh promotes without busy error.
+    {
+        const mcp = try h.mcpRuntime();
+        const job = mcp_testing.refreshJob(mcp) orelse return error.TestUnexpectedResult;
+        h.capture.queued = null;
+        job.state.store(.running, .release);
+        try h.control.refreshMcpCatalog();
+        try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+        // Complete as healthy, then drive into pause again (cooldown reset to 60s).
+        try h.finishRefreshHealthy();
+        try h.driveIntoConsecutiveFailuresPause();
+        expected_enqueues = h.capture.enqueues;
+    }
+
+    // 2. createTaskForWorkspace(.manual) triggers after 60s (proves reset).
+    h.refresh_timer.now_ms += 60_000;
+    _ = try h.control.createTaskForWorkspace(.{ .manual = .{ .workspace_id = 1, .expected_epoch = 1 } }, 1, selection, null, null, .{ .interactive = null });
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshUnavailable();
+
+    // 3. runTask triggers after 5m cooldown, and admits/starts the Run first.
+    h.refresh_timer.now_ms += 300_000;
+    const run1_id = try h.control.runTask(task_id, .{ .text = "run task entry" });
+    try std.testing.expect(run1_id != 0);
+    try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    try h.waitUntilTaskIdle(task_id);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshUnavailable();
+
+    // 4. runTaskAtBinding triggers after 15m cooldown, and admits/starts the Run first.
+    h.refresh_timer.now_ms += 900_000;
+    const run2_id = try h.control.runTaskAtBinding(task_id, 1, .{ .text = "run at binding" });
+    try std.testing.expect(run2_id != 0);
+    try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    try h.waitUntilTaskIdle(task_id);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshUnavailable();
+
+    // 5. sendInput on attached Task admits & starts Run before triggering cooldown retry.
+    h.refresh_timer.now_ms += 900_000;
+    const runs_before_send = h.agent.runs_prepared;
+    const sent = try h.control.sendInput("send-attached", task_id, .{ .text = "send input entry" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try std.testing.expectEqual(runs_before_send + 1, h.agent.runs_prepared);
+    try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    try h.waitUntilTaskIdle(task_id);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshUnavailable();
+
+    // 6. editTaskInput admits & starts Run before triggering cooldown retry.
+    const edited_task = h.control.testTask(task_id) orelse return error.TestUnexpectedResult;
+    const edited_run_entry = edited_task.durable.runs[0] orelse return error.TestUnexpectedResult;
+    const edited_run_id = edited_run_entry.id;
+    h.refresh_timer.now_ms += 900_000;
+    const runs_before_edit = h.agent.runs_prepared;
+    const edited = try h.control.editTaskInput("edit-entry", task_id, edited_run_id, .{ .text = "edited message" });
+    try std.testing.expectEqual(.accepted, edited.outcome);
+    try std.testing.expectEqual(runs_before_edit + 1, h.agent.runs_prepared);
+    try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    try h.waitUntilTaskIdle(task_id);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshUnavailable();
+
+    // 7. retryTaskInput admits & starts Run before triggering cooldown retry.
+    h.agent.fail_next_prepare_run = true;
+    const queued_for_fail = try h.control.sendInput("failed-op", task2_id, .{ .text = "retry me" });
+    try std.testing.expectEqual(.accepted, queued_for_fail.outcome);
+    try std.testing.expect(!h.agent.fail_next_prepare_run);
+    h.refresh_timer.now_ms += 900_000;
+    const runs_before_retry = h.agent.runs_prepared;
+    const retried = try h.control.retryTaskInput(task2_id, "failed-op", "retry-entry");
+    try std.testing.expectEqual(.accepted, retried.outcome);
+    try std.testing.expectEqual(runs_before_retry + 1, h.agent.runs_prepared);
+    try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    try h.waitUntilTaskIdle(task2_id);
+
+    // 8. createTask (opening a workspace root directly) triggers after cooldown.
+    var ws_tmp = std.testing.tmpDir(.{});
+    defer ws_tmp.cleanup();
+    const ws_root = try ws_tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(ws_root);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshUnavailable();
+    h.refresh_timer.now_ms += 900_000;
+    const task3_id = try h.control.createTask(.{ .workspace_root = ws_root, .trust = .explicitly_trusted }, selection);
+    try std.testing.expect(task3_id != task2_id);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+}
+
+test "MCP control layer does not trigger cooldown retry while OAuth authorization is in progress" {
+    const h = try std.testing.allocator.create(McpCooldownControlHarness);
+    defer std.testing.allocator.destroy(h);
+    h.* = .{};
+    try h.init(true);
+    defer h.deinit();
+
+    const selection = try TestSupport.fixtureModelSelection(&h.control);
+    const task_id = try h.control.createTaskInWorkspace(1, 1, selection, null, null, .{ .interactive = null });
+    try h.driveIntoConsecutiveFailuresPause();
+    const enqueues_before = h.capture.enqueues;
+
+    var start = (try h.control.beginMcpAuthorization(1, McpCooldownControlHarness.oauth_server_id)) orelse return error.TestUnexpectedResult;
+    defer start.deinit();
+
+    h.refresh_timer.now_ms += 60_000;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(enqueues_before, h.capture.enqueues);
+    const sent = try h.control.sendInput("during-oauth", task_id, .{ .text = "message while signing in" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try std.testing.expectEqual(enqueues_before, h.capture.enqueues);
+    try h.waitUntilTaskIdle(task_id);
 }

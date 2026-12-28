@@ -198,6 +198,13 @@ pub const Runtime = struct {
     /// The published directory no longer matches the state.
     directory_stale: bool = true,
     refresh_job: ?*refresh_job.Job = null,
+    refresh_pending_auto_retry: bool = false,
+    refresh_pending_cooldown_retry: bool = false,
+    refresh_job_auto_retry: bool = false,
+    refresh_job_cooldown_retry: bool = false,
+    deferred_retry_tasks: [16]u64 = @splat(0),
+    deferred_retry_task_count: u8 = 0,
+    deferred_retry_ready: bool = false,
     refresh_log: RefreshLog,
     runtime_auth_delivery_pending: bool = false,
     shutting_down: bool = false,
@@ -474,6 +481,7 @@ pub const Runtime = struct {
     }
 
     pub fn releaseTaskReference(self: *Runtime, task_id: u64) void {
+        self.removeDeferredRetryTask(task_id);
         for (self.state.task_references.items, 0..) |reference, index| {
             if (reference.task_id != task_id) continue;
             var removed = self.state.task_references.orderedRemove(index);
@@ -483,9 +491,58 @@ pub const Runtime = struct {
         }
     }
 
+    pub fn deferRetryAfterTaskAdmission(self: *Runtime, task_id: u64) void {
+        if (self.shutting_down or task_id == 0) return;
+        const count: usize = self.deferred_retry_task_count;
+        for (self.deferred_retry_tasks[0..count]) |existing| {
+            if (existing == task_id) return;
+        }
+        if (count == self.deferred_retry_tasks.len) {
+            std.mem.copyForwards(u64, self.deferred_retry_tasks[0 .. count - 1], self.deferred_retry_tasks[1..count]);
+            self.deferred_retry_tasks[count - 1] = task_id;
+            return;
+        }
+        self.deferred_retry_tasks[count] = task_id;
+        self.deferred_retry_task_count += 1;
+    }
+
+    fn removeDeferredRetryTask(self: *Runtime, task_id: u64) void {
+        const count: usize = self.deferred_retry_task_count;
+        for (self.deferred_retry_tasks[0..count], 0..) |existing, index| {
+            if (existing != task_id) continue;
+            if (index + 1 < count) {
+                std.mem.copyForwards(u64, self.deferred_retry_tasks[index .. count - 1], self.deferred_retry_tasks[index + 1 .. count]);
+            }
+            self.deferred_retry_task_count -= 1;
+            self.deferred_retry_tasks[self.deferred_retry_task_count] = 0;
+            return;
+        }
+    }
+
+    fn noteTaskAdmissionForDeferredRetry(self: *Runtime, task_id: u64) void {
+        const count: usize = self.deferred_retry_task_count;
+        for (self.deferred_retry_tasks[0..count], 0..) |existing, index| {
+            if (existing != task_id) continue;
+            if (index + 1 < count) {
+                std.mem.copyForwards(u64, self.deferred_retry_tasks[index .. count - 1], self.deferred_retry_tasks[index + 1 .. count]);
+            }
+            self.deferred_retry_task_count -= 1;
+            self.deferred_retry_tasks[self.deferred_retry_task_count] = 0;
+            self.deferred_retry_ready = true;
+            return;
+        }
+    }
+
+    pub fn flushDeferredRetry(self: *Runtime) bool {
+        if (self.shutting_down or !self.deferred_retry_ready) return false;
+        self.deferred_retry_ready = false;
+        return self.retryExhaustedConnections();
+    }
+
     /// Claims the Task's members for the Run about to start, before the
     /// next lifecycle sync observes it.
     pub fn markTaskRunStarting(self: *Runtime, task_id: u64) void {
+        self.noteTaskAdmissionForDeferredRetry(task_id);
         for (self.state.task_references.items) |*reference| {
             if (reference.task_id != task_id or reference.in_flight) continue;
             self.claimTaskRun(reference);
@@ -593,7 +650,7 @@ pub const Runtime = struct {
         server_id: []const u8,
         output: []u8,
     ) ![]const u8 {
-        if (self.refresh_job != null or policy.serverMutationBusy(&self.state, server_id))
+        if (self.hasBlockingRefreshJob() or policy.serverMutationBusy(&self.state, server_id))
             return error.McpManagementUnavailable;
         const management = if (self.state.management) |*value| value else return error.McpManagementUnavailable;
         if (management.inspect().health != .ready or
@@ -649,7 +706,7 @@ pub const Runtime = struct {
         server_id: []const u8,
         target: state_module.McpSecretCaptureTarget,
     ) !void {
-        if (self.refresh_job != null or policy.serverMutationBusy(&self.state, server_id))
+        if (self.hasBlockingRefreshJob() or policy.serverMutationBusy(&self.state, server_id))
             return error.McpManagementUnavailable;
         const management = if (self.state.management) |*value| value else return error.McpManagementUnavailable;
         if (management.inspect().health != .ready or
@@ -729,12 +786,37 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.state.refresh_failures = 0;
         self.state.refresh_paused = false;
-        // A user refresh starts automatic reconnection over.
+        self.state.refresh_pause_reason = null;
+        self.state.refresh_pause_cooldown_ended_ms = null;
+        self.state.refresh_pause_cooldown_failures = 0;
+        // A user refresh starts automatic reconnection and cooldown over.
         for (self.state.connection_losses.items) |*loss| {
             if (loss.exhausted) self.markChanged();
             loss.attempts = 0;
             loss.exhausted = false;
             loss.next_attempt_ms = null;
+            loss.last_attempt_ended_ms = null;
+            loss.cooldown_failures = 0;
+        }
+        if (self.refresh_job != null and self.refresh_job_auto_retry) {
+            self.refresh_job_auto_retry = false;
+            self.refresh_job_cooldown_retry = false;
+            self.state.refresh_visible = true;
+            if (invalidate_admission) policy.blockAdmission(&self.state, .refreshing);
+            self.markChanged();
+            _ = self.driveConnectionRecovery();
+            return true;
+        }
+        if (self.refresh_job == null and self.state.refresh_pending != null and self.refresh_pending_auto_retry) {
+            self.refresh_pending_auto_retry = false;
+            self.refresh_pending_cooldown_retry = false;
+            self.state.refresh_visible = true;
+            if (invalidate_admission) policy.blockAdmission(&self.state, .refreshing);
+            self.markChanged();
+            _ = self.startPendingRefresh() catch self.armRefreshRetry();
+            _ = self.driveConnectionRecovery();
+            self.rearmRefreshTimer();
+            return true;
         }
         const queued = try self.queueRefresh(.user, invalidate_admission, true);
         _ = self.driveConnectionRecovery();
@@ -812,14 +894,14 @@ pub const Runtime = struct {
     /// Gives each loss due for an attempt a refresh that opens its
     /// connections after the loss: one already coming, or a new one. A
     /// running refresh that started before the loss cannot stand in for an
-    /// attempt; its completion drives again. A paused catalog refreshes
-    /// nothing, so the losses wait and carry on once a refresh or an apply
-    /// lifts the pause. A loss keeps its due time until a refresh carries its
+    /// attempt; its completion drives again. A paused catalog or an active
+    /// OAuth authorization refreshes nothing, so the losses wait and carry on
+    /// once it clears. A loss keeps its due time until a refresh carries its
     /// attempt, so when none can be queued the timer still comes back for
     /// it. Returns whether a refresh was queued.
     fn driveConnectionRecovery(self: *Runtime) bool {
         if (self.shutting_down or self.state.connection_losses.items.len == 0) return false;
-        if (self.state.refresh_paused) return false;
+        if (self.state.refresh_paused or self.hasActiveAuthorization()) return false;
         const now_ms = self.ports.timer.now();
         const coming = self.comingRefreshGeneration();
         var needs_refresh = false;
@@ -858,6 +940,173 @@ pub const Runtime = struct {
         return now >= due;
     }
 
+    fn exhaustedRetryDue(loss: *const ConnectionLoss, now_ms: u64) bool {
+        const ended_ms = loss.last_attempt_ended_ms orelse return false;
+        return now_ms -| ended_ms >= ConnectionLoss.cooldownDelayMs(loss.cooldown_failures);
+    }
+
+    fn hasActiveAuthorization(self: *const Runtime) bool {
+        if (self.state.authorization_operation != null) return true;
+        const management = if (self.state.management) |*value| value else return false;
+        const desired = management.desiredRegistry() orelse return false;
+        return desired.oauth_operation != null;
+    }
+
+    fn hasBlockingRefreshJob(self: *const Runtime) bool {
+        const job = self.refresh_job orelse return false;
+        return !self.refresh_job_auto_retry or job.state.load(.acquire) != .queued;
+    }
+
+    fn clearRecoveryGeneration(self: *Runtime, generation: u64) void {
+        for (self.state.connection_losses.items) |*loss| {
+            if (loss.recovery_generation == generation) {
+                loss.recovery_generation = null;
+                if (loss.exhausted or self.state.refresh_paused) self.markChanged();
+            }
+        }
+    }
+
+    fn clearDroppedRecoveryGenerations(self: *Runtime) void {
+        const coming = self.comingRefreshGeneration();
+        for (self.state.connection_losses.items) |*loss| {
+            if (loss.recovery_generation) |generation| if (coming != generation) {
+                loss.recovery_generation = null;
+                if (loss.exhausted or self.state.refresh_paused) self.markChanged();
+            };
+        }
+    }
+
+    /// Cancels a background auto-retry that has not yet been claimed by a
+    /// worker. Does not count as an attempt, failure, or cooldown step.
+    /// Returns false if a blocking or already-running refresh job remains.
+    fn cancelQueuedAutoRetry(self: *Runtime) bool {
+        if (self.refresh_job) |job| {
+            if (!self.refresh_job_auto_retry) return false;
+            if (!self.ports.executor.cancel(job)) return false;
+            self.refresh_job = null;
+            self.refresh_job_auto_retry = false;
+            self.refresh_job_cooldown_retry = false;
+            self.state.refresh_visible = false;
+            self.clearRecoveryGeneration(job.request_generation);
+            job.deinit();
+            self.markChanged();
+            self.rearmRefreshTimer();
+            return true;
+        }
+        if (self.state.refresh_pending != null and self.refresh_pending_auto_retry) {
+            const generation = self.state.refresh_request_generation;
+            self.state.refresh_pending = null;
+            self.refresh_pending_auto_retry = false;
+            self.refresh_pending_cooldown_retry = false;
+            self.state.refresh_visible = false;
+            self.clearRecoveryGeneration(generation);
+            self.markChanged();
+            self.rearmRefreshTimer();
+            return true;
+        }
+        return true;
+    }
+
+    /// Triggers one cooldown-gated reconnection refresh on user activity
+    /// (foreground return or task/message entry) when either:
+    /// - the catalog paused due to `consecutive_failures` and its cooldown elapsed, or
+    /// - one or more enabled servers exhausted automatic reconnection and cooled down.
+    /// Never runs while OAuth authorization is active, never touches
+    /// `apply_outcome_unknown` pauses, and never invalidates current admission.
+    pub fn retryExhaustedConnections(self: *Runtime) bool {
+        if (self.shutting_down or self.state.runtime_uncertain) return false;
+        if (self.hasActiveAuthorization()) return false;
+        const management = if (self.state.management) |*value| value else return false;
+        if (management.desiredRegistry() == null) return false;
+        if (self.state.configuration_apply_state == .applying) return false;
+        const now_ms = self.ports.timer.now() orelse return false;
+
+        self.pruneConnectionLosses();
+
+        if (self.state.refresh_paused) {
+            if (self.state.refresh_pause_reason != .consecutive_failures) return false;
+            const ended_ms = self.state.refresh_pause_cooldown_ended_ms orelse return false;
+            if (now_ms -| ended_ms < ConnectionLoss.cooldownDelayMs(self.state.refresh_pause_cooldown_failures))
+                return false;
+            if (self.refresh_job != null or self.state.refresh_pending != null) return false;
+            const started = self.queueCooldownRetryRefresh() catch return false;
+            const queued = self.comingRefreshGeneration() orelse return started;
+            for (self.state.connection_losses.items) |*loss| {
+                if (loss.recovery_generation == null and queued >= loss.reported_after) {
+                    loss.recovery_generation = queued;
+                    self.markChanged();
+                }
+            }
+            return true;
+        }
+
+        if (self.state.connection_losses.items.len == 0) return false;
+        const coming = self.comingRefreshGeneration();
+        var any_due = false;
+        var attached = false;
+        for (self.state.connection_losses.items) |*loss| {
+            if (!loss.exhausted) continue;
+            if (loss.recovery_generation) |generation| {
+                if (coming == generation) continue;
+                loss.recovery_generation = null;
+                self.markChanged();
+            }
+            if (!exhaustedRetryDue(loss, now_ms)) continue;
+            if (coming) |generation| if (generation >= loss.reported_after) {
+                loss.recovery_generation = generation;
+                self.markChanged();
+                attached = true;
+                continue;
+            };
+            any_due = true;
+        }
+        if (!any_due or self.refresh_job != null or self.state.refresh_pending != null) return attached;
+        _ = self.queueCooldownRetryRefresh() catch return attached;
+        const queued = self.comingRefreshGeneration() orelse return attached;
+        for (self.state.connection_losses.items) |*loss| {
+            if (!loss.exhausted or loss.recovery_generation != null) continue;
+            if (queued >= loss.reported_after) {
+                loss.recovery_generation = queued;
+                self.markChanged();
+                attached = true;
+            }
+        }
+        return attached;
+    }
+
+    fn queueCooldownRetryRefresh(self: *Runtime) Error!bool {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        const mcp = &self.state;
+        if (!mcp.committed) return error.CatalogUnavailable;
+        switch (mcp.preparation.state) {
+            .empty, .available => {},
+            .unavailable => return error.CatalogUnavailable,
+        }
+        const management = if (mcp.management) |*value| value else return error.CatalogUnavailable;
+        const inspection = management.inspect();
+        if (inspection.health != .ready) return error.McpManagementUnavailable;
+        _ = management.desiredRegistry() orelse
+            return error.McpManagementUnavailable;
+        if (self.refresh_job != null or mcp.refresh_pending != null or self.catalogBoundaryBusy())
+            return false;
+        if (mcp.refresh_request_generation == std.math.maxInt(u64))
+            return error.CatalogRequestGenerationExhausted;
+        self.ports.timer.cancel();
+        mcp.refresh_request_generation += 1;
+        mcp.refresh_pending = if (mcp.refresh_failures > 0) .retry else .connection_lost;
+        mcp.refresh_visible = true;
+        self.refresh_pending_auto_retry = true;
+        self.refresh_pending_cooldown_retry = true;
+        const started = self.startPendingRefresh() catch |err| {
+            self.armRefreshRetry();
+            return err;
+        };
+        if (!started) self.refresh_log.counts.deferred +|= 1;
+        self.markChanged();
+        self.rearmRefreshTimer();
+        return started;
+    }
+
     /// `generation` carries the loss's next attempt; its end settles it.
     fn beginAttempt(loss: *ConnectionLoss, generation: u64) void {
         loss.recovery_generation = generation;
@@ -879,7 +1128,7 @@ pub const Runtime = struct {
     /// the end of the loss's own attempt without the server ready counts:
     /// the next attempt waits, and after the last one automatic reconnection
     /// stops. A refresh the catalog made for its own reasons costs nothing.
-    fn settleConnectionLosses(self: *Runtime, generation: u64, activation: ?*const agent.McpActivation) void {
+    fn settleConnectionLosses(self: *Runtime, generation: u64, activation: ?*const agent.McpActivation, is_cooldown_retry: bool) void {
         const now_ms = self.ports.timer.now();
         const losses = &self.state.connection_losses;
         var index: usize = 0;
@@ -898,8 +1147,23 @@ pub const Runtime = struct {
                 self.markChanged();
                 continue;
             }
-            if (loss.recovery_generation == generation) {
+            if (loss.exhausted) {
+                if (loss.recovery_generation == generation) {
+                    loss.recovery_generation = null;
+                    self.markChanged();
+                }
+                if (generation >= loss.reported_after) {
+                    if (now_ms) |now| loss.last_attempt_ended_ms = now;
+                    if (is_cooldown_retry) {
+                        loss.cooldown_failures = @min(
+                            loss.cooldown_failures +| 1,
+                            @as(u8, @intCast(ConnectionLoss.cooldown_delays_ms.len - 1)),
+                        );
+                    }
+                }
+            } else if (loss.recovery_generation == generation) {
                 loss.recovery_generation = null;
+                loss.last_attempt_ended_ms = now_ms;
                 loss.attempts +|= 1;
                 if (loss.attempts >= ConnectionLoss.max_attempts or now_ms == null) {
                     self.exhaustConnectionLoss(loss);
@@ -966,6 +1230,10 @@ pub const Runtime = struct {
         mcp.refresh_visible = mcp.refresh_visible or visible;
         if (invalidate_admission) policy.blockAdmission(mcp, .refreshing);
         if (self.refresh_job != null or mcp.refresh_pending != null) {
+            if (mcp.refresh_pending != null) {
+                self.refresh_pending_auto_retry = false;
+                self.refresh_pending_cooldown_retry = false;
+            }
             self.refresh_log.counts.coalesced +|= 1;
             self.rearmRefreshTimer();
             return false;
@@ -975,6 +1243,8 @@ pub const Runtime = struct {
         self.ports.timer.cancel();
         mcp.refresh_request_generation += 1;
         mcp.refresh_pending = if (mcp.refresh_failures > 0) .retry else cause;
+        self.refresh_pending_auto_retry = false;
+        self.refresh_pending_cooldown_retry = false;
         const started = self.startPendingRefresh() catch |err| {
             self.armRefreshRetry();
             return err;
@@ -1027,6 +1297,10 @@ pub const Runtime = struct {
         try self.ports.executor.enqueue(job.executorJob());
         mcp.refresh_pending = null;
         self.refresh_job = job;
+        self.refresh_job_auto_retry = self.refresh_pending_auto_retry;
+        self.refresh_job_cooldown_retry = self.refresh_pending_cooldown_retry;
+        self.refresh_pending_auto_retry = false;
+        self.refresh_pending_cooldown_retry = false;
         self.refresh_log.counts.starts.getPtr(cause).* +|= 1;
         return true;
     }
@@ -1094,7 +1368,10 @@ pub const Runtime = struct {
         const job = self.refresh_job orelse return false;
         const job_state = job.state.load(.acquire);
         if (job_state == .queued or job_state == .running) return false;
+        const is_cooldown_retry = self.refresh_job_cooldown_retry;
         self.refresh_job = null;
+        self.refresh_job_auto_retry = false;
+        self.refresh_job_cooldown_retry = false;
         const still_current = !self.shutting_down and
             self.state.refresh_request_generation == job.request_generation;
         const refreshed = job_state == .completed and job.outcome == .activated;
@@ -1118,11 +1395,14 @@ pub const Runtime = struct {
                         self.updateRefreshDeadline();
                         if (activated.activation.state() == .unavailable or (job.build_admission and !self.state.admissionFresh())) {
                             self.refresh_log.counts.failed +|= 1;
-                            self.recordRefreshFailure(.unknown);
+                            self.recordRefreshFailure(.unknown, is_cooldown_retry);
                         } else {
                             self.refresh_log.counts.succeeded +|= 1;
                             self.state.refresh_failures = 0;
                             self.state.refresh_paused = false;
+                            self.state.refresh_pause_reason = null;
+                            self.state.refresh_pause_cooldown_ended_ms = null;
+                            self.state.refresh_pause_cooldown_failures = 0;
                         }
                     }
                 },
@@ -1134,6 +1414,9 @@ pub const Runtime = struct {
                     self.state.expiry_deadline_ms = null;
                     self.state.refresh_failures = 0;
                     self.state.refresh_paused = false;
+                    self.state.refresh_pause_reason = null;
+                    self.state.refresh_pause_cooldown_ended_ms = null;
+                    self.state.refresh_pause_cooldown_failures = 0;
                     self.state.refresh_visible = false;
                     self.state.refresh_schedule_failed = false;
                     if (job.build_admission)
@@ -1153,7 +1436,7 @@ pub const Runtime = struct {
                     self.state.expiry_deadline_ms = null;
                     self.state.refresh_visible = false;
                     policy.blockAdmission(&self.state, .activation_unavailable);
-                    self.recordRefreshFailure(origin);
+                    self.recordRefreshFailure(origin, is_cooldown_retry);
                 },
                 .retained => if (still_current) {
                     // Only the typed pre-publication rejection proves Core
@@ -1161,10 +1444,13 @@ pub const Runtime = struct {
                     self.state.refresh_visible = false;
                     self.expireAdmission();
                     self.refresh_log.counts.retained +|= 1;
-                    self.recordRefreshFailure(RefreshLog.failureOrigin(.{ .activation = .refresh_rejected }));
+                    self.recordRefreshFailure(RefreshLog.failureOrigin(.{ .activation = .refresh_rejected }), is_cooldown_retry);
                 },
             },
-            .cancelled => {},
+            .cancelled => {
+                self.state.refresh_visible = false;
+                self.clearRecoveryGeneration(job.request_generation);
+            },
             .queued, .running => unreachable,
         }
         if (still_current) {
@@ -1172,7 +1458,7 @@ pub const Runtime = struct {
             if (self.ports.timer.now()) |now_ms|
                 self.state.refresh_not_before_ms = @max(self.state.refresh_not_before_ms orelse 0, now_ms +| 1_000);
             if (job_state == .completed)
-                self.settleConnectionLosses(job.request_generation, if (refreshed) self.state.activation else null);
+                self.settleConnectionLosses(job.request_generation, if (refreshed) self.state.activation else null, is_cooldown_retry);
         }
         job.deinit();
         self.releaseBoundary();
@@ -1393,8 +1679,14 @@ pub const Runtime = struct {
         self.state.apply_target = null;
         self.state.configuration_apply_state = .idle;
         self.state.refresh_pending = null;
+        self.refresh_pending_auto_retry = false;
+        self.refresh_pending_cooldown_retry = false;
+        self.clearDroppedRecoveryGenerations();
         self.state.refresh_failures = 0;
         self.state.refresh_paused = false;
+        self.state.refresh_pause_reason = null;
+        self.state.refresh_pause_cooldown_ended_ms = null;
+        self.state.refresh_pause_cooldown_failures = 0;
         self.state.refresh_visible = false;
         if (self.shutting_down) {
             policy.blockAdmission(&self.state, .shutting_down);
@@ -1441,6 +1733,9 @@ pub const Runtime = struct {
         else if (reason == .unknown) {
             self.state.runtime_uncertain = true;
             self.state.refresh_pending = null;
+            self.refresh_pending_auto_retry = false;
+            self.refresh_pending_cooldown_retry = false;
+            self.clearDroppedRecoveryGenerations();
             self.pauseRefresh(.apply_outcome_unknown, .unknown);
             self.state.refresh_deadline_ms = null;
             self.state.expiry_deadline_ms = null;
@@ -2218,10 +2513,11 @@ pub const Runtime = struct {
         expected_generation: u64,
         server_id: ?[]const u8,
     ) ?*configuration.ManagementPort {
-        if (self.shutting_down or self.refresh_job != null) return null;
+        if (self.shutting_down or self.hasBlockingRefreshJob()) return null;
         if (server_id) |id| if (policy.serverMutationBusy(&self.state, id)) return null;
         const management = if (self.state.management) |*value| value else return null;
         if (!policy.expectedGenerationMatches(management, expected_generation)) return null;
+        if (!self.cancelQueuedAutoRetry()) return null;
         return management;
     }
 
@@ -2229,7 +2525,7 @@ pub const Runtime = struct {
         self: *const Runtime,
         expected_generation: u64,
     ) configuration.ManagementOutcome {
-        if (self.shutting_down or self.refresh_job != null) return .rejected;
+        if (self.shutting_down or self.hasBlockingRefreshJob()) return .rejected;
         const management = if (self.state.management) |*value| value else return .rejected;
         if (!policy.expectedGenerationMatches(management, expected_generation))
             return .stale_generation;
@@ -2486,6 +2782,7 @@ pub const Runtime = struct {
         const registry = management.desiredRegistry() orelse return null;
         const server = state_module.findMcpServer(registry.servers, server_id) orelse return null;
         const oauth = server.auth.oauth orelse return null;
+        if (!self.cancelQueuedAutoRetry()) return null;
 
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
@@ -2565,7 +2862,7 @@ pub const Runtime = struct {
         if (!policy.expectedGenerationMatches(management, expected_generation)) return false;
         const registry = management.desiredRegistry() orelse return false;
         const server = state_module.findMcpServer(registry.servers, server_id) orelse return false;
-        return policy.canAuthorizeServer(&self.state, self.refresh_job != null, server);
+        return policy.canAuthorizeServer(&self.state, self.hasBlockingRefreshJob(), server);
     }
 
     pub fn advanceAuthorization(
@@ -3121,11 +3418,19 @@ pub const Runtime = struct {
         return true;
     }
 
-    const PauseReason = enum { consecutive_failures, apply_outcome_unknown };
+    const PauseReason = state_module.RefreshPauseReason;
 
     fn pauseRefresh(self: *Runtime, reason: PauseReason, origin: log.Origin) void {
         if (self.state.refresh_paused) return;
         self.state.refresh_paused = true;
+        self.state.refresh_pause_reason = reason;
+        if (reason == .consecutive_failures) {
+            self.state.refresh_pause_cooldown_ended_ms = self.ports.timer.now();
+            self.state.refresh_pause_cooldown_failures = 0;
+        } else {
+            self.state.refresh_pause_cooldown_ended_ms = null;
+            self.state.refresh_pause_cooldown_failures = 0;
+        }
         // Lost connections wait out the pause and show reconnection stopped;
         // they carry on, with the attempts they had, once it lifts.
         if (self.state.connection_losses.items.len != 0) self.markChanged();
@@ -3136,13 +3441,23 @@ pub const Runtime = struct {
         });
     }
 
-    fn recordRefreshFailure(self: *Runtime, origin: log.Origin) void {
+    fn recordRefreshFailure(self: *Runtime, origin: log.Origin, is_cooldown_retry: bool) void {
+        const was_paused_consecutive = self.state.refresh_paused and self.state.refresh_pause_reason == .consecutive_failures;
         self.state.refresh_failures +|= 1;
-        // Retry a bounded series, then require an explicit refresh or a new
-        // configuration. This avoids permanent polling of failed services.
+        // Retry a bounded series, then require cooldown-gated user activity,
+        // an explicit refresh, or a new configuration.
         if (self.state.refresh_failures >= 5) {
             self.pauseRefresh(.consecutive_failures, origin);
+            if (was_paused_consecutive and is_cooldown_retry) {
+                self.state.refresh_pause_cooldown_ended_ms = self.ports.timer.now();
+                self.state.refresh_pause_cooldown_failures = @min(
+                    self.state.refresh_pause_cooldown_failures +| 1,
+                    @as(u8, @intCast(ConnectionLoss.cooldown_delays_ms.len - 1)),
+                );
+            }
             self.state.refresh_pending = null;
+            self.refresh_pending_auto_retry = false;
+            self.refresh_pending_cooldown_retry = false;
             self.state.refresh_deadline_ms = null;
             return;
         }
@@ -3252,6 +3567,12 @@ pub const Runtime = struct {
         self.replaceActivation(.clear);
         self.state.activation_failed = true;
         self.ports.timer.cancel();
+        self.state.refresh_pending = null;
+        self.refresh_pending_auto_retry = false;
+        self.refresh_pending_cooldown_retry = false;
+        self.deferred_retry_task_count = 0;
+        self.deferred_retry_ready = false;
+        self.clearDroppedRecoveryGenerations();
         if (self.refresh_job) |job| _ = self.ports.executor.cancel(job);
     }
 
@@ -6276,4 +6597,799 @@ test "a Run keeps loaded only the members it could load when it started" {
     var removal = (try runtime.prepareConfigurationStep(Expect.generation(&runtime), .automatic)).?;
     defer removal.deinit();
     try std.testing.expectEqual(.remove, removal.target.kind);
+}
+
+fn shutdownTestRuntime(runtime: *Runtime) void {
+    if (runtime.refresh_job) |job| {
+        if (job.state.load(.acquire) == .running) {
+            job.outcome = .empty;
+            job.state.store(.completed, .release);
+        }
+    }
+    runtime.beginShutdown();
+    runtime.finishShutdownAfterExecutorJoin();
+    runtime.deinit();
+}
+
+fn testServerSource(runtime: *const Runtime, index: usize) ![32]u8 {
+    const management = if (runtime.state.management) |*value| value else return error.TestUnexpectedResult;
+    const desired = management.desiredRegistry() orelse return error.TestUnexpectedResult;
+    if (index >= desired.servers.len) return error.TestUnexpectedResult;
+    return configuration.runtimeDescriptorFingerprint(desired.servers[index]);
+}
+
+fn testDesiredGeneration(runtime: *const Runtime) !u64 {
+    const management = if (runtime.state.management) |*value| value else return error.TestUnexpectedResult;
+    const desired = management.desiredRegistry() orelse return error.TestUnexpectedResult;
+    return desired.generation;
+}
+
+fn finishQueuedTestRefresh(runtime: *Runtime, harness: *TestHarness, outcome: agent.McpActivationOutcome) !void {
+    if (harness.queued == null) return error.TestUnexpectedResult;
+    try finishTestRefresh(runtime, harness, outcome);
+}
+
+fn exhaustConnectionLossForTest(t: *ConnectionLossTest) !void {
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    var attempts: usize = 0;
+    while (!t.loss().exhausted) : (attempts += 1) {
+        if (attempts >= ConnectionLoss.max_attempts) return error.TestUnexpectedResult;
+        if (t.harness.queued == null) {
+            t.harness.now_ms = t.loss().next_attempt_ms orelse return error.TestUnexpectedResult;
+            try std.testing.expect(t.runtime.onRefreshTimer());
+        }
+        if (t.harness.queued == null) return error.TestUnexpectedResult;
+        try t.refresh(.unavailable);
+    }
+}
+
+fn twoServerOauthRuntime(effects: *OauthTestEffects, harness: *TestHarness, oauth_status: []const u8) !struct { runtime: Runtime, broken_id: []const u8, oauth_id: []const u8 } {
+    const broken_id = "mcp-11111111111111111111";
+    const oauth_id = "mcp-22222222222222222222";
+    var broken: configuration.ServerWire = .{
+        .id = broken_id,
+        .namespace = "broken",
+        .display_name = "Broken",
+        .enabled = true,
+        .negotiation = "automatic",
+        .timeout_ms = 1_000,
+        .transport = .{ .kind = "streamable_http", .url = "https://broken.example.test/mcp" },
+        .auth = .{ .kind = "none", .oauth = null },
+        .connection_approval = null,
+        .tools = &.{},
+    };
+    const broken_fp = configuration.connectionFingerprint(broken);
+    broken.connection_approval = .{ .fingerprint = &broken_fp };
+    const dynamic = std.mem.eql(u8, oauth_status, "client_registration_required");
+    var oauth_srv: configuration.ServerWire = .{
+        .id = oauth_id,
+        .namespace = "oauth",
+        .display_name = "OAuth",
+        .enabled = true,
+        .negotiation = "automatic",
+        .timeout_ms = 1_000,
+        .transport = .{ .kind = "streamable_http", .url = "https://mcp.example.test/mcp" },
+        .auth = .{ .kind = "oauth", .oauth = .{
+            .status = oauth_status,
+            .registration = .{
+                .kind = if (dynamic) "dynamic_registration" else "pre_registered",
+                .issuer = null,
+                .client_id = if (dynamic) null else "client",
+                .token_endpoint_auth_method = if (dynamic) null else "none",
+                .client_credential_revision = if (dynamic) 0 else 1,
+                .client_secret_ref = null,
+            },
+            .consent = null,
+            .grant = null,
+        } },
+        .connection_approval = null,
+        .tools = &.{},
+    };
+    const oauth_fp = configuration.connectionFingerprint(oauth_srv);
+    oauth_srv.connection_approval = .{ .fingerprint = &oauth_fp };
+    var servers = [_]configuration.ServerWire{ broken, oauth_srv };
+    const initial: configuration.RegistryWire = .{
+        .schema_version = configuration.schema_version,
+        .generation = 1,
+        .oauth_operation = null,
+        .servers = &servers,
+    };
+    var buffer: [8192]u8 = undefined;
+    const encoded = try configuration.encode(&buffer, initial, test_limits);
+    return .{
+        .runtime = try effects.restoredRuntime(harness, encoded),
+        .broken_id = broken_id,
+        .oauth_id = oauth_id,
+    };
+}
+
+test "retryExhaustedConnections skips during active OAuth authorization so registration and code exchange succeed" {
+    var effects: OauthTestEffects = .{};
+    var harness: TestHarness = .{ .now_ms = 10_000 };
+    var setup = try twoServerOauthRuntime(&effects, &harness, "client_registration_required");
+    var runtime = &setup.runtime;
+    defer shutdownTestRuntime(runtime);
+    const broken_id = setup.broken_id;
+    const oauth_id = setup.oauth_id;
+    const broken_source = try testServerSource(runtime, 0);
+
+    // Exhaust a connection loss on the loaded HTTP server while catalog stays unpaused.
+    try std.testing.expect(try runtime.observeConnectionLoss(broken_id, broken_source));
+    var attempts: usize = 0;
+    while (!runtime.state.connection_losses.items[0].exhausted) : (attempts += 1) {
+        if (attempts >= ConnectionLoss.max_attempts) return error.TestUnexpectedResult;
+        if (harness.queued == null) {
+            harness.now_ms = runtime.state.connection_losses.items[0].next_attempt_ms orelse return error.TestUnexpectedResult;
+            try std.testing.expect(runtime.onRefreshTimer());
+        }
+        const health = [_]ActivationServer{ testHealth(broken_id, .unavailable), testHealth("mcp-other", .ready) };
+        const catalog = [_]agent.McpCatalogServer{testCatalogServer(std.time.ms_per_hour)};
+        try finishQueuedTestRefresh(runtime, &harness, .{ .activated = try testActivation(&harness, &health, &catalog) });
+    }
+    const starts_before = runtime.refresh_log.counts.starts.get(.connection_lost);
+
+    // Begin OAuth authorization on the OAuth server, then advance past cooldown.
+    var start = (try runtime.beginAuthorization(1, oauth_id, "oauth-login-1")) orelse return error.TestUnexpectedResult;
+    defer start.deinit();
+    try std.testing.expect(runtime.advanceAuthorization("oauth-login-1", .awaiting_consent));
+    harness.now_ms += ConnectionLoss.cooldownDelayMs(0) + 1_000;
+
+    // Foreground/message retry must NOT start a refresh while login is in flight.
+    try std.testing.expect(!runtime.retryExhaustedConnections());
+    try std.testing.expect(harness.queued == null);
+    try std.testing.expectEqual(starts_before, runtime.refresh_log.counts.starts.get(.connection_lost));
+
+    // Dynamic registration succeeds (not .rejected).
+    const reg = try runtime.beginOauthDynamicRegistration(.{
+        .server_id = oauth_id,
+        .resource = "https://mcp.example.test/mcp",
+        .issuer = "https://issuer.example.test",
+        .scopes = &.{"read"},
+        .redirect_uri = "http://127.0.0.1:43123/auth/callback",
+    });
+    try std.testing.expect(reg == .started);
+    try std.testing.expect(runtime.advanceAuthorization("oauth-login-1", .registering));
+    try std.testing.expect(!runtime.retryExhaustedConnections());
+    try std.testing.expectEqual(.saved, try runtime.completeOauthDynamicRegistration(.{
+        .operation_id = reg.started.id,
+        .server_id = oauth_id,
+        .client_id = "client-1",
+        .token_endpoint_auth_method = "none",
+        .client_secret = null,
+    }));
+
+    // Authorize + code exchange while cooldown is elapsed still never sees a background refresh.
+    const auth = try runtime.authorizeOauth(.{
+        .attempt_id = 1,
+        .server_id = oauth_id,
+        .resource = "https://mcp.example.test/mcp",
+        .issuer = "https://issuer.example.test",
+        .scopes = &.{"read"},
+        .redirect_uri = "http://127.0.0.1:43123/auth/callback",
+    });
+    try std.testing.expect(auth == .ready);
+    try std.testing.expect(runtime.advanceAuthorization("oauth-login-1", .awaiting_browser));
+    try std.testing.expect(!runtime.retryExhaustedConnections());
+    const exchange = try runtime.beginOauthCodeExchange(oauth_id);
+    try std.testing.expect(exchange == .started);
+    try std.testing.expect(runtime.advanceAuthorization("oauth-login-1", .exchanging));
+    var access = "tok-a".*;
+    var refresh = "tok-r".*;
+    try std.testing.expectEqual(.saved, try runtime.completeOauthCodeExchange(.{
+        .operation_id = exchange.started.operation.id,
+        .server_id = oauth_id,
+        .access_token = &access,
+        .refresh_token = &refresh,
+        .expires_at_unix_ms = 90_000,
+    }));
+    try std.testing.expect(runtime.finishAuthorization("oauth-login-1", null));
+}
+
+test "driveConnectionRecovery skips during active OAuth authorization and resumes once authorization finishes" {
+    {
+        var effects: OauthTestEffects = .{};
+        var harness: TestHarness = .{ .now_ms = 10_000 };
+        var setup = try twoServerOauthRuntime(&effects, &harness, "client_registration_required");
+        var runtime = &setup.runtime;
+        defer shutdownTestRuntime(runtime);
+        const broken_id = setup.broken_id;
+        const oauth_id = setup.oauth_id;
+        const broken_source = try testServerSource(runtime, 0);
+
+        try std.testing.expect(try runtime.observeConnectionLoss(broken_id, broken_source));
+        try std.testing.expect(harness.queued != null);
+        {
+            const health = [_]ActivationServer{ testHealth(broken_id, .unavailable), testHealth("mcp-other", .ready) };
+            const catalog = [_]agent.McpCatalogServer{testCatalogServer(std.time.ms_per_hour)};
+            try finishQueuedTestRefresh(runtime, &harness, .{ .activated = try testActivation(&harness, &health, &catalog) });
+        }
+        try std.testing.expectEqual(@as(usize, 1), runtime.state.connection_losses.items.len);
+        try std.testing.expectEqual(@as(u8, 1), runtime.state.connection_losses.items[0].attempts);
+        try std.testing.expect(!runtime.state.connection_losses.items[0].exhausted);
+        const second_due = runtime.state.connection_losses.items[0].next_attempt_ms orelse return error.TestUnexpectedResult;
+        const starts_before = runtime.refresh_log.counts.starts.get(.connection_lost);
+
+        var start = (try runtime.beginAuthorization(1, oauth_id, "oauth-drive-recovery-1")) orelse return error.TestUnexpectedResult;
+        defer start.deinit();
+        try std.testing.expect(runtime.advanceAuthorization("oauth-drive-recovery-1", .awaiting_consent));
+
+        harness.now_ms = second_due;
+        try std.testing.expect(!runtime.driveConnectionRecovery());
+        try std.testing.expect(runtime.onRefreshTimer());
+        try std.testing.expect(harness.queued == null);
+        try std.testing.expectEqual(@as(?u64, null), runtime.state.connection_losses.items[0].recovery_generation);
+        try std.testing.expectEqual(@as(u8, 1), runtime.state.connection_losses.items[0].attempts);
+        try std.testing.expectEqual(starts_before, runtime.refresh_log.counts.starts.get(.connection_lost));
+
+        const reg = try runtime.beginOauthDynamicRegistration(.{
+            .server_id = oauth_id,
+            .resource = "https://mcp.example.test/mcp",
+            .issuer = "https://issuer.example.test",
+            .scopes = &.{"read"},
+            .redirect_uri = "http://127.0.0.1:43123/auth/callback",
+        });
+        try std.testing.expect(reg == .started);
+        try std.testing.expect(runtime.advanceAuthorization("oauth-drive-recovery-1", .registering));
+        try std.testing.expect(!runtime.driveConnectionRecovery());
+        try std.testing.expect(harness.queued == null);
+        try std.testing.expectEqual(starts_before, runtime.refresh_log.counts.starts.get(.connection_lost));
+
+        try std.testing.expectEqual(.saved, try runtime.completeOauthDynamicRegistration(.{
+            .operation_id = reg.started.id,
+            .server_id = oauth_id,
+            .client_id = "client-1",
+            .token_endpoint_auth_method = "none",
+            .client_secret = null,
+        }));
+        try std.testing.expect(!runtime.driveConnectionRecovery());
+        try std.testing.expect(harness.queued == null);
+        try std.testing.expectEqual(starts_before, runtime.refresh_log.counts.starts.get(.connection_lost));
+
+        try std.testing.expect(runtime.finishAuthorization("oauth-drive-recovery-1", null));
+        try std.testing.expect(runtime.driveConnectionRecovery());
+        try std.testing.expect(harness.queued != null);
+        try std.testing.expect(runtime.state.connection_losses.items[0].recovery_generation != null);
+        try std.testing.expectEqual(starts_before + 1, runtime.refresh_log.counts.starts.get(.connection_lost));
+    }
+
+    {
+        var effects: OauthTestEffects = .{};
+        var harness: TestHarness = .{ .now_ms = 10_000 };
+        var setup = try twoServerOauthRuntime(&effects, &harness, "client_registration_required");
+        var runtime = &setup.runtime;
+        defer shutdownTestRuntime(runtime);
+        const broken_id = setup.broken_id;
+        const oauth_id = setup.oauth_id;
+        const broken_source = try testServerSource(runtime, 0);
+
+        var start = (try runtime.beginAuthorization(1, oauth_id, "oauth-drive-recovery-2")) orelse return error.TestUnexpectedResult;
+        defer start.deinit();
+        try std.testing.expect(runtime.advanceAuthorization("oauth-drive-recovery-2", .awaiting_consent));
+        const reg = try runtime.beginOauthDynamicRegistration(.{
+            .server_id = oauth_id,
+            .resource = "https://mcp.example.test/mcp",
+            .issuer = "https://issuer.example.test",
+            .scopes = &.{"read"},
+            .redirect_uri = "http://127.0.0.1:43123/auth/callback",
+        });
+        try std.testing.expect(reg == .started);
+        try std.testing.expect(runtime.finishAuthorization("oauth-drive-recovery-2", null));
+        try std.testing.expect(runtime.state.authorization_operation == null);
+
+        const starts_before = runtime.refresh_log.counts.starts.get(.connection_lost);
+        try std.testing.expect(try runtime.observeConnectionLoss(broken_id, broken_source));
+        try std.testing.expect(!runtime.driveConnectionRecovery());
+        try std.testing.expect(harness.queued == null);
+        try std.testing.expectEqual(@as(usize, 1), runtime.state.connection_losses.items.len);
+        try std.testing.expectEqual(@as(?u64, null), runtime.state.connection_losses.items[0].recovery_generation);
+        try std.testing.expectEqual(@as(u8, 0), runtime.state.connection_losses.items[0].attempts);
+        try std.testing.expectEqual(starts_before, runtime.refresh_log.counts.starts.get(.connection_lost));
+    }
+}
+
+test "fifth catalog failure carrying a connection loss attempt increments attempts, exhausts, and records cooldown" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer shutdownTestRuntime(&t.runtime);
+    try t.firstCatalog();
+
+    // Reach 4 failed reconnection attempts via healthy-peer refreshes so catalog
+    // refresh_failures is still 0, then add 4 catalog failures to align the
+    // 5th catalog failure with the 5th reconnection attempt.
+    try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+    for (0..4) |_| {
+        if (t.harness.queued == null) {
+            t.harness.now_ms = t.loss().next_attempt_ms orelse return error.TestUnexpectedResult;
+            try std.testing.expect(t.runtime.onRefreshTimer());
+        }
+        try t.refresh(.unavailable);
+    }
+    try std.testing.expectEqual(@as(u8, 4), t.loss().attempts);
+    try std.testing.expect(!t.loss().exhausted);
+    const fifth_due = t.loss().next_attempt_ms orelse return error.TestUnexpectedResult;
+
+    // Drive 4 catalog-level failures before the 5th connection-loss attempt is due.
+    t.runtime.state.refresh_failures = 4;
+    t.harness.now_ms = fifth_due;
+    try std.testing.expect(t.runtime.onRefreshTimer());
+    try std.testing.expect(t.harness.queued != null);
+    try std.testing.expect(t.loss().recovery_generation != null);
+
+    // Complete this refresh as catalog-level .unavailable (5th consecutive catalog failure
+    // AND 5th connection-loss attempt).
+    t.harness.now_ms += 1_500;
+    const ended_ms = t.harness.now_ms;
+    try finishQueuedTestRefresh(&t.runtime, &t.harness, .{ .unavailable = .refresh_failed });
+
+    try std.testing.expect(t.runtime.state.refresh_paused);
+    try std.testing.expectEqual(@as(?state_module.RefreshPauseReason, .consecutive_failures), t.runtime.state.refresh_pause_reason);
+    try std.testing.expectEqual(@as(u8, 5), t.runtime.state.refresh_failures);
+    // recovery_generation was NOT cleared prematurely before settleConnectionLosses.
+    try std.testing.expectEqual(@as(u8, 5), t.loss().attempts);
+    try std.testing.expect(t.loss().exhausted);
+    try std.testing.expectEqual(@as(?u64, ended_ms), t.loss().last_attempt_ended_ms);
+    try std.testing.expectEqual(@as(?u64, null), t.loss().recovery_generation);
+    try std.testing.expectEqual(@as(?u64, null), t.loss().next_attempt_ms);
+}
+
+test "real all-servers-down consecutive_failures pause retries once per cooldown, stays paused on failure, recovers, and never bypasses apply_outcome_unknown" {
+    // Part 1: real all-servers-down path with NO manual clearing of refresh_failures / refresh_paused.
+    {
+        var t: ConnectionLossTest = .{};
+        try t.init("streamable_http");
+        defer shutdownTestRuntime(&t.runtime);
+        try t.firstCatalog();
+        try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+
+        for (0..5) |idx| {
+            if (idx > 0) {
+                t.harness.now_ms = t.runtime.state.refresh_deadline_ms orelse return error.TestUnexpectedResult;
+                try std.testing.expect(t.runtime.onRefreshTimer());
+            }
+            try std.testing.expect(t.harness.queued != null);
+            t.harness.now_ms += 1_000;
+            try finishQueuedTestRefresh(&t.runtime, &t.harness, .{ .unavailable = .refresh_failed });
+        }
+        const pause_ms = t.harness.now_ms;
+        try std.testing.expect(t.runtime.state.refresh_paused);
+        try std.testing.expectEqual(@as(?state_module.RefreshPauseReason, .consecutive_failures), t.runtime.state.refresh_pause_reason);
+        // Timer alone must not poll while paused.
+        t.harness.now_ms = pause_ms + 59_999;
+        _ = t.runtime.onRefreshTimer();
+        try std.testing.expect(t.harness.queued == null);
+        // Before 1m cooldown: retryExhaustedConnections does not trigger.
+        try std.testing.expect(!t.runtime.retryExhaustedConnections());
+        try std.testing.expect(t.harness.queued == null);
+
+        // At 1m cooldown: allows 1 refresh while paused.
+        t.harness.now_ms = pause_ms + 60_000;
+        try std.testing.expect(t.runtime.retryExhaustedConnections());
+        try std.testing.expect(t.harness.queued != null);
+        try t.expectStatus("disconnected", "reconnecting");
+        // Failing again keeps refresh_paused = true and steps cooldown to 5m.
+        t.harness.now_ms += 1_000;
+        const fail1_ms = t.harness.now_ms;
+        try finishQueuedTestRefresh(&t.runtime, &t.harness, .{ .unavailable = .refresh_failed });
+        try std.testing.expect(t.runtime.state.refresh_paused);
+        try std.testing.expectEqual(@as(?state_module.RefreshPauseReason, .consecutive_failures), t.runtime.state.refresh_pause_reason);
+        try t.expectStatus("disconnected", "stopped");
+
+        // Silent at 60s and 299.999s; triggers at 300s and recovers when server is back.
+        t.harness.now_ms = fail1_ms + 299_999;
+        try std.testing.expect(!t.runtime.retryExhaustedConnections());
+        t.harness.now_ms = fail1_ms + 300_000;
+        try std.testing.expect(t.runtime.retryExhaustedConnections());
+        try std.testing.expect(t.harness.queued != null);
+        t.harness.now_ms += 1_000;
+        try t.refresh(.ready);
+        try std.testing.expect(!t.runtime.state.refresh_paused);
+        try std.testing.expectEqual(@as(?state_module.RefreshPauseReason, null), t.runtime.state.refresh_pause_reason);
+        try std.testing.expectEqual(@as(u8, 0), t.runtime.state.refresh_failures);
+        try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+        try t.expectStatus("ready", null);
+    }
+
+    // Part 2: apply_outcome_unknown pause is NEVER touched regardless of elapsed time.
+    {
+        var t: ConnectionLossTest = .{};
+        try t.init("streamable_http");
+        defer shutdownTestRuntime(&t.runtime);
+        try t.firstCatalog();
+        try std.testing.expect(try t.runtime.beginConfigurationApply(1));
+        try std.testing.expect(t.runtime.failConfigurationApply(1, .unknown));
+        try std.testing.expect(t.runtime.state.refresh_paused);
+        try std.testing.expectEqual(@as(?state_module.RefreshPauseReason, .apply_outcome_unknown), t.runtime.state.refresh_pause_reason);
+        t.harness.now_ms += 2 * std.time.ms_per_hour;
+        try std.testing.expect(!t.runtime.retryExhaustedConnections());
+        try std.testing.expect(t.harness.queued == null);
+    }
+}
+
+test "queued auto-retry cancels on user mutation or authorization; running auto-retry projects refreshing and promotes manual refresh without busy" {
+    // Branch 1: .queued background auto-retry cancelled synchronously on user management action.
+    {
+        var t: ConnectionLossTest = .{};
+        try t.init("streamable_http");
+        defer shutdownTestRuntime(&t.runtime);
+        try t.firstCatalog();
+        try exhaustConnectionLossForTest(&t);
+        const exhausted_ended = t.loss().last_attempt_ended_ms orelse return error.TestUnexpectedResult;
+        const attempts_before = t.loss().attempts;
+        const failures_before = t.loss().cooldown_failures;
+
+        t.harness.now_ms = exhausted_ended + ConnectionLoss.cooldownDelayMs(0);
+        try std.testing.expect(t.runtime.retryExhaustedConnections());
+        try std.testing.expect(t.harness.queued != null);
+        const queued_job = t.runtime.refresh_job orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(refresh_job.State.queued, queued_job.state.load(.acquire));
+
+        // User edits/renames/disables while the auto-retry is still .queued: cancels it and succeeds.
+        const generation = try testDesiredGeneration(&t.runtime);
+        try std.testing.expectEqual(configuration.ManagementOutcome.saved, try t.runtime.renameServer(generation, .{
+            .server_id = test_server_id,
+            .display_name = "Renamed While Queued",
+        }));
+        try std.testing.expect(t.harness.queued == null);
+        try std.testing.expect(t.runtime.refresh_job == null);
+        // Cancelled queued auto-retry did NOT count as failure or advance cooldown.
+        try std.testing.expectEqual(attempts_before, t.loss().attempts);
+        try std.testing.expectEqual(failures_before, t.loss().cooldown_failures);
+        try std.testing.expectEqual(@as(?u64, exhausted_ended), t.loss().last_attempt_ended_ms);
+        try std.testing.expectEqual(@as(?u64, null), t.loss().recovery_generation);
+        try std.testing.expectEqual(@as(u8, 0), t.runtime.state.refresh_failures);
+    }
+
+    // Branch 1b: .queued background auto-retry cancelled synchronously on OAuth beginAuthorization.
+    {
+        var effects: OauthTestEffects = .{};
+        var harness: TestHarness = .{ .now_ms = 10_000 };
+        var setup = try twoServerOauthRuntime(&effects, &harness, "consent_required");
+        var runtime = &setup.runtime;
+        defer shutdownTestRuntime(runtime);
+        const broken_id = setup.broken_id;
+        const oauth_id = setup.oauth_id;
+        const broken_source = try testServerSource(runtime, 0);
+        try std.testing.expect(try runtime.observeConnectionLoss(broken_id, broken_source));
+        for (0..5) |_| {
+            if (harness.queued == null) {
+                harness.now_ms = runtime.state.connection_losses.items[0].next_attempt_ms orelse return error.TestUnexpectedResult;
+                try std.testing.expect(runtime.onRefreshTimer());
+            }
+            const health = [_]ActivationServer{ testHealth(broken_id, .unavailable), testHealth("mcp-other", .ready) };
+            const catalog = [_]agent.McpCatalogServer{testCatalogServer(std.time.ms_per_hour)};
+            try finishQueuedTestRefresh(runtime, &harness, .{ .activated = try testActivation(&harness, &health, &catalog) });
+        }
+        harness.now_ms += ConnectionLoss.cooldownDelayMs(0);
+        try std.testing.expect(runtime.retryExhaustedConnections());
+        try std.testing.expect(harness.queued != null);
+        try std.testing.expect(runtime.canBeginAuthorization(1, oauth_id));
+        var start = (try runtime.beginAuthorization(1, oauth_id, "auth-cancels-queued")) orelse return error.TestUnexpectedResult;
+        defer start.deinit();
+        try std.testing.expect(harness.queued == null);
+        try std.testing.expect(runtime.refresh_job == null);
+    }
+
+    // Branches 2 & 3: .running auto-retry honestly projects refreshing/reconnecting with mutations rejected,
+    // and manual requestRefresh promotes it in place without returning busy (false).
+    {
+        var t: ConnectionLossTest = .{};
+        try t.init("streamable_http");
+        defer shutdownTestRuntime(&t.runtime);
+        try t.firstCatalog();
+        try exhaustConnectionLossForTest(&t);
+        const exhausted_ended = t.loss().last_attempt_ended_ms orelse return error.TestUnexpectedResult;
+        t.harness.now_ms = exhausted_ended + ConnectionLoss.cooldownDelayMs(0);
+        try std.testing.expect(t.runtime.retryExhaustedConnections());
+        try std.testing.expect(t.harness.queued != null);
+
+        // Simulate worker claiming the job (.queued -> .running).
+        t.harness.queued = null;
+        const running_job = t.runtime.refresh_job orelse return error.TestUnexpectedResult;
+        running_job.state.store(.running, .release);
+
+        var bytes: [16 * 1024]u8 = undefined;
+        var parsed = try t.parsedProjection(&bytes);
+        defer parsed.deinit();
+        const op_val = parsed.value.object.get("operation") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("refreshing", op_val.string);
+        const servers_val = parsed.value.object.get("servers") orelse return error.TestUnexpectedResult;
+        const server_obj = servers_val.array.items[0].object;
+        const can_auth = server_obj.get("canAuthorize") orelse return error.TestUnexpectedResult;
+        const recovery = server_obj.get("connectionRecovery") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(false, can_auth.bool);
+        try std.testing.expectEqualStrings("reconnecting", recovery.string);
+
+        // Mutation while .running is honestly rejected (cannot cancel a running job).
+        const generation = try testDesiredGeneration(&t.runtime);
+        try std.testing.expectEqual(configuration.ManagementOutcome.rejected, try t.runtime.setServerEnabled(generation, .{
+            .server_id = test_server_id,
+            .enabled = false,
+        }));
+
+        // Branch 3: user clicks manual refresh while auto-retry is .running -> promotes in place,
+        // resets reconnection & cooldown budgets, returns true (not busy), and does not enqueue a 2nd job.
+        const starts_before = t.runtime.refresh_log.counts.starts.get(.connection_lost);
+        try std.testing.expect(try t.runtime.requestRefresh(false));
+        try std.testing.expectEqual(starts_before, t.runtime.refresh_log.counts.starts.get(.connection_lost));
+        try std.testing.expect(!t.loss().exhausted);
+        try std.testing.expectEqual(@as(u8, 0), t.loss().attempts);
+        try std.testing.expectEqual(@as(u8, 0), t.loss().cooldown_failures);
+        // A second manual refresh while the promoted refresh is still running returns false (busy).
+        try std.testing.expect(!try t.runtime.requestRefresh(false));
+
+        // Finish the running job cleanly.
+        const health = [_]ActivationServer{ testHealth(test_server_id, .ready), testHealth("mcp-other", .ready) };
+        const catalog = [_]agent.McpCatalogServer{testCatalogServer(std.time.ms_per_hour)};
+        running_job.outcome = .{ .activated = .{
+            .activation = try testActivation(&t.harness, &health, &catalog),
+            .selection = null,
+        } };
+        running_job.state.store(.completed, .release);
+        try std.testing.expect(t.runtime.syncRefreshJob());
+        try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+    }
+}
+
+test "beginShutdown and finishShutdownAfterExecutorJoin cleanly reclaim queued and running auto-retry jobs" {
+    // Case 1: shutdown while auto-retry job is .queued.
+    {
+        var t: ConnectionLossTest = .{};
+        try t.init("streamable_http");
+        try t.firstCatalog();
+        try exhaustConnectionLossForTest(&t);
+        const ended = t.loss().last_attempt_ended_ms orelse return error.TestUnexpectedResult;
+        t.harness.now_ms = ended + ConnectionLoss.cooldownDelayMs(0);
+        try std.testing.expect(t.runtime.retryExhaustedConnections());
+        try std.testing.expect(t.runtime.refresh_job != null);
+
+        t.runtime.beginShutdown();
+        t.runtime.finishShutdownAfterExecutorJoin();
+        try std.testing.expect(t.runtime.refresh_job == null);
+        t.deinit();
+    }
+
+    // Case 2: shutdown while auto-retry job is .running (worker finishes before join completes).
+    {
+        var t: ConnectionLossTest = .{};
+        try t.init("streamable_http");
+        try t.firstCatalog();
+        try exhaustConnectionLossForTest(&t);
+        const ended = t.loss().last_attempt_ended_ms orelse return error.TestUnexpectedResult;
+        t.harness.now_ms = ended + ConnectionLoss.cooldownDelayMs(0);
+        try std.testing.expect(t.runtime.retryExhaustedConnections());
+        t.harness.queued = null;
+        const job = t.runtime.refresh_job orelse return error.TestUnexpectedResult;
+        job.state.store(.running, .release);
+
+        t.runtime.beginShutdown();
+        try std.testing.expect(t.runtime.refresh_job != null);
+        // Simulate executor worker completing before join returns.
+        job.outcome = .{ .unavailable = .{ .activation = .refresh_failed } };
+        job.state.store(.completed, .release);
+        t.runtime.finishShutdownAfterExecutorJoin();
+        try std.testing.expect(t.runtime.refresh_job == null);
+        t.deinit();
+    }
+}
+
+test "staggered exhausted servers update cooldown together after one full refresh" {
+    const id_a = "mcp-aaaaaaaaaaaaaaaaaaaa";
+    const id_b = "mcp-bbbbbbbbbbbbbbbbbbbb";
+    var server_a: configuration.ServerWire = .{
+        .id = id_a,
+        .namespace = "alpha",
+        .display_name = "Alpha",
+        .enabled = true,
+        .negotiation = "automatic",
+        .timeout_ms = 1_000,
+        .transport = .{ .kind = "streamable_http", .url = "https://alpha.example.test/mcp" },
+        .auth = .{ .kind = "none", .oauth = null },
+        .connection_approval = null,
+        .tools = &.{},
+    };
+    const fp_a = configuration.connectionFingerprint(server_a);
+    server_a.connection_approval = .{ .fingerprint = &fp_a };
+    var server_b: configuration.ServerWire = .{
+        .id = id_b,
+        .namespace = "beta",
+        .display_name = "Beta",
+        .enabled = true,
+        .negotiation = "automatic",
+        .timeout_ms = 1_000,
+        .transport = .{ .kind = "streamable_http", .url = "https://beta.example.test/mcp" },
+        .auth = .{ .kind = "none", .oauth = null },
+        .connection_approval = null,
+        .tools = &.{},
+    };
+    const fp_b = configuration.connectionFingerprint(server_b);
+    server_b.connection_approval = .{ .fingerprint = &fp_b };
+    var servers = [_]configuration.ServerWire{ server_a, server_b };
+    const registry: configuration.RegistryWire = .{
+        .schema_version = configuration.schema_version,
+        .generation = 1,
+        .oauth_operation = null,
+        .servers = &servers,
+    };
+    var encoded_buf: [8192]u8 = undefined;
+    const encoded = try configuration.encode(&encoded_buf, registry, test_limits);
+    var effects: OauthTestEffects = .{};
+    var harness: TestHarness = .{ .now_ms = 10_000 };
+    var runtime = try effects.restoredRuntime(&harness, encoded);
+    defer shutdownTestRuntime(&runtime);
+
+    const src_a = try testServerSource(&runtime, 0);
+    const src_b = try testServerSource(&runtime, 1);
+    // Put A and B in staggered exhausted states: A ended at 100_000, B ended at 130_000.
+    try std.testing.expect(try runtime.observeConnectionLoss(id_a, src_a));
+    {
+        const health = [_]ActivationServer{ testHealth(id_a, .unavailable), testHealth(id_b, .ready), testHealth("mcp-other", .ready) };
+        const catalog = [_]agent.McpCatalogServer{testCatalogServer(std.time.ms_per_hour)};
+        try finishQueuedTestRefresh(&runtime, &harness, .{ .activated = try testActivation(&harness, &health, &catalog) });
+    }
+    harness.now_ms += 2_000;
+    try std.testing.expect(try runtime.observeConnectionLoss(id_b, src_b));
+    {
+        const health = [_]ActivationServer{ testHealth(id_a, .unavailable), testHealth(id_b, .unavailable), testHealth("mcp-other", .ready) };
+        const catalog = [_]agent.McpCatalogServer{testCatalogServer(std.time.ms_per_hour)};
+        try finishQueuedTestRefresh(&runtime, &harness, .{ .activated = try testActivation(&harness, &health, &catalog) });
+    }
+    runtime.state.connection_losses.items[0].attempts = ConnectionLoss.max_attempts;
+    runtime.state.connection_losses.items[0].exhausted = true;
+    runtime.state.connection_losses.items[0].next_attempt_ms = null;
+    runtime.state.connection_losses.items[0].recovery_generation = null;
+    runtime.state.connection_losses.items[0].last_attempt_ended_ms = 100_000;
+    runtime.state.connection_losses.items[1].attempts = ConnectionLoss.max_attempts;
+    runtime.state.connection_losses.items[1].exhausted = true;
+    runtime.state.connection_losses.items[1].next_attempt_ms = null;
+    runtime.state.connection_losses.items[1].recovery_generation = null;
+    runtime.state.connection_losses.items[1].last_attempt_ended_ms = 130_000;
+
+    // At 160_000: A is due (60s), B is not (30s). One full refresh runs for both.
+    harness.now_ms = 160_000;
+    try std.testing.expect(runtime.retryExhaustedConnections());
+    try std.testing.expect(harness.queued != null);
+    try std.testing.expect(runtime.state.connection_losses.items[0].recovery_generation != null);
+    try std.testing.expect(runtime.state.connection_losses.items[1].recovery_generation != null);
+
+    // Refresh completes at 165_000 with both still unavailable.
+    harness.now_ms = 165_000;
+    {
+        const health = [_]ActivationServer{ testHealth(id_a, .unavailable), testHealth(id_b, .unavailable), testHealth("mcp-other", .ready) };
+        const catalog = [_]agent.McpCatalogServer{testCatalogServer(std.time.ms_per_hour)};
+        try finishQueuedTestRefresh(&runtime, &harness, .{ .activated = try testActivation(&harness, &health, &catalog) });
+    }
+    // BOTH A and B have last_attempt_ended_ms == 165_000 and cooldown_failures == 1 (5m).
+    try std.testing.expectEqual(@as(?u64, 165_000), runtime.state.connection_losses.items[0].last_attempt_ended_ms);
+    try std.testing.expectEqual(@as(?u64, 165_000), runtime.state.connection_losses.items[1].last_attempt_ended_ms);
+    try std.testing.expectEqual(@as(u8, 1), runtime.state.connection_losses.items[0].cooldown_failures);
+    try std.testing.expectEqual(@as(u8, 1), runtime.state.connection_losses.items[1].cooldown_failures);
+
+    // B's old 190_000 deadline and 165_000 + 60s and 165_000 + 299.999s trigger NOTHING.
+    for ([_]u64{ 190_000, 225_000, 165_000 + 299_999 }) |ts| {
+        harness.now_ms = ts;
+        try std.testing.expect(!runtime.retryExhaustedConnections());
+        try std.testing.expect(harness.queued == null);
+    }
+    // At 165_000 + 300_000 (5m): one single refresh runs.
+    harness.now_ms = 165_000 + 300_000;
+    try std.testing.expect(runtime.retryExhaustedConnections());
+    try std.testing.expect(harness.queued != null);
+    const health = [_]ActivationServer{ testHealth(id_a, .ready), testHealth(id_b, .ready), testHealth("mcp-other", .ready) };
+    const catalog = [_]agent.McpCatalogServer{testCatalogServer(std.time.ms_per_hour)};
+    try finishQueuedTestRefresh(&runtime, &harness, .{ .activated = try testActivation(&harness, &health, &catalog) });
+    try std.testing.expectEqual(@as(usize, 0), runtime.state.connection_losses.items.len);
+}
+
+test "cooldown ladder steps 1m -> 5m -> 15m -> 15m and resets to 1m on recovery or manual refresh" {
+    var t: ConnectionLossTest = .{};
+    try t.init("streamable_http");
+    defer shutdownTestRuntime(&t.runtime);
+    try t.firstCatalog();
+    try exhaustConnectionLossForTest(&t);
+
+    // Step 1: 60s -> fails -> steps to 300s (5m).
+    const t0 = t.loss().last_attempt_ended_ms orelse return error.TestUnexpectedResult;
+    t.harness.now_ms = t0 + 59_999;
+    try std.testing.expect(!t.runtime.retryExhaustedConnections());
+    t.harness.now_ms = t0 + 60_000;
+    try std.testing.expect(t.runtime.retryExhaustedConnections());
+    t.harness.now_ms += 1_000;
+    const t1 = t.harness.now_ms;
+    try t.refresh(.unavailable);
+    try std.testing.expectEqual(@as(u8, 1), t.loss().cooldown_failures);
+
+    // Step 2: 300s -> fails -> steps to 900s (15m).
+    t.harness.now_ms = t1 + 299_999;
+    try std.testing.expect(!t.runtime.retryExhaustedConnections());
+    t.harness.now_ms = t1 + 300_000;
+    try std.testing.expect(t.runtime.retryExhaustedConnections());
+    t.harness.now_ms += 1_000;
+    const t2 = t.harness.now_ms;
+    try t.refresh(.unavailable);
+    try std.testing.expectEqual(@as(u8, 2), t.loss().cooldown_failures);
+
+    // Step 3: 900s -> fails -> stays capped at 900s (15m).
+    t.harness.now_ms = t2 + 899_999;
+    try std.testing.expect(!t.runtime.retryExhaustedConnections());
+    t.harness.now_ms = t2 + 900_000;
+    try std.testing.expect(t.runtime.retryExhaustedConnections());
+    t.harness.now_ms += 1_000;
+    const t3 = t.harness.now_ms;
+    try t.refresh(.unavailable);
+    try std.testing.expectEqual(@as(u8, 2), t.loss().cooldown_failures);
+
+    // Step 4: still 900s -> manual refresh resets cooldown back to 60s!
+    t.harness.now_ms = t3 + 899_999;
+    try std.testing.expect(!t.runtime.retryExhaustedConnections());
+    try std.testing.expect(try t.runtime.requestRefresh(false));
+    try std.testing.expectEqual(@as(u8, 0), t.loss().cooldown_failures);
+    try std.testing.expect(!t.loss().exhausted);
+    // Re-exhaust after manual refresh -> initial cooldown is 60s again!
+    var attempts: usize = 0;
+    while (!t.loss().exhausted) : (attempts += 1) {
+        if (attempts >= ConnectionLoss.max_attempts) return error.TestUnexpectedResult;
+        if (t.harness.queued == null) {
+            t.harness.now_ms = t.loss().next_attempt_ms orelse return error.TestUnexpectedResult;
+            try std.testing.expect(t.runtime.onRefreshTimer());
+        }
+        t.harness.now_ms += 1_000;
+        try t.refresh(.unavailable);
+    }
+    try std.testing.expectEqual(@as(u8, 0), t.loss().cooldown_failures);
+    const t4 = t.loss().last_attempt_ended_ms orelse return error.TestUnexpectedResult;
+    t.harness.now_ms = t4 + 60_000;
+    try std.testing.expect(t.runtime.retryExhaustedConnections());
+    // Recovery succeeds -> clears loss; a subsequent future exhaustion also starts at 60s.
+    t.harness.now_ms += 1_000;
+    try t.refresh(.ready);
+    try std.testing.expectEqual(@as(usize, 0), t.runtime.state.connection_losses.items.len);
+    t.harness.now_ms += 2_000;
+    try exhaustConnectionLossForTest(&t);
+    try std.testing.expectEqual(@as(u8, 0), t.loss().cooldown_failures);
+    const t5 = t.loss().last_attempt_ended_ms orelse return error.TestUnexpectedResult;
+    t.harness.now_ms = t5 + 60_000;
+    try std.testing.expect(t.runtime.retryExhaustedConnections());
+    try t.refresh(.ready);
+}
+
+test "exhausted MCP cooldown retry skips healthy, non-exhausted, disabled, and removed servers" {
+    // Healthy server: nothing to retry.
+    {
+        var t: ConnectionLossTest = .{};
+        try t.init("streamable_http");
+        defer shutdownTestRuntime(&t.runtime);
+        try t.firstCatalog();
+        t.harness.now_ms += 10 * std.time.ms_per_min;
+        try std.testing.expect(!t.runtime.retryExhaustedConnections());
+        try std.testing.expect(t.harness.queued == null);
+    }
+    // Non-exhausted loss: waits on its normal backoff timer, not cooldown retry.
+    {
+        var t: ConnectionLossTest = .{};
+        try t.init("streamable_http");
+        defer shutdownTestRuntime(&t.runtime);
+        try t.firstCatalog();
+        try std.testing.expect(try t.runtime.observeConnectionLoss(test_server_id, t.source));
+        try t.refresh(.unavailable);
+        try std.testing.expect(!t.loss().exhausted);
+        t.harness.now_ms += 10 * std.time.ms_per_min;
+        try std.testing.expect(!t.runtime.retryExhaustedConnections());
+        try std.testing.expect(t.harness.queued == null);
+    }
+    // Disabled server: pruned and never retried.
+    {
+        var t: ConnectionLossTest = .{};
+        try t.init("streamable_http");
+        defer shutdownTestRuntime(&t.runtime);
+        try t.firstCatalog();
+        try exhaustConnectionLossForTest(&t);
+        const generation = try testDesiredGeneration(&t.runtime);
+        try std.testing.expectEqual(configuration.ManagementOutcome.saved, try t.runtime.setServerEnabled(generation, .{
+            .server_id = test_server_id,
+            .enabled = false,
+        }));
+        t.harness.now_ms += 10 * std.time.ms_per_min;
+        try std.testing.expect(!t.runtime.retryExhaustedConnections());
+        try std.testing.expect(t.harness.queued == null);
+    }
 }

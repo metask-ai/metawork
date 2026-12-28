@@ -195,6 +195,7 @@ pub fn advanceTaskInputs(self: *Runtime) void {
     self.rearmTurnStartTimerNoFail();
     // A first Run admitted here asks for its title now, beside the Run.
     self.syncAutomaticTitleJobs();
+    self.flushDeferredMcpRetryNoFail();
 }
 
 pub fn reapTaskInputResources(self: *Runtime) void {
