@@ -57,12 +57,12 @@ function release(resource: FilePreviewTabState | undefined) {
 
 /**
  * Whether two reads gave the same content. What is shown then stays as it is:
- * a player keeps playing, and nothing is highlighted or decoded again. One let
- * go meanwhile, as by a player that failed, shows nothing to keep.
+ * a player keeps playing, and nothing is highlighted, decoded or drawn again.
+ * One let go meanwhile, as by a player that failed, shows nothing to keep.
  */
 function sameContent(shown: FilePreview, read: FilePreview): boolean {
   const [had, has] = [shown, read].map(
-    ({ image, video, audio }) => image ?? video ?? audio,
+    ({ image, video, audio, document }) => image ?? video ?? audio ?? document,
   );
   return (
     shown.state === "ready" &&

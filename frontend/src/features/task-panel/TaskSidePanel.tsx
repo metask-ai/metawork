@@ -60,6 +60,7 @@ export function TaskSidePanel({
     : null;
   const previewTarget = activePreview?.target;
   const previewMatchesTarget =
+    activePreview !== undefined &&
     panelTarget.kind !== "empty" &&
     previewTarget !== undefined &&
     panelTarget.taskId === previewTarget.taskId &&
@@ -109,12 +110,14 @@ export function TaskSidePanel({
   );
   const filePreview = previewMatchesTarget && filePreviewViewState && (
     <FilePreviewView
-      key={activePreview?.tabId}
+      key={activePreview.tabId}
       state={filePreviewViewState}
       file={target.activeTab ? taskPanelFile(target.activeTab) : null}
       webLink={webLink}
+      onOpenInBrowser={onOpenInBrowser}
       mode={activePanelView?.previewMode ?? "preview"}
       scrollTop={activePanelView?.scrollTop ?? 0}
+      documentPosition={views.documentPosition(activePreview.tabId)}
       onModeChange={(mode) => {
         if (target.activeTab)
           views.setPreviewMode(target.activeTab.tabId, mode);

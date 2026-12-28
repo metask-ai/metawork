@@ -70,7 +70,9 @@ Renderer 是随 MetaWork 桌面应用一同构建、签名和发布的可信 UI 
 
 可信 UI 身份不使 Renderer 成为 Product authority、credential store 或原生系统 effect owner。Renderer 不访问任意文件或进程，不持有原生 identity/handle，不执行未登记的窗口、托盘、快捷键等平台 effect，也不根据 DOM、Toast、URL、显示文本或本地缓存发明 Product policy。Bridge 对 payload 的严格解码和 Host 对 identity、revision、membership、资源范围与时效的重新校验用于维护 owner、处理陈旧 UI 状态、实现错误隔离并拒绝格式错误，不以 Renderer 是恶意代码为前提。用户在 Custom Provider 表单中显式填写的 API Key 只允许停留到一次 create/replace command 提交完成，之后必须从表单状态清除；该窄例外不赋予 Renderer credential authority。
 
-Renderer 唯一可直接执行的标准 WebView 系统写入是 secure packaged origin 内、由用户手势触发的 Clipboard API 写入。它只承载已经进入 canonical Product projection 的 terminal final/partial response Markdown、由同一 Markdown 安全渲染得到的语义 HTML，该 response 内可见代码块的纯文本，或用户在文件菜单里对一张已显示图片显式选择复制时，由该图片转成的 PNG；这张图片须是 Host 已做完整原件凭据检查并交付、当前安全代次仍有效的预览图，转码使用 WebView 对它的解码结果，不带原件元数据，写入前安全代次变化即放弃。不得主动读取系统剪贴板、写入 provisional/commentary/Tool/状态、从页面 DOM 反取内容、截断后报告成功，或把这条登记扩展为任意 Web API 系统 effect。双格式写入必须由一个 `ClipboardItem` 原子提交；只有运行环境明确缺少多 MIME 能力时才可完整降级为 `writeText(Markdown)`，权限、容量、转换或系统拒绝必须显式失败。
+Renderer 唯一可直接执行的标准 WebView 系统写入是 secure packaged origin 内、由用户手势触发的 Clipboard API 写入。它只承载已经进入 canonical Product projection 的 terminal final/partial response Markdown、由同一 Markdown 安全渲染得到的语义 HTML，该 response 内可见代码块的纯文本，或用户在文件菜单里对一张已显示图片显式选择复制时，由该图片转成的 PNG；这张图片须是 Host 已做完整原件凭据检查并交付、当前安全代次仍有效的预览图，转码使用 WebView 对它的解码结果，不带原件元数据，写入前安全代次变化即放弃。另一项是用户在 Excel 预览里按 Ctrl+C（macOS 为 ⌘C）时，由显示组件写入选中单元格的纯文本；内容就是屏幕上这份仍然有效的文档，选区超过组件上限时不写入。不得主动读取系统剪贴板、写入 provisional/commentary/Tool/状态、从页面 DOM 反取内容、截断后报告成功，或把这条登记扩展为任意 Web API 系统 effect。双格式写入必须由一个 `ClipboardItem` 原子提交；只有运行环境明确缺少多 MIME 能力时才可完整降级为 `writeText(Markdown)`，权限、容量、转换或系统拒绝必须显式失败。
+
+Office 文档由随界面一起构建、锁定版本的组件 `@silurus/ooxml` 显示，只有 `frontend/src/features/task-panel/office-document.ts` 引用它（前端边界检查 R13），第一次打开这类文件时才加载。它放在主界面里而不是独立网页：文档不会成为程序，组件在 worker 里把它解析成数据再画到画布上，宏、脚本和外部资源都不执行、不读取，而独立网页用不了界面的失败说明、文件操作和阅读位置。为它放宽的页面规则只有两条，定义在 `frontend/csp.mjs`：`script-src` 加 `'wasm-unsafe-eval'`，允许编译随应用发布的 WebAssembly；`worker-src blob:`，允许组件用自己的代码启动 worker，worker 受同一份页面规则约束。`eval`、内联脚本、内联样式和外部连接仍然禁止。不使用组件在 worker 里绘制整页的模式，它的文件不进入构建。
 
 Host 只有一种系统剪贴板写入：用户从文件菜单显式选择复制路径后，Application 在原生主线程经 Native SDK Runtime API 以 `text/plain` 写入该工作区文件的完整路径，系统原生格式，不带 Windows 的 `\\?` 前缀。写入前 Product 以同一文件身份再解析一次，Bridge 再确认请求仍有效；Host 不读取系统剪贴板，路径不进入 Bridge 响应、Renderer、Snapshot 或日志，失败显式返回。
 
@@ -112,7 +114,7 @@ Native SDK Bridge API 是独立的正式 transport surface，不属于系统 eff
 | ----------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
 | Runtime API                         | Application                                                           | 正常系统 effect 与 SDK-owned runtime state                                                              |
 | WebView UI/input API                | Renderer、browser-side Bridge                                         | 只消费 `app.zon` 已开放的呈现与用户输入能力，不授予 Product authority 或通用系统 effect                 |
-| 标准 WebView Clipboard API          | Renderer                                                              | 只允许上述 secure origin、用户手势限定的 canonical response/code 与已交付图片的 PNG 写入；禁止 clipboard read 与未登记内容 |
+| 标准 WebView Clipboard API          | Renderer                                                              | 只允许上述 secure origin、用户手势限定的 canonical response/code、已交付图片的 PNG 与 Excel 预览选中单元格的写入；禁止 clipboard read 与未登记内容 |
 | 标准 WebView paste 事件             | Renderer                                                              | 只允许普通 Composer 的显式图片粘贴输入，按文件附件合同消费本次 File；不开放主动 clipboard read          |
 | Runtime 子 WebView：`createView`、`updateView`、`closeView`、`webViewAction`，以及网页的导航、新窗口、下载与进程退出事件 | Application 的网页管理（`src/app/web_pages.zig`） | 只用于右侧栏的网页，固定 6 个标签名，不给 Bridge；见下文「右侧栏的网页」 |
 | Bridge API / data-only DTO          | Bridge、Application                                                   | transport、source/window authority 与无执行权数据                                                       |
@@ -139,7 +141,7 @@ Application 只通过以下受限路径消费系统 effect、主循环唤醒、�
 
 Application 把公开的 `PlatformServices.decodeImage` 包成解码能力交给 Product。SDK 合同允许任意线程并发调用，所以附件 lane、ViewImage、GenerateImage 与 File Preview 的 worker 在各自线程上解码，像素写入 worker 提供的有界缓冲区；Product Control 在 Application 停止平台服务之前关闭这些 worker。交给 Product 的像素按原件的 Exif 方向转正，转正由 SDK 的解码完成，Application 不再转动；Windows 的 WIC 不报告 PNG eXIf 的方向，这类 PNG 按存储方向交出，是登记在[验证规范](validation.md#native-sdk-能力证据)的已知缺口。添加附件时同批图片逐张解码，解码和转换都在附件 worker 上，不占主循环。显式重发直接复用附件条目保留的模型输入字节。附件 worker 接管像素，从中缩放、编码 PNG 或 JPEG 并派生 PNG 缩略图，完成后清零并释放。Product 独占原件、类型、配额和生命周期，精确合同见 [Product 架构](product-architecture.md#26-文件-attachment-staging)；Renderer 不参与图片转换，不注册额外 host tool。
 
-预览图片、视频和音频经 SDK 公开的 `RunOptions.web_resource` 交给界面：`src/app/preview_resource.zig` 登记 `/preview/` 前缀，在主线程上回答每次请求，SDK 负责读文件和按范围传输。这个能力会收到所有 WebView 发往界面来源的请求，包括右侧栏的网页，所以先按窗口和 view 身份确认是主界面，再由 Bridge 与 Product 复核授权。它只交出 Product 写好的[预览副本](product-architecture.md#3-并发与生命周期)，不按路径找文件；精确行为见 [Renderer Bridge 合同](renderer-bridge-contract.md#预览地址)。
+预览图片、视频、音频和 Office 文档经 SDK 公开的 `RunOptions.web_resource` 交给界面：`src/app/preview_resource.zig` 登记 `/preview/` 前缀，在主线程上回答每次请求，SDK 负责读文件和按范围传输。这个能力会收到所有 WebView 发往界面来源的请求，包括右侧栏的网页，所以先按窗口和 view 身份确认是主界面，再由 Bridge 与 Product 复核授权。它只交出 Product 写好的[预览副本](product-architecture.md#3-并发与生命周期)，不按路径找文件；精确行为见 [Renderer Bridge 合同](renderer-bridge-contract.md#预览地址)。
 
 系统 effect 与 SDK-owned runtime state 在 Runtime API 已提供语义等价能力时，必须通过 Runtime 消费；等价性包含参数约束、policy、状态与生命周期，不能仅凭方法同名判断。公开 PlatformServices 只在本节定义的正常路径内使用。MetaWork 不访问 `PlatformServices.context`、SDK 私有实现类型或未登记的 system handle，也不建立第二份窗口、WebView、托盘、实例、credential 或应用生命周期状态，不让 OS 状态与 Runtime 状态静默分裂。
 

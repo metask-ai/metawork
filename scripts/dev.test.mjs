@@ -241,7 +241,8 @@ test(
       const scriptPolicy = csp
         .split(";")
         .find((part) => part.trim().startsWith("script-src"));
-      assert.doesNotMatch(scriptPolicy, /unsafe-inline|unsafe-eval/);
+      // `wasm-unsafe-eval` compiles WebAssembly alone and runs no text.
+      assert.doesNotMatch(scriptPolicy, /'unsafe-inline'|'unsafe-eval'/);
       for (const [, script] of html.matchAll(
         /<script\b[^>]*>([\s\S]*?)<\/script>/gu,
       )) {

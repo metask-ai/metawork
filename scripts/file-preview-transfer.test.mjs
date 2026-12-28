@@ -124,6 +124,125 @@ test("audio is played in its own type, within the room videos share", async () =
   }
 });
 
+test("an Office document is taken whole, kept as its bytes and given back at once", async () => {
+  const fixture = JSON.parse(
+    await readFile(
+      new URL("../src/bridge/file_preview_document.fixture", import.meta.url),
+      "utf8",
+    ),
+  );
+  assert.equal(decodeFilePreview(fixture).document.sizeBytes, 51712);
+  for (const bad of [
+    { ...fixture, image: {} },
+    { ...fixture, state: "restricted" },
+    { ...fixture, content: "text" },
+    { ...fixture, reason: "document_limit" },
+    ...[
+      { mediaType: "application/pdf" },
+      { sizeBytes: "67108865" },
+      { sizeBytes: "3" },
+      { format: "docx" },
+      { address: "https://example.com/a.docx" },
+    ].map((values) => ({
+      ...fixture,
+      document: { ...fixture.document, ...values },
+    })),
+  ])
+    assert.throws(() => decodeFilePreview(bad), JSON.stringify(bad));
+  const large = { ...empty, state: "unsupported", reason: "document_limit" };
+  assert.equal(decodeFilePreview(large).reason, "document_limit");
+  assert.throws(() => decodeFilePreview({ ...large, state: "error" }));
+
+  for (const [kind, format] of [
+    ["wordprocessingml.document", "docx"],
+    ["spreadsheetml.sheet", "xlsx"],
+    ["presentationml.presentation", "pptx"],
+  ]) {
+    const { calls, loader } = addressLoader({
+      ...fixture,
+      document: {
+        ...fixture.document,
+        mediaType: `application/vnd.openxmlformats-officedocument.${kind}`,
+        sizeBytes: String(png.length),
+      },
+    });
+    const result = await loader.load(referenceTarget("7", "a"));
+    assert.equal(result.state, "ready");
+    assert.equal(result.document.format, format);
+    assert.equal(result.document.version, fixture.document.version);
+    assert.deepEqual(
+      Buffer.from(await result.document.bytes.arrayBuffer()),
+      png,
+    );
+    assert.deepEqual(calls, [
+      [commands.previewFile, "1"],
+      ["load", fixture.document.address],
+      [commands.releasePreview, "1"],
+    ]);
+    let told = 0;
+    result.document.subscribe(() => told++);
+    result.release();
+    result.release();
+    assert.deepEqual(
+      [result.document.valid(), result.document.bytes, told],
+      [false, null, 1],
+    );
+  }
+  // Cut short on the way, it is not shown.
+  const { loader } = addressLoader(fixture);
+  assert.deepEqual(await loader.load(referenceTarget("7", "a")), {
+    ...empty,
+    state: "error",
+  });
+});
+
+test("the Office documents of a window share one room, and leave it with their authority", async () => {
+  const fixture = JSON.parse(
+    await readFile(
+      new URL("../src/bridge/file_preview_document.fixture", import.meta.url),
+      "utf8",
+    ),
+  );
+  const largest = 64 * 1024 * 1024;
+  let epoch = "1";
+  let size = largest;
+  const { loader } = addressLoader(
+    () => ({
+      ...fixture,
+      document: {
+        ...fixture.document,
+        sizeBytes: String(size),
+        securityEpoch: epoch,
+      },
+    }),
+    async () => ({ size }),
+  );
+  const open = () => loader.load(referenceTarget("7", "a"));
+  const held = [];
+  for (let index = 0; index < 4; index++) held.push(await open());
+  assert.deepEqual(
+    held.map(({ document }) => document.valid()),
+    [true, true, true, true],
+  );
+  // Four of the largest are the most there is room for.
+  size = 4;
+  assert.equal((await open()).reason, "capacity");
+  held.shift().release();
+  size = largest;
+  const next = await open();
+  assert.equal(next.state, "ready");
+  loader.observeSecurityEpoch("2");
+  assert.deepEqual(
+    [...held, next].map(({ document }) => document.bytes),
+    [null, null, null, null],
+  );
+  epoch = "2";
+  const after = await open();
+  assert.equal(after.document.valid(), true);
+  loader.reset();
+  assert.equal(after.document.valid(), false);
+});
+
 function referenceTarget(runId, fileReferenceId) {
   return { kind: "reference", taskId: "3", runId, fileReferenceId };
 }

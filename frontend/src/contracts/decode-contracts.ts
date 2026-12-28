@@ -14,6 +14,8 @@ import {
   fileOpenKinds,
   outputKinds,
   audioMediaTypes,
+  documentFormats,
+  maxPreviewDocumentBytes,
   maxPreviewPlaybackBytes,
   maxPreviewImageBytes,
   maxDerivedSourceSide,
@@ -250,6 +252,7 @@ import {
   type ToolView,
   type FileReferenceView,
   type FileDescriptionResult,
+  type DocumentMediaType,
   type FilePreviewResponse,
   type FileChangeDiffResult,
   type FileChangesPage,
@@ -2365,16 +2368,18 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const hasImage = Object.hasOwn(raw, "image");
   const hasVideo = Object.hasOwn(raw, "video");
   const hasAudio = Object.hasOwn(raw, "audio");
+  const hasDocument = Object.hasOwn(raw, "document");
   const hasReason = Object.hasOwn(raw, "reason");
   if (
-    [hasImage, hasVideo, hasAudio].filter(Boolean).length > 1 ||
-    ((hasVideo || hasAudio) && hasReason)
+    [hasImage, hasVideo, hasAudio, hasDocument].filter(Boolean).length > 1 ||
+    ((hasVideo || hasAudio || hasDocument) && hasReason)
   )
     fail("$", "unexpected preview media");
   const item = object(value, "$", [
     ...(hasImage ? ["image"] : []),
     ...(hasVideo ? ["video"] : []),
     ...(hasAudio ? ["audio"] : []),
+    ...(hasDocument ? ["document"] : []),
     ...(hasReason ? ["reason"] : []),
     "state",
     "content",
@@ -2396,6 +2401,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
         "capacity",
         "image_limit",
         "animated_image",
+        "document_limit",
       ] as const)
     : undefined;
   if (reason && state !== (reason === "capacity" ? "error" : "unsupported"))
@@ -2403,9 +2409,11 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const content = stringValue(item.content, "$.content");
   const truncated = booleanValue(item.truncated, "$.truncated");
   const redacted = booleanValue(item.redacted, "$.redacted");
-  function playback<MediaType extends string>(
-    kind: "video" | "audio",
+  function whole<MediaType extends string>(
+    kind: "video" | "audio" | "document",
     mediaTypes: readonly MediaType[],
+    minimumBytes: number,
+    maximumBytes: number,
   ) {
     const path = `$.${kind}`;
     const entry = object(item[kind], path, [
@@ -2431,8 +2439,8 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       content !== "" ||
       truncated ||
       redacted ||
-      sizeBytes < (kind === "video" ? 16 : 12) ||
-      sizeBytes > maxPreviewPlaybackBytes
+      sizeBytes < minimumBytes ||
+      sizeBytes > maximumBytes
     )
       fail(path, `invalid ${kind} preview descriptor`);
     return {
@@ -2443,9 +2451,19 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     };
   }
   const video = hasVideo
-    ? playback("video", ["video/mp4"] as const)
+    ? whole("video", ["video/mp4"] as const, 16, maxPreviewPlaybackBytes)
     : undefined;
-  const audio = hasAudio ? playback("audio", audioMediaTypes) : undefined;
+  const audio = hasAudio
+    ? whole("audio", audioMediaTypes, 12, maxPreviewPlaybackBytes)
+    : undefined;
+  const document = hasDocument
+    ? whole(
+        "document",
+        Object.keys(documentFormats) as DocumentMediaType[],
+        4,
+        maxPreviewDocumentBytes,
+      )
+    : undefined;
   let image: FilePreviewResponse["image"];
   if (hasImage) {
     const entry = object(item.image, "$.image", [
@@ -2518,6 +2536,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     (hasImage ||
       hasVideo ||
       hasAudio ||
+      hasDocument ||
       content !== "" ||
       truncated ||
       redacted)
@@ -2531,6 +2550,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     ...(image ? { image } : {}),
     ...(video ? { video } : {}),
     ...(audio ? { audio } : {}),
+    ...(document ? { document } : {}),
     ...(reason ? { reason } : {}),
   };
 }
