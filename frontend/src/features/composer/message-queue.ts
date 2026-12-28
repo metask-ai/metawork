@@ -4,7 +4,7 @@ import type {
   WaitingInputView,
 } from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
-import { startingInput, taskHasWork } from "../../stores/selectors.ts";
+import { startingInput, turnUnderWay } from "../../stores/selectors.ts";
 import { composerDraftUnsent, type ComposerDraft } from "./slash.ts";
 
 /**
@@ -37,7 +37,7 @@ export function queuedMessages(
 /**
  * Where the messages this window is still sending read until the Host shows
  * them, which is where the Host's records of them will: in the queue behind
- * the Task's work or another message, and otherwise at the end of the
+ * a turn or another message, and otherwise at the end of the
  * conversation, where the Run starts. A message the Host answered with
  * anything but acceptance stays in the conversation with its reason. `task`
  * is null while the Task itself is still to be made.
@@ -48,7 +48,10 @@ export function placeLocalSubmissions<Entry extends { state: string }>(
 ): { visible: Entry[]; queued: Entry[] } {
   const visible: Entry[] = [];
   const queued: Entry[] = [];
-  let ahead = taskHasWork(task);
+  let ahead =
+    task !== null &&
+    (turnUnderWay(task) ||
+      task.inputSubmissions.some((record) => record.state === "waiting"));
   for (const entry of entries) {
     const pending = entry.state === "submitting" || entry.state === "accepted";
     (pending && ahead ? queued : visible).push(entry);

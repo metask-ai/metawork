@@ -122,9 +122,15 @@ test("a waiting message reads in the conversation when nothing is ahead of it, a
     activeOperation,
   });
   // Nothing is ahead of the first one, on a new Task or between two turns.
-  // Opening the conversation for it is no turn of its own.
+  // Opening the conversation for it is no turn of its own, nor is anything the
+  // Host may come to do for a message later on: only a turn and a compaction
+  // are ahead of one.
   for (const runs of [[], [run]])
-    for (const operation of [null, { kind: "restore", id: "1" }]) {
+    for (const operation of [
+      null,
+      { kind: "restore", id: "1" },
+      { kind: "not_thought_of_yet", id: "1" },
+    ]) {
       const value = waiting(operation, runs);
       assert.deepEqual(place(value), ["conversation", "queue"]);
       assert.equal(startingInput(value), a);
@@ -509,7 +515,7 @@ test("a retry reads nowhere of its own, except why the last one did not start", 
   );
 });
 
-test("a message still being sent reads in the queue behind the Task's work or another message, and at the end of the conversation otherwise", () => {
+test("a message still being sent reads in the queue behind a turn or another message, and at the end of the conversation otherwise", () => {
   const sending = (operationId, state = "submitting") => ({
     operationId,
     state,
@@ -524,12 +530,17 @@ test("a message still being sent reads in the queue behind the Task's work or an
   const idle = { ...task([]), activeOperation: null };
   const waiting = { ...idle, inputSubmissions: [record("a", text("first"))] };
   // On a new Task's page there is no Task yet.
-  for (const value of [idle, null])
+  const opening = { ...idle, activeOperation: { kind: "restore", id: "1" } };
+  for (const value of [idle, opening, null])
     assert.deepEqual(
       places(value, sending("one"), sending("two", "accepted")),
       ["conversation", "queue"],
     );
-  for (const value of [task([]), waiting])
+  const compacting = {
+    ...idle,
+    activeOperation: { kind: "compact", id: "2" },
+  };
+  for (const value of [task([]), compacting, waiting])
     assert.deepEqual(
       places(value, sending("one"), sending("two", "accepted")),
       ["queue", "queue"],

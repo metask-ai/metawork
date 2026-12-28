@@ -6253,6 +6253,14 @@ function followPlaces(ctx, text) {
   return places;
 }
 
+/** Publishes the Task as it is now and waits until the page shows that: its
+ * title says so. */
+async function publishAs(fixture, title) {
+  fixture.task.title = title;
+  await fixture.publish();
+  await until(() => document.body.textContent.includes(title), title);
+}
+
 /** The Run of `record`, under way. */
 async function runningRun(id, record) {
   const { tasks } = JSON.parse(
@@ -6281,19 +6289,18 @@ test("the first message of a new Task reads in the conversation from Send until 
   const places = followPlaces(ctx, "Plan the week");
   const reads = (what) => {
     assert.deepEqual(places.at(-1), "conversation", what);
-    assert.equal(screen.queryByText(greeting), null, what);
+    assert.ok(!screen.queryByText(greeting), what);
     assert.equal(
       document.querySelector(".workbench-view").dataset.view,
       "task",
       what,
     );
     assert.equal(screen.getAllByText("Plan the week").length, 1, what);
-    assert.equal(
-      document.querySelector(".composer-bar textarea"),
-      fixture.textarea,
+    assert.ok(
+      document.querySelector(".composer-bar textarea") === fixture.textarea,
       what,
     );
-    assert.equal(document.activeElement, fixture.textarea, what);
+    assert.ok(document.activeElement === fixture.textarea, what);
   };
   fixture.textarea.focus();
   fireEvent.keyDown(fixture.textarea, { key: "Enter", code: "Enter" });
@@ -6305,11 +6312,7 @@ test("the first message of a new Task reads in the conversation from Send until 
   await until(() => fixture.inputs.length === 1, "the message is sent");
   const record = waitingRecord(fixture.operationIds[0], "Plan the week");
   fixture.snapshot.tasks = [fixture.task];
-  await fixture.publish();
-  await until(
-    () => document.querySelector(".task-stage-title h1, .task-title"),
-    "the Task is open",
-  ).catch(() => undefined);
+  await publishAs(fixture, "The Task is open");
   reads("before the Host has it");
 
   // The Host has it, and opens the conversation for it.
@@ -6324,11 +6327,11 @@ test("the first message of a new Task reads in the conversation from Send until 
   assert.ok(screen.getByText(starting));
   fixture.task.activeOperation = { kind: "restore", id: "1" };
   record.queue.phase = "starting";
-  await fixture.publish();
+  await publishAs(fixture, "Its conversation opens");
   reads("while its conversation opens");
   fixture.task.activeOperation = null;
   record.queue.phase = "queued";
-  await fixture.publish();
+  await publishAs(fixture, "Its Run is prepared");
   reads("while its Run is prepared");
 
   const run = await runningRun("1", record);
@@ -6347,6 +6350,197 @@ test("the first message of a new Task reads in the conversation from Send until 
     ["", "conversation"].slice(places[0] === "" ? 0 : 1),
   );
 });
+
+/** What a Task that shares its conversation tells of it. */
+const sharing = (state, more = {}) => ({
+  state,
+  product: "metacodes",
+  pid: 4821,
+  reason: null,
+  sinceMs: null,
+  wakeups: 0,
+  previousExecution: false,
+  checking: false,
+  loading: false,
+  loadFailed: false,
+  newerFormat: false,
+  root: null,
+  takeover: "none",
+  refusal: null,
+  notice: "none",
+  fromCopy: false,
+  wakeupsEnded: 0,
+  messageReturned: false,
+  editReturned: false,
+  loaded: 0,
+  content: null,
+  folder: null,
+  ...more,
+  controls: {
+    send: true,
+    takeOver: null,
+    rename: false,
+    archive: false,
+    delete: false,
+    change: false,
+    copy: false,
+  },
+});
+
+const quotes = [{ source: "assistant", text: "the part that is quoted" }];
+const skill = {
+  skillId: "a".repeat(64),
+  catalogRevision: "b".repeat(64),
+  invocationName: "plan",
+  displayName: "Plan",
+};
+
+// The Host does not say what a message waits for, only whether a turn is ahead
+// of it. So these are all that a page can show of a wait, each held as long as
+// it takes to look.
+for (const [what, input] of [
+  ["a message", { kind: "text", text: "Not sure yet" }],
+  ["a message that quotes", { kind: "text", text: "Not sure yet", quotes }],
+  ["a Skill", { kind: "skill", ...skill, argumentValues: ["Not sure yet"] }],
+  [
+    "a message with files and a Skill",
+    {
+      kind: "multimodal",
+      text: "Not sure yet",
+      attachments: [
+        {
+          kind: "file",
+          displayName: "notes.txt",
+          sizeBytes: "12",
+          redacted: false,
+        },
+      ],
+      skill: { ...skill, arguments: "Not sure yet" },
+      quotes,
+    },
+  ],
+  ["a retry", { kind: "retry" }],
+])
+  test(`${what} stays where it is in the conversation whatever it waits for, and is queued only behind a turn or a compaction`, async (ctx) => {
+    const fixture = await renderSubmissionApp(ctx, { active: true });
+    const { task, snapshot } = fixture;
+    // The Task has a turn that is over.
+    const ended = task.runs[0];
+    Object.assign(ended, {
+      phase: "completed",
+      activity: null,
+      terminal: {
+        outcome: "completed",
+        cause: null,
+        diagnosticDisposition: "absent",
+        recordingIncomplete: false,
+        feedback: { guidance: "none", reason: null },
+        environmentFault: null,
+        modelError: null,
+        executionLoss: null,
+      },
+    });
+    const idle = {
+      activeOperation: null,
+      currentRunId: null,
+      currentRunPhase: null,
+    };
+    const record = waitingRecord("waiting-a", "", ended.id);
+    record.input = { ...input, redacted: false };
+    Object.assign(task, idle, { inputSubmissions: [record] });
+    await fixture.publish();
+    const own = () => {
+      const found = [
+        ...document.querySelectorAll(
+          input.kind === "retry"
+            ? ".starting-line"
+            : '[data-operation-id="waiting-a"]',
+        ),
+      ].filter((node) => node.closest(".ai-conversation-content"));
+      assert.ok(found.length <= 1, "it reads once");
+      return found[0] ?? null;
+    };
+    await until(own, "it reads in the conversation");
+    const node = own();
+    /** What it comes after. */
+    const before = () => {
+      const all = [
+        ...document
+          .querySelector(".ai-conversation-content")
+          .querySelectorAll("*"),
+      ];
+      return all.indexOf(own());
+    };
+    const place = before();
+    const usual = structuredClone({
+      task,
+      capabilities: snapshot.capabilities,
+    });
+    const waits = {
+      "nothing it says": {},
+      "its conversation is opened": {
+        activeOperation: { kind: "restore", id: "1" },
+      },
+      "the app has just started": {
+        continuationAvailable: false,
+        continuationUnavailableReason: "session_recovery_required",
+        continuationRecoveryAvailable: true,
+        binding: {
+          ...task.binding,
+          availability: "unavailable",
+          unavailableReason: "runtime_detached",
+        },
+      },
+      "its Workspace cannot be read": {
+        continuationAvailable: false,
+        continuationUnavailableReason: "workspace_unavailable",
+      },
+      "its Skills are read": {
+        skillCatalog: { ...task.skillCatalog, availability: "loading" },
+      },
+      "the models are listed": {
+        modelSelectionAvailability: "catalog_loading",
+      },
+      "MetaCodes has the conversation": {
+        sharing: sharing("held_busy", { reason: "run" }),
+      },
+      "MetaCodes hands the conversation over": {
+        sharing: sharing("handing_over"),
+      },
+      "the shared copy is saved": { sharing: sharing("syncing") },
+      "the last save is not confirmed": { history: "outcome_unknown" },
+      "the history cannot be written": { history: "write_failed" },
+    };
+    for (const [wait, { history, ...facts }] of Object.entries(waits)) {
+      Object.assign(task, structuredClone(usual.task), facts);
+      if (!facts.sharing) delete task.sharing;
+      snapshot.capabilities.taskHistoryPersistenceHealth =
+        history ?? usual.capabilities.taskHistoryPersistenceHealth;
+      await publishAs(fixture, wait);
+      assert.ok(!document.querySelector(".composer-queue"), wait);
+      assert.ok(own() === node, `${wait}: it is still the same`);
+      assert.equal(before(), place, `${wait}: it is where it was`);
+    }
+    snapshot.capabilities.taskHistoryPersistenceHealth =
+      usual.capabilities.taskHistoryPersistenceHealth;
+    delete task.sharing;
+
+    // Behind other work it is queued, and once that is over it is not.
+    const compact = {
+      activeOperation: { kind: "compact", id: "2" },
+    };
+    Object.assign(task, structuredClone(usual.task), compact);
+    await fixture.publish();
+    await until(
+      () => document.querySelector(".composer-queue"),
+      "it is queued behind a compaction",
+    );
+    assert.ok(!own());
+    Object.assign(task, structuredClone(usual.task));
+    await fixture.publish();
+    await until(own, "it is prepared");
+    assert.ok(!document.querySelector(".composer-queue"));
+  });
 
 test("of two messages sent at once the first begins in the conversation and the second waits in the queue from the start", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
@@ -6402,7 +6596,7 @@ test("of two messages sent at once the first begins in the conversation and the 
   await fixture.publish();
   await until(() => second.at(-1) === "conversation", "the second one begins");
   assert.deepEqual(moved(second), ["queue", "conversation"]);
-  assert.equal(document.querySelector(".composer-queue"), null);
+  assert.ok(!document.querySelector(".composer-queue"));
 });
 
 test("a message that waits for the history says so, and can be taken back or deleted where it reads", async (ctx) => {
@@ -6414,7 +6608,7 @@ test("a message that waits for the history says so, and can be taken back or del
   await fixture.publish();
   const text = await screen.findByText("Not sure yet");
   const message = within(text.closest('[data-operation-id="waiting-a"]'));
-  assert.equal(document.querySelector(".composer-queue"), null);
+  assert.ok(!document.querySelector(".composer-queue"));
   assert.ok(message.getByText(translate("en-US", "input.waiting_for_history")));
 
   const asked = [];
@@ -6467,7 +6661,7 @@ test("a message that waits for the history says so, and can be taken back or del
   );
   assert.deepEqual(asked.at(-1), ["stop", fixture.task.id, "waiting-a"]);
   await waitFor(() => assert.equal(fixture.textarea.value, "Not sure yet"));
-  assert.equal(document.activeElement, fixture.textarea);
+  assert.ok(document.activeElement === fixture.textarea);
 });
 
 test("a message that is starting has no buttons of its own, and Stop leaves it where it reads, to be sent again or deleted", async (ctx) => {
@@ -6495,10 +6689,10 @@ test("a message that is starting has no buttons of its own, and Stop leaves it w
       ? { kind: "restore", id: "1" }
       : null;
     record.queue.phase = opening ? "starting" : "queued";
-    await fixture.publish();
+    await publishAs(fixture, opening ? "It is opened" : "It waits");
     assert.ok(message().getByText(translate("en-US", "queue.starting")));
     for (const name of ["Edit", "Delete"])
-      assert.equal(message().queryByRole("button", { name }), null, name);
+      assert.ok(!message().queryByRole("button", { name }), name);
     assert.equal(
       screen.getByRole("button", { name: "Stop task" }).disabled,
       false,
@@ -6512,7 +6706,7 @@ test("a message that is starting has no buttons of its own, and Stop leaves it w
   for (const name of ["Resend", "Delete"])
     assert.ok(message().getByRole("button", { name }), name);
   assert.ok(places.every((place) => place === "conversation" || place === ""));
-  assert.equal(document.querySelector(".composer-queue"), null);
+  assert.ok(!document.querySelector(".composer-queue"));
 });
 
 test("a refused first message stays where it was sent, with its reason", async (ctx) => {
