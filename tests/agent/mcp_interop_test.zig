@@ -5141,7 +5141,8 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         std.testing.io,
         std.testing.allocator,
         .{
-            .max_sessions = 3,
+            // This case creates two extra Tasks to probe both cooldown edges.
+            .max_sessions = if (race == .rate_limit) 5 else 3,
             .mcp_input = &runtime_build.input.?,
         },
     );
