@@ -58,7 +58,7 @@ fn openWithoutWaiting(io: std.Io, path: []const u8) OpenError!std.Io.File {
     flags.NONBLOCK = true;
     const path_z = posix.toPosixPath(path) catch return error.InputOutput;
     const fd: posix.fd_t = while (true) {
-        const rc = posix.system.openat(posix.AT.FDCWD, &path_z, flags, 0);
+        const rc = posix.system.openat(posix.AT.FDCWD, &path_z, flags, @as(std.c.mode_t, 0));
         switch (posix.errno(rc)) {
             .SUCCESS => break @intCast(rc),
             .INTR => continue,

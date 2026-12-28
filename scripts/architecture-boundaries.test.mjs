@@ -108,7 +108,7 @@ test("nonblocking file flags come from matching open handles", () => {
         // Raw openat preserves the errno needed to distinguish a disconnected
         // volume from ambiguous I/O. The same flags still open this exact fd.
         opened:
-          /\n    flags\.NONBLOCK = true;\s*const path_z = posix\.toPosixPath\(path\) catch return error\.InputOutput;\s*const fd: posix\.fd_t = while \(true\) \{\s*const rc = posix\.system\.openat\(posix\.AT\.FDCWD, &path_z, flags, 0\);\s*switch \(posix\.errno\(rc\)\) \{\s*\.SUCCESS => break @intCast\(rc\),\s*\.INTR => continue,[^}]*\}\s*\};\s*$/,
+          /\n    flags\.NONBLOCK = true;\s*const path_z = posix\.toPosixPath\(path\) catch return error\.InputOutput;\s*const fd: posix\.fd_t = while \(true\) \{\s*const rc = posix\.system\.openat\(posix\.AT\.FDCWD, &path_z, flags, @as\(std\.c\.mode_t, 0\)\);\s*switch \(posix\.errno\(rc\)\) \{\s*\.SUCCESS => break @intCast\(rc\),\s*\.INTR => continue,[^}]*\}\s*\};\s*$/,
         requirement: "fd requires raw openat to receive O_NONBLOCK",
       },
     ],
