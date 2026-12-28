@@ -277,12 +277,83 @@ pub fn resolvePaths(allocator: std.mem.Allocator, home: ?[]const u8, project_roo
 pub const Opened = struct {
     observation: Observation,
     file: ?std.Io.File = null,
+    transient: bool = false,
 
     pub fn close(self: *Opened, io: std.Io) void {
         if (self.file) |file| file.close(io);
         self.file = null;
     }
 };
+
+/// One independently published source. The document, when present, belongs to
+/// this value until it is moved into a two-source preparation.
+pub const SourceResult = struct {
+    observation: Observation,
+    outcome: Outcome,
+    transient: bool = false,
+
+    pub fn unavailable() SourceResult {
+        return .{ .observation = .{ .failed = .io_error }, .outcome = .{ .unreadable = .io_error } };
+    }
+
+    pub fn deinit(self: *SourceResult, allocator: std.mem.Allocator) void {
+        if (self.outcome == .document) {
+            allocator.free(self.outcome.document.path);
+            allocator.free(self.outcome.document.text);
+        }
+        self.* = undefined;
+    }
+
+    fn take(self: *SourceResult) Outcome {
+        const owned = self.outcome;
+        self.outcome = .absent;
+        return owned;
+    }
+};
+
+pub fn readOne(io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: ?[]const u8) std.mem.Allocator.Error!SourceResult {
+    var opened = try open(io, allocator, path, root);
+    defer opened.close(io);
+    var recorded = opened.observation;
+    var transient = opened.transient;
+    const outcome = try readOpened(io, allocator, path, &opened, &recorded, &transient);
+    return .{ .observation = recorded, .outcome = outcome, .transient = transient };
+}
+
+/// Consumes the stage results after the deadline has chosen which sources
+/// belong to this turn. The same fingerprint and profile rule as `prepare`
+/// determines whether the Session needs an update.
+pub fn prepareFromSources(
+    allocator: std.mem.Allocator,
+    project_path: ?[]const u8,
+    global: ?*SourceResult,
+    project: ?*SourceResult,
+    source_allocator: std.mem.Allocator,
+    installed: ?Fingerprint,
+    unattended: bool,
+) std.mem.Allocator.Error!Preparation {
+    std.debug.assert((project_path == null) == (project == null));
+    const owned_path = if (project_path) |path| try allocator.dupe(u8, path) else null;
+    errdefer if (owned_path) |path| allocator.free(path);
+    const found: Fingerprint = .{
+        .global = if (global) |value| value.observation else null,
+        .project = if (project) |value| value.observation else null,
+        .unattended = unattended,
+    };
+    if (installed) |carried| if (carried.eql(found)) return .{
+        .allocator = allocator,
+        .project_path = owned_path,
+        .found = .unchanged,
+    };
+    var candidate: Candidate = .{
+        .allocator = source_allocator,
+        .fingerprint = found,
+        .global = if (global) |value| value.take() else null,
+        .project = if (project) |value| value.take() else null,
+    };
+    errdefer candidate.deinit();
+    return .{ .allocator = allocator, .project_path = owned_path, .found = .{ .changed = candidate } };
+}
 
 /// Opens `path` without waiting and checks it through the handle: a regular
 /// file, and for a project file (`root` set) one that resolves inside the
@@ -294,18 +365,18 @@ pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: ?[
     // would refuse costs only this source.
     if (!agent.validInstructionPath(path)) return .{ .observation = .{ .failed = .invalid_path } };
     const opened = handle.openRegular(io, path) catch |err| return .{ .observation = switch (err) {
-        error.FileNotFound => .absent,
+        error.FileNotFound => if (root) |workspace| return probeAbsentProject(io, workspace) else .absent,
         error.AccessDenied => .{ .failed = .access_denied },
         error.NotRegularFile => .{ .failed = .not_regular_file },
-        error.InputOutput => .{ .failed = .io_error },
-    } };
+        error.Disconnected, error.InputOutput => .{ .failed = .io_error },
+    }, .transient = err == error.Disconnected };
     var result: Opened = .{
         .observation = .{ .file = .{ .size = opened.stat.size, .mtime_ns = opened.stat.mtime.nanoseconds } },
         .file = opened.file,
     };
     errdefer result.close(io);
     if (root) |workspace| {
-        if (try resolvedOutside(io, allocator, opened.file, workspace)) |failure| {
+        if (try resolvedOutside(io, allocator, opened.file, workspace, &result.transient)) |failure| {
             result.close(io);
             result.observation = failure;
         }
@@ -313,15 +384,38 @@ pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: ?[
     return result;
 }
 
+/// ENOENT for AGENTS.md proves absence only while its Workspace directory
+/// can still be opened. A directory that vanished between checks is a
+/// temporary read failure, not proof that this Task has no project rules.
+fn probeAbsentProject(io: std.Io, workspace: []const u8) Opened {
+    var directory = std.Io.Dir.openDirAbsolute(io, workspace, .{ .follow_symlinks = false }) catch |err| return .{
+        .observation = .{ .failed = if (err == error.AccessDenied or err == error.PermissionDenied) .access_denied else .io_error },
+        .transient = err == error.FileNotFound or err == error.NotDir or handle.disconnectedError(err),
+    };
+    defer directory.close(io);
+    const stat = directory.stat(io) catch |err| return .{
+        .observation = .{ .failed = .io_error },
+        .transient = err == error.FileNotFound or err == error.NotDir or handle.disconnectedError(err),
+    };
+    if (stat.kind != .directory) return .{ .observation = .{ .failed = .io_error }, .transient = true };
+    return .{ .observation = .absent };
+}
+
 /// Null when the open file lives inside `workspace`, otherwise what to
 /// report instead of it.
-fn resolvedOutside(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, workspace: []const u8) std.mem.Allocator.Error!?Observation {
+fn resolvedOutside(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, workspace: []const u8, transient: *bool) std.mem.Allocator.Error!?Observation {
     const buffer = try allocator.alloc(u8, std.fs.max_path_bytes);
     defer allocator.free(buffer);
     const length = file.realPath(io, buffer) catch |err| return switch (err) {
-        error.FileNotFound => .absent,
+        error.FileNotFound => missing: {
+            transient.* = true;
+            break :missing .{ .failed = .io_error };
+        },
         error.AccessDenied, error.PermissionDenied => .{ .failed = .access_denied },
-        else => .{ .failed = .io_error },
+        else => failed: {
+            transient.* = handle.disconnectedError(err);
+            break :failed .{ .failed = .io_error };
+        },
     };
     return if (within(workspace, buffer[0..length])) null else .{ .failed = .outside_workspace };
 }
@@ -354,8 +448,8 @@ pub fn prepare(io: std.Io, allocator: std.mem.Allocator, paths: Paths, installed
         return .{ .allocator = allocator, .project_path = project_path, .found = .unchanged };
     var candidate: Candidate = .{ .allocator = allocator, .fingerprint = found, .global = null, .project = null };
     errdefer candidate.deinit();
-    if (global) |*opened| candidate.global = try readOpened(io, allocator, paths.global.?, opened, &candidate.fingerprint.global.?);
-    if (project) |*opened| candidate.project = try readOpened(io, allocator, paths.project.?.path, opened, &candidate.fingerprint.project.?);
+    if (global) |*opened| candidate.global = try readOpened(io, allocator, paths.global.?, opened, &candidate.fingerprint.global.?, null);
+    if (project) |*opened| candidate.project = try readOpened(io, allocator, paths.project.?.path, opened, &candidate.fingerprint.project.?, null);
     return .{ .allocator = allocator, .project_path = project_path, .found = .{ .changed = candidate } };
 }
 
@@ -363,7 +457,7 @@ pub fn prepare(io: std.Io, allocator: std.mem.Allocator, paths: Paths, installed
 /// keep. A read that fails after the open replaces it with the failure: the
 /// file as found was never read, and keeping its size and time would make
 /// the next turn, finding the same file, skip it for good.
-fn readOpened(io: std.Io, allocator: std.mem.Allocator, path: []const u8, opened: *const Opened, recorded: *Observation) std.mem.Allocator.Error!Outcome {
+fn readOpened(io: std.Io, allocator: std.mem.Allocator, path: []const u8, opened: *const Opened, recorded: *Observation, transient: ?*bool) std.mem.Allocator.Error!Outcome {
     return switch (opened.observation) {
         .absent => .absent,
         .failed => |reason| .{ .unreadable = reason },
@@ -377,13 +471,18 @@ fn readOpened(io: std.Io, allocator: std.mem.Allocator, path: []const u8, opened
                 recorded.* = .{ .failed = .io_error };
                 return .{ .unreadable = .io_error };
             },
+            error.Disconnected => {
+                recorded.* = .{ .failed = .io_error };
+                if (transient) |value| value.* = true;
+                return .{ .unreadable = .io_error };
+            },
         },
     };
 }
 
 const bom = "\xef\xbb\xbf";
 
-pub const ReadError = std.mem.Allocator.Error || error{ AccessDenied, ReadFailed };
+pub const ReadError = std.mem.Allocator.Error || error{ AccessDenied, ReadFailed, Disconnected };
 
 /// Reads at most the limit (plus a byte-order mark) from an open file and
 /// decides what it contributes. `size` is the handle's size, which says
@@ -396,7 +495,7 @@ pub fn read(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, path: [
     defer allocator.free(buffer);
     const count = file.readPositionalAll(io, buffer, 0) catch |err| return switch (err) {
         error.AccessDenied => error.AccessDenied,
-        else => error.ReadFailed,
+        else => if (handle.disconnectedError(err)) error.Disconnected else error.ReadFailed,
     };
     switch (decide(buffer[0..count], size > capacity)) {
         .text => |text| {
@@ -451,6 +550,62 @@ fn codePointBoundary(bytes: []const u8) usize {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "one instruction source can be published before the other source is read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "AGENTS.md", .data = "Read this file." });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const path = try std.fs.path.join(testing.allocator, &.{ root, "AGENTS.md" });
+    defer testing.allocator.free(path);
+    var result = try readOne(testing.io, testing.allocator, path, root);
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.observation == .file);
+    try testing.expect(result.outcome == .document);
+    try testing.expectEqualStrings("Read this file.", result.outcome.document.text);
+}
+
+test "project AGENTS absence requires its directory to still exist" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "workspace");
+    const root = try tmp.dir.realPathFileAlloc(testing.io, "workspace", testing.allocator);
+    defer testing.allocator.free(root);
+    const path = try std.fs.path.join(testing.allocator, &.{ root, "AGENTS.md" });
+    defer testing.allocator.free(path);
+    var absent = try readOne(testing.io, testing.allocator, path, root);
+    defer absent.deinit(testing.allocator);
+    try testing.expect(absent.observation == .absent);
+    try testing.expect(!absent.transient);
+    try tmp.dir.deleteDir(testing.io, "workspace");
+    var disconnected = try readOne(testing.io, testing.allocator, path, root);
+    defer disconnected.deinit(testing.allocator);
+    try testing.expect(disconnected.observation == .failed);
+    try testing.expect(disconnected.transient);
+}
+
+test "two independently read sources preserve the existing instruction preparation" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "AGENTS.md", .data = "One instruction." });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const path = try std.fs.path.join(testing.allocator, &.{ root, "AGENTS.md" });
+    defer testing.allocator.free(path);
+    var global = try readOne(testing.io, testing.allocator, path, null);
+    defer global.deinit(testing.allocator);
+    var project = try readOne(testing.io, testing.allocator, path, root);
+    defer project.deinit(testing.allocator);
+    var staged = try prepareFromSources(testing.allocator, path, &global, &project, testing.allocator, null, false);
+    defer staged.deinit();
+    var paths = try resolvePaths(testing.allocator, root, root);
+    defer paths.deinit(testing.allocator);
+    var direct = try prepare(testing.io, testing.allocator, paths, null, false);
+    defer direct.deinit();
+    try testing.expectEqualDeep(direct.found.changed.fingerprint, staged.found.changed.fingerprint);
+    try testing.expectEqualStrings(direct.found.changed.project.?.document.text, staged.found.changed.project.?.document.text);
+}
 
 test "the kept text ends at a code point boundary at or below the limit" {
     for ([_][]const u8{ "\xc3\xa9", "\xe4\xb8\xad", "\xf0\x9f\x98\x80" }) |character| {

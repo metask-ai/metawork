@@ -194,13 +194,15 @@ const QueryFailure = struct {
 
 const CatalogJob = struct {
     allocator: std.mem.Allocator,
-    io: std.Io,
-    source_roots: ports.SourceRoots,
     personal_only: bool = false,
     root_checks: ?sources.RootChecks = null,
     verification: ?state.Reconciliation = null,
     catalog_port: ports.Catalog,
     notifier: ports.Notifier,
+    /// Prepared by the local reader before this link-only job is run.
+    discovery: ?sources.Discovery = null,
+    source_lifetime: ?agent.CatalogSourceLifetime = null,
+    source_job: ?*SourceJob = null,
     scope: Scope,
     request_generation: u64,
     canonical_root: []u8,
@@ -225,32 +227,16 @@ const CatalogJob = struct {
     }
 
     fn executeQuery(self: *CatalogJob) void {
-        var discovery = self.source_roots.discover_fn(
-            self.source_roots.context,
-            self.io,
-            self.allocator,
-            self.canonical_user_home,
-            if (self.scope == .personal or self.personal_only) null else self.canonical_root,
-        ) catch |err| {
-            self.failure = .{ .stage = .discover, .err = err };
-            return;
-        };
+        var discovery = self.discovery orelse return;
+        self.discovery = null;
         defer discovery.deinit();
-        if (self.source_roots.builtin_root) |root| discovery.appendBuiltin(self.io, root) catch |err| {
-            self.failure = .{ .stage = .builtin, .err = err };
-            return;
-        };
         self.root_checks = discovery.rootChecks();
-        const additional = discovery.additionalSources() catch |err| {
-            self.failure = .{ .stage = .sources, .err = err };
-            return;
-        };
         self.outcome = if (self.catalog_port.query(.{
             .canonical_user_home = self.canonical_user_home,
-            .additional_sources = additional,
+            .additional_sources = discovery.owned_sources[0..discovery.count],
             .default_source_priority = sources.default_source_priority,
             // Pins the built-in source only when the query reads it.
-            .source_lifetime = if (discovery.builtin == .checked) self.source_roots.builtin_lifetime else null,
+            .source_lifetime = if (discovery.builtin == .checked) self.source_lifetime else null,
             .target = switch (self.scope) {
                 .personal => .management,
                 .workspace => .{ .workspace = .{
@@ -279,13 +265,67 @@ const CatalogJob = struct {
     }
 
     fn deinit(self: *CatalogJob) void {
-        if (self.source_roots.builtin_lifetime) |lifetime| lifetime.release();
-        if (self.source_roots.builtin_root) |root| self.allocator.free(root);
+        if (self.discovery) |*discovery| discovery.deinit();
+        if (self.source_lifetime) |lifetime| lifetime.release();
+        if (self.source_job) |job| job.deinit();
         self.allocator.free(self.epoch_token);
         self.allocator.free(self.canonical_user_home);
         self.allocator.free(self.canonical_root);
         const allocator = self.allocator;
         self.* = undefined;
+        allocator.destroy(self);
+    }
+};
+
+/// The older management and refresh entries still use the shared executor.
+/// Their local reads live here; CatalogJob itself only makes the link call.
+const SourceJob = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    source_roots: ports.SourceRoots,
+    catalog: *CatalogJob,
+
+    fn execute(context: *anyopaque) void {
+        const self: *SourceJob = @ptrCast(@alignCast(context));
+        const catalog_job = self.catalog;
+        var discovery = self.source_roots.discover_fn(
+            self.source_roots.context,
+            self.io,
+            self.allocator,
+            catalog_job.canonical_user_home,
+            if (catalog_job.scope == .personal or catalog_job.personal_only) null else catalog_job.canonical_root,
+        ) catch |err| {
+            catalog_job.failure = .{ .stage = .discover, .err = err };
+            return CatalogJob.execute(catalog_job);
+        };
+        if (self.source_roots.builtin_root) |root| discovery.appendBuiltin(self.io, root) catch |err| {
+            catalog_job.failure = .{ .stage = .builtin, .err = err };
+            discovery.deinit();
+            return CatalogJob.execute(catalog_job);
+        };
+        catalog_job.root_checks = discovery.rootChecks();
+        _ = discovery.additionalSources() catch |err| {
+            catalog_job.failure = .{ .stage = .sources, .err = err };
+            discovery.deinit();
+            return CatalogJob.execute(catalog_job);
+        };
+        if (discovery.builtin == .checked) {
+            catalog_job.source_lifetime = self.source_roots.builtin_lifetime;
+            self.source_roots.builtin_lifetime = null;
+        }
+        catalog_job.discovery = discovery;
+        return CatalogJob.execute(catalog_job);
+    }
+
+    fn cancel(context: *anyopaque) void {
+        const self: *SourceJob = @ptrCast(@alignCast(context));
+        CatalogJob.cancel(self.catalog);
+    }
+
+    fn deinit(self: *SourceJob) void {
+        if (self.source_roots.builtin_lifetime) |lifetime| lifetime.release();
+        if (self.source_roots.builtin_root) |root| self.allocator.free(root);
+        const allocator = self.allocator;
         allocator.destroy(self);
     }
 };
@@ -758,6 +798,76 @@ pub const Runtime = struct {
             }
         };
         return generation;
+    }
+
+    /// A Task turn already owns a bounded, short-lived reader. Hand this
+    /// query to that reader instead of the shared executor, after its local
+    /// instruction and reference checks have finished. `job == null` means
+    /// another query for the same Workspace already supplies the generation.
+    pub const DetachedPreparation = struct {
+        generation: u64,
+        job: ?ports.Job,
+    };
+
+    /// Borrowed only for constructing the detached reader. That reader
+    /// copies the root and retains the source lifetime before it starts.
+    pub fn turnSource(self: *const Runtime) struct { builtin_root: ?[]const u8, builtin_lifetime: ?agent.CatalogSourceLifetime } {
+        return .{ .builtin_root = self.ports.source_roots.builtin_root, .builtin_lifetime = self.ports.source_roots.builtin_lifetime };
+    }
+
+    pub fn recordTurnSourceFailure(self: *const Runtime, id: u64, epoch: u64, stage: enum { discover, builtin, sources }, err: anyerror) void {
+        const workspace = self.findWorkspaceConst(id) orelse return;
+        if (workspace.epoch != epoch) return;
+        self.recordQueryFailure(.{ .workspace = .{ .id = id, .epoch = epoch } }, .{ .stage = switch (stage) {
+            .discover => .discover,
+            .builtin => .builtin,
+            .sources => .sources,
+        }, .err = err });
+    }
+
+    /// The caller has completed all local source checks on its bounded
+    /// reader. This method only installs a link-only query job.
+    pub fn prepareWorkspaceCatalogDetached(self: *Runtime, id: u64, epoch: u64, discovered: *sources.Discovery, notifier: ports.Notifier) Error!DetachedPreparation {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        const workspace = self.findWorkspace(id) orelse return error.UnknownWorkspace;
+        if (workspace.epoch != epoch) return error.WorkspaceEpochMismatch;
+        if (!workspace.authorized) return error.CatalogUnavailable;
+        if (workspace.job != null or workspace.reschedule_pending)
+            return .{ .generation = workspace.control.request_generation, .job = null };
+        const home = self.canonical_user_home orelse return error.CatalogUnavailable;
+        const generation = nextGeneration(workspace.control.request_generation) orelse
+            return error.CatalogRequestGenerationExhausted;
+        const epoch_token = try std.fmt.allocPrint(self.allocator, "{d}", .{workspace.epoch});
+        defer self.allocator.free(epoch_token);
+        const job = try self.createJob(
+            .{ .workspace = .{ .id = workspace.id, .epoch = workspace.epoch } },
+            generation,
+            workspace.canonical_root,
+            home,
+            epoch_token,
+            null,
+        );
+        errdefer job.deinit();
+        job.notifier = notifier;
+        if (discovered.builtin == .checked) {
+            if (self.ports.source_roots.builtin_lifetime) |lifetime| {
+                lifetime.retain() catch return error.CatalogUnavailable;
+                job.source_lifetime = lifetime;
+            }
+        }
+        // The Discovery and its source paths keep their independent allocator.
+        // CatalogJob owns the transferred value until the query ends.
+        job.discovery = discovered.*;
+        discovered.* = undefined;
+        workspace.control.request_generation = generation;
+        workspace.job = job;
+        workspace.control.source_checks = null;
+        return .{ .generation = generation, .job = .{
+            .identity = job,
+            .context = job,
+            .execute_fn = CatalogJob.execute,
+            .cancel_fn = CatalogJob.cancel,
+        } };
     }
 
     pub fn workspacePreparation(self: *const Runtime, id: u64, epoch: u64, generation: u64) Error!CatalogPreparation {
@@ -2323,22 +2433,9 @@ pub const Runtime = struct {
         errdefer self.allocator.free(owned_home);
         const owned_epoch = try self.allocator.dupe(u8, epoch);
         errdefer self.allocator.free(owned_epoch);
-        const builtin_root = if (self.ports.source_roots.builtin_root) |value|
-            try self.allocator.dupe(u8, value)
-        else
-            null;
-        errdefer if (builtin_root) |value| self.allocator.free(value);
-        const lifetime = self.ports.source_roots.builtin_lifetime;
-        if (lifetime != null and builtin_root == null) return error.CatalogUnavailable;
-        if (lifetime) |value| value.retain() catch return error.CatalogUnavailable;
-        errdefer if (lifetime) |value| value.release();
-        var owned_source_roots = self.ports.source_roots;
-        owned_source_roots.builtin_root = builtin_root;
         const job = try self.allocator.create(CatalogJob);
         job.* = .{
             .allocator = self.allocator,
-            .io = self.io,
-            .source_roots = owned_source_roots,
             .personal_only = self.personalOnly(scope),
             .verification = verification,
             .catalog_port = self.ports.catalog,
@@ -2359,13 +2456,33 @@ pub const Runtime = struct {
         };
     }
 
-    fn enqueue(self: *Runtime, job: *CatalogJob) error{ ExecutorShuttingDown, QueueFull }!void {
+    fn enqueue(self: *Runtime, job: *CatalogJob) Error!void {
+        const source = try self.createSourceJob(job);
+        errdefer source.deinit();
         try self.ports.executor.enqueue(.{
             .identity = job,
-            .context = job,
-            .execute_fn = CatalogJob.execute,
-            .cancel_fn = CatalogJob.cancel,
+            .context = source,
+            .execute_fn = SourceJob.execute,
+            .cancel_fn = SourceJob.cancel,
         });
+        job.source_job = source;
+    }
+
+    fn createSourceJob(self: *Runtime, job: *CatalogJob) Error!*SourceJob {
+        const builtin_root = if (self.ports.source_roots.builtin_root) |value|
+            try self.allocator.dupe(u8, value)
+        else
+            null;
+        errdefer if (builtin_root) |value| self.allocator.free(value);
+        const lifetime = self.ports.source_roots.builtin_lifetime;
+        if (lifetime != null and builtin_root == null) return error.CatalogUnavailable;
+        if (lifetime) |value| value.retain() catch return error.OutOfMemory;
+        errdefer if (lifetime) |value| value.release();
+        var owned = self.ports.source_roots;
+        owned.builtin_root = builtin_root;
+        const source = try self.allocator.create(SourceJob);
+        source.* = .{ .allocator = self.allocator, .io = self.io, .source_roots = owned, .catalog = job };
+        return source;
     }
 
     fn invalidateControl(self: *Runtime, control: *state.CatalogControl) void {
@@ -2650,6 +2767,25 @@ test "Run preparation shares a query and rejects last-good as fresh after failur
     try std.testing.expect(next > generation);
     harness.runQueued();
     _ = runtime.sync(harness.budget(), test_snapshot_limits, null);
+}
+
+test "Run preparation can hand its one query to a short-lived caller" {
+    var harness: TestHarness = .{};
+    var runtime = try testRuntime(&harness);
+    defer runtime.deinit();
+    try runtime.registerWorkspaceOwned(.{
+        .id = 9,
+        .epoch = 1,
+        .catalog_authorized = true,
+        .canonical_root = try std.testing.allocator.dupe(u8, "/workspace"),
+    }, harness.budget());
+    var discovered: sources.Discovery = .{ .allocator = std.testing.allocator, .default_user = .missing, .default_workspace = .missing };
+    const prepared = try runtime.prepareWorkspaceCatalogDetached(9, 1, &discovered, runtime.ports.notifier);
+    try std.testing.expect(try runtime.workspacePreparation(9, 1, prepared.generation) == .pending);
+    prepared.job.execute_fn(prepared.job.context);
+    _ = runtime.sync(harness.budget(), test_snapshot_limits, null);
+    try std.testing.expectEqual(@as(usize, 1), harness.query_count);
+    try std.testing.expect(try runtime.workspacePreparation(9, 1, prepared.generation) == .unavailable);
 }
 
 test "Run preparation retains a single ticket through executor queue pressure" {
