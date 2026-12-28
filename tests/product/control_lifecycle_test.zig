@@ -13177,6 +13177,7 @@ test "a step in progress when the application went is still told after it starts
         var operation: [16]u8 = undefined;
         try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(task_id, lost, try std.fmt.bufPrint(&operation, "continue-{d}", .{round}), .{ .@"continue" = "Continue" })).outcome);
         try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"running\"");
+        try fake_core.run_input_received.wait();
         const account = try deliveredAccount();
         defer std.testing.allocator.free(account);
         try std.testing.expect(std.mem.indexOf(u8, account, expected) != null);

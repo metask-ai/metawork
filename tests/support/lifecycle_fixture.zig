@@ -659,6 +659,9 @@ pub const FakeCore = struct {
     /// The note the last text Run carried as its recovery block (#701).
     recovery_block: ?[]const u8 = null,
     recovery_block_storage: [64 * 1024]u8 = undefined,
+    /// The current fixture lifetime has admitted a Run input after copying
+    /// its context block. `reset` clears this before a restored scenario.
+    run_input_received: Reached = .{},
     session_destroy_probe: ?struct { context: *anyopaque, observe_fn: *const fn (*anyopaque) void } = null,
     session_destroy_failures: usize = 0,
     permission_mode_updates: usize = 0,
@@ -2916,6 +2919,7 @@ pub fn sessionRunInput(
     const permission_generation = session.policy_generation;
     session.broadcast();
     session.unlock();
+    fake_core.run_input_received.mark();
     if (continues_history) {
         fake_core.lock();
         defer fake_core.unlock();
