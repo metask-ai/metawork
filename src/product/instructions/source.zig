@@ -451,7 +451,7 @@ pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: ?[
 /// can still be opened. A directory that vanished between checks is a
 /// temporary read failure, not proof that this Task has no project rules.
 fn probeAbsentProject(io: std.Io, workspace: []const u8) Opened {
-    var directory = std.Io.Dir.openDirAbsolute(io, workspace, .{ .follow_symlinks = false }) catch |err| return .{
+    const directory = std.Io.Dir.openDirAbsolute(io, workspace, .{ .follow_symlinks = false }) catch |err| return .{
         .observation = .{ .failed = if (err == error.AccessDenied or err == error.PermissionDenied) .access_denied else .io_error },
         .transient = err == error.FileNotFound or err == error.NotDir or handle.disconnectedError(err),
     };
@@ -469,7 +469,7 @@ fn probeAbsentProject(io: std.Io, workspace: []const u8) Opened {
 }
 
 fn sameProjectRoot(io: std.Io, workspace: []const u8, inode: std.Io.File.INode) bool {
-    var current = std.Io.Dir.openDirAbsolute(io, workspace, .{ .follow_symlinks = false }) catch return false;
+    const current = std.Io.Dir.openDirAbsolute(io, workspace, .{ .follow_symlinks = false }) catch return false;
     defer current.close(io);
     const now = current.stat(io) catch return false;
     return now.kind == .directory and now.inode == inode;
@@ -481,7 +481,7 @@ test "an absent project file is not certified by a displaced directory" {
     try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
     defer std.testing.allocator.free(path);
-    var held = try std.Io.Dir.openDirAbsolute(std.testing.io, path, .{ .follow_symlinks = false });
+    const held = try std.Io.Dir.openDirAbsolute(std.testing.io, path, .{ .follow_symlinks = false });
     defer held.close(std.testing.io);
     const inode = (try held.stat(std.testing.io)).inode;
     tmp.dir.rename("workspace", tmp.dir, "elsewhere", std.testing.io) catch |err| {

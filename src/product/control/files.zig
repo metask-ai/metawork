@@ -866,10 +866,10 @@ pub fn workspaceReference(self: *const Runtime, id: u64, task_id: u64) Workspace
 /// open the Workspace root is unresolved: a mount can be absent for now.
 pub fn checkReferencedFile(io: std.Io, location: file_target.Location) ReferenceCheck {
     if (!file_preview.validWorkspacePath(location.relative, false)) return .missing;
-    var root = std.Io.Dir.openDirAbsolute(io, location.root, .{ .follow_symlinks = false }) catch return .unresolved;
+    const root = std.Io.Dir.openDirAbsolute(io, location.root, .{ .follow_symlinks = false }) catch return .unresolved;
     defer root.close(io);
     const separator = std.mem.lastIndexOfScalar(u8, location.relative, '/');
-    var parent = file_preview.openWorkspaceDirectory(io, root, if (separator) |pos| location.relative[0..pos] else "") catch |err| return switch (err) {
+    const parent = file_preview.openWorkspaceDirectory(io, root, if (separator) |pos| location.relative[0..pos] else "") catch |err| return switch (err) {
         error.FileNotFound, error.NotDir, error.SymLinkLoop => missingIfRootReadable(io, root, location.root),
         else => .unresolved,
     };
@@ -892,7 +892,7 @@ fn missingIfRootReadable(io: std.Io, root: std.Io.Dir, path: []const u8) Referen
 fn sameWorkspaceRoot(io: std.Io, original: std.Io.Dir, path: []const u8) bool {
     const before = original.stat(io) catch return false;
     if (before.kind != .directory) return false;
-    var current = std.Io.Dir.openDirAbsolute(io, path, .{ .follow_symlinks = false }) catch return false;
+    const current = std.Io.Dir.openDirAbsolute(io, path, .{ .follow_symlinks = false }) catch return false;
     defer current.close(io);
     const after = current.stat(io) catch return false;
     return after.kind == .directory and after.inode == before.inode;
@@ -917,7 +917,7 @@ test "a moved Workspace handle cannot prove a reference missing" {
     try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
     defer std.testing.allocator.free(path);
-    var held = try std.Io.Dir.openDirAbsolute(std.testing.io, path, .{ .follow_symlinks = false });
+    const held = try std.Io.Dir.openDirAbsolute(std.testing.io, path, .{ .follow_symlinks = false });
     defer held.close(std.testing.io);
     tmp.dir.rename("workspace", tmp.dir, "elsewhere", std.testing.io) catch |err| {
         if (builtin.os.tag == .windows and (err == error.AccessDenied or err == error.PermissionDenied or err == error.InUse)) return error.SkipZigTest;

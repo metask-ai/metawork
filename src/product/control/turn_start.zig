@@ -49,7 +49,7 @@ pub const Ops = struct {
     }
 
     fn probe(_: ?*anyopaque, io: std.Io, root: []const u8) anyerror!void {
-        var workspace = try std.Io.Dir.openDirAbsolute(io, root, .{ .follow_symlinks = false });
+        const workspace = try std.Io.Dir.openDirAbsolute(io, root, .{ .follow_symlinks = false });
         workspace.close(io);
     }
 

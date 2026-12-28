@@ -4033,7 +4033,7 @@ pub const Runtime = struct {
         if (self.shutting_down) return .{ .refused = error.ExecutorShuttingDown };
         const workspace = self.workspace.taskRunAuthority(request.workspace_id, request.workspace_epoch) catch |err| return .{ .refused = err };
         const now = self.turnStartNow();
-        var manager = &self.turn_start_reads;
+        const manager = &self.turn_start_reads;
         manager.reap();
         manager.noteDeadline(now);
         var wait = manager.waitFor(task_id, request.identity, now) catch return .{ .refused = error.OutOfMemory };
