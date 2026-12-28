@@ -5266,6 +5266,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     var restarted_preparation_owned = true;
     errdefer if (restarted_preparation_owned) restarted_preparation.deinit();
     try std.testing.expectEqual(.eligible, restarted_preparation.server_states[0]);
+    var close_probe: mcp_platform.TestCloseProbe = .{};
     var runtime_build = try mcp_platform.buildRuntime(
         std.testing.io,
         std.testing.allocator,
@@ -5276,6 +5277,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
             .windows_system_root = options.windows_system_root,
             .test_close_signal = if (stuck_close and @import("builtin").os.tag == .macos) mcp_platform.testing.ignoreCloseSignal else null,
             .test_close_wait_limit_ms = if (stuck_close) 30 else null,
+            .test_close_probe = if (stuck_close) &close_probe else null,
             .process_attempt = if (stuck_close) 1 else 0,
             .process_notifier = if (stuck_close) .{ .context = &process_marker, .notify_fn = ProcessNotify.notify } else null,
         },
@@ -5448,7 +5450,10 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         return;
     }
     if (race == .enabled_edit) {
+        close_probe.started_ms.store(0, .release);
+        close_probe.returned_ms.store(0, .release);
         mcp_platform.testing.enableIgnoredClose(true);
+        const edit_started_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
         const generation = restarted_control.inspectMcpDesiredConfiguration().?.desired_generation.?;
         try std.testing.expectEqual(.saved, try restarted_control.updateMcpStdioConnection(generation, .{
             .server_id = server_id,
@@ -5474,6 +5479,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         defer replacement_build.deinit();
         var input = try restarted_runtime.prepareMcpMembership(next_generation, &replacement_build.input.?, replacement.member_ids);
         defer input.deinit();
+        const prepared_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
         const Apply = struct {
             runtime: *agent.Runtime,
             input: *agent.McpRuntimeInput,
@@ -5486,17 +5492,62 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         };
         var done: std.Io.Event = .unset;
         var apply: Apply = .{ .runtime = restarted_runtime, .input = &input, .done = &done };
+        const apply_started_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
         const worker = try std.Thread.spawn(.{}, Apply.run, .{&apply});
-        const in_time = blk: {
-            done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch break :blk false;
+        // The configuration apply also publishes the replacement and may open
+        // its new process. The product's five-second promise starts when the
+        // old connection begins closing, not when the whole apply starts.
+        const old_close_limit_ms: i64 = 5_000;
+        while (close_probe.started_ms.load(.acquire) == 0 and std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - apply_started_ms < 5_000)
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+        const close_started_ms = close_probe.started_ms.load(.acquire);
+        if (close_started_ms != 0) {
+            while (close_probe.returned_ms.load(.acquire) == 0 and std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - close_started_ms < old_close_limit_ms)
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+        }
+        const close_returned_ms = close_probe.returned_ms.load(.acquire);
+        const close_in_time = close_started_ms != 0 and close_returned_ms != 0 and close_returned_ms - close_started_ms < old_close_limit_ms;
+        if (!close_in_time) {
+            std.debug.print("MCP edit old close missed: edit_to_prepare={d}ms prepare_to_apply={d}ms apply_to_old_close={d}ms old_close={d}ms old_fact={s} signal_count={d}\n", .{
+                prepared_ms - edit_started_ms,
+                apply_started_ms - prepared_ms,
+                if (close_started_ms != 0) close_started_ms - apply_started_ms else -1,
+                if (close_returned_ms != 0) close_returned_ms - close_started_ms else -1,
+                @tagName(runtime_build.processes.?.slots[0].snapshot().fact),
+                mcp_platform.testing.ignored_close_count.load(.acquire),
+            });
+            mcp_platform.testing.releaseIgnoredClose();
+            done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
+        }
+        const apply_completed = blk: {
+            done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch break :blk false;
             break :blk true;
         };
-        if (!in_time) {
+        if (!apply_completed) {
+            std.debug.print("MCP edit apply still pending: edit_to_prepare={d}ms prepare_to_apply={d}ms apply_to_old_close={d}ms old_close={d}ms apply_wait=5000ms old_fact={s}\n", .{
+                prepared_ms - edit_started_ms,
+                apply_started_ms - prepared_ms,
+                if (close_started_ms != 0) close_started_ms - apply_started_ms else -1,
+                if (close_returned_ms != 0) close_returned_ms - close_started_ms else -1,
+                @tagName(runtime_build.processes.?.slots[0].snapshot().fact),
+            });
             mcp_platform.testing.releaseIgnoredClose();
             done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
         }
         worker.join();
-        if (!in_time) return error.TestDeadlineExceeded;
+        const finished_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+        std.debug.print("MCP edit timing: edit_to_prepare={d}ms prepare_to_apply={d}ms apply_to_old_close={d}ms old_close={d}ms apply_total={d}ms close_signal_count={d} old_fact={s} close_in_time={} apply_done={}\n", .{
+            prepared_ms - edit_started_ms,
+            apply_started_ms - prepared_ms,
+            if (close_started_ms != 0) close_started_ms - apply_started_ms else -1,
+            if (close_returned_ms != 0) close_returned_ms - close_started_ms else -1,
+            finished_ms - apply_started_ms,
+            mcp_platform.testing.ignored_close_count.load(.acquire),
+            @tagName(runtime_build.processes.?.slots[0].snapshot().fact),
+            close_in_time,
+            apply_completed,
+        });
+        if (!close_in_time or !apply_completed) return error.TestDeadlineExceeded;
         try std.testing.expectEqual(.applied, try apply.result);
         try std.testing.expect(mcp_platform.testing.ignored_close_count.load(.acquire) != 0);
         try expectStuckCloseWarning(&restarted_control, &runtime_build, server_id);

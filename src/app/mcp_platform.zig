@@ -1012,6 +1012,7 @@ pub const HostEnvironment = struct {
     main_thread_id: ?std.Thread.Id = null,
     test_close_signal: if (builtin.is_test) ?*const fn (std.posix.pid_t) void else void = if (builtin.is_test) null else {},
     test_close_wait_limit_ms: if (builtin.is_test) ?u32 else void = if (builtin.is_test) null else {},
+    test_close_probe: if (builtin.is_test) ?*TestCloseProbe else void = if (builtin.is_test) null else {},
     /// Told when AgentCore retires a serving member's connection. Absent for
     /// a connection test, whose Runtime serves no Task.
     connection_notifier: ?connection_observation.Notifier = null,
@@ -1031,6 +1032,11 @@ pub const HostEnvironment = struct {
         };
     }
 };
+
+pub const TestCloseProbe = if (builtin.is_test) struct {
+    started_ms: std.atomic.Value(i64) = .init(0),
+    returned_ms: std.atomic.Value(i64) = .init(0),
+} else void;
 
 /// Builds a single-use Agent input from eligible servers only. On failure no
 /// transport owner is consumed; successful Agent input construction takes all
@@ -1349,6 +1355,7 @@ const StdioContext = struct {
     close_wait_limit_ms: u32 = close_wait_ms,
     test_signal: if (builtin.is_test) ?*const fn (std.posix.pid_t) void else void = if (builtin.is_test) null else {},
     test_wait_windows: if (builtin.is_test) ?*const fn (std.os.windows.HANDLE, u32) u32 else void = if (builtin.is_test) null else {},
+    test_close_probe: if (builtin.is_test) ?*TestCloseProbe else void = if (builtin.is_test) null else {},
     test_last_spawned_pid: if (builtin.is_test) std.atomic.Value(i32) else void = if (builtin.is_test) .init(0) else {},
     arena: std.heap.ArenaAllocator,
     environment: std.process.Environ.Map,
@@ -1401,6 +1408,8 @@ const StdioContext = struct {
         fn terminate(self: *Connection) void {
             if (self.dead.swap(true, .acq_rel)) return;
             const io = self.context.io;
+            if (builtin.is_test) if (self.context.test_close_probe) |probe| probe.started_ms.store(std.Io.Clock.awake.now(io).toMilliseconds(), .release);
+            defer if (builtin.is_test) if (self.context.test_close_probe) |probe| probe.returned_ms.store(std.Io.Clock.awake.now(io).toMilliseconds(), .release);
             const deadline = closeDeadline(io, self.context.close_wait_limit_ms, std.Thread.getCurrentId() == self.context.main_thread_id);
             if (builtin.os.tag == .windows) {
                 self.job.terminate();
@@ -1848,6 +1857,7 @@ fn createStdioOwner(
         .main_thread_id = host_environment.main_thread_id orelse std.Thread.getCurrentId(),
         .log_sink = host_environment.log_sink,
         .test_signal = if (builtin.is_test) host_environment.test_close_signal else {},
+        .test_close_probe = if (builtin.is_test) host_environment.test_close_probe else {},
         .close_wait_limit_ms = if (builtin.is_test) host_environment.test_close_wait_limit_ms orelse close_wait_ms else close_wait_ms,
         .arena = std.heap.ArenaAllocator.init(allocator),
         .environment = std.process.Environ.Map.init(allocator),
