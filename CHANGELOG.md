@@ -6,6 +6,32 @@
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-28
+
+### Added
+
+- 右侧栏直接预览 Word、Excel、PowerPoint 和 PDF 文件。
+- 右侧栏可以打开网页，生成的网页直接显示效果。
+- 可以生成音频，并在对话里直接播放。
+- 生成图片可以指定比例，也可以修改或参考已有图片。
+- 选中对话里的内容，可以引用到下一条消息。
+- 新任务的对话和 MetaCodes 共用，两边都能接着聊；可以在设置里关掉。
+
+### Changed
+
+- 任务的进行过程和变更页更简洁，每个改动的文件只出现一次。
+- 排队的消息可以停止本轮并马上发送。
+- 推理强度按任务分别保存。
+- 成果只显示最新内容，不再保留每一轮的版本。
+- 图片、视频和音频打开更快。
+
+### Fixed
+
+- 生成视频或音频时停止任务或退出应用，之后会自动取回结果。
+- 需要你确认时才弹审批通知。
+- 成果文件改名后仍然可以打开。
+- 重启后，项目里的 AGENTS.md 继续生效。
+
 ## [0.3.11] - 2026-12-24
 
 ### Added
@@ -943,7 +969,8 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.11...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.12...HEAD
+[0.3.12]: https://github.com/metask-ai/metawork/compare/v0.3.11...v0.3.12
 [0.3.11]: https://github.com/metask-ai/metawork/compare/v0.3.10...v0.3.11
 [0.3.10]: https://github.com/metask-ai/metawork/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/metask-ai/metawork/compare/v0.3.8...v0.3.9
