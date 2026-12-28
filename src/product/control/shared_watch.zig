@@ -84,6 +84,8 @@ const Entry = struct {
     /// The last look fell into a change of MetaWork's own and was not taken in.
     missed: bool = false,
     reading: bool = false,
+    /// The opening in which the one in-flight read was queued.
+    reading_generation: u64 = 0,
     /// Invalidates reads queued before this Task last closed.
     opening_generation: u64 = 0,
     read_wanted: bool = false,
@@ -669,10 +671,7 @@ fn startLook(self: *Runtime, task_ids: []const u64) !void {
 /// asked for.
 pub fn read(self: *Runtime, task_id: u64) bool {
     const entry = self.shared_watch.entryOf(self.allocator, task_id) catch return false;
-    if (entry.reading) {
-        entry.read_wanted = true;
-        return true;
-    }
+    if (readAlreadyUnderway(entry)) return true;
     // Opening waits for what it reads, and has a time limit.
     const opening = if (self.task_runtime.sharedTarget(task_id)) |target| target.state.* == .writer else false;
     if (!opening and shared_tasks.nowMs(self) < entry.read_not_before) {
@@ -703,8 +702,17 @@ pub fn read(self: *Runtime, task_id: u64) bool {
             .messages = entry.hint.messages,
         },
     } });
-    if (queued) entry.reading = true;
+    if (queued) {
+        entry.reading = true;
+        entry.reading_generation = entry.opening_generation;
+    }
     return queued;
+}
+
+fn readAlreadyUnderway(entry: *Entry) bool {
+    if (!entry.reading) return false;
+    if (entry.reading_generation != entry.opening_generation) entry.read_wanted = true;
+    return true;
 }
 
 /// What MetaWork has of the conversation itself. It reads through the Runs, so
@@ -1442,4 +1450,14 @@ test "what is slow is recorded once a minute, with how many were left out" {
 test "a long conversation is not read more than a tenth of the time" {
     try testing.expectEqual(1_000, readAgainAt(1_000, 0));
     try testing.expectEqual(4_000, readAgainAt(1_000, 300));
+    var entry: Entry = .{ .reading = true, .opening_generation = 1, .reading_generation = 1 };
+    try testing.expect(readAlreadyUnderway(&entry));
+    try testing.expect(readAlreadyUnderway(&entry));
+    entry.reading = false;
+    try testing.expect(!readAlreadyUnderway(&entry));
+    try testing.expect(!entry.read_wanted);
+    entry.reading = true;
+    entry.reading_generation = 0;
+    try testing.expect(readAlreadyUnderway(&entry));
+    try testing.expect(entry.read_wanted);
 }
