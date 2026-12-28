@@ -3,6 +3,7 @@ import type {
   TaskView,
   TaskSummary,
   AppSnapshot,
+  WaitingInputView,
   WorkspaceView,
 } from "../contracts/contracts.ts";
 import type { AppState } from "./store.ts";
@@ -31,13 +32,42 @@ export function pendingInputContinuation(
 
 /**
  * Whether the Task has work in hand: an operation, a continuation or a
- * waiting message. A message sent now waits in its queue.
+ * waiting message. It is what Stop ends.
  */
 export function taskHasWork(task: TaskView | null | undefined) {
   return Boolean(
     task?.activeOperation ||
     pendingInputContinuation(task ?? null) ||
     task?.inputSubmissions.some((record) => record.state === "waiting"),
+  );
+}
+
+/**
+ * Whether a turn or a compaction is under way, or a turn is still to go on.
+ * Whatever else the Task does or waits for, such as opening its conversation,
+ * is for the message that comes next and not ahead of it: only what is named
+ * here can put a message in the queue.
+ */
+export function turnUnderWay(task: TaskView): boolean {
+  const operation = task.activeOperation?.kind;
+  return (
+    operation === "run" ||
+    operation === "compact" ||
+    pendingInputContinuation(task) !== null
+  );
+}
+
+/**
+ * The waiting message with nothing ahead of it, if any: its Run is what the
+ * Task does next. It reads in the conversation, where that Run will, and
+ * every other waiting message in the queue above the composer.
+ */
+export function startingInput(
+  task: TaskView | null | undefined,
+): WaitingInputView | null {
+  if (!task || turnUnderWay(task)) return null;
+  return (
+    task.inputSubmissions.find((record) => record.state === "waiting") ?? null
   );
 }
 

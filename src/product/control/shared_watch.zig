@@ -78,12 +78,18 @@ pub fn readAgainAt(started_ms: i64, took_ms: i64) i64 {
 
 const Entry = struct {
     looking: bool = false,
+    /// A look result is being applied before its possible follow-up is queued.
+    settling_look: bool = false,
     /// Asked for while one was under way: that one may have come too early.
     look_again: bool = false,
     looked_at: ?i64 = null,
     /// The last look fell into a change of MetaWork's own and was not taken in.
     missed: bool = false,
     reading: bool = false,
+    /// The opening in which the one in-flight read was queued.
+    reading_generation: u64 = 0,
+    /// Invalidates reads queued before this Task last closed.
+    opening_generation: u64 = 0,
     read_wanted: bool = false,
     read_not_before: i64 = 0,
     /// The hint of the last look, which a reading started now belongs to.
@@ -235,6 +241,7 @@ const Job = struct {
         },
         read: struct {
             target: Target,
+            opening_generation: u64,
             plan: reading.Plan,
             hint: facts.Hint,
             took_ms: i64 = 0,
@@ -242,6 +249,7 @@ const Job = struct {
         },
         adopted: struct {
             target: Target,
+            opening_generation: u64,
             places: Places,
             plan: reading.RangePlan,
             messages: reading.RangeError![]const access.Message = error.SessionUnreadable,
@@ -557,6 +565,12 @@ pub const Watch = struct {
         return found.value_ptr;
     }
 
+    /// A callback during look settlement may insert another entry and move
+    /// the hash table. Never keep an Entry pointer across that callback.
+    fn endSettlingLook(self: *Watch, task_id: u64) void {
+        if (self.entries.getPtr(task_id)) |entry| entry.settling_look = false;
+    }
+
     /// The messages of a version a view names. Null once it is another one.
     pub fn piecesOf(self: *const Watch, task_id: u64, version: u64) ?[]const Piece {
         const entry = self.entries.getPtr(task_id) orelse return null;
@@ -665,7 +679,7 @@ fn startLook(self: *Runtime, task_ids: []const u64) !void {
 /// asked for.
 pub fn read(self: *Runtime, task_id: u64) bool {
     const entry = self.shared_watch.entryOf(self.allocator, task_id) catch return false;
-    if (entry.reading) return true;
+    if (readAlreadyUnderway(entry)) return true;
     // Opening waits for what it reads, and has a time limit.
     const opening = if (self.task_runtime.sharedTarget(task_id)) |target| target.state.* == .writer else false;
     if (!opening and shared_tasks.nowMs(self) < entry.read_not_before) {
@@ -686,6 +700,7 @@ pub fn read(self: *Runtime, task_id: u64) bool {
     };
     const queued = queue(self, arena, .{ .read = .{
         .target = .{ .task_id = task_id, .session_id = target.session_id.* },
+        .opening_generation = entry.opening_generation,
         .hint = entry.hint,
         .plan = .{
             .workspace = copied[0],
@@ -695,8 +710,17 @@ pub fn read(self: *Runtime, task_id: u64) bool {
             .messages = entry.hint.messages,
         },
     } });
-    if (queued) entry.reading = true;
+    if (queued) {
+        entry.reading = true;
+        entry.reading_generation = entry.opening_generation;
+    }
     return queued;
+}
+
+fn readAlreadyUnderway(entry: *Entry) bool {
+    if (!entry.reading) return false;
+    if (entry.reading_generation != entry.opening_generation) entry.read_wanted = true;
+    return true;
 }
 
 /// What MetaWork has of the conversation itself. It reads through the Runs, so
@@ -855,6 +879,8 @@ fn settle(self: *Runtime, job: *Job) bool {
         .look => |looked| {
             for (looked.tasks, 0..) |target, index| {
                 const entry = watch.entries.getPtr(target.task_id) orelse continue;
+                entry.settling_look = true;
+                defer watch.endSettlingLook(target.task_id);
                 entry.looking = false;
                 const again = entry.look_again;
                 entry.look_again = false;
@@ -882,8 +908,15 @@ fn settle(self: *Runtime, job: *Job) bool {
         .read => |*done| {
             const entry = watch.entries.getPtr(done.target.task_id) orelse return false;
             entry.reading = false;
-            entry.read_not_before = readAgainAt(job.started_ms, done.took_ms);
+            if (entry.opening_generation != done.opening_generation) {
+                const now = current(self, done.target) orelse return false;
+                if (now.role != .closed and entry.read_wanted) {
+                    if (!read(self, done.target.task_id)) _ = shared_tasks.send(self, done.target.task_id, .read_failed);
+                }
+                return false;
+            }
             const now = current(self, done.target) orelse return false;
+            entry.read_not_before = readAgainAt(job.started_ms, done.took_ms);
             const content = if (done.content) |*value| value else null;
             const shown = if (content) |value| facts.ContentId.of(value.content_id) else null;
             if (shown == null) {
@@ -910,7 +943,8 @@ fn settle(self: *Runtime, job: *Job) bool {
         .adopted => |*done| {
             const entry = watch.entries.getPtr(done.target.task_id) orelse return false;
             entry.adopted.reading = false;
-            const kept = current(self, done.target) != null and
+            const now = current(self, done.target);
+            const kept = entry.opening_generation == done.opening_generation and now != null and
                 std.meta.eql(entry.adopted.places, @as(?Places, done.places)) and
                 keepAdopted(self, &entry.adopted, job.arena.state, done.messages);
             publish(self, done.target.task_id);
@@ -1096,7 +1130,7 @@ fn followAdopted(self: *Runtime, entry: *Entry, target: *const SharedTarget) voi
         adopted.not_before = 0;
     }
     if (!adopted.wanted or adopted.reading or watch.screen != target.task_id or shared_tasks.nowMs(self) < adopted.not_before) return;
-    if (readAdopted(self, target, places)) {
+    if (readAdopted(self, target, places, entry.opening_generation)) {
         adopted.wanted = false;
         adopted.reading = true;
     } else {
@@ -1105,7 +1139,7 @@ fn followAdopted(self: *Runtime, entry: *Entry, target: *const SharedTarget) voi
     }
 }
 
-fn readAdopted(self: *Runtime, target: *const SharedTarget, places: Places) bool {
+fn readAdopted(self: *Runtime, target: *const SharedTarget, places: Places, opening_generation: u64) bool {
     var arena: std.heap.ArenaAllocator = .init(self.allocator);
     const plan = planAdopted(arena.allocator(), target) catch {
         arena.deinit();
@@ -1113,6 +1147,7 @@ fn readAdopted(self: *Runtime, target: *const SharedTarget, places: Places) bool
     };
     return queue(self, arena, .{ .adopted = .{
         .target = .{ .task_id = target.task_id, .session_id = target.session_id.* },
+        .opening_generation = opening_generation,
         .places = places,
         .plan = plan,
     } });
@@ -1195,13 +1230,16 @@ pub fn attend(self: *Runtime, screen: ?u64, rows: []const u64) Allocator.Error!v
 
 /// The Task left the screen. Its row goes on telling who had it, and what was
 /// read of it is given back.
-fn leave(self: *Runtime, task_id: u64) void {
+pub fn leave(self: *Runtime, task_id: u64) void {
     const target = self.task_runtime.sharedTarget(task_id) orelse return;
     const remote = target.remote orelse .free;
     _ = shared_tasks.send(self, task_id, .unviewed);
     if (self.task_runtime.sharedTarget(task_id).?.role != .closed) return;
     publishRow(self, task_id, remote);
     const entry = self.shared_watch.entries.getPtr(task_id) orelse return;
+    entry.opening_generation +%= 1;
+    entry.read_not_before = 0;
+    entry.read_wanted = false;
     if (entry.content) |*content| content.deinit(self.allocator);
     entry.content = null;
     entry.loaded = 0;
@@ -1294,7 +1332,7 @@ fn advance(self: *Runtime) void {
 pub fn arm(self: *Runtime) void {
     const watch = &self.shared_watch;
     const timer = watch.configuration.timer;
-    if (watch.armed or watch.stopped or self.shutting_down or !timer.enabled) return;
+    if (watch.stopped or self.shutting_down or !timer.enabled) return;
     var wanted: ?u64 = null;
     var after: u64 = 0;
     while (self.task_runtime.nextSharedTask(after)) |task_id| : (after = task_id) {
@@ -1303,10 +1341,33 @@ pub fn arm(self: *Runtime) void {
         if (pace == null and target.role == .closed) continue;
         wanted = @min(wanted orelse 1_000, if (pace == .asking) @as(u64, 500) else 1_000);
     }
-    if (wanted) |delay| watch.armed = timer.arm_after(timer.context, delay);
+    if (wanted) |delay| {
+        if (!watch.armed) watch.armed = timer.arm_after(timer.context, delay);
+    } else if (watch.armed) {
+        timer.cancel(timer.context);
+        watch.armed = false;
+    }
 }
 
 const testing = std.testing;
+
+test "a look can finish and its viewer can close after another task grows the watch table" {
+    var watch: Watch = .{};
+    defer watch.entries.deinit(testing.allocator);
+    {
+        (try watch.entryOf(testing.allocator, 1)).settling_look = true;
+        defer watch.endSettlingLook(1);
+        const capacity_before = watch.entries.capacity();
+        var other: u64 = 2;
+        while (watch.entries.capacity() == capacity_before) : (other += 1)
+            _ = try watch.entryOf(testing.allocator, other);
+        try testing.expect(watch.entries.capacity() > capacity_before);
+    }
+    try testing.expect(!watch.entries.getPtr(1).?.settling_look);
+    var state: sharing.machine.State = .{ .viewer = .{} };
+    _ = sharing.machine.step(&state, .unviewed, 0);
+    try testing.expect(state == .closed);
+}
 
 const FakePort = struct {
     /// What every session asked for is.
@@ -1457,4 +1518,14 @@ test "what is slow is recorded once a minute, with how many were left out" {
 test "a long conversation is not read more than a tenth of the time" {
     try testing.expectEqual(1_000, readAgainAt(1_000, 0));
     try testing.expectEqual(4_000, readAgainAt(1_000, 300));
+    var entry: Entry = .{ .reading = true, .opening_generation = 1, .reading_generation = 1 };
+    try testing.expect(readAlreadyUnderway(&entry));
+    try testing.expect(readAlreadyUnderway(&entry));
+    entry.reading = false;
+    try testing.expect(!readAlreadyUnderway(&entry));
+    try testing.expect(!entry.read_wanted);
+    entry.reading = true;
+    entry.reading_generation = 0;
+    try testing.expect(readAlreadyUnderway(&entry));
+    try testing.expect(entry.read_wanted);
 }
