@@ -3584,7 +3584,10 @@ const Rig = struct {
         while (try walker.next(io)) |entry| switch (entry.kind) {
             .directory => try target.createDirPath(io, entry.path),
             // The database makes its shared memory anew from its log.
-            .file => if (!std.mem.endsWith(u8, entry.path, "-shm")) try source.copyFile(entry.path, target, entry.path, io, .{}),
+            .file => if (!std.mem.endsWith(u8, entry.path, "-shm")) source.copyFile(entry.path, target, entry.path, io, .{}) catch |err| {
+                std.debug.print("copyStore failed: from={s} path={s} err={t}\n", .{ from, entry.path, err });
+                return err;
+            },
             else => {},
         };
     }
