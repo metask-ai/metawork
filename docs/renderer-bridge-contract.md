@@ -494,9 +494,9 @@ response result 精确为：
 }
 ```
 
-`loading` 只属于 Renderer 临时状态，不进入 wire。仅 `ready` 可以携带正文与 true 的 `truncated/redacted`；其他状态必须返回空 `content` 和两个 false。`unsupported` 可以附带 `reason: "image_limit" | "animated_image"`：`image_limit` 表示图片超过 Host 的派生上限（见下文），Host 不解码它。`error` 可以附带 `reason: "capacity"`：同时交付播放的视频和音频已经有 4 份，这一份没有写盘也没有地址。`changing` 表示同一次有界读取的 before/after metadata 连续两次不稳定，不是 FileChange observation。Host 结果编码必须容纳 256 KiB 正文在 JSON escaping 后仍落在 Native SDK 1 MiB async response 上限内；容量不足独立返回 `busy`，解析、authority 或 shutdown failure 以一次 terminal result 收口，不悬挂 responder。
+`loading` 只属于 Renderer 临时状态，不进入 wire。仅 `ready` 可以携带正文与 true 的 `truncated/redacted`；其他状态必须返回空 `content` 和两个 false。`unsupported` 可以附带 `reason: "image_limit" | "animated_image" | "document_limit"`：`image_limit` 表示图片超过 Host 的派生上限（见下文），Host 不解码它；`document_limit` 表示 Office 文档超过 64 MiB。`error` 可以附带 `reason: "capacity"`：同时交付播放的视频和音频已经有 4 份，这一份没有写盘也没有地址。`changing` 表示同一次有界读取的 before/after metadata 连续两次不稳定，不是 FileChange observation。Host 结果编码必须容纳 256 KiB 正文在 JSON escaping 后仍落在 Native SDK 1 MiB async response 上限内；容量不足独立返回 `busy`，解析、authority 或 shutdown failure 以一次 terminal result 收口，不悬挂 responder。
 
-Product Control 使用独立 2-worker、最多 8 个 in-flight 的 File Preview lane 执行 no-follow、root-contained、regular-file-only 的有界读取；worker 不持有 Product Control/Bridge/Renderer。图片类型及实际大小识别后才在 lane 锁内预留原图额度，文本不占图片槽，锁内不执行文件 IO。主线程交付前重新解析同一 target，并有界分步扫描当前及历史 Task execution credential（含分步边界及全部尾部字节）。文本仅在 callback 期间借用，不落盘。图片、视频和音频检查通过后写成一份临时副本，内存里的字节随即 secure-zero，界面按[预览地址](#预览地址)读取副本；没通过检查的不写盘，也没有地址。正文不进入 Snapshot、Task persistence 或日志，也没有跨请求的缓存。
+Product Control 使用独立 2-worker、最多 8 个 in-flight 的 File Preview lane 执行 no-follow、root-contained、regular-file-only 的有界读取；worker 不持有 Product Control/Bridge/Renderer。图片类型及实际大小识别后才在 lane 锁内预留原图额度，文本不占图片槽，锁内不执行文件 IO。主线程交付前重新解析同一 target，并有界分步扫描当前及历史 Task execution credential（含分步边界及全部尾部字节）。文本仅在 callback 期间借用，不落盘。图片、视频和音频检查通过后写成一份临时副本，内存里的字节随即 secure-zero，界面按[预览地址](#预览地址)读取副本；没通过检查的不写盘，也没有地址。Office 文档不做凭据扫描，读完直接写成副本，理由见[产品需求](requirements.md)。正文不进入 Snapshot、Task persistence 或日志，也没有跨请求的缓存。
 
 同一 `metawork.files.preview` 是图片的查看器档，接纳静态 PNG、JPEG 和静态 WebP。原图在 WebView 上限内（单图 10 MiB、16777216 像素、最长边 8192）时交付原图本身，不解码、不缩小、不转码；超出任何一项、但在派生上限内时，交付 Host 按上限缩小的适配版。图片成功响应保留 `state: "ready"`、空 `content` 与两个 false flag，额外且精确提供 `image: { address, mediaType, sizeBytes, version, securityEpoch, width, height, original }`。`address` 见[预览地址](#预览地址)；`version` 是内容的 16 位小写十六进制标记，内容相同标记就相同，只用来判断重新读到的内容变没变，不是安全校验；`sizeBytes` 与 `securityEpoch` 使用 canonical decimal u64 string，尺寸使用正整数。mediaType 只允许 `image/png | image/jpeg | image/webp`。`original` 必填：交付原图时为 null；交付适配版时为原图按 Exif 转正后的尺寸 `{ width, height }`（正整数，最长边不超过 16384），这时 width/height 是适配版的尺寸。文本响应不含 image；非 ready 响应不得携带图片。容器结构校验允许有效主图或 RIFF 容器之后的尾部数据，但完整原件仍受大小及凭据检查；APNG/动画 WebP 拒绝。
 
@@ -527,13 +527,21 @@ Tool `fileRefs[]`（及 Run `fileReferences` 的条目）精确包含 `{ id, tit
 
 Renderer 通过同一个 `metawork.files.preview` 以 `output` 身份请求视频，Host 按当前 Workspace 授权读取 16 字节至 64 MiB 的 MP4，检查容器标识并对完整字节执行有界凭据检查。`output` 身份按内容识别 MP4，Host 生成的视频也一样：16 字节至 64 MiB、`ftyp` 容器，且主品牌为 `isom`、`iso2`、`iso4`、`iso5`、`iso6`、`mp41`、`mp42`、`avc1`、`M4V `、`dash`、`MSNV` 之一；HEIC、AVIF 与 QuickTime 也是 `ftyp`，不算视频；M4A 是音频（见下节）。`workspace` 身份和普通引用不识别视频，MP4 走文本判定，结果为 `unsupported`。文件变化、缺失、受限或格式不支持分别使用既有预览状态。
 
-成功响应沿用空正文的 `ready` shape，额外且精确携带 `video: { address, mediaType, sizeBytes, version, securityEpoch }`，其中 mediaType 固定为 `video/mp4`，其余字段与图片相同。Renderer 把地址直接交给播放器，不先收完整个文件。Host 同时只有一份视频或音频整份放在内存里，从读取到写完副本为止；这时又来一份就回答 `busy`。交付之后由副本供播放，没有期限，暂停多久都能接着播，也不再占在途名额；视频和音频合计最多 4 份，再多回答 `error` 并带 `reason: "capacity"`。离开保留区域、Task 或引用失效、断连及安全代次改变时释放副本；Renderer 的释放请求没有送达就再发一次。地址与副本都不持久化。
+成功响应沿用空正文的 `ready` shape，额外且精确携带 `video: { address, mediaType, sizeBytes, version, securityEpoch }`，其中 mediaType 固定为 `video/mp4`，其余字段与图片相同。Renderer 把地址直接交给播放器，不先收完整个文件。Host 同时只有一份视频、音频或 Office 文档整份读入，视频和音频从读取到写完副本为止，[Office 文档](#office-document-preview)到副本释放为止；这时又来一份就回答 `busy`。交付之后由副本供播放，没有期限，暂停多久都能接着播，也不再占在途名额；视频和音频合计最多 4 份，再多回答 `error` 并带 `reason: "capacity"`。离开保留区域、Task 或引用失效、断连及安全代次改变时释放副本；Renderer 的释放请求没有送达就再发一次。地址与副本都不持久化。
 
 #### Audio preview
 
 同一个 `metawork.files.preview` 对任何工作区文件身份（`reference`、`output`、`workspace`）识别音频：12 字节至 64 MiB，文件头是带 ID3v2 标签或直接以 MPEG Layer III 帧开始的 MP3、`RIFF`/`WAVE`、主品牌为 `M4A ` 的 `ftyp`，或 `fLaC`。这四种是 WebView2 与最低支持版本的 WKWebView 都能播放的；Ogg、WebM、AIFF、CAF 和裸 ADTS AAC 不是两边都能播放，走文本判定。只看文件头，不保证其中的编码能解。附件身份不识别音频。
 
-成功响应沿用空正文的 `ready` shape，额外且精确携带 `audio: { address, mediaType, sizeBytes, version, securityEpoch }`，mediaType 为 `audio/mpeg | audio/wav | audio/mp4 | audio/flac`。`image`、`video`、`audio` 至多出现一个。凭据检查、名额、安全代次与释放规则与视频相同，读取的一份名额和交付的 4 份由视频和音频共用。
+成功响应沿用空正文的 `ready` shape，额外且精确携带 `audio: { address, mediaType, sizeBytes, version, securityEpoch }`，mediaType 为 `audio/mpeg | audio/wav | audio/mp4 | audio/flac`。`image`、`video`、`audio`、`document` 至多出现一个。凭据检查、名额、安全代次与释放规则与视频相同，读取的一份名额和交付的 4 份由视频和音频共用。
+
+#### Office document preview
+
+同一个 `metawork.files.preview` 对任何工作区文件身份识别 Office 文档：最后一个扩展名是 `docx`、`docm`、`xlsx`、`xlsm`、`pptx` 或 `pptm`（ASCII 大小写不敏感），并且文件头是 ZIP，或加密文档使用的复合文件（CFB）。Host 不解包，也不判断里面是不是这种文档，由 Renderer 的显示组件判断。扩展名对、文件头不对的按内容走图片、音频或文本判定。附件身份不识别文档。至多 64 MiB，超过时回答 `unsupported` 并带 `reason: "document_limit"`。
+
+成功响应沿用空正文的 `ready` shape，额外且精确携带 `document: { address, mediaType, sizeBytes, version, securityEpoch }`，mediaType 是 DOCX、XLSX 或 PPTX 的 MIME type，启用宏的按同类文档给出，其余字段与图片相同。Renderer 与图片一样用 `fetch` 一次取完、随即释放副本，字节数不符按读取失败处理。
+
+文档占用视频和音频共用的那一个整份读取名额，直到副本释放，期限和在途名额与图片相同，不计入播放的 4 份。这样交付出去的副本不会多于 Host 为它们准备的位置。Renderer 在一个窗口里为打开的标签合计最多保留 256 MiB 文档字节，超过时显示 `capacity` 的说明；关闭标签、切换 Task、连接替换和安全代次变化时释放，解析出的内容随之销毁。
 
 ### File description command
 
@@ -552,7 +560,7 @@ Renderer 通过同一个 `metawork.files.preview` 以 `output` 身份请求视�
 { "kind": "file", "sizeBytes": "51712", "previewable": true }
 ```
 
-描述就是不交付正文的预览：同一个 lane、同一次读取、同一段判定，读完只留下结论，正文和图片字节在 worker 上清零释放。图片是能内联显示的那些，包括超过 WebView 上限、但在派生上限内的图片，尺寸是原图头部声明的尺寸；视频按 [MP4 preview](#mp4-preview) 的规则，只看头部，不读正文、不占视频资源；音频按 [Audio preview](#audio-preview) 的规则，同样只看头部；其余都是文件，`previewable` 表示同一文件的 `workspace` 预览能不能显示内容，超过派生上限的图片、动图和不合格的文本为 false。不是普通文件、路径或授权不符为 `restricted`。判断只看当前内容，不看扩展名；结果不携带正文、路径、摘要，也不携带能否在默认应用打开。描述不做正文凭据扫描，因为没有正文离开 Host；真正预览时的脱敏与拒绝不变。描述图片读取的源文件占用派生额度直到 worker 判完，不占原图名额；额度不够时为 `busy`，Renderer 退避重试。
+描述就是不交付正文的预览：同一个 lane、同一次读取、同一段判定，读完只留下结论，正文和图片字节在 worker 上清零释放。图片是能内联显示的那些，包括超过 WebView 上限、但在派生上限内的图片，尺寸是原图头部声明的尺寸；视频按 [MP4 preview](#mp4-preview) 的规则，只看头部，不读正文、不占视频资源；音频按 [Audio preview](#audio-preview) 的规则，同样只看头部；其余都是文件，`previewable` 表示同一文件的 `workspace` 预览能不能显示内容，超过派生上限的图片、动图、超过上限的 Office 文档和不合格的文本为 false；上限内的 [Office 文档](#office-document-preview)只看名字和文件头就为 true，是否损坏或加密要到显示时才知道。不是普通文件、路径或授权不符为 `restricted`。除 Office 文档外，判断只看当前内容，不看扩展名；结果不携带正文、路径、摘要，也不携带能否在默认应用打开。描述不做正文凭据扫描，因为没有正文离开 Host；真正预览时的脱敏与拒绝不变。描述图片读取的源文件占用派生额度直到 worker 判完，不占原图名额；额度不够时为 `busy`，Renderer 退避重试。
 
 ### Workspace file browsing commands
 

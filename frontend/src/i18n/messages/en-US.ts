@@ -1906,6 +1906,20 @@ export const enUS = {
   "file_preview.state.image_limit":
     "This image is too large to preview in the app.",
   "file_preview.state.animated_image": "Only static images can be previewed.",
+  "file_preview.state.document_limit":
+    "This file is too large to preview in the app.",
+  "file_preview.document.encrypted":
+    "This file has a password and cannot be previewed in the app.",
+  "file_preview.document.damaged":
+    "This file is damaged or not in the expected format, so it cannot be previewed.",
+  "file_preview.document.formulas":
+    "Some formulas have no result yet and are blank here. Open and save the file once in Excel or WPS to fill them in.",
+  "file_preview.document.cell_pictures":
+    "WPS pictures inside cells are not shown here",
+  "file_preview.document.equations":
+    "Equations in this document are not shown here",
+  "file_preview.document.damaged_part":
+    "Part of this file is damaged and is not shown",
   "file_preview.loading": "Loading preview…",
   "file_preview.reduced": "Original {width} × {height}, shown reduced",
   "file_preview.close": "Close file preview",
