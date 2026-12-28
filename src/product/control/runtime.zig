@@ -165,7 +165,6 @@ pub const Error = view_plan.Error || view_cache.Error || task_runtime.RunError |
     CatalogUnavailable,
     McpManagementUnavailable,
     McpManagementBusy,
-    McpRestoreBusy,
     McpOauthScopeCapacity,
     CatalogRequestGenerationExhausted,
     StaleCatalog,
@@ -247,12 +246,6 @@ const input_admission_dispositions = struct {
         // `admission_failed` on the wire.
         .{ .err = error.RestoreBusy, .queued_run = .{ .retry = .session_recovering }, .reason = .admission_failed },
         .{ .err = error.TaskPersistenceOutcomeUnknown, .queued_run = .{ .retry = .history_blocked }, .reason = .admission_failed },
-        // D3, changed in PR 2a (§7 Q1): a queued message waits while MCP
-        // applies its configuration; it failed as `admission_failed`. Task
-        // asks before its restore or rebind (`startWaitingInput`, and the
-        // execution table before today's restore entries, which still
-        // report it as `RecoveryUnavailable`: table b).
-        .{ .err = error.McpRestoreBusy, .queued_run = .{ .retry = .session_recovering }, .reason = .admission_failed },
         .{ .err = error.RecoveryUnavailable, .queued_run = .{ .fail = .admission_failed }, .reason = .admission_failed },
         .{ .err = error.TaskPersistenceUnavailable, .queued_run = .{ .fail = .admission_failed }, .reason = .admission_failed },
         .{ .err = error.TaskPersistenceFailed, .queued_run = .{ .fail = .admission_failed }, .reason = .admission_failed },
@@ -283,8 +276,8 @@ test "Product ownership: input admission dispositions are pinned (S0 table a)" {
         }
         try std.testing.expectEqual(row.continuation_waits, task_policy_testing.dispose(.continuation_preparation, refusal) == .wait);
         // A queued message's restore fails on every refusal its entry
-        // reports; MCP holding restores back is asked first and waits (D3).
-        try std.testing.expectEqual(row.err == error.McpRestoreBusy, task_policy_testing.dispose(.queued_restore, refusal) == .wait);
+        // reports.
+        try std.testing.expect(task_policy_testing.dispose(.queued_restore, refusal) == .fail);
     }
 }
 
@@ -294,7 +287,6 @@ test "Product logs who refused an admission_failed message" {
     const Row = struct { err: anyerror, level: product_log.Level, origin: product_log.Origin };
     for ([_]Row{
         .{ .err = error.RestoreBusy, .level = .info, .origin = .internal },
-        .{ .err = error.McpRestoreBusy, .level = .info, .origin = .internal },
         .{ .err = error.TaskPersistenceOutcomeUnknown, .level = .warn, .origin = .environment },
         .{ .err = error.TaskPersistenceUnavailable, .level = .warn, .origin = .environment },
         .{ .err = error.TaskPersistenceFailed, .level = .@"error", .origin = .environment },
@@ -314,7 +306,6 @@ test "Product logs who refused an admission_failed message" {
 // cancels with `sendInputRejection` of the refusal itself. Since PR 2b the
 // restore's one admission is Task's, and so are these mappings.
 const task_recovery_testing = product_task.testing.recovery_runtime_module;
-const userRestoreRefusal = task_recovery_testing.userRestoreRefusal;
 const approvalRestoreOutcome = task_recovery_testing.approvalRestoreOutcome;
 const restore_dispositions = struct {
     const Outcome = @typeInfo(@TypeOf(approvalRestoreOutcome)).@"fn".return_type.?;
@@ -326,32 +317,28 @@ const restore_dispositions = struct {
         /// when none is.
         approval_closing: Outcome,
         approval: Outcome = .failed,
-        /// What the user's restore command returns.
-        user: Error,
     };
     const rows = [_]Row{
-        .{ .err = error.SessionReleasing, .queued = .session_releasing, .approval_closing = .{ .waiting = .{ .session_close = 7 } }, .user = error.SessionReleasing },
-        .{ .err = error.SessionCapacity, .queued = .session_capacity, .approval_closing = .failed, .user = error.SessionCapacity },
-        .{ .err = error.SessionReleaseFailed, .queued = .session_close_failed, .approval_closing = .failed, .user = error.SessionReleaseFailed },
-        .{ .err = error.McpRestoreBusy, .queued = .admission_failed, .approval_closing = .{ .waiting = .mcp_apply }, .approval = .{ .waiting = .mcp_apply }, .user = error.RecoveryUnavailable },
-        .{ .err = error.RecoveryUnavailable, .queued = .admission_failed, .approval_closing = .failed, .user = error.RecoveryUnavailable },
-        .{ .err = error.TaskPersistenceOutcomeUnknown, .queued = .admission_failed, .approval_closing = .failed, .user = error.TaskPersistenceOutcomeUnknown },
-        .{ .err = error.TaskBusy, .queued = .task_busy, .approval_closing = .failed, .user = error.TaskBusy },
-        .{ .err = error.BindingEpochMismatch, .queued = .binding_changed, .approval_closing = .failed, .user = error.BindingEpochMismatch },
-        .{ .err = error.ExecutionUnavailable, .queued = .binding_unavailable, .approval_closing = .failed, .user = error.ExecutionUnavailable },
-        .{ .err = error.WorkspaceUnavailable, .queued = .workspace_unavailable, .approval_closing = .failed, .user = error.WorkspaceUnavailable },
-        .{ .err = error.WorkspaceEpochMismatch, .queued = .workspace_changed, .approval_closing = .failed, .user = error.WorkspaceEpochMismatch },
-        .{ .err = error.UnknownTask, .queued = .task_unavailable, .approval_closing = .failed, .user = error.UnknownTask },
-        .{ .err = error.ExecutorShuttingDown, .queued = .shutting_down, .approval_closing = .failed, .user = error.ExecutorShuttingDown },
-        .{ .err = error.OutOfMemory, .queued = .capacity_reached, .approval_closing = .failed, .user = error.OutOfMemory },
+        .{ .err = error.SessionReleasing, .queued = .session_releasing, .approval_closing = .{ .waiting = .{ .session_close = 7 } } },
+        .{ .err = error.SessionCapacity, .queued = .session_capacity, .approval_closing = .failed },
+        .{ .err = error.SessionReleaseFailed, .queued = .session_close_failed, .approval_closing = .failed },
+        .{ .err = error.RecoveryUnavailable, .queued = .admission_failed, .approval_closing = .failed },
+        .{ .err = error.TaskPersistenceOutcomeUnknown, .queued = .admission_failed, .approval_closing = .failed },
+        .{ .err = error.TaskBusy, .queued = .task_busy, .approval_closing = .failed },
+        .{ .err = error.BindingEpochMismatch, .queued = .binding_changed, .approval_closing = .failed },
+        .{ .err = error.ExecutionUnavailable, .queued = .binding_unavailable, .approval_closing = .failed },
+        .{ .err = error.WorkspaceUnavailable, .queued = .workspace_unavailable, .approval_closing = .failed },
+        .{ .err = error.WorkspaceEpochMismatch, .queued = .workspace_changed, .approval_closing = .failed },
+        .{ .err = error.UnknownTask, .queued = .task_unavailable, .approval_closing = .failed },
+        .{ .err = error.ExecutorShuttingDown, .queued = .shutting_down, .approval_closing = .failed },
+        .{ .err = error.OutOfMemory, .queued = .capacity_reached, .approval_closing = .failed },
     };
 };
 
 test "Product ownership: restore refusal dispositions by caller are pinned (S0 table b)" {
     for (restore_dispositions.rows) |row| {
         errdefer std.debug.print("restore row {s}\n", .{@errorName(row.err)});
-        try std.testing.expectEqual(@as(anyerror, row.user), userRestoreRefusal(row.err));
-        try std.testing.expectEqual(row.queued, task_policy_testing.dispose(.queued_restore, task_policy_testing.admissionError(userRestoreRefusal(row.err))).fail.reason);
+        try std.testing.expectEqual(row.queued, task_policy_testing.dispose(.queued_restore, task_policy_testing.admissionError(row.err)).fail.reason);
         try std.testing.expectEqualDeep(row.approval_closing, approvalRestoreOutcome(row.err, 7));
         try std.testing.expectEqualDeep(row.approval, approvalRestoreOutcome(row.err, null));
     }
@@ -3853,11 +3840,6 @@ pub const Runtime = struct {
             .{ .digest = target.digest, .removes = false, .carried = 0 };
         if (held_digest) |digest| if (std.mem.eql(u8, &digest, &plan.digest))
             return .{ .unchanged = authority };
-        // A refresh under way does not hold a Run back while what was listed
-        // before is good. Where it is not, the Session keeps what it has, or
-        // the Run waits: it does not go without tools for a moment's sake.
-        if (self.mcp) |*mcp| if (mcp.targetAwaitsRefresh())
-            return if (plan.removes) error.CatalogLoading else .{ .unchanged = authority };
         const prepared = if (self.mcp) |*mcp| try mcp.prepareTaskReference(task_id, target.selection) else null;
         return .{ .replace = .{
             .selection = target.selection,
@@ -4807,15 +4789,14 @@ pub const Runtime = struct {
         if (self.mcp) |*mcp| {
             var authority = mcp.recoveryAuthority() catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return .{ .skill = skill, .mcp = null, .mcp_catalog_generation = null },
+                else => return .{ .skill = skill, .mcp = null },
             };
             const selection = authority.selection;
             authority.selection = null;
-            const generation = authority.catalog_generation;
             authority.deinit();
-            return .{ .skill = skill, .mcp = selection, .mcp_catalog_generation = generation };
+            return .{ .skill = skill, .mcp = selection };
         }
-        return .{ .skill = skill, .mcp = null, .mcp_catalog_generation = null };
+        return .{ .skill = skill, .mcp = null };
     }
 
     /// What a running restore is checked against.
@@ -4879,7 +4860,6 @@ pub const Runtime = struct {
         workspace_id: u64,
         workspace_epoch: u64,
         source_execution_generation: u64,
-        recheck_mcp: bool,
     };
 
     /// What a restore takes from other owners before Task starts it: the
@@ -4894,8 +4874,6 @@ pub const Runtime = struct {
         errdefer candidate.deinit();
         var captured = owned_captured;
         errdefer if (captured) |*value| value.release() catch {};
-        // A queued message's restore asks MCP again (D3).
-        if (scope.recheck_mcp and self.mcpHoldsRestores()) return error.McpRestoreBusy;
         const workspace = try self.workspace.taskRunAuthority(scope.workspace_id, scope.workspace_epoch);
         const binding = self.workspace.recoveryBinding(workspace.id) orelse return error.RecoveryUnavailable;
         const home = self.canonical_user_home orelse return error.RecoveryUnavailable;
@@ -4910,7 +4888,7 @@ pub const Runtime = struct {
                 original.release() catch {};
                 return err;
             };
-            capabilities = .{ .original = original, .skill = filters.skill, .mcp = filters.mcp, .mcp_catalog_generation = filters.mcp_catalog_generation };
+            capabilities = .{ .original = original, .skill = filters.skill, .mcp = filters.mcp };
         }
         // A cold restore may reuse an already resolved immutable connection.
         // Only exact full authority permits reuse; an absent or unrelated
@@ -5019,13 +4997,6 @@ pub const Runtime = struct {
 
     pub fn approvalNotifier(self: *Runtime) product_task.ApprovalNotifier {
         return .{ .context = self.change_notifier.context, .notify_fn = self.change_notifier.wake };
-    }
-
-    /// MCP is applying its configuration, or the Agent holds restores back
-    /// for it: a fact for Task's approval changes.
-    pub fn mcpApplying(self: *Runtime) bool {
-        if (self.mcp) |*mcp| if (mcp.configurationApplyInProgress()) return true;
-        return self.agent_runtime.restoreAdmission(null) == .mcp_busy;
     }
 
     // guard: command
@@ -8046,12 +8017,6 @@ pub const Runtime = struct {
         return authority;
     }
 
-    /// MCP is applying its configuration, and no Session is restored or
-    /// rebound meanwhile.
-    pub fn mcpHoldsRestores(self: *Runtime) bool {
-        return !self.shutting_down and self.agent_runtime.restoreAdmission(null) == .mcp_busy;
-    }
-
     pub fn observeTaskRecoveryAuthority(
         self: *Runtime,
         query: task_runtime.ProjectionAuthorityQuery,
@@ -8082,7 +8047,6 @@ pub const Runtime = struct {
                 if (self.shutting_down) break :capacity .{ .admission = .unavailable };
                 switch (self.agent_runtime.restoreAdmission(releasing_route_id)) {
                     .available => break :capacity .{ .admission = .available },
-                    .mcp_busy => break :capacity .{ .admission = .mcp_busy },
                     .unavailable => break :capacity .{ .admission = .unavailable },
                     .capacity_reached => {},
                 }

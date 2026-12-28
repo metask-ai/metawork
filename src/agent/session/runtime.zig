@@ -1379,9 +1379,10 @@ pub const Runtime = struct {
     /// Replaces one idle Session's complete MCP authority view. Holding the
     /// Runtime mutex across the synchronous ABI call prevents a catalog
     /// refresh, shutdown, or Session release from changing the validated
-    /// Runtime generation while AgentCore copies the selection. A refresh
-    /// under way leaves the published catalog good until it is noted here, as
-    /// for a Session that is created or restored meanwhile.
+    /// Runtime generation while AgentCore copies the selection. A refresh or
+    /// apply under way does not hold it back, as it does not hold back a
+    /// Session that is created or restored: AgentCore answers for the
+    /// selection from the catalog it has.
     pub fn updateSessionMcpSelection(
         self: *Runtime,
         session: *Session,
@@ -1391,8 +1392,6 @@ pub const Runtime = struct {
         defer self.sessions_mutex.unlock(self.io);
         if (self.shutting_down.load(.acquire))
             return error.RuntimeShuttingDown;
-        if (self.mcp_operation.phase == .apply) return error.McpRefreshInProgress;
-
         var found = false;
         for (self.sessions) |entry| if (entry == session) {
             found = true;
@@ -1402,8 +1401,7 @@ pub const Runtime = struct {
         if (selection) |value| {
             if (!mcp_catalog.belongsTo(value, self.mcp_owner_id))
                 return error.McpCatalogBindingMismatch;
-            if (self.mcp_operation.current_generation == null or
-                mcp_catalog.selectionGeneration(value) != self.mcp_operation.current_generation.?)
+            if (!self.acceptsMcpGeneration(mcp_catalog.selectionGeneration(value)))
                 return error.StaleMcpSelection;
         }
 
@@ -1448,14 +1446,8 @@ pub const Runtime = struct {
         return switch (status) {
             .ok => {},
             .busy, .session_handoff_in_progress => error.SessionNotIdle,
-            // AgentCore has what a refresh found a moment before that is noted
-            // here: this selection is of the catalog before, not a wrong one.
-            .mcp_not_refreshed, .invalid_mcp_selection => if (self.mcp_operation.busy())
-                error.McpRefreshInProgress
-            else if (status == .mcp_not_refreshed)
-                error.McpNotRefreshed
-            else
-                error.InvalidMcpSelection,
+            .mcp_not_refreshed => error.McpNotRefreshed,
+            .invalid_mcp_selection => error.InvalidMcpSelection,
             .checkpoint_budget_required => error.McpCheckpointBudgetRequired,
             .out_of_memory, .core_error, .resource_limit => error.McpSelectionUpdateFailed,
             else => unreachable,
@@ -1503,13 +1495,12 @@ pub const Runtime = struct {
     /// Lightweight recovery observation, not a reservation. A rebind may
     /// release its own still-owned route before restoring. Actual restore
     /// revalidates capacity under this mutex after that release.
-    pub const RestoreAdmission = enum { available, capacity_reached, mcp_busy, unavailable };
+    pub const RestoreAdmission = enum { available, capacity_reached, unavailable };
 
     pub fn restoreAdmission(self: *Runtime, releasing_route_id: ?u64) RestoreAdmission {
         self.sessions_mutex.lockUncancelable(self.io);
         defer self.sessions_mutex.unlock(self.io);
         if (self.shutting_down.load(.acquire) or self.runtime == null) return .unavailable;
-        if (self.mcp_operation.phase == .apply and self.mcp_operation.current_generation == null) return .mcp_busy;
         if (releasing_route_id) |route_id| {
             if (route_id == 0) return .unavailable;
             for (self.sessions) |entry| if (entry) |session|
@@ -1895,10 +1886,6 @@ pub const Runtime = struct {
             self.sessions_mutex.unlock(self.io);
             return error.RuntimeShuttingDown;
         };
-        if (self.mcp_operation.phase == .apply and self.mcp_operation.current_generation == null) {
-            self.sessions_mutex.unlock(self.io);
-            return error.McpRefreshInProgress;
-        }
         if (session_options.mcp_selection) |selection| {
             if (!mcp_catalog.belongsTo(selection, self.mcp_owner_id)) {
                 self.sessions_mutex.unlock(self.io);

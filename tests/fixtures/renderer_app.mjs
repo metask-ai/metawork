@@ -109,11 +109,20 @@ try {
     await until(() => there(/workspace$/.test(picker.textContent)));
   }
   // Neither may ever be said, however briefly: that the outcome is unknown, or
-  // that the Task cannot be read and has to be loaded again.
+  // that the Task cannot be read and has to be loaded again. Nor may the
+  // message be anywhere but in the conversation once it is sent: nothing is
+  // ahead of it, whatever it waits for.
   const amiss = new Set();
+  let sent = false;
   const look = () => {
     for (const id of ["input.unknown", "task.retry_load"])
       if (document.body.textContent.includes(t(id))) amiss.add(id);
+    if (document.querySelector(".composer-queue")) amiss.add("queued");
+    const reads = document
+      .querySelector(".ai-conversation-content")
+      ?.textContent.includes(message);
+    if (sent && !reads) amiss.add("not in the conversation");
+    sent ||= reads;
   };
   new window.MutationObserver(look).observe(document.body, {
     childList: true,

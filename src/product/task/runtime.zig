@@ -10002,12 +10002,11 @@ test "approval recovery waits for the observed blocker before admitting one atte
         task: *task_state.Task,
         outcome: Runtime.ApprovalRecoveryOutcome,
         calls: usize = 0,
-        applying: bool = false,
 
         /// The detached change's step, with the restore it asks for coming
         /// to `outcome` as the restore's admission reports it to the change.
         fn advance(self: *@This(), runtime: *Runtime) bool {
-            switch (approval.detachedRecovery(runtime, self.task.durable.id, self.applying)) {
+            switch (approval.detachedRecovery(runtime, self.task.durable.id)) {
                 .unchanged => return false,
                 .changed => return true,
                 .start => {
@@ -10046,20 +10045,12 @@ test "approval recovery waits for the observed blocker before admitting one atte
     blocker.runtime.close_thread.?.join();
     blocker.runtime.close_thread = null;
 
-    // MCP apply can start while waiting for the Session. Re-evaluate it as a
-    // separate blocker without assigning an attempt to either wait.
-    harness.outcome = .{ .waiting = .mcp_apply };
-    harness.applying = true;
-    try std.testing.expect(harness.advance(&runtime));
-    try std.testing.expect(!harness.advance(&runtime));
-    try std.testing.expectEqual(@as(usize, 2), harness.calls);
     harness.outcome = .started;
-    harness.applying = false;
     try std.testing.expect(harness.advance(&runtime));
     try std.testing.expectEqual(@as(?u64, 8), task.approval_change.?.recovery_attempt_id);
     task.runtime.active_operation = .{ .restore = .{ .id = 8 } };
     try std.testing.expect(!harness.advance(&runtime));
-    try std.testing.expectEqual(@as(usize, 3), harness.calls);
+    try std.testing.expectEqual(@as(usize, 2), harness.calls);
 
     task.runtime.active_operation = .none;
     task.approval_change = .{ .revision = 3, .target = .auto_review, .phase = .recovering };
@@ -10070,7 +10061,7 @@ test "approval recovery waits for the observed blocker before admitting one atte
     try std.testing.expect(!harness.advance(&runtime));
 
     task.approval_change = .{ .revision = 3, .target = .auto_review };
-    harness.outcome = .{ .waiting = .mcp_apply };
+    harness.outcome = .{ .waiting = .{ .session_close = 2 } };
     try std.testing.expect(harness.advance(&runtime));
     const waiting_calls = harness.calls;
     task.durable.binding_epoch += 1;
@@ -11578,14 +11569,6 @@ test "Task queue logs a message's waits as they change and nothing after its Run
     // Back to an earlier reason is a change too.
     try Check.logged(&harness, &records, leaves, "task_busy");
 
-    // A message whose Session has to come back first waits while MCP
-    // applies its configuration, and asks for no restore meanwhile (D3).
-    harness.authority.model_rebind_required = true;
-    harness.authority.restore_capacity = .{ .admission = .mcp_busy };
-    try Check.logged(&harness, &records, leaves, "session_recovering");
-    harness.authority.restore_capacity = .{ .admission = .available };
-    harness.authority.model_rebind_required = false;
-
     var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "")};
     defer task.durable.runs = &.{};
     harness.runs = &runs;
@@ -12697,7 +12680,7 @@ test "an approval change whose history capture keeps failing ends or asks for it
     // confirmed write failing every time. Without a live Run the change
     // fails; with one it must restore the committed mode, so it goes on to
     // its restore in the same pass, through the restore's one admission:
-    // refused, the change fails; held back by MCP's apply, it waits on it.
+    // refused, the change fails.
     const Leaf = struct {
         fn ignoreOrder(_: *anyopaque, _: u64) void {}
         fn ignoreRedaction(_: []u8, _: []const u8) bool {
@@ -12708,25 +12691,18 @@ test "an approval change whose history capture keeps failing ends or asks for it
     const Row = struct {
         /// The Run that was live when the mode changed.
         live_run_id: ?u64,
-        /// The Task has a model intent Models resolves, and MCP is applying
-        /// its configuration while the restore is admitted.
-        mcp_applying: bool = false,
-        /// How the change ended; null while it waits on MCP's apply.
-        reason: ?task_state.ApprovalFailureReason,
+        /// How the change ended.
+        reason: task_state.ApprovalFailureReason,
     };
     const rows = [_]Row{
         .{ .live_run_id = null, .reason = .persistence_failed },
         // This Task's model is not authorized: the admission refuses it.
         .{ .live_run_id = 7, .reason = .recovery_failed },
-        .{ .live_run_id = 7, .mcp_applying = true, .reason = null },
     };
     for (rows) |row| {
         var runtime = try Runtime.init(std.testing.allocator, 1);
         defer runtime.deinitStorage();
         var task_fixture = testModelIntentTask();
-        var source_id = "metask".*;
-        var model_id = "target-model".*;
-        if (row.mcp_applying) task_fixture.durable.model_intent = .{ .source_id = &source_id, .model_id = &model_id, .revision = 4 };
         runtime.tasks[0] = &task_fixture;
         defer runtime.tasks[0] = null;
         var records: log.testing.Records = .{ .only = .@"task.approval_steps_exhausted" };
@@ -12746,21 +12722,12 @@ test "an approval change whose history capture keeps failing ends or asks for it
         };
         const facts: protocol.TaskFacts = .{
             .shutting_down = false,
-            .authority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = if (row.mcp_applying) .mcp_busy else .available }, .authority_stable = true, .model_selection_availability = .available },
-            // The intent's target, on no installed binding: a restore.
-            .binding = if (row.mcp_applying) .{ .target = .{
-                .source_id = models_contract.metask_source_id,
-                .model_id = "target-model",
-                .protocol = .anthropic_messages,
-                .base_url = "https://synthetic.invalid/v1",
-                .declared = .{},
-                .source_generation = 1,
-            } } else null,
+            .authority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available },
+            .binding = null,
             .workspace = .available,
             .history_blocked = false,
             .checkpoint_detach_open = true,
             .workspace_catalog = .{ .refused = error.CatalogUnavailable },
-            .mcp_applying = row.mcp_applying,
         };
         _ = runtime.reapApprovalJobs(.{ .lane = lane, .store = null, .shutting_down = false });
         var captures: usize = 0;
@@ -12781,17 +12748,6 @@ test "an approval change whose history capture keeps failing ends or asks for it
                             captures += 1;
                             break :persisted .{ .persist = .{ .failed = error.TaskStoreEncodeFailed } };
                         },
-                        // Models resolves the intent's target.
-                        .resolve_binding => .{ .binding = .{ .candidate = .{ .value = try models_contract.OwnedSourceCandidate.initOwned(
-                            std.testing.allocator,
-                            .metask,
-                            .anthropic_messages,
-                            try std.testing.allocator.dupe(u8, "target-model"),
-                            try std.testing.allocator.dupe(u8, "https://synthetic.invalid/v1"),
-                            1,
-                            try std.testing.allocator.dupe(u8, "target-secret"),
-                            "",
-                        ) } } },
                         else => return error.TestUnexpectedResult,
                     };
                     const settled = runtime.settle(need.ticket, outcome, leaves);
@@ -12805,20 +12761,10 @@ test "an approval change whose history capture keeps failing ends or asks for it
         try std.testing.expectEqual(@as(usize, 0), records.count);
         try std.testing.expect(runtime.restore_command == null);
         try std.testing.expect(runtime.approval_write == null);
-        if (row.reason) |reason| {
-            try std.testing.expect(task.approval_change == null);
-            try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
-            // A failed restore is the only way the change ends recovery_failed.
-            try std.testing.expectEqual(reason, task.approval_result.?.reason.?);
-        } else {
-            // The change waits on MCP's apply with its restore still to come,
-            // and asks for it again once the apply ends.
-            try std.testing.expect(task.approval_result == null);
-            try std.testing.expectEqual(.recovering, task.approval_change.?.phase);
-            try std.testing.expectEqual(.mcp_apply, std.meta.activeTag(task.approval_change.?.recovery_wait.?.reason));
-            try std.testing.expect(task.approval_change.?.recovery_attempt_id == null);
-            try std.testing.expectEqual(.idle, std.meta.activeTag(runtime.step(1, &facts, leaves)));
-        }
+        try std.testing.expect(task.approval_change == null);
+        try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
+        // A failed restore is the only way the change ends recovery_failed.
+        try std.testing.expectEqual(row.reason, task.approval_result.?.reason.?);
     }
 }
 
@@ -13991,12 +13937,10 @@ test "restore filters that could not be borrowed are not unchanged filters" {
         },
         .skill = inputs,
         .mcp = null,
-        .mcp_catalog_generation = null,
     };
     const current: Runtime.RestoreFilters = .{
         .skill = inputs,
         .mcp = null,
-        .mcp_catalog_generation = null,
     };
 
     // The failure a default would have produced: two empty id lists have
