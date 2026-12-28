@@ -17,6 +17,12 @@ let backgroundIssuedAt;
 let backgroundJobId;
 let backgroundPrefix;
 const backgroundWaitMs = mode === "auto-background-timeout" ? 1000 : 60000;
+const shellCrash = (code) =>
+  code === -1073741819 || code === 3221225477
+    ? ", shell crashed (0xC0000005), not command result"
+    : "";
+const backgroundExitDetail = (value, prefix) =>
+  `status=${value.status ?? "missing"}, exit_code=${value.exit_code ?? "missing"}, prefix_stdout_present=${prefix.stdout.length > 0}, prefix_stderr_present=${prefix.stderr.length > 0}${shellCrash(value.exit_code)}`;
 const logWait = (phase, startedAt, status) =>
   console.error(
     `Office Bash timing mode=${mode} phase=${phase} elapsed_ms=${Math.round(performance.now() - startedAt)} status=${status}`,
@@ -232,6 +238,7 @@ const server = createServer(async (request, response) => {
       const result = results.at(-1);
       const value = JSON.parse(result.content);
       if (backgroundJobId) {
+        const exitDetail = backgroundExitDetail(value, backgroundPrefix);
         logWait("background", backgroundIssuedAt, value.status ?? "invalid");
         trace({
           kind: "bash-background-wait", status: value.status ?? "invalid",
@@ -241,21 +248,21 @@ const server = createServer(async (request, response) => {
         if (mode === "auto-background-timeout" && value.status !== "exited")
           writeFileSync(join(workspace, "stop-background"), "");
         if (result.is_error)
-          throw Error(`BashOutput tool error: status=${value.status ?? "invalid"}`);
+          throw Error(`BashOutput tool error: ${exitDetail}`);
         if (value.job_id !== backgroundJobId)
-          throw Error("BashOutput returned a different job_id");
+          throw Error(`BashOutput returned a different job_id: ${exitDetail}`);
         if (value.stdout_truncated !== false || value.stderr_truncated !== false)
-          throw Error("BashOutput returned truncated output");
+          throw Error(`BashOutput returned truncated output: ${exitDetail}`);
         if (value.status === "running") {
           if (value.returned_on !== "deadline" || !Number.isInteger(value.waited_ms) ||
               value.waited_ms < backgroundWaitMs - 100)
-            throw Error(`BashOutput returned before wait deadline: returned_on=${value.returned_on ?? "missing"}, waited_ms=${value.waited_ms ?? "missing"}`);
-          throw Error(`BashOutput did not exit within ${backgroundWaitMs} ms`);
+            throw Error(`BashOutput returned before wait deadline: returned_on=${value.returned_on ?? "missing"}, waited_ms=${value.waited_ms ?? "missing"}, ${exitDetail}`);
+          throw Error(`BashOutput did not exit within ${backgroundWaitMs} ms: ${exitDetail}`);
         }
         if (value.status !== "exited")
-          throw Error(`BashOutput did not exit: status=${value.status ?? "invalid"}`);
+          throw Error(`BashOutput did not exit: ${exitDetail}`);
         if (typeof value.stdout !== "string" || typeof value.stderr !== "string")
-          throw Error("BashOutput exited without output channels");
+          throw Error(`BashOutput exited without output channels: ${exitDetail}`);
         backgroundJobId = undefined;
         backgroundSegments = {
           prefixStdout: backgroundPrefix.stdout,
@@ -315,7 +322,7 @@ const server = createServer(async (request, response) => {
         if (results.length !== 1 || results[0].is_error)
           throw Error("missing long-run tool result");
         if (bash.exit_code !== 0 || bash.stdout !== `round-${lastCommandRequest}`)
-          throw Error("long-run tool result mismatch");
+          throw Error(`long-run tool result mismatch${backgroundResult ? `: ${backgroundExitDetail(bash, { stdout: backgroundSegments.prefixStdout, stderr: backgroundSegments.prefixStderr })}` : ""}`);
       }
       const lastCommand = 500;
       if (commands === lastCommand) {
@@ -339,6 +346,9 @@ const server = createServer(async (request, response) => {
         // Bash invocation success and the child process exit are distinct.
         // A nonzero process exit remains a structured Bash result.
         const expectedExit = mode === "nonzero" ? 7 : 0;
+        const exitDetail = backgroundResult
+          ? backgroundExitDetail(bash, { stdout: backgroundSegments.prefixStdout, stderr: backgroundSegments.prefixStderr })
+          : `exit_code=${bash.exit_code ?? "missing"}${shellCrash(bash.exit_code)}`;
         if (
           result.is_error ||
           (backgroundResult
@@ -346,9 +356,9 @@ const server = createServer(async (request, response) => {
             : bash.schema_version !== "metacodes.bash-result.v2") ||
           bash.exit_code !== expectedExit
         )
-          throw Error(`unexpected process exit classification: expected ${expectedExit}, got ${bash.exit_code}, is_error=${!!result.is_error}, status=${bash.status ?? "direct"}, stderr=${bash.stderr?.slice(0, 1024)}, content=${String(result.content).slice(0, 1024)}`);
+          throw Error(`unexpected process exit classification: expected ${expectedExit}, ${exitDetail}, is_error=${!!result.is_error}, status=${bash.status ?? "direct"}, stderr=${bash.stderr?.slice(0, 1024)}, content=${String(result.content).slice(0, 1024)}`);
         if (mode === "bash-search" && bash.stdout.trim() !== "1:needle")
-          throw Error("Bash search missed the workspace fixture");
+          throw Error(`Bash search missed the workspace fixture${backgroundResult ? `: ${exitDetail}` : ""}`);
         if (["success", "nonzero", "retry", "multi-run", "auto-background-slow"].includes(mode)) {
           const expectedOutput = mode === "nonzero"
             ? "controlled-exit-7"
@@ -361,7 +371,7 @@ const server = createServer(async (request, response) => {
             ...(fileOutput === expectedOutput ? [] : ["file"]),
           ];
           if (mismatches.length)
-            throw Error(`unexpected controlled process output: mismatch=${mismatches.join(",")}, expected_len=${expectedOutput.length}, stdout_len=${typeof bash.stdout === "string" ? bash.stdout.length : "missing"}, stderr_len=${typeof bash.stderr === "string" ? bash.stderr.length : "missing"}, file_len=${fileOutput?.length ?? "missing"}${backgroundSegments ? `, prefix_stdout_len=${backgroundSegments.prefixStdout.length}, suffix_stdout_len=${typeof backgroundSegments.suffixStdout === "string" ? backgroundSegments.suffixStdout.length : "missing"}, prefix_stderr_len=${backgroundSegments.prefixStderr.length}, suffix_stderr_len=${typeof backgroundSegments.suffixStderr === "string" ? backgroundSegments.suffixStderr.length : "missing"}` : ""}, stderr=${String(bash.stderr ?? "").slice(0, 1024)}`);
+            throw Error(`unexpected controlled process output: mismatch=${mismatches.join(",")}, expected_len=${expectedOutput.length}, stdout_len=${typeof bash.stdout === "string" ? bash.stdout.length : "missing"}, stderr_len=${typeof bash.stderr === "string" ? bash.stderr.length : "missing"}, file_len=${fileOutput?.length ?? "missing"}${backgroundSegments ? `, ${backgroundExitDetail(bash, { stdout: backgroundSegments.prefixStdout, stderr: backgroundSegments.prefixStderr })}, prefix_stdout_len=${backgroundSegments.prefixStdout.length}, suffix_stdout_len=${typeof backgroundSegments.suffixStdout === "string" ? backgroundSegments.suffixStdout.length : "missing"}, prefix_stderr_len=${backgroundSegments.prefixStderr.length}, suffix_stderr_len=${typeof backgroundSegments.suffixStderr === "string" ? backgroundSegments.suffixStderr.length : "missing"}` : ""}, stderr=${String(bash.stderr ?? "").slice(0, 1024)}`);
         }
       }
       if (mode === "deny" && existsSync(join(workspace, "denied.txt")))
