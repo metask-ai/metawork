@@ -4702,11 +4702,13 @@ pub const LifecycleWakeLoop = struct {
 /// Its change notifier is counted in `default_wakes`, like the Agent's
 /// event readiness in a default `createTestComposition`.
 pub fn productControlConfiguration() product_control.Configuration {
-    return .{ .change_notifier = default_change_notifier };
+    return .{ .change_notifier = default_change_notifier, .turn_start_wake = default_turn_start_wake };
 }
 
 /// For a configuration a test writes out in full.
 pub const default_change_notifier: product_control.ChangeNotifier = .{ .context = &default_wakes, .wake = ControlWakes.changed };
+/// A test relay with the same nonblocking contract as the app's Adapter.
+pub const default_turn_start_wake: @FieldType(product_control.Configuration, "turn_start_wake") = .{ .context = &default_wakes, .notify_fn = ControlWakes.changed };
 
 /// For a composition a test writes out in full: the Agent's event
 /// readiness counted with `default_change_notifier`.

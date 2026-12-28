@@ -222,8 +222,11 @@ const CatalogJob = struct {
         );
         std.debug.assert(claimed == null);
         self.executeQuery();
+        // Completion can be collected as soon as the state is published.
+        // Keep the wake target locally so the collector may free this job.
+        const notifier = self.notifier;
         self.state.store(.completed, .release);
-        _ = self.notifier.notify();
+        _ = notifier.notify();
     }
 
     fn executeQuery(self: *CatalogJob) void {
@@ -254,6 +257,7 @@ const CatalogJob = struct {
 
     fn cancel(context: *anyopaque) void {
         const self: *CatalogJob = @ptrCast(@alignCast(context));
+        const notifier = self.notifier;
         const prior = self.state.cmpxchgStrong(
             .queued,
             .cancelled,
@@ -261,7 +265,7 @@ const CatalogJob = struct {
             .acquire,
         );
         std.debug.assert(prior == null);
-        _ = self.notifier.notify();
+        _ = notifier.notify();
     }
 
     fn deinit(self: *CatalogJob) void {
@@ -837,7 +841,7 @@ pub const Runtime = struct {
 
     /// The caller has completed all local source checks on its bounded
     /// reader. This method only installs a link-only query job.
-    pub fn prepareWorkspaceCatalogDetached(self: *Runtime, id: u64, epoch: u64, discovered: *sources.Discovery, notifier: ports.Notifier) Error!DetachedPreparation {
+    pub fn prepareWorkspaceCatalogDetached(self: *Runtime, id: u64, epoch: u64, discovered: *sources.Discovery, source_lifetime: ?agent.CatalogSourceLifetime, notifier: ports.Notifier) Error!DetachedPreparation {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace = self.findWorkspace(id) orelse return error.UnknownWorkspace;
         if (workspace.epoch != epoch) return error.WorkspaceEpochMismatch;
@@ -860,7 +864,9 @@ pub const Runtime = struct {
         errdefer job.deinit();
         job.notifier = notifier;
         if (discovered.builtin == .checked) {
-            if (self.ports.source_roots.builtin_lifetime) |lifetime| {
+            // Keep the pin used by the reader, even if a newer built-in
+            // source replaced Skill's current one while discovery ran.
+            if (source_lifetime) |lifetime| {
                 lifetime.retain() catch return error.CatalogUnavailable;
                 job.source_lifetime = lifetime;
             }
@@ -2790,7 +2796,7 @@ test "Run preparation can hand its one query to a short-lived caller" {
         .canonical_root = try std.testing.allocator.dupe(u8, "/workspace"),
     }, harness.budget());
     var discovered: sources.Discovery = .{ .allocator = std.testing.allocator, .default_user = .missing, .default_workspace = .missing };
-    const prepared = try runtime.prepareWorkspaceCatalogDetached(9, 1, &discovered, runtime.ports.notifier);
+    const prepared = try runtime.prepareWorkspaceCatalogDetached(9, 1, &discovered, null, runtime.ports.notifier);
     try std.testing.expect(prepared.job != null);
     try std.testing.expect(try runtime.workspacePreparation(9, 1, prepared.generation) == .pending);
     prepared.job.?.execute_fn(prepared.job.?.context);
@@ -4055,6 +4061,33 @@ const TestSourceLifetime = struct {
         self.references -= 1;
     }
 };
+
+test "detached query keeps the reader's built-in pin after the current source changes" {
+    var old_source: TestSourceLifetime = .{};
+    var new_source: TestSourceLifetime = .{};
+    var harness: TestHarness = .{};
+    var runtime = try testRuntime(&harness);
+    defer runtime.deinit();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    try runtime.registerWorkspaceOwned(.{ .id = 9, .epoch = 1, .catalog_authorized = true, .canonical_root = try std.testing.allocator.dupe(u8, root) }, harness.budget());
+    // The reader owns one pin for its local source scan. Skill has already
+    // switched to a newer source by the time it accepts the query.
+    try old_source.port().retain();
+    runtime.ports.source_roots.builtin_lifetime = new_source.port();
+    var discovered: sources.Discovery = .{ .allocator = std.testing.allocator, .builtin = .checked, .default_user = .missing, .default_workspace = .missing };
+    const prepared = try runtime.prepareWorkspaceCatalogDetached(9, 1, &discovered, old_source.port(), runtime.ports.notifier);
+    try std.testing.expect(prepared.job != null);
+    try std.testing.expectEqual(@as(usize, 3), old_source.references);
+    old_source.port().release();
+    prepared.job.?.execute_fn(prepared.job.?.context);
+    try std.testing.expectEqual(old_source.port().context, harness.last_source_lifetime.?.context);
+    _ = runtime.sync(harness.budget(), test_snapshot_limits, null);
+    try std.testing.expectEqual(@as(usize, 1), old_source.references);
+    try std.testing.expectEqual(@as(usize, 1), new_source.references);
+}
 
 test "builtin job freezes its source pin and query failure releases that exact version" {
     var first: TestSourceLifetime = .{};

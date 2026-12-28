@@ -875,6 +875,7 @@ test "a Run whose Core reports nothing shows running: its worker wakes Control a
     }
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
@@ -947,6 +948,7 @@ test "a compaction shows compacting as soon as its worker starts it: the wake co
     }
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
@@ -1752,6 +1754,7 @@ test "a message inserted while the reviewer holds a request, or before it takes 
         var spy: AnnouncementSpy = .{};
         var configuration = productControlConfiguration();
         configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+        configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
         configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
         configuration.run_notifier = spy.notifier();
         const scenario = try ReviewScenario.initPermission(configuration, 2, if (before_review) .ui_wait_repeated else .ui_wait, false, .auto_review, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes });
@@ -1811,6 +1814,7 @@ test "an inserted message drops each step asked about before the model saw it, a
         var configuration = productControlConfiguration();
         configuration.task_persistence = persistence.capability();
         configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+        configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
         configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
         configuration.run_notifier = spy.notifier();
         const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, true, mode, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes, .requests = 3, .adopt_before_request = 2 });
@@ -1861,6 +1865,7 @@ test "stopping on one request of a batch stops the Run, though Core goes on to a
         var transport: ReviewerTransport = .{};
         var configuration = productControlConfiguration();
         configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+        configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
         configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
         const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, true, mode, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes, .requests = requests });
         defer scenario.deinit();
@@ -1917,6 +1922,7 @@ test "a step asked about once the model saw the inserted message is kept, though
     var held: ReceiptAfterRequest = .{};
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &held.wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &held.wakes, .notify_fn = ControlWakes.changed };
     const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, true, .manual, null, .{
         .event_ready = .{ .context = &held, .notify_fn = ReceiptAfterRequest.eventReady },
         .requests = 1,
@@ -2853,6 +2859,7 @@ fn driveModeSwitchAudit(phase: AuditPhase) !task_state.UiRecord {
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
     configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 }, configuration);
     defer control.deinit();
     defer transport.released.store(true, .release);
@@ -3026,6 +3033,7 @@ test "every way Product ends a request writes a review audit its own history and
     var wakes: ControlWakes = .{};
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, false, .manual, "\"currentRunPhase\":\"waiting_ui\"", .{ .arguments_json = "{\"command\":\"git status\"}", .wakes = &wakes });
     defer scenario.deinit();
     defer fake_core.releaseControlled();
@@ -3049,6 +3057,7 @@ test "a request handed straight to a person never shows an earlier request's rev
     var configuration = clock.configuration();
     configuration.directories.sensitive_places = &test_places;
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, false, .manual, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes });
     defer scenario.deinit();
     defer fake_core.releaseControlled();
@@ -3992,6 +4001,7 @@ test "Saved Workspace selection restores usable Manual roots without a picker" {
     {
         var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .task_persistence = persistence.capability(),
         });
@@ -4005,6 +4015,7 @@ test "Saved Workspace selection restores usable Manual roots without a picker" {
     var probe: WorkspaceSkillQueryProbe = .{};
     var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home },
         .task_persistence = persistence.capabilityRestored(restored_bytes),
     });
@@ -4043,7 +4054,7 @@ test "Saved Workspace selection rejects missing and non-directory roots after re
     const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 };
     var workspace_id: u64 = undefined;
     {
-        var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .change_notifier = default_change_notifier, .task_persistence = persistence.capability() });
+        var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .change_notifier = default_change_notifier, .turn_start_wake = fixture.default_turn_start_wake, .task_persistence = persistence.capability() });
         defer original.deinit();
         workspace_id = try original.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
     }
@@ -4055,7 +4066,7 @@ test "Saved Workspace selection rejects missing and non-directory roots after re
             var file = try tmp.dir.createFile(std.testing.io, "saved", .{});
             file.close(std.testing.io);
         }
-        var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .change_notifier = default_change_notifier, .task_persistence = persistence.capabilityRestored(saved) });
+        var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .change_notifier = default_change_notifier, .turn_start_wake = fixture.default_turn_start_wake, .task_persistence = persistence.capabilityRestored(saved) });
         defer restored.deinit();
         try std.testing.expectError(error.WorkspaceUnavailable, restored.workspace.taskCreateAuthority(workspace_id, try restored.workspaceEpoch(workspace_id), false));
         try expectWorkspaceSkillProjection(&restored, workspace_id, false);
@@ -4093,6 +4104,7 @@ test "Automatic catalog refresh uses personal discovery before and after restart
             .max_runs_per_task = 1,
         }, .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = if (restore_workspace) null else &automatic_root },
             .task_persistence = if (restore_workspace) persistence.capabilityRestored(restored_bytes.?) else persistence.capability(),
             .skill_enablement = .{ .file_store = &enablement_store },
@@ -4187,6 +4199,7 @@ test "Product ownership: what an Automatic Task's first catalog comes to (S12 ta
             .max_runs_per_task = 1,
         }, .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = if (row.home) home else null, .testing_automatic_workspace_root = &automatic_root },
             .skill_enablement = .{ .file_store = &enablement_store },
         });
@@ -4232,6 +4245,7 @@ test "Automatic deletion retains Workspace authority until the catalog worker dr
         .max_runs_per_task = 1,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
         .skill_enablement = .{ .file_store = &enablement_store },
     });
@@ -4290,6 +4304,7 @@ test "Skill source authorization returns after close failures and checkpoint int
             .max_runs_per_task = 1,
         }, .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .task_persistence = persistence.capability(),
             .checkpoint_store = .{ .file_store = &checkpoint_store },
@@ -5041,6 +5056,7 @@ test "Task model rebind confirms a full target connection and restores the origi
         var records: product_control.TestSupport.RunLog = .{ .only = .@"task.recovery_finished" };
         configuration.log_sink = records.sink();
         configuration.change_notifier = .{ .context = &wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
+        configuration.turn_start_wake = .{ .context = &wake_loop, .notify_fn = fixture.LifecycleWakeLoop.wake };
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = persistence.capability();
         if (unknown) configuration.task_persistence.resolve_commit_fn = struct {
@@ -5505,6 +5521,7 @@ test "Task model rebind candidate close releases an earlier shared writer waiter
     var barrier = Barrier{ .persistence = .{ .storage = bytes } };
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
+    configuration.turn_start_wake = .{ .context = &wake_loop, .notify_fn = fixture.LifecycleWakeLoop.wake };
     configuration.directories.canonical_user_home = home;
     configuration.task_persistence = .{ .context = &barrier, .enabled = true, .commit_fn = Barrier.save, .confirmed_commit_fn = Barrier.save };
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
@@ -5690,6 +5707,7 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
         var records: product_control.TestSupport.RunLog = .{ .only = .@"task.recovery_finished" };
         configuration.log_sink = records.sink();
         configuration.change_notifier = .{ .context = &wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
+        configuration.turn_start_wake = .{ .context = &wake_loop, .notify_fn = fixture.LifecycleWakeLoop.wake };
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = persistence.capability();
         configuration.checkpoint_store = .{ .file_store = &checkpoints };
@@ -7594,6 +7612,7 @@ test "personal Skill installation and removal refresh the subscribed Composer ca
     var enablement: product_skill.enablement.FileStore = .{ .file = enablement_path.file(.skill_enablement) };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{}, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
         .skill_enablement = .{ .file_store = &enablement },
         .skill_management = .{ .file_store = &management, .staging_root = home },
@@ -7867,6 +7886,7 @@ test "definite descriptor failure preserves terminal history and leaves a recove
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -7974,6 +7994,7 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -8728,6 +8749,7 @@ const ScheduledApproval = struct {
         configuration.unattended_wait_timer = self.clock.timer();
         configuration.run_notifier = .{ .context = self, .enabled = true, .notify_fn = announce };
         configuration.change_notifier = .{ .context = &self.wakes, .wake = ControlWakes.changed };
+        configuration.turn_start_wake = .{ .context = &self.wakes, .notify_fn = ControlWakes.changed };
         self.control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, self.runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 1,
@@ -9224,6 +9246,7 @@ test "a scheduled run waits on its approval, ends it unanswered at the limit, an
             .run_clock = .{ .context = &clock, .now_unix_ms_fn = UnattendedClock.nowUnixMs },
             .unattended_wait_timer = clock.timer(),
             .change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed },
+            .turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed },
         },
     );
     defer control.deinit();
@@ -9383,6 +9406,7 @@ test "a plan due again while its previous run waits on an approval ends that wai
             .run_clock = .{ .context = &clock, .now_unix_ms_fn = UnattendedClock.nowUnixMs },
             .unattended_wait_timer = clock.timer(),
             .change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed },
+            .turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed },
         },
     );
     defer control.deinit();
@@ -9478,6 +9502,7 @@ test "scheduled admission rejects an unconfigured Task persistence capability" {
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
@@ -9549,6 +9574,7 @@ test "scheduled durable admission failure does not block an interactive Product 
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
@@ -9636,6 +9662,7 @@ fn expectScheduledAdmissionOutcomeUnknownRecovery(store_candidate: bool) !void {
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
@@ -9783,6 +9810,7 @@ test "interactive Product Task remains accepted when history commit outcome is u
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .task_persistence = task_persistence.capability(),
         },
@@ -9854,6 +9882,7 @@ test "a message queued behind an unknown history write starts once the writer re
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .task_persistence = task_persistence.capability(),
             .history_readback_timer = .{ .context = &timer, .enabled = true, .arm_after = Timer.arm, .cancel = Timer.cancel },
@@ -9934,7 +9963,7 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
             .max_tasks = 1,
             .max_runs_per_task = 3,
         },
-        .{ .change_notifier = default_change_notifier, .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .change_notifier = default_change_notifier, .turn_start_wake = fixture.default_turn_start_wake, .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
     defer control.deinit();
     try installControlExecution(&control);
@@ -10245,6 +10274,7 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
             .attachment_store = &attachment_store,
@@ -10338,6 +10368,7 @@ test "an explicit Run behind a waiting message reports what its own admission me
         .max_runs_per_task = 3,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home },
         .skill_enablement = .{ .file_store = &skill_enablement_store },
     });
@@ -10394,6 +10425,7 @@ test "Skill input is accepted once while fresh preparation waits and failed fres
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -10526,6 +10558,7 @@ test "Workspace incomplete catalog refresh preserves the committed last-good aut
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -10579,6 +10612,7 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     configuration.log_sink = records.sink();
     configuration.task_persistence = persistence.capability();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 3 }, configuration);
     defer control.deinit();
     try installControlExecution(&control);
@@ -11552,6 +11586,7 @@ test "a plan's Runs use the plan's own effort, whatever is chosen elsewhere" {
         .max_runs_per_task = 1,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .testing_automatic_workspace_root = &automatic_root },
         .schedule_timer = schedule_support.timer(),
         .schedule_persistence = schedule_support.persistence(),
@@ -11770,6 +11805,7 @@ test "automatic Workspace admission is Task-owned with explicit Skill unavailabi
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .completion_factory = .{ .create_fn = fixture.createCompletion },
             .task_persistence = persistence.capability(),
@@ -11936,7 +11972,7 @@ test "automatic Workspace creation rolls back record and empty directory on Sess
             .max_tasks = 2,
             .max_runs_per_task = 1,
         },
-        .{ .change_notifier = default_change_notifier, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .change_notifier = default_change_notifier, .turn_start_wake = fixture.default_turn_start_wake, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
     defer control.deinit();
     try installControlExecution(&control);
@@ -11992,6 +12028,7 @@ fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurre
         .schedule_persistence = schedule.persistence(),
         .task_persistence = history.capability(),
         .change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed },
+        .turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed },
     });
     defer control.deinit();
     var vault: TaskModelsVault = .{};
@@ -12117,6 +12154,7 @@ test "Text schedule updates preserve historical Task profiles and create fresh a
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{
                 .automatic_workspace_system_root = root_a_storage[0..root_a_len],
                 .automatic_workspace_configuration_store = &automatic_configuration,
@@ -12306,6 +12344,7 @@ test "schedule rejection retains the automatic Task created before a full Run qu
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .log_sink = records.sink(),
             .schedule_timer = schedule_support.timer(),
@@ -12387,6 +12426,7 @@ test "Workspace reauthorization reschedules the latest catalog query" {
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -12458,6 +12498,7 @@ test "Product Control rejects stale Skill identity before Session or Run mutatio
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -12544,6 +12585,7 @@ test "Product Control refreshes an idle Task from committed policy after an enab
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -14899,6 +14941,7 @@ test "Product Control manual compact wakes Control after releasing its last work
     }
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -15316,6 +15359,7 @@ fn expectWorkerFailureCoverage(compact_operation: bool) !void {
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
@@ -16368,7 +16412,7 @@ test "expanded text and file limits reach AgentCore intact and reject overflow b
             .max_tasks = 1,
             .max_runs_per_task = 2,
         },
-        .{ .change_notifier = default_change_notifier, .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .change_notifier = default_change_notifier, .turn_start_wake = fixture.default_turn_start_wake, .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
     defer control.deinit();
     try installControlExecution(&control);
@@ -17259,6 +17303,7 @@ test "recovery binding confirmation retains candidates and never writes on the m
         defer checkpoint_store.deinit();
         var configuration = productControlConfiguration();
         configuration.change_notifier = .{ .context = &wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
+        configuration.turn_start_wake = .{ .context = &wake_loop, .notify_fn = fixture.LifecycleWakeLoop.wake };
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = history.capability(null);
         configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
@@ -18321,6 +18366,7 @@ test "a Skill's Run makes way for a message with files, and that one for a Skill
         .max_runs_per_task = 4,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home },
         .skill_enablement = .{ .file_store = &skill_enablement_store },
         .attachment_store = &attachment_store,
@@ -20687,6 +20733,7 @@ test "a follow-up's Skill step and the Run admission after it each give back the
         .max_runs_per_task = 3,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home },
         .skill_enablement = .{ .file_store = &skill_enablement_store },
     });
@@ -20834,6 +20881,7 @@ test "built-in source replacement keeps canonical Task catalog pinned until expl
         .max_runs_per_task = 1,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home },
         .skill_enablement = .{ .file_store = &enablement_store },
     });
@@ -20936,6 +20984,7 @@ test "an approval change whose recovery opens a new Session commits its mode wit
     var history: TaskPersistenceProbe = .{};
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     configuration.directories.canonical_user_home = home;
     configuration.task_persistence = history.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
@@ -21643,6 +21692,156 @@ fn runInstructionTurn(control: *product_control.Runtime, task_id: u64, text: []c
     return run;
 }
 
+const TemporarilyUnreadableProject = struct {
+    fn read(_: ?*anyopaque, _: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+        return .{ .observation = .{ .failed = .io_error }, .outcome = .{ .unreadable = .io_error }, .transient = true };
+    }
+};
+
+fn waitInstructionQuestion(control: *product_control.Runtime, task_id: u64) !void {
+    var wakes = beginControlWait(control);
+    while (true) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (control.turn_start_reads.currentWait(task_id)) |wait| if (wait.question) return;
+        try wakes.next();
+    }
+}
+
+test "sending without unreadable project rules refuses an old project profile but can be resent" {
+    for ([_]bool{ true, false }) |had_project| {
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var files = try InstructionFiles.init();
+        defer files.deinit();
+        try files.write(InstructionFiles.global_path, "Global rule.");
+        if (had_project) try files.write(InstructionFiles.project_path, "Project rule.");
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = files.home;
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 4,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        _ = try runInstructionTurn(&control, task_id, "first");
+        const original_profile = instructionProfile();
+        const previous_runs = fake_core.run_calls;
+        const original_project_read = control.turn_start_reads.ops.project_fn;
+        control.turn_start_reads.ops.project_fn = TemporarilyUnreadableProject.read;
+        const accepted = try control.sendInput("unreadable-project", task_id, .{ .text = "keep this message" });
+        try std.testing.expectEqual(.accepted, accepted.outcome);
+        try waitInstructionQuestion(&control, task_id);
+        const revision = control.turn_start_reads.currentWait(task_id).?.revision;
+        fake_core.lock();
+        fake_core.forced_prompt_status = wire.STATUS_OUT_OF_MEMORY;
+        fake_core.unlock();
+        try std.testing.expect(control.answerTurnStart(task_id, "unreadable-project", revision, .continue_without));
+        const task = control.testTask(task_id).?;
+        var wakes = beginControlWait(&control);
+        while (true) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (task.input_submissions.items.len != 0 and task.input_submissions.items[0].state != .waiting) break;
+            try wakes.next();
+        }
+        if (had_project) {
+            const returned = task.input_submissions.items[0];
+            try std.testing.expectEqual(.failed, returned.state);
+            try std.testing.expectEqual(task_state.SendInputReason.admission_failed, returned.reason.?);
+            try std.testing.expectEqualStrings("keep this message", returned.input.text.value);
+            try std.testing.expect(returned.retry_payload != null);
+            try std.testing.expectEqual(previous_runs, fake_core.run_calls);
+            try std.testing.expect(std.meta.eql(original_profile, instructionProfile()));
+            fake_core.lock();
+            fake_core.forced_prompt_status = null;
+            fake_core.unlock();
+            control.turn_start_reads.ops.project_fn = original_project_read;
+            const recovered = try runInstructionTurn(&control, task_id, "after recovery");
+            try std.testing.expectEqual(task_state.product_instructions.State.applied, recovered.instructions.?.project.?.state);
+            try std.testing.expect(instructionProfile().find("host:user-instructions-project") != null);
+        } else {
+            try std.testing.expectEqual(previous_runs + 1, fake_core.run_calls);
+            try std.testing.expect(instructionProfile().find("host:user-instructions-project") == null);
+            control.turn_start_reads.ops.project_fn = original_project_read;
+        }
+    }
+}
+
+test "a workspace file removed after reference staging returns the message before a model request" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/note.txt", .data = "a staged file" });
+    const store_root = try std.fs.path.join(std.testing.allocator, &.{ files.home, "attachments" });
+    defer std.testing.allocator.free(store_root);
+    var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
+    defer store.deinit();
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    configuration.attachment_store = &store;
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 2,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    const workspace_id = control.testTask(task_id).?.durable.workspace_id;
+    const workspace_epoch = control.testTask(task_id).?.durable.workspace_epoch;
+    const staged_id = try control.prepareAttachmentAdd();
+    try control.beginAttachmentReference(41, staged_id, .{ .file = .{ .workspace = .{
+        .task_id = task_id,
+        .workspace_id = workspace_id,
+        .workspace_epoch = workspace_epoch,
+        .path = "note.txt",
+    } } });
+    const Capture = struct {
+        done: bool = false,
+        id: u64 = 0,
+        fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.done = true;
+            if (result == .ready) self.id = result.ready[0].id;
+        }
+    };
+    var capture: Capture = .{};
+    var wakes = beginControlWait(&control);
+    while (!capture.done) {
+        control.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
+        if (!capture.done) try wakes.next();
+    }
+    try std.testing.expect(capture.id != 0);
+    try files.tmp.dir.deleteFile(std.testing.io, "workspace/note.txt");
+    const sent = try control.sendInput("missing-reference", task_id, .{ .multimodal = .{ .text = "read the file", .attachment_ids = &.{capture.id} } });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    const task = control.testTask(task_id).?;
+    var settled = beginControlWait(&control);
+    while (true) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.input_submissions.items.len != 0 and task.input_submissions.items[0].state == .cancelled) break;
+        try settled.next();
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake_core.run_calls);
+    try std.testing.expect(task.input_submissions.items[0].retry_payload != null);
+    try std.testing.expectEqualStrings("read the file", task.input_submissions.items[0].input.multimodal.text.?);
+}
+
 test "a Run carries the user's instruction files, and a later Run replaces them only when a file changed" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
@@ -21811,6 +22010,7 @@ test "a working directory that is not explicitly trusted, and a scheduled Task, 
         .max_runs_per_task = 1,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = files.home, .testing_automatic_workspace_root = &automatic_root },
         .schedule_timer = schedule_support.timer(),
         .schedule_persistence = schedule_support.persistence(),
@@ -22364,6 +22564,7 @@ const RecoveryContract = struct {
         self.vault = .{};
         self.configuration = productControlConfiguration();
         self.configuration.change_notifier = .{ .context = &self.wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
+        self.configuration.turn_start_wake = .{ .context = &self.wake_loop, .notify_fn = fixture.LifecycleWakeLoop.wake };
         self.configuration.directories.canonical_user_home = self.home;
         self.configuration.task_persistence = self.held.capability();
         self.configuration.checkpoint_store = .{ .file_store = &self.checkpoints };

@@ -839,6 +839,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.interrupt_with_input, .function = interruptWithInput },
             .{ .name = commands.withdraw_input, .function = withdrawInput },
             .{ .name = commands.stop_input, .function = stopInput },
+            .{ .name = commands.answer_turn_start, .function = answerTurnStart },
             .{ .name = commands.delete_input, .function = deleteInput },
             .{ .name = commands.recover_run, .function = recoverRun },
             .{ .name = commands.restart_execution, .function = restartExecution },
@@ -5463,6 +5464,30 @@ pub const Dispatcher = struct {
         const outcome = control.stopTaskInput(task_id, operation_id);
         self.notifyCommitted();
         return encodeQueuedInputResult(output, task_id, operation_id, "stopped", if (outcome == .stopped) null else @tagName(outcome));
+    }
+
+    fn answerTurnStart(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskTurnStartAnswer, invocation.request.payload);
+        defer parsed.deinit();
+        const request = parsed.value;
+        const task_id = try handlers.parseWireId(request.taskId);
+        const revision = try handlers.parseWireId(request.revision);
+        if (task_id == 0 or revision == 0) return error.InvalidBridgePayload;
+        try handlers.validateInputOperationId(request.operationId);
+        const answer: product_control.Runtime.TurnStartAnswer = if (std.mem.eql(u8, request.answer, "retry"))
+            .retry
+        else if (std.mem.eql(u8, request.answer, "continue_without"))
+            .continue_without
+        else
+            return error.InvalidBridgePayload;
+        const control = try self.requireProductControl();
+        const accepted = control.answerTurnStart(task_id, request.operationId, revision, answer);
+        if (accepted) self.notifyCommitted();
+        return encodeQueuedInputResult(output, task_id, request.operationId, "answered", if (accepted) null else "stale");
     }
 
     fn deleteInput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {

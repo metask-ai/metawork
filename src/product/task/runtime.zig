@@ -1148,6 +1148,8 @@ pub const ProjectionEffects = struct {
     file_open: ?task_view.FileOpen = null,
     catalog: task_view.CatalogProjection,
     max_pending_ui_json_bytes: usize,
+    /// Process-local turn start state, owned and serialized by Control.
+    turn_start_fn: ?*const fn (*anyopaque, u64, *std.Io.Writer) task_view.Error!void = null,
     /// The Office component's facts, for the card of the Task's request.
     office: office_request.Facts = .{},
 
@@ -6063,6 +6065,17 @@ pub const Runtime = struct {
         return task_state.submissionHasExecution(task, operation_id);
     }
 
+    /// Whether a turn-start reader still belongs to the queue head that
+    /// requested it. A failed, stopped or restarted message cannot use a
+    /// late filesystem result.
+    pub fn turnStartInputPending(self: *const Runtime, task_id: u64, operation_id: []const u8) bool {
+        const task = self.findConst(task_id) orelse return false;
+        for (task.input_submissions.items) |record| {
+            if (record.state == .waiting and std.mem.eql(u8, operation_id, record.submission.operationId())) return true;
+        }
+        return false;
+    }
+
     /// Bounds both returned bytes and matching work. Positions visit fields, not
     /// a copied corpus; live streaming output is never searchable.
     pub fn writeSearchProjection(self: *const Runtime, writer: *std.Io.Writer, text: task_view.TextProjection, query: []const u8, after: ?SearchCursor, revision: u64, security_epoch: u64) (task_view.Error || error{InvalidViewRequest})!void {
@@ -6426,6 +6439,11 @@ pub const Runtime = struct {
             .run_end = end,
             .file_references = self.allocator,
         });
+        writer.writeAll(",\"turnStart\":") catch return error.SnapshotTooLarge;
+        if (effects.turn_start_fn) |write_turn_start|
+            try write_turn_start(effects.context, task_id, writer)
+        else
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
         // The card of the Task's Office request, under the Run that raised
         // it. Continuing is a message: what would refuse one refuses it.
         writer.writeAll(",\"officeRequest\":") catch return error.SnapshotTooLarge;

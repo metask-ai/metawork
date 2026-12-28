@@ -130,6 +130,9 @@ const TASK_CAPABILITIES = [
   "task/runtime.zig:FileChangeDiffEffects",
   "task/runtime.zig:FileReaderPreparation",
   "task/runtime.zig:TextProjection",
+  // Control's process-local turn-start fact is written only into the Task
+  // projection; this callback cannot enter a Task transition.
+  "task/runtime.zig:ProjectionEffects.turn_start_fn",
   "task/runtime.zig:RedactionEffects",
   "task/runtime.zig:MetaskUnauthorizedSink",
   // How a Session's close gets its thread: Application starts it on a

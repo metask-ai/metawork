@@ -36,7 +36,7 @@ pub const Wake = struct {
 pub const Ops = struct {
     context: ?*anyopaque = null,
     read_fn: *const fn (?*anyopaque, std.Io, std.mem.Allocator, []const u8, ?[]const u8) anyerror!instructions.SourceResult = read,
-    project_fn: *const fn (?*anyopaque, std.Io, std.mem.Allocator, []const u8, []const u8, ?instructions.Observation, ?instructions.Fingerprint) anyerror!instructions.SourceResult = project,
+    project_fn: *const fn (?*anyopaque, std.Io, std.mem.Allocator, []const u8, []const u8, ?instructions.Observation, ?instructions.Fingerprint, bool) anyerror!instructions.SourceResult = project,
     probe_fn: *const fn (?*anyopaque, std.Io, []const u8) anyerror!void = probe,
     discover_fn: *const fn (?*anyopaque, std.Io, std.mem.Allocator, []const u8, ?[]const u8) anyerror!sources.Discovery = discover,
 
@@ -44,8 +44,8 @@ pub const Ops = struct {
         return instructions.readOne(io, allocator, path, root);
     }
 
-    fn project(_: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: []const u8, global: ?instructions.Observation, installed: ?instructions.Fingerprint) anyerror!instructions.SourceResult {
-        return instructions.readProjectForTurn(io, allocator, path, root, global, installed, false);
+    fn project(_: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: []const u8, global: ?instructions.Observation, installed: ?instructions.Fingerprint, unattended: bool) anyerror!instructions.SourceResult {
+        return instructions.readProjectForTurn(io, allocator, path, root, global, installed, unattended);
     }
 
     fn probe(_: ?*anyopaque, io: std.Io, root: []const u8) anyerror!void {
@@ -91,6 +91,7 @@ pub const Config = struct {
     binding_epoch: u64 = 0,
     identity: protocol.TurnStartIdentity = .command,
     manual: bool = false,
+    unattended: bool = false,
     trusted: bool = false,
     references: []const file_target.Location = &.{},
     builtin_root: ?[]const u8 = null,
@@ -123,6 +124,7 @@ pub const Job = struct {
     workspace_epoch: u64,
     binding_epoch: u64,
     manual: bool,
+    unattended: bool,
     installed: ?instructions.Fingerprint,
     identity: protocol.TurnStartIdentity,
     paths: instructions.Paths,
@@ -160,7 +162,6 @@ pub const Job = struct {
         var paths = try instructions.resolveTaskPaths(allocator, if (config.home != null) home else null, .{
             .root = root,
             .manual = config.manual,
-            .installed = config.installed,
             .explicitly_trusted = config.trusted,
         });
         errdefer paths.deinit(allocator);
@@ -196,6 +197,8 @@ pub const Job = struct {
             .workspace_epoch = config.workspace_epoch,
             .binding_epoch = config.binding_epoch,
             .manual = config.manual,
+            .unattended = config.unattended,
+            .installed = config.installed,
             .identity = config.identity,
             .paths = paths,
             .references = references,
@@ -249,6 +252,7 @@ pub const Job = struct {
                 entry.root,
                 self.global_observation,
                 self.installed,
+                self.unattended,
             ) catch instructions.SourceResult.unavailable();
         }
         self.publish(.references);
@@ -668,7 +672,7 @@ test "a disconnected directory is isolated before catalog discovery" {
             return .{ .observation = .absent, .outcome = .absent };
         }
 
-        fn project(context: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: []const u8, _: ?instructions.Observation, _: ?instructions.Fingerprint) anyerror!instructions.SourceResult {
+        fn project(context: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: []const u8, _: ?instructions.Observation, _: ?instructions.Fingerprint, _: bool) anyerror!instructions.SourceResult {
             return read(context, io, allocator, path, root);
         }
 
@@ -939,21 +943,15 @@ test "reader revocation does not wait for a host wake" {
     const relay = try std.Thread.spawn(.{}, Harness.relay, .{&harness});
     const reader = try std.Thread.spawn(.{}, Harness.reader, .{&wake});
     // A real Host wake remains behind host_lock. The revocation must finish
-    // first. The bounded release below makes a regression fail, not hang.
+    // first. With a direct Host callback the reader holds the revocation
+    // lock while waiting on host_lock; the timed event fails the test.
     harness.posted.waitUncancelable(std.testing.io);
     const revoker = try std.Thread.spawn(.{}, Harness.revoke, .{ &harness, &wake });
-    var safe = false;
-    for (0..100) |_| {
-        if (harness.revoked.isSet()) {
-            safe = true;
-            break;
-        }
-        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
-    }
+    const revoked = harness.revoked.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .boot } });
     harness.host_lock.unlock(std.testing.io);
     reader.join();
     revoker.join();
     relay.join();
-    try std.testing.expect(safe);
+    try revoked;
     try std.testing.expect(harness.delivered.isSet());
 }

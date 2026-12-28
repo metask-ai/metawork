@@ -461,7 +461,36 @@ fn probeAbsentProject(io: std.Io, workspace: []const u8) Opened {
         .transient = err == error.FileNotFound or err == error.NotDir or handle.disconnectedError(err),
     };
     if (stat.kind != .directory) return .{ .observation = .{ .failed = .io_error }, .transient = true };
+    // ENOENT from the earlier absolute open is not enough when a removable
+    // Workspace can move between that open and this directory check. A
+    // dangling in-root link still has the old absent meaning.
+    if (!sameProjectRoot(io, workspace, stat.inode)) return .{ .observation = .{ .failed = .io_error }, .transient = true };
     return .{ .observation = .absent };
+}
+
+fn sameProjectRoot(io: std.Io, workspace: []const u8, inode: std.Io.File.INode) bool {
+    var current = std.Io.Dir.openDirAbsolute(io, workspace, .{ .follow_symlinks = false }) catch return false;
+    defer current.close(io);
+    const now = current.stat(io) catch return false;
+    return now.kind == .directory and now.inode == inode;
+}
+
+test "an absent project file is not certified by a displaced directory" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "workspace");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var held = try std.Io.Dir.openDirAbsolute(std.testing.io, path, .{ .follow_symlinks = false });
+    defer held.close(std.testing.io);
+    const inode = (try held.stat(std.testing.io)).inode;
+    tmp.dir.rename("workspace", tmp.dir, "elsewhere", std.testing.io) catch |err| {
+        if (builtin.os.tag == .windows and (err == error.AccessDenied or err == error.PermissionDenied or err == error.InUse)) return error.SkipZigTest;
+        return err;
+    };
+    try std.testing.expect(!sameProjectRoot(std.testing.io, path, inode));
+    try tmp.dir.createDir(std.testing.io, "workspace");
+    try std.testing.expect(!sameProjectRoot(std.testing.io, path, inode));
 }
 
 /// Null when the open file lives inside `workspace`, otherwise what to
@@ -719,6 +748,14 @@ test "an unchanged project body is not read, while a changed global source needs
     defer changed.deinit();
     try testing.expectEqualStrings("Global changed.", changed.found.changed.global.?.document.text);
     try testing.expectEqualStrings("Project.", changed.found.changed.project.?.document.text);
+
+    var unattended_project = try readProjectForTurnWith(testing.io, testing.allocator, paths.project.?.path, root, same_global.observation, installed, true, &counter, Counter.body);
+    defer unattended_project.deinit(testing.allocator);
+    try testing.expect(!unattended_project.body_skipped);
+    try testing.expectEqual(@as(usize, 3), counter.count);
+    var unattended = try prepareFromSources(testing.allocator, paths.project.?.path, &same_global, &unattended_project, testing.allocator, installed, true);
+    defer unattended.deinit();
+    try testing.expectEqualStrings("Project.", unattended.found.changed.project.?.document.text);
 
     // A memory identity can change after the project handle was observed.
     // The old text was not read, so it cannot form a new whole profile.

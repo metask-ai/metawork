@@ -647,6 +647,7 @@ pub const TaskQueuedInput = struct { taskId: []const u8, operationId: []const u8
 pub const TaskInterruptInput = struct { taskId: []const u8, runId: []const u8, operationId: []const u8 };
 /// A stopped or queued message `stopInput` and `deleteInput` name (#701).
 pub const TaskInputRef = struct { taskId: WireText, operationId: WireText };
+pub const TaskTurnStartAnswer = struct { taskId: []const u8, operationId: []const u8, revision: []const u8, answer: []const u8 };
 pub const TaskRetryInput = struct { operationId: []const u8, originalOperationId: []const u8, taskId: []const u8 };
 /// `runId` is the Run whose own input is being replaced. Product reads the
 /// Conversation position it recorded for that Run; the Renderer never sends

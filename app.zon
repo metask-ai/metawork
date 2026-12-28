@@ -195,6 +195,7 @@
             .{ .name = "metawork.tasks.interruptWithInput", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.withdrawInput", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.stopInput", .origins = .{"zero://app"} },
+            .{ .name = "metawork.tasks.answerTurnStart", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.deleteInput", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.recover", .origins = .{"zero://app"} },
             .{ .name = "metawork.execution.restart", .origins = .{"zero://app"} },

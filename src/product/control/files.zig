@@ -870,20 +870,32 @@ pub fn checkReferencedFile(io: std.Io, location: file_target.Location) Reference
     defer root.close(io);
     const separator = std.mem.lastIndexOfScalar(u8, location.relative, '/');
     var parent = file_preview.openWorkspaceDirectory(io, root, if (separator) |pos| location.relative[0..pos] else "") catch |err| return switch (err) {
-        error.FileNotFound, error.NotDir, error.SymLinkLoop => missingIfRootReadable(io, root),
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => missingIfRootReadable(io, root, location.root),
         else => .unresolved,
     };
     defer parent.close(io);
     const stat = parent.statFile(io, std.fs.path.basename(location.relative), .{ .follow_symlinks = false }) catch |err| return switch (err) {
-        error.FileNotFound, error.NotDir, error.SymLinkLoop => missingIfRootReadable(io, root),
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => missingIfRootReadable(io, root, location.root),
         else => .unresolved,
     };
+    if (!sameWorkspaceRoot(io, root, location.root)) return .unresolved;
     return if (stat.kind == .file) .present else .missing;
 }
 
-fn missingIfRootReadable(io: std.Io, root: std.Io.Dir) ReferenceCheck {
-    const stat = root.stat(io) catch return .unresolved;
-    return if (stat.kind == .directory) .missing else .unresolved;
+fn missingIfRootReadable(io: std.Io, root: std.Io.Dir, path: []const u8) ReferenceCheck {
+    return if (sameWorkspaceRoot(io, root, path)) .missing else .unresolved;
+}
+
+/// An open directory handle remains valid on macOS after the path is moved.
+/// Reopen its original path and compare identities before reporting a fact
+/// about the current Workspace rather than the displaced directory.
+fn sameWorkspaceRoot(io: std.Io, original: std.Io.Dir, path: []const u8) bool {
+    const before = original.stat(io) catch return false;
+    if (before.kind != .directory) return false;
+    var current = std.Io.Dir.openDirAbsolute(io, path, .{ .follow_symlinks = false }) catch return false;
+    defer current.close(io);
+    const after = current.stat(io) catch return false;
+    return after.kind == .directory and after.inode == before.inode;
 }
 
 test "a turn checks workspace references with a typed result" {
@@ -897,6 +909,23 @@ test "a turn checks workspace references with a typed result" {
     try std.testing.expectEqual(ReferenceCheck.present, checkReferencedFile(std.testing.io, location));
     const disconnected: file_target.Location = .{ .workspace_id = 1, .workspace_epoch = 1, .root = "/a-workspace-root-that-is-not-open", .relative = "note.txt" };
     try std.testing.expectEqual(ReferenceCheck.unresolved, checkReferencedFile(std.testing.io, disconnected));
+}
+
+test "a moved Workspace handle cannot prove a reference missing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "workspace");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var held = try std.Io.Dir.openDirAbsolute(std.testing.io, path, .{ .follow_symlinks = false });
+    defer held.close(std.testing.io);
+    tmp.dir.rename("workspace", tmp.dir, "elsewhere", std.testing.io) catch |err| {
+        if (builtin.os.tag == .windows and (err == error.AccessDenied or err == error.PermissionDenied or err == error.InUse)) return error.SkipZigTest;
+        return err;
+    };
+    try std.testing.expectEqual(ReferenceCheck.unresolved, missingIfRootReadable(std.testing.io, held, path));
+    try tmp.dir.createDir(std.testing.io, "workspace");
+    try std.testing.expectEqual(ReferenceCheck.unresolved, missingIfRootReadable(std.testing.io, held, path));
 }
 
 /// The Agent's file tools take absolute paths, so a referenced Workspace

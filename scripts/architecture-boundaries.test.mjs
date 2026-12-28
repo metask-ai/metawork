@@ -105,9 +105,11 @@ test("nonblocking file flags come from matching open handles", () => {
       {
         assignment:
           "return .{ .handle = fd, .flags = .{ .nonblocking = true } };",
+        // Raw openat preserves the errno needed to distinguish a disconnected
+        // volume from ambiguous I/O. The same flags still open this exact fd.
         opened:
-          /\n    flags\.NONBLOCK = true;\s*const fd = posix\.openat\(posix\.AT\.FDCWD, path, flags, 0\) catch \|err\| return switch \(err\) \{[^{}]*\};\s*$/,
-        requirement: "fd requires openat to receive O_NONBLOCK",
+          /\n    flags\.NONBLOCK = true;\s*const path_z = posix\.toPosixPath\(path\) catch return error\.InputOutput;\s*const fd: posix\.fd_t = while \(true\) \{\s*const rc = posix\.system\.openat\(posix\.AT\.FDCWD, &path_z, flags, 0\);\s*switch \(posix\.errno\(rc\)\) \{\s*\.SUCCESS => break @intCast\(rc\),\s*\.INTR => continue,[^}]*\}\s*\};\s*$/,
+        requirement: "fd requires raw openat to receive O_NONBLOCK",
       },
     ],
     [
