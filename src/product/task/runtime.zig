@@ -2534,7 +2534,7 @@ pub const Runtime = struct {
         const task = self.findConst(task_id) orelse return null;
         const binding = task.durable.shared.bindingConst() orelse return null;
         var last_run: ?u64 = null;
-        for (task.durable.runs) |entry| if (entry) |run| {
+        for (task.durable.runs) |*entry| if (entry.*) |*run| {
             last_run = @max(last_run orelse 0, run.id);
         };
         return .{
@@ -3474,8 +3474,8 @@ pub const Runtime = struct {
 
     fn retiredCredentialOf(task: *const task_state.Task) ?[]u8 {
         if (task.runtime.active_operation != .none or task.runtime.worker_leases.hasLive()) return null;
-        for (task.durable.runs) |entry| if (entry) |run| if (run.execution != null) return null;
-        for (task.durable.compacts) |entry| if (entry) |compact| {
+        for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.execution != null) return null;
+        for (task.durable.compacts) |*entry| if (entry.*) |*compact| {
             if (compact.redaction_secret.len != 0 and !compact.event_stream_finalized) return null;
         };
         const execution = task.runtime.executionConst() orelse return null;
@@ -5404,8 +5404,8 @@ pub const Runtime = struct {
         var reference_count: usize = 0;
         for (self.tasks) |entry| {
             const task = entry orelse continue;
-            for (task.durable.runs) |run_entry| {
-                const run = run_entry orelse continue;
+            for (task.durable.runs) |*run_entry| {
+                const run = &(run_entry.* orelse continue);
                 for (run.file_changes) |change_entry| {
                     const change = change_entry orelse continue;
                     if (change.artifact != null) reference_count += 1;
@@ -5420,8 +5420,8 @@ pub const Runtime = struct {
         var index: usize = 0;
         for (self.tasks) |entry| {
             const task = entry orelse continue;
-            for (task.durable.runs) |run_entry| {
-                const run = run_entry orelse continue;
+            for (task.durable.runs) |*run_entry| {
+                const run = &(run_entry.* orelse continue);
                 for (run.file_changes) |change_entry| {
                     const change = change_entry orelse continue;
                     const artifact = change.artifact orelse continue;
@@ -6162,12 +6162,12 @@ pub const Runtime = struct {
     fn runBounds(task: *const task_state.Task, before_run_id: ?u64, limit: u8) error{InvalidViewRequest}!RunBounds {
         if (limit == 0 or limit > 4) return error.InvalidViewRequest;
         var end: usize = 0;
-        for (task.durable.runs, 0..) |entry, index| if (entry != null) {
+        for (task.durable.runs, 0..) |*entry, index| if (entry.* != null) {
             end = index + 1;
         };
         if (before_run_id) |id| {
-            end = for (task.durable.runs, 0..) |entry, index| {
-                if (entry != null and entry.?.id == id) break index;
+            end = for (task.durable.runs, 0..) |*entry, index| {
+                if (entry.*) |*run| if (run.id == id) break index;
             } else return error.InvalidViewRequest;
         }
         var start = end;
@@ -8261,7 +8261,7 @@ fn failedDeletionCanBeAbandoned(task: *const task_state.Task) bool {
 }
 
 pub fn inputContinuationSlot(task: *const task_state.Task) ?usize {
-    for (task.durable.runs, 0..) |entry, slot| if (entry) |run| {
+    for (task.durable.runs, 0..) |*entry, slot| if (entry.*) |*run| {
         if (run.input_continuation_pending) return slot;
     };
     return null;
@@ -8381,7 +8381,7 @@ pub fn idleSessionReleasable(task: *const task_state.Task) bool {
     // AgentCore lets go of it only with everything saved.
     const checkpointed = if (task.durable.checkpoint) |record| task_policy.checkpointMatchesCurrentHistory(task, record) else freshConversationAllowed(task);
     if (!checkpointed and !holding.holds(task)) return false;
-    for (task.durable.runs) |entry| if (entry) |run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (run.input_continuation_pending or run.pending_file_change_artifacts != 0 or
             run.checkpoint.lease != null or run.execution != null) return false;
     };
@@ -9075,7 +9075,8 @@ fn testModelIntentTask() task_state.Task {
 test "MCP installation source reads the original Run across terminal publication" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
-    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "install")};
+    const run_id: u64 = 0xd7ac_0000_0000_0009;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(run_id, "install")};
     var task = testModelIntentTask();
     task.durable.runs = &runs;
     runtime.tasks[0] = &task;
@@ -9093,8 +9094,10 @@ test "MCP installation source reads the original Run across terminal publication
     var release_writer: std.atomic.Value(bool) = .init(false);
     var reader_done: std.atomic.Value(bool) = .init(false);
     var reader_result: std.atomic.Value(bool) = .init(false);
-    var observed_address: std.atomic.Value(usize) = .init(0);
-    run.test_terminal_read_address = &observed_address;
+    const observed_address = &task_state.terminal_read_test_probe.observed_address;
+    observed_address.store(0, .release);
+    task_state.terminal_read_test_probe.target_run_id.store(run_id, .release);
+    defer task_state.terminal_read_test_probe.target_run_id.store(0, .release);
     const writer = try std.Thread.spawn(.{}, struct {
         fn write(record: *task_state.RunRecord, ready: *std.atomic.Value(bool), release: *std.atomic.Value(bool)) void {
             record.terminal_publication.store(.publishing, .release);
@@ -9115,18 +9118,19 @@ test "MCP installation source reads the original Run across terminal publication
         release_writer.store(true, .release);
         writer.join();
     };
-    for (0..1000) |_| {
+    // Thread scheduling on a busy CI host can take longer than publication.
+    for (0..10_000) |_| {
         if (writer_ready.load(.acquire)) break;
         std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
     }
     try std.testing.expect(writer_ready.load(.acquire));
     const reader = try std.Thread.spawn(.{}, struct {
-        fn read(source: *const Runtime, done: *std.atomic.Value(bool), result: *std.atomic.Value(bool)) void {
-            result.store(source.mcpInstallationSourceAvailable(1, 9), .release);
+        fn read(source: *const Runtime, source_run_id: u64, done: *std.atomic.Value(bool), result: *std.atomic.Value(bool)) void {
+            result.store(source.mcpInstallationSourceAvailable(1, source_run_id), .release);
             done.store(true, .release);
         }
-    }.read, .{ &runtime, &reader_done, &reader_result });
-    for (0..1000) |_| {
+    }.read, .{ &runtime, run_id, &reader_done, &reader_result });
+    for (0..10_000) |_| {
         if (observed_address.load(.acquire) != 0) break;
         std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
     }

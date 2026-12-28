@@ -1919,9 +1919,6 @@ pub const RunRecord = struct {
     file_changes_known_loss: bool = false,
     pending_file_change_artifacts: u32 = 0,
     terminal_publication: std.atomic.Value(TerminalPublication) = .init(.open),
-    /// Test-only handshake for readers that encounter an in-progress terminal.
-    /// The address identifies the record actually observed, including a bad copy.
-    test_terminal_read_address: if (@import("builtin").is_test) ?*std.atomic.Value(usize) else void = if (@import("builtin").is_test) null else {},
     terminal_payload: TerminalPayload = undefined,
     terminal_observed: bool = false,
     terminal_event_drain_marked: bool = false,
@@ -2663,7 +2660,7 @@ pub const Task = struct {
 /// A prepared Run may already appear in a history candidate while acceptance
 /// still owns its input. Publish only the execution's copy of that message.
 pub fn submissionHasExecution(task: *const Task, operation_id: []const u8) bool {
-    for (task.durable.runs) |entry| if (entry) |run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (run.submission) |submission| if (std.mem.eql(u8, operation_id, submission.operationId())) return true;
         for (run.additional_inputs) |additional| if (additional) |record| {
             if (std.mem.eql(u8, operation_id, record.operationId())) return true;
@@ -2713,12 +2710,21 @@ pub const CompactProjectionFacts = struct {
     terminal: ?*const CompactTerminalPayload,
 };
 
+/// Test-only handshake; the address can name a copied Run without adding a
+/// field to every RunRecord or changing the production record size.
+pub var terminal_read_test_probe: if (@import("builtin").is_test) struct {
+    target_run_id: std.atomic.Value(u64) = .init(0),
+    observed_address: std.atomic.Value(usize) = .init(0),
+} else void = if (@import("builtin").is_test) .{} else {};
+
 pub fn terminalPayload(run: *const RunRecord) ?*const TerminalPayload {
     while (true) switch (run.terminal_publication.load(.acquire)) {
         .open => return null,
         .publishing => {
-            if (@import("builtin").is_test) if (run.test_terminal_read_address) |address|
-                address.store(@intFromPtr(run), .release);
+            if (@import("builtin").is_test) {
+                if (run.id == terminal_read_test_probe.target_run_id.load(.acquire))
+                    terminal_read_test_probe.observed_address.store(@intFromPtr(run), .release);
+            }
             std.atomic.spinLoopHint();
         },
         .published => return &run.terminal_payload,
