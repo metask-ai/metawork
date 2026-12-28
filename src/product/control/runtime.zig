@@ -2546,7 +2546,17 @@ pub const Runtime = struct {
             .completion_factory = configuration.completion_factory,
         };
         io.random(&control.office_cursor_secret);
-        if (configuration.turn_start_wake) |wake| control.turn_start_reads.setWake(wake);
+        if (configuration.turn_start_wake) |wake| {
+            control.turn_start_reads.setWake(wake);
+        } else if (builtin.is_test) {
+            // Direct Product fixtures already count their change notifier.
+            // In tests alone, use that counter for reader completion too.
+            const notifier = if (configuration.change_notifier.wake == &noChangeNotification)
+                test_control_wakes.notifier()
+            else
+                configuration.change_notifier;
+            control.turn_start_reads.setWake(.{ .context = notifier.context, .notify_fn = notifier.wake });
+        }
         control.inbox.log_sink = configuration.log_sink;
         control.shared_watch.configuration = configuration.shared_watch;
         skill_owned = false;

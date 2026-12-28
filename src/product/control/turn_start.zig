@@ -475,6 +475,17 @@ pub const Manager = struct {
     }
 
     pub fn cancelTask(self: *Manager, task_id: u64) void {
+        // A worker can outlive the Wait that created it, especially after its
+        // catalog query was delivered. Cancel the task's workers as well.
+        var job_index: usize = 0;
+        while (job_index < self.jobs.items.len) {
+            const job = self.jobs.items[job_index];
+            if (job.task_id == task_id and !job.retired) {
+                self.retire(job);
+                if (job_index < self.jobs.items.len and self.jobs.items[job_index] == job)
+                    job_index += 1;
+            } else job_index += 1;
+        }
         var index: usize = 0;
         while (index < self.waits.items.len) {
             const wait = self.waits.items[index];
@@ -776,17 +787,17 @@ test "a disconnected directory is isolated before catalog discovery" {
         harness.release.set(std.testing.io);
         broken.finished.waitUncancelable(std.testing.io);
     }
-    harness.blocked.waitUncancelable(std.testing.io);
+    try waitEventWithin(&harness.blocked, std.testing.io);
     const other = try manager.start(.{ .home = "/home", .root = "/healthy", .manual = true, .trusted = true });
-    other.local_ready.waitUncancelable(std.testing.io);
+    try waitEventWithin(&other.local_ready, std.testing.io);
     try std.testing.expectEqual(@as(u32, 1), harness.scans.load(.acquire));
     try std.testing.expectError(error.Blocked, manager.start(.{ .home = "/home", .root = "/unreachable", .now_ms = deadline_ms }));
     other.skipQuery();
     harness.release.set(std.testing.io);
-    broken.local_ready.waitUncancelable(std.testing.io);
+    try waitEventWithin(&broken.local_ready, std.testing.io);
     broken.skipQuery();
-    broken.finished.waitUncancelable(std.testing.io);
-    other.finished.waitUncancelable(std.testing.io);
+    try waitEventWithin(&broken.finished, std.testing.io);
+    try waitEventWithin(&other.finished, std.testing.io);
     manager.reap();
 }
 
@@ -813,17 +824,17 @@ test "a stuck home file does not mark the working directory as stuck" {
     defer _ = manager.deinitAfterLink();
     defer harness.release.set(std.testing.io);
     const first = try manager.start(.{ .home = "/home", .root = "/workspace", .manual = true });
-    harness.blocked.waitUncancelable(std.testing.io);
+    try waitEventWithin(&harness.blocked, std.testing.io);
     const second = try manager.start(.{ .home = "/home", .root = "/workspace", .manual = true, .now_ms = deadline_ms });
-    second.local_ready.waitUncancelable(std.testing.io);
+    try waitEventWithin(&second.local_ready, std.testing.io);
     try std.testing.expect(second.skip_global);
     try std.testing.expect(second.project_result != null);
     second.skipQuery();
     harness.release.set(std.testing.io);
-    first.local_ready.waitUncancelable(std.testing.io);
+    try waitEventWithin(&first.local_ready, std.testing.io);
     first.skipQuery();
-    first.finished.waitUncancelable(std.testing.io);
-    second.finished.waitUncancelable(std.testing.io);
+    try waitEventWithin(&first.finished, std.testing.io);
+    try waitEventWithin(&second.finished, std.testing.io);
 }
 
 test "concurrent turns in one healthy directory may read independently" {
@@ -940,13 +951,13 @@ test "a late catalog query blocks new queries until it returns" {
         job.skipQuery();
         job.finished.waitUncancelable(std.testing.io);
     }
-    job.local_ready.waitUncancelable(std.testing.io);
+    try waitEventWithin(&job.local_ready, std.testing.io);
     try std.testing.expect(job.assignQuery(.{ .identity = &harness, .context = &harness, .execute_fn = Harness.query, .cancel_fn = Harness.cancel }, 1));
-    harness.started.waitUncancelable(std.testing.io);
+    try waitEventWithin(&harness.started, std.testing.io);
     manager.noteDeadline(deadline_ms + 1);
     try std.testing.expect(manager.query_blocked);
     harness.release.set(std.testing.io);
-    job.finished.waitUncancelable(std.testing.io);
+    try waitEventWithin(&job.finished, std.testing.io);
     manager.reap();
     try std.testing.expect(!manager.query_blocked);
 }
