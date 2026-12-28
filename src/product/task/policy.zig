@@ -1469,6 +1469,13 @@ pub fn compactProjected(task: *const task_state.Task, compact: *const task_state
     return runProjected(task, run);
 }
 
+/// What a step asked goes with the Run it was asked in, so it is projected only
+/// where that Run is. The record stays in Product history, as the Run does.
+pub fn requestProjected(task: *const task_state.Task, record: *const task_state.UiRecord) bool {
+    const run = task_state.findRunConst(task.durable.runs, record.run_id) orelse return false;
+    return runProjected(task, run);
+}
+
 /// Runs retain the evidence for a delivery. The first visible registration
 /// supplies the identity of the file in the conversation.
 pub fn conversationOutput(task: *const task_state.Task, delivered: *const task_state.OutputRecord) *const task_state.OutputRecord {

@@ -355,7 +355,7 @@ Task detail 的 `permissionReviewExplanation` 精确为 `null | { cause, reason 
 
 Task detail 还精确发布 `permissionReviewStartedAtUnixMs`：正数 decimal string（Unix 毫秒）或 null。只有 `permissionReviewState=reviewing` 时可以非 null，表示当前审核开始的墙钟时刻；审核中没有时钟可读时也是 null。Renderer 不得据此推断审核结果或超时。
 
-`uiHistory` 的 `state` 另有 `unanswered`：定时任务触发记录开出的 Run 里，没人在 2 小时或计划下一次到期之前回答，Host 以无人应答结束了这一步。它的 `answeredBy` 必为 null，可以带 outcome 为 `needs_user` 的 `review`；对话里显示为「没人确认，这一步已跳过」，不按用户拒绝显示。待答请求 `pendingUi` 另带必填可空的 `unattendedDeadlineUnixMs`（canonical decimal u64 毫秒）：只有这类 Run 在等人时非空，值是这一步会被跳过的时间（2 小时和计划下一次到期中较早的一个），卡片据此写明截止时间；用户发起的 Run 为 null。
+`uiHistory` 只含 manifest 中 Run 的记录：被编辑重发取代的 Run 不再投影，它的记录也不再投影，仍保存在历史里。它的 `state` 另有 `unanswered`：定时任务触发记录开出的 Run 里，没人在 2 小时或计划下一次到期之前回答，Host 以无人应答结束了这一步。它的 `answeredBy` 必为 null，可以带 outcome 为 `needs_user` 的 `review`；对话里显示为「没人确认，这一步已跳过」，不按用户拒绝显示。待答请求 `pendingUi` 另带必填可空的 `unattendedDeadlineUnixMs`（canonical decimal u64 毫秒）：只有这类 Run 在等人时非空，值是这一步会被跳过的时间（2 小时和计划下一次到期中较早的一个），卡片据此写明截止时间；用户发起的 Run 为 null。
 
 `skipped_for_input`：Core 已收下用户插入的消息而模型还没看到，Host 取消了这个请求，步骤没有执行，Run 继续。它的 `answeredBy` 必为 null，`review` 规则与 `cancelled` 相同，任何 Run 都可以有；对话里显示为「你插入了新消息，本次 {工具} 未执行」。
 

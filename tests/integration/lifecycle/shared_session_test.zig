@@ -4075,6 +4075,23 @@ test "the interface reads a turn of any number of calls while it works, once it 
     try expectPages(&rig, task_id, &pages);
 }
 
+test "the interface reads a Task after a turn that asked for approval was edited" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.new_tasks_share = false;
+    const task_id = try rig.createIn(.manual);
+    try rig.say(task_id, "Turn 01");
+    const asked = try std.fs.path.join(allocator, &.{ rig.root, "asked.txt" });
+    defer allocator.free(asked);
+    try rig.provider.write(asked);
+    try rig.sayAndAllow(task_id, "Turn 02");
+    try expectPages(&rig, task_id, &.{ "latest Turn 01 completed", "latest Turn 02 completed, 1 calls, 1 asked" });
+    // The turn is gone from the conversation, and what it asked with it.
+    _ = try rig.edit(task_id, Rig.latestRun(rig.task(task_id)), "Edited 02");
+    try expectPages(&rig, task_id, &.{ "latest Turn 01 completed", "latest Edited 02 completed" });
+}
+
 test "a shared Task's session is made under the id its history already had, also after a crash in between" {
     var rig: Rig = undefined;
     try rig.init();
