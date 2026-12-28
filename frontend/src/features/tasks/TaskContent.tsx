@@ -1270,13 +1270,17 @@ export function TaskContent({
           notice={
             <>
               {record.state === "waiting" ? (
-                <StartingLine
-                  message={
-                    waitsForHistory ? "input.waiting_for_history" : undefined
-                  }
-                >
-                  {waitingActions?.(record)}
-                </StartingLine>
+                waitsForHistory ? (
+                  <StartingLine message="input.waiting_for_history">
+                    {waitingActions?.(record)}
+                  </StartingLine>
+                ) : turnStart &&
+                  (turnStart.state === "reading" ||
+                    turnStart.state === "question") &&
+                  turnStart.operationId ===
+                    record.submission.operationId ? null : (
+                  <StartingLine />
+                )
               ) : (
                 <p className="projection-note">
                   {t(
@@ -1424,6 +1428,8 @@ export function TaskContent({
       task?.compactBlocker,
       waitsForHistory,
       waitingActions,
+      turnStart?.state,
+      turnStart?.operationId,
       onCompact,
       onInspectDraft,
       responseDisabled,
