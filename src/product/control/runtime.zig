@@ -4054,9 +4054,9 @@ pub const Runtime = struct {
         if (wait.send_anyway) return .ready;
         if (wait.question) return .pending;
         if (!wait.memory_key_set) {
-            var memory = self.prepareRunMemory(task_id) catch return .{ .refused = error.OutOfMemory };
-            defer memory.deinit();
-            wait.memory_key = switch (memory.value) {
+            var prepared_memory = self.prepareRunMemory(task_id) catch return .{ .refused = error.OutOfMemory };
+            defer prepared_memory.deinit();
+            wait.memory_key = switch (prepared_memory.value) {
                 .ready => |ready| ready.key,
                 .off, .unavailable => null,
             };

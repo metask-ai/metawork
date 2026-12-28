@@ -750,7 +750,7 @@ test "a disconnected directory is isolated before catalog discovery" {
         scans: std.atomic.Value(u32) = .init(0),
 
         fn read(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, path: []const u8, _: ?[]const u8) anyerror!instructions.SourceResult {
-            const self: *Harness = @ptrCast(@alignCast(context.?));
+            const self: *@This() = @ptrCast(@alignCast(context.?));
             if (std.mem.eql(u8, path, "/unreachable/AGENTS.md")) {
                 self.blocked.set(io);
                 self.release.waitUncancelable(io);
@@ -763,7 +763,7 @@ test "a disconnected directory is isolated before catalog discovery" {
         }
 
         fn discover(context: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, _: []const u8, _: ?[]const u8) anyerror!sources.Discovery {
-            const self: *Harness = @ptrCast(@alignCast(context.?));
+            const self: *@This() = @ptrCast(@alignCast(context.?));
             _ = self.scans.fetchAdd(1, .acq_rel);
             return .{ .allocator = allocator, .default_user = .missing, .default_workspace = .missing };
         }
@@ -797,7 +797,7 @@ test "a stuck home file does not mark the working directory as stuck" {
         release: std.Io.Event = .unset,
 
         fn read(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, path: []const u8, _: ?[]const u8) anyerror!instructions.SourceResult {
-            const self: *Harness = @ptrCast(@alignCast(context.?));
+            const self: *@This() = @ptrCast(@alignCast(context.?));
             if (std.mem.eql(u8, path, "/home/.metawork/AGENTS.md")) {
                 self.blocked.set(io);
                 self.release.waitUncancelable(io);
@@ -850,7 +850,7 @@ test "an automatic turn checks its root but discovers only personal Skills" {
         saw_personal_only: std.atomic.Value(bool) = .init(false),
 
         fn discover(context: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, _: []const u8, root: ?[]const u8) anyerror!sources.Discovery {
-            const self: *Harness = @ptrCast(@alignCast(context.?));
+            const self: *@This() = @ptrCast(@alignCast(context.?));
             self.saw_personal_only.store(root == null, .release);
             return .{ .allocator = allocator, .default_user = .missing, .default_workspace = .disabled };
         }
@@ -926,7 +926,7 @@ test "a late catalog query blocks new queries until it returns" {
             return .{ .allocator = allocator, .default_user = .missing, .default_workspace = .missing };
         }
         fn query(context: *anyopaque) void {
-            const self: *Harness = @ptrCast(@alignCast(context));
+            const self: *@This() = @ptrCast(@alignCast(context));
             self.started.set(std.testing.io);
             self.release.waitUncancelable(std.testing.io);
         }
@@ -1005,11 +1005,11 @@ test "reader revocation does not wait for a host wake" {
         revoked: std.Io.Event = .unset,
 
         fn request(context: ?*anyopaque) bool {
-            const self: *Harness = @ptrCast(@alignCast(context.?));
+            const self: *@This() = @ptrCast(@alignCast(context.?));
             self.posted.set(std.testing.io);
             return true;
         }
-        fn relay(self: *Harness) void {
+        fn relay(self: *@This()) void {
             self.posted.waitUncancelable(std.testing.io);
             self.host_lock.lockUncancelable(std.testing.io);
             self.host_lock.unlock(std.testing.io);
@@ -1018,7 +1018,7 @@ test "reader revocation does not wait for a host wake" {
         fn reader(state: *WakeState) void {
             state.notify();
         }
-        fn revoke(self: *Harness, state: *WakeState) void {
+        fn revoke(self: *@This(), state: *WakeState) void {
             state.close();
             self.revoked.set(std.testing.io);
         }
@@ -1088,7 +1088,7 @@ test "a stale catalog query reuses this turn's discovery and deadline" {
         second_done: std.Io.Event = .unset,
 
         fn discover(context: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, _: []const u8, _: ?[]const u8) anyerror!sources.Discovery {
-            const self: *Harness = @ptrCast(@alignCast(context.?));
+            const self: *@This() = @ptrCast(@alignCast(context.?));
             _ = self.discovery_reads.fetchAdd(1, .monotonic);
             var found: sources.Discovery = .{ .allocator = allocator, .default_user = .missing, .default_workspace = .missing };
             found.owned_sources[0] = .{ .canonical_root = try allocator.dupe(u8, "/known-source"), .scope = .user, .source_instance_id = sources.builtin_source_instance_id, .priority = 0 };
@@ -1097,19 +1097,19 @@ test "a stale catalog query reuses this turn's discovery and deadline" {
         }
 
         fn notify(context: ?*anyopaque) bool {
-            const self: *Harness = @ptrCast(@alignCast(context.?));
+            const self: *@This() = @ptrCast(@alignCast(context.?));
             if (self.query_calls.load(.acquire) == 1) self.ready_again.set(std.testing.io);
             return true;
         }
 
         fn query(context: *anyopaque) void {
-            const self: *Harness = @ptrCast(@alignCast(context));
+            const self: *@This() = @ptrCast(@alignCast(context));
             if (self.query_calls.fetchAdd(1, .acq_rel) == 1) self.second_done.set(std.testing.io);
         }
 
         fn cancel(_: *anyopaque) void {}
 
-        fn port(self: *Harness) skill_ports.Job {
+        fn port(self: *@This()) skill_ports.Job {
             return .{ .identity = self, .context = self, .execute_fn = query, .cancel_fn = cancel };
         }
     };
