@@ -162,6 +162,7 @@ export function productViewFixture(
     reusedBlocks: ignoredReused,
     // The selected Task's Office request, published on its page.
     officeRequest = null,
+    turnStart = null,
     ...context
   } = structuredClone(state);
   context.mcpConnectors ??= [];
@@ -212,6 +213,7 @@ export function productViewFixture(
             .map(wireRunWithToolSummary),
         },
         officeRequest,
+        turnStart,
       }
     : null;
   return {

@@ -1,6 +1,7 @@
 import type {
   RunView,
   TaskView,
+  TurnStartView,
   WaitingInputView,
 } from "../../contracts/contracts.ts";
 import {
@@ -23,7 +24,10 @@ type Returned = {
  * message, those whose model was not taken, which the user sends again with one
  * or the other, and those the model has no room for, which the user shortens.
  */
-export function returnedMessages(task: TaskView | null): Returned[] {
+export function returnedMessages(
+  task: TaskView | null,
+  turnStart?: TurnStartView | null,
+): Returned[] {
   const refused = (task?.runs ?? []).flatMap((run) =>
     run.refusedInput?.returned && run.submission !== null
       ? [
@@ -43,7 +47,15 @@ export function returnedMessages(task: TaskView | null): Returned[] {
         record.reason === "model_not_changed" ||
         record.reason === "edit_model_not_changed"),
   );
-  return [...refused, ...moved];
+  const missingReference =
+    turnStart?.state === "returned"
+      ? (task?.inputSubmissions ?? []).filter(
+          (record) =>
+            record.submission.operationId === turnStart.operationId &&
+            record.state === "cancelled",
+        )
+      : [];
+  return [...refused, ...moved, ...missingReference];
 }
 
 /**
@@ -71,10 +83,7 @@ export function draftWithReturned(
   const operationIds: string[] = [];
   let filesLeft = false;
   for (const { input, submission, refusedInput } of returned) {
-    const withFiles =
-      refusedInput !== undefined &&
-      input.kind === "multimodal" &&
-      input.skill === null;
+    const withFiles = input.kind === "multimodal" && input.skill === null;
     if ((input.kind !== "text" && !withFiles) || input.redacted) continue;
     const back = [...quotes, ...(input.quotes ?? [])];
     const others = draft.quotes.filter(

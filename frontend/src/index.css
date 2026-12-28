@@ -7753,6 +7753,18 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   color: var(--ui-content-warning);
 }
 
+.turn-start-reading {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  color: var(--ui-content-muted);
+}
+
+.turn-start-card {
+  margin-block: 0.75rem;
+}
+
 .ai-intervention {
   position: relative;
   padding: 18px 0 2px;

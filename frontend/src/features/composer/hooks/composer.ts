@@ -769,6 +769,52 @@ export function useComposer(input: ComposerInput) {
     await client.tasks.deleteInput(taskId, operationId).catch(() => undefined);
   }
 
+  async function returnTurnStart(operationId: string) {
+    if (!activeTask || bridgeUnavailable) return;
+    const taskId = activeTask.id;
+    const record = activeTask.inputSubmissions.find(
+      (candidate) => candidate.submission.operationId === operationId,
+    );
+    if (!record) return;
+    let stopped = false;
+    try {
+      stopped = (await client.tasks.stopInput(taskId, operationId)).stopped;
+    } catch {
+      await refreshSnapshot().catch(() => undefined);
+      stopped =
+        snapshotStore
+          .get()
+          ?.tasks.find((task) => task.id === taskId)
+          ?.inputSubmissions.some(
+            (candidate) =>
+              candidate.submission.operationId === operationId &&
+              candidate.state === "cancelled",
+          ) === true;
+    }
+    if (!stopped) return;
+    const next = draftWithReturned([record], taskDrafts.getDraft(taskId));
+    if (!next) {
+      observeLocalFeedback(
+        `turn-start:${taskId}:${operationId}`,
+        attentionStatus("turn_start.return_kept", { scope: "task", taskId }),
+      );
+      return;
+    }
+    const saved = await taskDrafts
+      .persistDraft(taskId, next.draft)
+      .catch(() => false);
+    if (!saved) {
+      observeLocalFeedback(
+        `turn-start:${taskId}:${operationId}`,
+        attentionStatus("turn_start.return_kept", { scope: "task", taskId }),
+      );
+      return;
+    }
+    await client.tasks.deleteInput(taskId, operationId).catch(() => undefined);
+    composer.current?.focus({ preventScroll: true });
+    await refreshSnapshot().catch(() => undefined);
+  }
+
   /**
    * Messages the Host gave back, because another application had written
    * meanwhile, the model chosen for them was not taken, or the model has no
@@ -781,7 +827,13 @@ export function useComposer(input: ComposerInput) {
   const returnFileRef = useRef<
     (file: ConversationFile) => Promise<FileReferenceResult>
   >(async () => "edit_unavailable");
-  const returned = newTaskDraftActive ? [] : returnedMessages(activeTask);
+  const turnStart =
+    snapshot.taskPage?.task.id === activeTask?.id
+      ? snapshot.taskPage.turnStart
+      : null;
+  const returned = newTaskDraftActive
+    ? []
+    : returnedMessages(activeTask, turnStart);
   const returnedKey = returned
     .map((record) => record.submission.operationId)
     .join(",");
@@ -1320,6 +1372,7 @@ export function useComposer(input: ComposerInput) {
     chooseWorkspaceForDraft,
     setDraftWorkspaceById,
     queueAction,
+    returnTurnStart,
     /** The draft a queued message would give back to an edit. */
     queuedMessageDraft: (message: QueuedMessage) =>
       composerDraftFromRunInput(message.input),

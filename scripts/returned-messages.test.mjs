@@ -47,6 +47,25 @@ test("only messages the conversation went on without come back, edits with nothi
   assert.deepEqual(returnedMessages(null), []);
 });
 
+test("only the stopped message named by a missing reference returns before an existing draft", () => {
+  const stopped = record("file-1", text("open the file"), {
+    state: "cancelled",
+    reason: null,
+  });
+  const other = record("file-2", text("keep queued"), {
+    state: "cancelled",
+    reason: null,
+  });
+  const task = { inputSubmissions: [stopped, other], runs: [] };
+  const turnStart = { state: "returned", operationId: "file-1" };
+  const selected = returnedMessages(task, turnStart);
+  assert.deepEqual(selected, [stopped]);
+  assert.deepEqual(draftWithReturned(selected, draft("new thought")), {
+    draft: draft("open the file\n\nnew thought"),
+    operationIds: ["file-1"],
+  });
+});
+
 test("messages come back in order, before what was typed since, whole", () => {
   const returned = [record("a", text(" one\n")), record("b", text("two"))];
   assert.deepEqual(draftWithReturned(returned, draft("")), {

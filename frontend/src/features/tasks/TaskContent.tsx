@@ -49,6 +49,7 @@ import {
 import { maxDerivedSourceBytes } from "../../contracts/contracts.ts";
 import type { MessageQuote } from "../../contracts/message-quotes.ts";
 import { ConversationRail } from "./ConversationRail.tsx";
+import { TurnStartCard } from "./TurnStartCard.tsx";
 import {
   createRailPosition,
   pendingRailJumpValid,
@@ -71,6 +72,7 @@ import type {
   RunOutcome,
   RunView,
   TaskView,
+  TurnStartView,
   UiResponsePayload,
 } from "../../contracts/contracts.ts";
 import {
@@ -730,6 +732,13 @@ type TaskContentProps = {
   /** A Run of this Task ended with a model error. */
   onRunError?: (task: TaskView, run: RunView) => void;
   task: TaskView | null;
+  turnStart?: TurnStartView | null;
+  onAnswerTurnStart?: (
+    operationId: string,
+    revision: string,
+    answer: "retry" | "continue_without",
+  ) => Promise<boolean>;
+  onCancelTurnStart?: (operationId: string) => void;
   /** Every projected Run of `task`, loaded or not, in Run order. */
   runManifest?: readonly RunManifest[];
   /**
@@ -871,6 +880,9 @@ export function TaskContent({
   onReport,
   onRunError,
   task,
+  turnStart,
+  onAnswerTurnStart,
+  onCancelTurnStart,
   renderRunSupplement,
   snapshotReceivedAt,
   synchronized = true,
@@ -2264,6 +2276,15 @@ export function TaskContent({
           </p>
         )}
         {plan?.after.map(renderOutside)}
+        {turnStart && onAnswerTurnStart && onCancelTurnStart && (
+          <TurnStartCard
+            key={`${turnStart.operationId}:${turnStart.revision}:${turnStart.state}`}
+            view={turnStart}
+            disabled={responseDisabled}
+            onAnswer={onAnswerTurnStart}
+            onCancel={onCancelTurnStart}
+          />
+        )}
         {!task &&
           localSubmissions?.map((entry) => (
             <Fragment key={`submission:${entry.operationId}`}>

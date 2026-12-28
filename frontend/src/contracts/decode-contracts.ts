@@ -113,6 +113,8 @@ import {
   type InterruptInputResult,
   type WithdrawInputResult,
   type StopInputResult,
+  type TurnStartAnswerResult,
+  type TurnStartView,
   type AdditionalInputView,
 } from "./contracts.ts";
 import {
@@ -5263,6 +5265,74 @@ function inputOperationId(value: unknown, path: string): string {
     fail(path, "expected bounded printable operation identity");
   return id;
 }
+const turnStartReasons = [
+  "access_denied",
+  "not_regular_file",
+  "outside_workspace",
+  "not_utf8",
+  "invalid_path",
+  "io_error",
+] as const;
+function decodeTurnStart(value: unknown, path: string): TurnStartView | null {
+  if (value === null) return null;
+  const item = object(value, path, [
+    "state",
+    "operationId",
+    "revision",
+    "projectUnreadable",
+    "referencesUnresolved",
+    "previousUnreturned",
+    "projectReason",
+    "globalReason",
+    "skillSkipped",
+  ]);
+  const state = enumValue(item.state, `${path}.state`, [
+    "reading",
+    "question",
+    "returned",
+    "notice",
+  ] as const);
+  const operationId =
+    item.operationId === null
+      ? null
+      : inputOperationId(item.operationId, `${path}.operationId`);
+  if ((state === "question" || state === "returned") && operationId === null)
+    fail(path, "turn-start message identity missing");
+  return {
+    state,
+    operationId,
+    revision: positiveWireId(item.revision, `${path}.revision`),
+    projectUnreadable: booleanValue(
+      item.projectUnreadable,
+      `${path}.projectUnreadable`,
+    ),
+    referencesUnresolved: booleanValue(
+      item.referencesUnresolved,
+      `${path}.referencesUnresolved`,
+    ),
+    previousUnreturned: booleanValue(
+      item.previousUnreturned,
+      `${path}.previousUnreturned`,
+    ),
+    projectReason:
+      item.projectReason === null
+        ? null
+        : enumValue(
+            item.projectReason,
+            `${path}.projectReason`,
+            turnStartReasons,
+          ),
+    globalReason:
+      item.globalReason === null
+        ? null
+        : enumValue(
+            item.globalReason,
+            `${path}.globalReason`,
+            turnStartReasons,
+          ),
+    skillSkipped: booleanValue(item.skillSkipped, `${path}.skillSkipped`),
+  };
+}
 function countValue(value: unknown, path: string) {
   const count = numberValue(value, path);
   if (count < 0) fail(path, "expected non-negative safe integer");
@@ -8514,6 +8584,7 @@ export function decodeAppSnapshot(
       "nextBeforeRunId",
       "runManifest",
       "task",
+      "turnStart",
       "officeRequest",
     ]);
     const beforeRunId =
@@ -8610,7 +8681,15 @@ export function decodeAppSnapshot(
         page.officeRequest === null
           ? null
           : decodeOfficeRequest(page.officeRequest, "$.taskPage.officeRequest");
-      return { beforeRunId, nextBeforeRunId, runManifest, task, officeRequest };
+      const turnStart = decodeTurnStart(page.turnStart, "$.taskPage.turnStart");
+      return {
+        beforeRunId,
+        nextBeforeRunId,
+        runManifest,
+        task,
+        turnStart,
+        officeRequest,
+      };
     };
     taskPage = headerMatches ? taskContent(decode) : decode();
     if (!headerMatches) fail("$.taskPage", "Task header disagrees with index");
@@ -10753,6 +10832,31 @@ export function decodeStopInputResult(
     stopped: false,
     reason: enumValue(item.reason, "$.reason", stopInputReasons),
   };
+}
+
+export function decodeTurnStartAnswerResult(
+  value: unknown,
+  expectedTaskId: string,
+  expectedOperationId: string,
+): TurnStartAnswerResult {
+  const item = object(value, "$", [
+    "taskId",
+    "operationId",
+    "answered",
+    "reason",
+  ]);
+  const identity = queuedInputIdentity(
+    item,
+    expectedTaskId,
+    expectedOperationId,
+  );
+  if (booleanValue(item.answered, "$.answered")) {
+    if (item.reason !== null)
+      fail("$.reason", "an answered question has no reason");
+    return { ...identity, answered: true, reason: null };
+  }
+  if (item.reason !== "stale") fail("$.reason", "expected stale question");
+  return { ...identity, answered: false, reason: "stale" };
 }
 
 /** `{ taskId, operationId, deleted, reason }` of `tasks.deleteInput`. */

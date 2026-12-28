@@ -41,6 +41,7 @@ import {
   decodeTaskProjectResult,
   decodeWithdrawInputResult,
   decodeStopInputResult,
+  decodeTurnStartAnswerResult,
   decodeDeleteInputResult,
   decodeExecutionRestartResult,
 } from "../../contracts/decode-contracts.ts";
@@ -441,6 +442,23 @@ export class TaskRequests {
   async stopInput(taskId: string, operationId: string) {
     return decodeStopInputResult(
       await this.#invoke(commands.stopInput, { taskId, operationId }),
+      taskId,
+      operationId,
+    );
+  }
+  async answerTurnStart(
+    taskId: string,
+    operationId: string,
+    revision: string,
+    answer: "retry" | "continue_without",
+  ) {
+    return decodeTurnStartAnswerResult(
+      await this.#invoke(commands.answerTurnStart, {
+        taskId,
+        operationId,
+        revision,
+        answer,
+      }),
       taskId,
       operationId,
     );

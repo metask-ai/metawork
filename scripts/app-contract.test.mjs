@@ -316,6 +316,35 @@ test("Task index and detail require their Host action blockers", () => {
   assert.throws(() => decodeScopedSnapshot(misplaced), /unexpected fields: 1/);
 });
 
+test("a turn-start question is a strict Task page fact", () => {
+  const view = productViewFixture(fixture);
+  const question = {
+    state: "question",
+    operationId: "input-1",
+    revision: "1",
+    projectUnreadable: true,
+    referencesUnresolved: true,
+    previousUnreturned: false,
+    projectReason: "io_error",
+    globalReason: null,
+    skillSkipped: false,
+  };
+  view.taskPage.turnStart = question;
+  assert.deepEqual(decodeScopedSnapshot(view).taskPage.turnStart, question);
+  const missing = clone(view);
+  delete missing.taskPage.turnStart.revision;
+  assert.throws(() => decodeScopedSnapshot(missing), /revision/);
+  const unknown = clone(view);
+  unknown.taskPage.turnStart.projectReason = "network_disk";
+  assert.throws(() => decodeScopedSnapshot(unknown), /projectReason/);
+  const unnamed = clone(view);
+  unnamed.taskPage.turnStart.operationId = null;
+  assert.throws(
+    () => decodeScopedSnapshot(unnamed),
+    /turn-start message identity/,
+  );
+});
+
 test("project entry removal is a strict fact independent of Task directory and Workspace authorization", () => {
   const value = clone(fixture);
   value.workspaces[0].projectEntry = false;

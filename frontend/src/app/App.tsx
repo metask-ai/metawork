@@ -1634,6 +1634,9 @@ function AppContent() {
                 webLink={conversationWebLink}
                 snapshotReceivedAt={appState.snapshotReceivedAt}
                 requestingStop={composerState.submission.requestingStop}
+                onCancelTurnStart={(operationId) =>
+                  void composerState.returnTurnStart(operationId)
+                }
                 onShowOutputs={taskPanel.showOutputs}
                 onInspectDraft={() => composer.current?.focus()}
                 quotesAvailable={quotesAvailable}

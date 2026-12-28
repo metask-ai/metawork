@@ -1821,6 +1821,34 @@ export type StopInputResult = { taskId: string; operationId: string } & (
   | { stopped: true; reason: null }
   | { stopped: false; reason: (typeof stopInputReasons)[number] }
 );
+export type TurnStartAnswerResult = { taskId: string; operationId: string } & (
+  { answered: true; reason: null } | { answered: false; reason: "stale" }
+);
+export type TurnStartView = {
+  state: "reading" | "question" | "returned" | "notice";
+  operationId: string | null;
+  revision: string;
+  projectUnreadable: boolean;
+  referencesUnresolved: boolean;
+  previousUnreturned: boolean;
+  projectReason:
+    | "access_denied"
+    | "not_regular_file"
+    | "outside_workspace"
+    | "not_utf8"
+    | "invalid_path"
+    | "io_error"
+    | null;
+  globalReason:
+    | "access_denied"
+    | "not_regular_file"
+    | "outside_workspace"
+    | "not_utf8"
+    | "invalid_path"
+    | "io_error"
+    | null;
+  skillSkipped: boolean;
+};
 export const deleteInputReasons = ["not_stopped", "task_unavailable"] as const;
 export type DeleteInputResult = { taskId: string; operationId: string } & (
   | { deleted: true; reason: null }
@@ -2399,6 +2427,7 @@ export type AppSnapshot = {
     nextBeforeRunId: string | null;
     runManifest: RunManifest[];
     task: TaskView;
+    turnStart: TurnStartView | null;
     officeRequest: OfficeRequestView | null;
   } | null;
   historyPage: {
