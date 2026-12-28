@@ -270,6 +270,7 @@ function LiveText({
         </span>
         <span
           className="run-line-text"
+          data-live="true"
           key={`failed:${step.order}`}
           title={words.full ?? undefined}
         >
@@ -304,21 +305,39 @@ export function RunStage({
   target,
   connectorNames,
   cards = none,
-  afterText = false,
 }: {
   target: LiveTarget;
   connectorNames: ConnectorNames;
   cards?: ReadonlySet<string>;
-  /** A text just ended above: a step usually follows at once, so the line
-   * waits a moment before it says the Run works. */
-  afterText?: boolean;
 }) {
   return (
-    <div
-      className="run-stage run-line"
-      data-quiet={(afterText && target.kind === "working") || undefined}
-    >
+    <div className="run-stage run-line">
       <LiveText target={target} connectorNames={connectorNames} cards={cards} />
+    </div>
+  );
+}
+
+/**
+ * What a message in the conversation still waits for, where its Run's own
+ * line will be and like it. `children` is what can be done about it.
+ */
+export function StartingLine({
+  message = "queue.starting",
+  children,
+}: {
+  message?: MessageId;
+  children?: ReactNode;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="run-line starting-line">
+      <LineIcon>
+        <span className="run-line-dot" />
+      </LineIcon>
+      <span className="run-line-text" data-live="true" role="status">
+        {t(message)}
+      </span>
+      {children && <span className="starting-line-actions">{children}</span>}
     </div>
   );
 }

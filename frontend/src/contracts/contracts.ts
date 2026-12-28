@@ -425,6 +425,30 @@ export const audioMediaTypes = [
   "audio/mp4",
   "audio/flac",
 ] as const;
+/// The largest Office document the Host hands over.
+export const maxPreviewDocumentBytes = 64 * 1024 * 1024;
+export const documentFormats = {
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+    "docx",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+    "pptx",
+} as const;
+export type DocumentMediaType = keyof typeof documentFormats;
+export type DocumentFormat = (typeof documentFormats)[DocumentMediaType];
+/// An Office document held whole in this window until its release.
+export type FilePreviewDocument = {
+  readonly format: DocumentFormat;
+  /** Null once released. */
+  readonly bytes: Blob | null;
+  /** Of the content: the same content has the same one. */
+  readonly version: string;
+  valid: () => boolean;
+  subscribe: (changed: () => void) => () => void;
+};
+/// Why a file of a kind that could be shown is not.
+export type FilePreviewReason =
+  "capacity" | "image_limit" | "animated_image" | "document_limit";
 // Host ceilings for the two media tiers. The viewer tier delivers an original
 // within the WebView limits as it is, and a fit of one past them; past the
 // derivation limits nothing is derived, so a chip whose original is larger
@@ -442,20 +466,21 @@ export type FilePreview = {
   image?: FilePreviewImage;
   video?: FilePreviewPlayback;
   audio?: FilePreviewPlayback;
+  document?: FilePreviewDocument;
   state:
     "ready" | "missing" | "restricted" | "unsupported" | "changing" | "error";
   content: string;
   truncated: boolean;
   redacted: boolean;
-  reason?: "capacity" | "image_limit" | "animated_image";
+  reason?: FilePreviewReason;
   release?: () => void;
 };
 export type FilePreviewResponse = Omit<
   FilePreview,
-  "image" | "video" | "audio" | "state" | "reason" | "release"
+  "image" | "video" | "audio" | "document" | "state" | "reason" | "release"
 > & {
   state: FilePreview["state"] | "busy" | "stale_security";
-  reason?: "capacity" | "image_limit" | "animated_image";
+  reason?: FilePreviewReason;
   image?: HandedOver & {
     mediaType: PreviewMediaType;
     sizeBytes: number;
@@ -464,10 +489,11 @@ export type FilePreviewResponse = Omit<
     original: PreviewSourceSize | null;
     securityEpoch: string;
   };
-  video?: PlaybackDescriptor<"video/mp4">;
-  audio?: PlaybackDescriptor<(typeof audioMediaTypes)[number]>;
+  video?: WholeDescriptor<"video/mp4">;
+  audio?: WholeDescriptor<(typeof audioMediaTypes)[number]>;
+  document?: WholeDescriptor<DocumentMediaType>;
 };
-type PlaybackDescriptor<MediaType extends string> = HandedOver & {
+type WholeDescriptor<MediaType extends string> = HandedOver & {
   mediaType: MediaType;
   sizeBytes: number;
   securityEpoch: string;
@@ -609,6 +635,10 @@ export type ToolPresentation =
     }
   | {
       kind: "write";
+      target: string;
+    }
+  | {
+      kind: "skill";
       target: string;
     }
   | {
@@ -1436,7 +1466,12 @@ export type RunView = {
 };
 /** How many files the gateway still makes for an ended turn, and how many
  * will not come. */
-export type LeftMediaCounts = { making: number; lost: number };
+export type LeftMediaCounts = {
+  making: number;
+  lost: number;
+  waitingForWorkspace: number;
+  savedWaitingForWorkspace: number;
+};
 export type ConversationContext = {
   /** What the Conversation takes up of its model's window; null while no
    * reading holds for the Conversation and the model the Task has now. */

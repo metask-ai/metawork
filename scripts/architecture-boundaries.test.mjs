@@ -10,6 +10,194 @@ const read = (path) => readFileSync(new URL(path, root), "utf8");
 import { enUS } from "../frontend/src/i18n/messages/en-US.ts";
 import { zhCN } from "../frontend/src/i18n/messages/zh-CN.ts";
 
+// A worker may publish into a Run or Compact while Product reads it. Do not
+// copy a live durable record, even when this particular reader uses plain
+// fields; an address of a local copy is also suspect at a terminal reader.
+const terminalReaders =
+  "runPhase|terminalPayload|productTerminalPayload|productTerminalFacts|runProjectionFacts|currentActivity|turnTakenIn|compactTerminalPayload|compactProjectionFacts|activeCompactPhase";
+
+function closingDelimiter(source, opening, open = "{", close = "}") {
+  let depth = 0;
+  for (let at = opening; at < source.length; at++) {
+    // Zig multiline string lines start with \\. Their braces are text.
+    if (
+      source.startsWith("\\\\", at) &&
+      /^[ \t]*$/.test(source.slice(source.lastIndexOf("\n", at - 1) + 1, at))
+    ) {
+      at = source.indexOf("\n", at);
+      if (at < 0) return source.length;
+      continue;
+    }
+    if (source.startsWith("//", at)) {
+      at = source.indexOf("\n", at);
+      if (at < 0) return source.length;
+      continue;
+    }
+    if (source.startsWith("/*", at)) {
+      let comments = 1;
+      at += 2;
+      while (comments && at < source.length) {
+        if (source.startsWith("/*", at)) {
+          comments++;
+          at += 2;
+        } else if (source.startsWith("*/", at)) {
+          comments--;
+          at += 2;
+        } else at++;
+      }
+      at--;
+      continue;
+    }
+    if (source[at] === '"' || source[at] === "'") {
+      const quote = source[at];
+      for (at++; at < source.length && source[at] !== quote; at++)
+        if (source[at] === "\\") at++;
+      continue;
+    }
+    if (source[at] === open && ++depth) continue;
+    if (source[at] === close && --depth === 0) return at + 1;
+  }
+  throw new Error("unclosed Zig block in source guard");
+}
+
+function withoutZigTests(source) {
+  const testStart = /^[ \t]*test(?:[ \t]+"(?:\\.|[^"\n])*")?[ \t]*\{/gm;
+  const masked = source.split("");
+  for (const match of source.matchAll(testStart)) {
+    const end = closingDelimiter(source, source.indexOf("{", match.index));
+    for (let at = match.index; at < end; at++)
+      if (masked[at] !== "\n") masked[at] = " ";
+  }
+  return masked.join("");
+}
+
+function copiedTerminalReads(path, raw) {
+  const source = withoutZigTests(raw);
+  const violations = [];
+  const lineAt = (offset) => source.slice(0, offset).split("\n").length;
+  const valueLoop =
+    /\bfor\s*\([^\n)]*\bdurable\.(?:runs|compacts)\b[^\n)]*\)\s*\|([^|]*)\|/g;
+  for (const match of source.matchAll(valueLoop))
+    if (!match[1].trimStart().startsWith("*"))
+      violations.push(
+        `${path}:${lineAt(match.index)}: durable Run/Compact entry captured by value`,
+      );
+
+  const optionalCopy =
+    /\bfor\s*\([^\n)]*\bdurable\.(?:runs|compacts)\b[^\n)]*\)\s*\|\*([A-Za-z_]\w*)(?:,\s*[A-Za-z_]\w*)?\|\s*if\s*\(\s*\1\.\*\s*\)\s*\|(?!\*)[A-Za-z_]\w*\|/g;
+  for (const match of source.matchAll(optionalCopy))
+    violations.push(
+      `${path}:${lineAt(match.index)}: durable optional record captured by value`,
+    );
+
+  const slotCopy =
+    /\b(?:const|var)\s+(?:run|compact)\s*=\s*(?:entry|slot|run_entry|compact_entry)\.\*(?:\.\?)?(?=\s*(?:;|orelse))/g;
+  for (const match of source.matchAll(slotCopy))
+    violations.push(
+      `${path}:${lineAt(match.index)}: Run/Compact copied from a slot`,
+    );
+
+  const fnStart =
+    /^[ \t]*(?:(?:pub|inline|noinline|extern)\s+)*fn\s+[A-Za-z_]\w*\s*\(/gm;
+  for (const match of source.matchAll(fnStart)) {
+    const opening = match.index + match[0].lastIndexOf("(");
+    const parameters = source.slice(
+      opening + 1,
+      closingDelimiter(source, opening, "(", ")") - 1,
+    );
+    if (
+      /(?:^|,)\s*(?:comptime\s+)?[A-Za-z_]\w*\s*:\s*\??\s*(?:[A-Za-z_]\w*\.)*(?:RunRecord|CompactRecord)\b/.test(
+        parameters,
+      )
+    )
+      violations.push(
+        `${path}:${lineAt(match.index)}: RunRecord/CompactRecord parameter passed by value`,
+      );
+  }
+
+  const addressRead = new RegExp(
+    `\\b(?:${terminalReaders})\\s*\\(\\s*&[A-Za-z_]\\w*\\s*[,)]`,
+    "g",
+  );
+  for (const match of source.matchAll(addressRead))
+    violations.push(
+      `${path}:${lineAt(match.index)}: terminal reader receives a local record address`,
+    );
+  return violations;
+}
+
+test("Product terminal readers use original Run and Compact records", () => {
+  const violations = zigFiles("src/product/").flatMap((path) =>
+    copiedTerminalReads(path, read(path)),
+  );
+  assert.deepEqual(violations, [], violations.join("\n"));
+
+  // These are the three expressions from the main revision before the fix.
+  for (const [path, bad] of [
+    [
+      "src/product/task/runtime.zig",
+      "for (task.durable.runs) |entry| if (entry) |run| { const phase = task_state.runPhase(&run); };",
+    ],
+    [
+      "src/product/task/input_queue.zig",
+      "for (task.durable.runs) |entry| if (entry) |run| { if (task_state.terminalPayload(&run) != null and !task_policy.turnTakenIn(&run)) continue; };",
+    ],
+    [
+      "src/product/task/view.zig",
+      "for (task.durable.compacts) |entry| if (entry) |*compact| { last_phase = task_state.compactProjectionFacts(compact).phase; };",
+    ],
+  ]) {
+    const found = copiedTerminalReads(path, bad);
+    assert.ok(found.length > 0, path);
+    assert.ok(
+      found.every((hit) => hit.startsWith(`${path}:1:`)),
+      found.join("\n"),
+    );
+  }
+
+  for (const bad of [
+    "for (task.durable.runs) |entry| if (entry) |run| { _ = runPhase(&run); };",
+    "for (task.durable.compacts) |entry| if (entry) |*compact| { _ = compactProjectionFacts(compact); };",
+    "if (slot) |compact| { _ = compactTerminalPayload(&compact); }",
+    "const run = slot.*; _ = terminalPayload(&run);",
+    "fn check(run: RunRecord) void { _ = currentActivity(&run); }",
+    "for (task.durable.runs) |*entry| if (entry.*) |run| { _ = run.id; };",
+    "const run = slot.*; _ = run.id;",
+    "fn check(run: RunRecord) void { _ = run.id; }",
+  ])
+    assert.ok(copiedTerminalReads("example.zig", bad).length > 0, bad);
+  assert.deepEqual(
+    copiedTerminalReads(
+      "example.zig",
+      "for (task.durable.runs) |*entry| if (entry.*) |*run| { _ = run.outputPartCount(); };",
+    ),
+    [],
+  );
+  assert.ok(
+    copiedTerminalReads(
+      "example.zig",
+      "for (task.durable.runs) |entry| if (entry) |run| { _ = run.outputPartCount(); };",
+    ).length > 0,
+  );
+  assert.deepEqual(
+    copiedTerminalReads(
+      "example.zig",
+      'test "fixture" { const run = slot.*; _ = terminalPayload(&run); }',
+    ),
+    [],
+  );
+  assert.deepEqual(
+    copiedTerminalReads(
+      "example.zig",
+      'test "fixture" { const run = slot.*; _ = terminalPayload(&run); }\nfn live() void { const run = slot.*; _ = terminalPayload(&run); }',
+    ),
+    [
+      "example.zig:2: Run/Compact copied from a slot",
+      "example.zig:2: terminal reader receives a local record address",
+    ],
+  );
+});
+
 test("Attachment owns staging operations through completion and shutdown", () => {
   const control = read("src/product/control/runtime.zig");
   const staging = read("src/product/attachment/staging.zig");
@@ -4434,9 +4622,10 @@ test("Native SDK use needs no compatibility seam", () => {
   // prepared; the URL is built only from the site owner's port and the name
   // the request rules accept.
   assert.equal([...platformAdapter.matchAll(/\.activate\(/g)].length, 2);
+  // A file that is no web page is a site of that one file.
   assert.match(
     platformAdapter,
-    /self\.site = try sites\.prepare\(self\.root, self\.root_kind, self\.relative, cancelled\)/,
+    /self\.site = if \(output_file\.openKind\(self\.relative\) == \.browser\)\s*try sites\.prepare\(self\.root, self\.root_kind, self\.relative, cancelled\)\s*else\s*try sites\.prepareAlone\(self\.root, self\.relative, cancelled\);/,
   );
   // What a Workspace's root is, and so how an HTML file in it opens and how
   // much of it a site serves, is Product's to say from the Workspace's kind.

@@ -14,6 +14,8 @@ import {
   fileOpenKinds,
   outputKinds,
   audioMediaTypes,
+  documentFormats,
+  maxPreviewDocumentBytes,
   maxPreviewPlaybackBytes,
   maxPreviewImageBytes,
   maxDerivedSourceSide,
@@ -250,6 +252,7 @@ import {
   type ToolView,
   type FileReferenceView,
   type FileDescriptionResult,
+  type DocumentMediaType,
   type FilePreviewResponse,
   type FileChangeDiffResult,
   type FileChangesPage,
@@ -776,7 +779,7 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
         );
         for (const key of flags)
           if (candidate[key] !== true)
-            fail(attachmentPath, "expected true for " + key);
+            fail(attachmentPath, `expected true for ${key}`);
         const common = {
           ...(candidate.referenced === true
             ? { referenced: true as const }
@@ -2365,16 +2368,18 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const hasImage = Object.hasOwn(raw, "image");
   const hasVideo = Object.hasOwn(raw, "video");
   const hasAudio = Object.hasOwn(raw, "audio");
+  const hasDocument = Object.hasOwn(raw, "document");
   const hasReason = Object.hasOwn(raw, "reason");
   if (
-    [hasImage, hasVideo, hasAudio].filter(Boolean).length > 1 ||
-    ((hasVideo || hasAudio) && hasReason)
+    [hasImage, hasVideo, hasAudio, hasDocument].filter(Boolean).length > 1 ||
+    ((hasVideo || hasAudio || hasDocument) && hasReason)
   )
     fail("$", "unexpected preview media");
   const item = object(value, "$", [
     ...(hasImage ? ["image"] : []),
     ...(hasVideo ? ["video"] : []),
     ...(hasAudio ? ["audio"] : []),
+    ...(hasDocument ? ["document"] : []),
     ...(hasReason ? ["reason"] : []),
     "state",
     "content",
@@ -2396,6 +2401,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
         "capacity",
         "image_limit",
         "animated_image",
+        "document_limit",
       ] as const)
     : undefined;
   if (reason && state !== (reason === "capacity" ? "error" : "unsupported"))
@@ -2403,9 +2409,11 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const content = stringValue(item.content, "$.content");
   const truncated = booleanValue(item.truncated, "$.truncated");
   const redacted = booleanValue(item.redacted, "$.redacted");
-  function playback<MediaType extends string>(
-    kind: "video" | "audio",
+  function whole<MediaType extends string>(
+    kind: "video" | "audio" | "document",
     mediaTypes: readonly MediaType[],
+    minimumBytes: number,
+    maximumBytes: number,
   ) {
     const path = `$.${kind}`;
     const entry = object(item[kind], path, [
@@ -2431,8 +2439,8 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       content !== "" ||
       truncated ||
       redacted ||
-      sizeBytes < (kind === "video" ? 16 : 12) ||
-      sizeBytes > maxPreviewPlaybackBytes
+      sizeBytes < minimumBytes ||
+      sizeBytes > maximumBytes
     )
       fail(path, `invalid ${kind} preview descriptor`);
     return {
@@ -2443,9 +2451,19 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     };
   }
   const video = hasVideo
-    ? playback("video", ["video/mp4"] as const)
+    ? whole("video", ["video/mp4"] as const, 16, maxPreviewPlaybackBytes)
     : undefined;
-  const audio = hasAudio ? playback("audio", audioMediaTypes) : undefined;
+  const audio = hasAudio
+    ? whole("audio", audioMediaTypes, 12, maxPreviewPlaybackBytes)
+    : undefined;
+  const document = hasDocument
+    ? whole(
+        "document",
+        Object.keys(documentFormats) as DocumentMediaType[],
+        4,
+        maxPreviewDocumentBytes,
+      )
+    : undefined;
   let image: FilePreviewResponse["image"];
   if (hasImage) {
     const entry = object(item.image, "$.image", [
@@ -2518,6 +2536,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     (hasImage ||
       hasVideo ||
       hasAudio ||
+      hasDocument ||
       content !== "" ||
       truncated ||
       redacted)
@@ -2531,6 +2550,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     ...(image ? { image } : {}),
     ...(video ? { video } : {}),
     ...(audio ? { audio } : {}),
+    ...(document ? { document } : {}),
     ...(reason ? { reason } : {}),
   };
 }
@@ -2822,6 +2842,8 @@ function toolPresentationKind(name: unknown) {
       return "web_search";
     case "WebFetch":
       return "web_fetch";
+    case "Skill":
+      return "skill";
     case "ManageScheduledTasks":
       return "scheduled_tasks";
     case "ManageMemory":
@@ -2846,6 +2868,7 @@ function decodeToolPresentation(
     "kill_shell",
     "web_search",
     "web_fetch",
+    "skill",
     "scheduled_tasks",
     "memory",
   ] as const);
@@ -2864,6 +2887,7 @@ function decodeToolPresentation(
         limit: item.limit === null ? null : wireId(item.limit, `${path}.limit`),
       };
     }
+    case "skill":
     case "write":
     case "edit": {
       if (
@@ -3504,7 +3528,6 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
     if (
       failed + unfinished > toolCount ||
       (!thinking && (thinkingElapsedMs !== "0" || !toolCount)) ||
-      toolCount > 20 ||
       (lastTool === null) !== (toolCount === 0) ||
       (lastTool &&
         (!belongs(lastTool) || (lastTool.state === "failed" && !failed)))
@@ -4197,10 +4220,23 @@ function decodeRun(value: unknown, path: string): RunView {
 function decodeMediaJobs(value: unknown, path: string) {
   const item = object(value, path, ["video", "audio"]);
   const counts = (kind: "video" | "audio"): LeftMediaCounts => {
-    const left = object(item[kind], `${path}.${kind}`, ["making", "lost"]);
+    const left = object(item[kind], `${path}.${kind}`, [
+      "making",
+      "lost",
+      "waitingForWorkspace",
+      "savedWaitingForWorkspace",
+    ]);
     return {
       making: countValue(left.making, `${path}.${kind}.making`),
       lost: countValue(left.lost, `${path}.${kind}.lost`),
+      waitingForWorkspace: countValue(
+        left.waitingForWorkspace,
+        `${path}.${kind}.waitingForWorkspace`,
+      ),
+      savedWaitingForWorkspace: countValue(
+        left.savedWaitingForWorkspace,
+        `${path}.${kind}.savedWaitingForWorkspace`,
+      ),
     };
   };
   return { video: counts("video"), audio: counts("audio") };
@@ -5604,10 +5640,10 @@ function decodeTask(
     for (const input of run.additionalInputs) {
       if (
         input.transferredToRunId !== null &&
-        (BigInt(input.transferredToRunId) <= BigInt(run.id) ||
-          !manifest.some((target) => target.id === input.transferredToRunId))
+        BigInt(input.transferredToRunId) <= BigInt(run.id)
       )
-        fail(path, "input transfer must target a later Run in the same Task");
+        // An edited message may have replaced that Run: then no page has it.
+        fail(path, "input transfer must target a later Run");
       if (
         (input.state === "continuing" || input.state === "transferred") &&
         run.terminal?.outcome !== "completed"
@@ -7646,7 +7682,11 @@ export function decodeInboxConversationPage(value: unknown) {
   for (const message of result.messages) checkInboxMessage(path, message);
   return result;
 }
-function uniqueKeys(path: string, keys: readonly string[], what: string) {
+function uniqueKeys(
+  path: string,
+  keys: readonly string[],
+  what: "message" | "sub-task" | "project file" | "file category" | "member",
+) {
   if (new Set(keys).size !== keys.length) fail(path, `duplicate ${what}`);
 }
 /** A ready detail is exactly one of a task, a shared file or a project. */
@@ -7718,7 +7758,8 @@ function bindRunPage(
   value: unknown,
   path: string,
   expected: ManifestEntry[],
-  mismatch: string,
+  mismatch:
+    "Run page disagrees with its manifest" | "history Run manifest mismatch",
 ) {
   if (!Array.isArray(value) || value.length !== expected.length)
     fail(path, "missing or unexpected Run page");

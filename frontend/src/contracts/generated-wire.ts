@@ -20,6 +20,8 @@ export const rendererLocationFiles = [
   "react-dom",
   "syntax-highlight",
   "server.browser",
+  "office-preview",
+  "rolldown-runtime",
   "bootstrap.ts",
   "main.tsx",
   "App.tsx",
@@ -49,6 +51,7 @@ export const rendererOwnedErrorNames = [
   "PreviewCapacityError",
   "PreviewImageSecurityError",
   "RendererBridgeContractError",
+  "TaskDetailContractError",
   "AppScopeSupersededError",
 ] as const;
 export const approvalFailureReasons = [

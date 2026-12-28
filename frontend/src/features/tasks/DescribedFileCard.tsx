@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type {
   FileDescriptionResult,
+  FilePreviewReason,
   FileTarget,
 } from "../../contracts/contracts.ts";
 import { useI18n } from "../../i18n/context.ts";
@@ -28,7 +29,7 @@ export function DescribedFileCard({
   displayPath: string;
   openable?: boolean;
   describe?: FileDescriber;
-  reason?: "image_limit" | "animated_image";
+  reason?: Exclude<FilePreviewReason, "capacity">;
 }) {
   const { locale, t } = useI18n();
   const identity = JSON.stringify(target);

@@ -24,9 +24,14 @@ export type WebPageHost = {
   close(pageId: string): Promise<WebPageOutcome>;
 };
 
-/** Whether a file is shown as the web page it is. */
-export function isWebPageFile(path: string): boolean {
+/** Whether a file is an HTML file, shown as the web page it is. */
+export function isHtmlFile(path: string): boolean {
   return /\.html?$/i.test(path);
+}
+
+/** Whether a file is a PDF, which the system's web component shows by itself. */
+export function isPdfFile(path: string): boolean {
+  return /\.pdf$/i.test(path);
 }
 
 const fileProblems = {

@@ -13177,6 +13177,7 @@ test "a step in progress when the application went is still told after it starts
         var operation: [16]u8 = undefined;
         try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(task_id, lost, try std.fmt.bufPrint(&operation, "continue-{d}", .{round}), .{ .@"continue" = "Continue" })).outcome);
         try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"running\"");
+        try fake_core.run_input_received.wait();
         const account = try deliveredAccount();
         defer std.testing.allocator.free(account);
         try std.testing.expect(std.mem.indexOf(u8, account, expected) != null);
@@ -20474,89 +20475,12 @@ test "a restore's inputs refused after their key is registered hand the Tasks' s
             .workspace_id = task.durable.workspace_id,
             .workspace_epoch = task.durable.workspace_epoch,
             .source_execution_generation = task.durable.execution_generation,
-            .recheck_mcp = false,
         } } },
     });
     try std.testing.expectEqual(@as(anyerror, error.ExecutionUnavailable), outcome.restore_inputs.refused);
     try std.testing.expectEqual(attempts_before, control.task_runtime.next_restore_attempt_id);
     // The pass handed every Task's scrub only keys it still held.
     try std.testing.expectEqualStrings(poisoned, task.durable.title);
-}
-
-test "MCP applying between a pass's facts and its restore reaches Task as MCP's refusal (D3)" {
-    // The facts said MCP admitted restores; the apply started before the
-    // execution table gathered the restore's inputs. The table asks again,
-    // and Task gets MCP's own refusal, which a queued message waits on.
-    fake_core.reset();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(home);
-    var checkpoints = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
-    defer checkpoints.deinit();
-    var history: TaskPersistenceProbe = .{};
-    var configuration = productControlConfiguration();
-    configuration.directories.canonical_user_home = home;
-    configuration.task_persistence = history.capability();
-    configuration.checkpoint_store = .{ .file_store = &checkpoints };
-    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
-    defer {
-        shutdownTestComposition(runtime) catch unreachable;
-        deinitTestComposition(runtime);
-    }
-    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 }, configuration);
-    defer control.deinit();
-    try installControlExecution(&control);
-    var input = productControlTaskInput();
-    input.workspace_root = home;
-    input.trust = .explicitly_trusted;
-    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
-    const task = control.testTask(task_id).?;
-    try waitInitialTaskCatalog(&control, task_id);
-    try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&control, task_id));
-    var detached = beginControlWait(&control);
-    while (true) : (try detached.next()) {
-        try control.drainAgentEvents();
-        if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
-    }
-
-    runtime.sessions_mutex.lockUncancelable(std.testing.io);
-    runtime.mcp_operation.phase = .apply;
-    runtime.sessions_mutex.unlock(std.testing.io);
-    defer {
-        runtime.sessions_mutex.lockUncancelable(std.testing.io);
-        runtime.mcp_operation.phase = .idle;
-        runtime.sessions_mutex.unlock(std.testing.io);
-    }
-    const attempts_before = control.task_runtime.next_restore_attempt_id;
-    const candidate = try models_contract.OwnedSourceCandidate.initOwned(
-        std.testing.allocator,
-        .metask,
-        .anthropic_messages,
-        try std.testing.allocator.dupe(u8, "fixture-model"),
-        try std.testing.allocator.dupe(u8, models_contract.metask_anthropic_messages_url),
-        1,
-        try std.testing.allocator.dupe(u8, "fixture-secret"),
-        "",
-    );
-    const outcome = product_control.TestSupport.executeTaskNeed(&control, .{
-        .ticket = .{ .task_id = task_id, .unit = .input, .binding_epoch = task.durable.binding_epoch, .serial = 1 },
-        .work = .{ .gather_restore_inputs = .{ .admit = .{
-            .candidate = candidate,
-            .captured = null,
-            .workspace_id = task.durable.workspace_id,
-            .workspace_epoch = task.durable.workspace_epoch,
-            .source_execution_generation = task.durable.execution_generation,
-            .recheck_mcp = true,
-        } } },
-    });
-    try std.testing.expectEqual(@as(anyerror, error.McpRestoreBusy), outcome.restore_inputs.refused);
-    // Nothing was gathered for a start: no restore started.
-    try std.testing.expectEqual(attempts_before, control.task_runtime.next_restore_attempt_id);
-    // And Task's disposition for it is to wait, as `startWaitingInput` does
-    // when the facts already say so.
-    const policy = product_task.testing.policy_module;
-    try std.testing.expectEqual(task_state.InputWaitReason.session_recovering, policy.dispose(.queued_restore, policy.admissionError(error.McpRestoreBusy)).wait.?);
 }
 
 test "video permission review carries Host cost facts without trusting a same-named tool" {
@@ -20912,7 +20836,7 @@ test "file delivery Run authority survives preparation changes until worker and 
     try std.testing.expectEqual(@as(usize, 1), probe.released);
 }
 
-test "approval recovery waits for Session pressure and the MCP apply barrier" {
+test "approval recovery waits for Session pressure, and not for the connectors' configuration to be applied" {
     try expectApprovalRecoveryWaitsForClose(false);
 }
 
@@ -21029,18 +20953,11 @@ fn expectApprovalRecoveryWaitsForClose(close_running_task: bool) !void {
     const other_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
     try waitInitialTaskCatalog(&control, other_id);
     const other = control.testTask(other_id).?;
-    const destroyed = fake_core.session_destroyed;
+    // An apply is under way from here on, and does not end.
     runtime.mcp_operation.phase = .apply;
     defer {
         runtime.mcp_operation.phase = .idle;
     }
-    try std.testing.expectError(error.RecoveryUnavailable, control.restoreTaskConversation(waiter_id, waiter.durable.binding_epoch));
-    try std.testing.expect(other.runtime.hasAttachedSession());
-    try std.testing.expect(other.runtime.close_thread == null);
-    try std.testing.expect(!other.runtime.close_requested);
-    try std.testing.expectEqual(destroyed, fake_core.session_destroyed);
-
-    runtime.mcp_operation.phase = .idle;
     const releasing = if (close_running_task) closing: {
         fake_core.setNextPlan(.controlled);
         const id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
@@ -21065,9 +20982,6 @@ fn expectApprovalRecoveryWaitsForClose(close_running_task: bool) !void {
     } else try std.testing.expect(other.runtime.close_thread != null);
     try std.testing.expectEqual(attempt_before, control.task_runtime.next_restore_attempt_id);
 
-    runtime.sessions_mutex.lockUncancelable(std.testing.io);
-    runtime.mcp_operation.phase = .apply;
-    runtime.sessions_mutex.unlock(std.testing.io);
     if (close_running_task) fake_core.releaseControlled();
     var releasing_detached = beginControlWait(&control);
     while (true) : (try releasing_detached.next()) {
@@ -21075,10 +20989,6 @@ fn expectApprovalRecoveryWaitsForClose(close_running_task: bool) !void {
         control.syncLifecycle();
         if (releasing.runtime.attachment == .detached) break;
     }
-    try std.testing.expect(waiter.approval_change != null);
-    try std.testing.expectEqual(attempt_before, control.task_runtime.next_restore_attempt_id);
-
-    runtime.mcp_operation.phase = .idle;
     var waiter_changed = beginControlWait(&control);
     while (true) : (try waiter_changed.next()) {
         control.syncLifecycle();
@@ -22601,16 +22511,12 @@ const RecoveryContract = struct {
     }
 };
 
-test "an explicit Run whose rebind meets MCP applying gets MCP's refusal and keeps its Session (D3)" {
+test "an explicit Run rebinds its Session and runs while the connectors' configuration is applied" {
     var c: RecoveryContract = undefined;
     try c.init(.{});
     defer c.deinit();
     const task = try c.historyTask();
     _ = try c.selectTarget(task);
-    const session = task.runtime.attachedConst().?.binding.route_id;
-    var destroys: RecoveryContract.DestroyCalls = .{};
-    destroys.install();
-    const exports = RecoveryContract.counter("checkpoint_exports");
     const restores = RecoveryContract.counter("checkpoint_restores");
     c.runtime.sessions_mutex.lockUncancelable(std.testing.io);
     c.runtime.mcp_operation.phase = .apply;
@@ -22620,15 +22526,23 @@ test "an explicit Run whose rebind meets MCP applying gets MCP's refusal and kee
         c.runtime.mcp_operation.phase = .idle;
         c.runtime.sessions_mutex.unlock(std.testing.io);
     }
-    // The Run needs the Task's intent rebound; MCP holds restores back. The
-    // command gets MCP's own refusal before anything of the rebind starts.
-    try std.testing.expectError(error.McpRestoreBusy, c.control.runTask(task.durable.id, .{ .text = "on the other model" }));
-    try std.testing.expect(task.runtime.restore_job == null);
-    try std.testing.expectEqual(.attached, std.meta.activeTag(task.runtime.attachment));
-    try std.testing.expectEqual(session, task.runtime.attachedConst().?.binding.route_id);
-    try std.testing.expectEqual(exports, RecoveryContract.counter("checkpoint_exports"));
-    try std.testing.expectEqual(restores, RecoveryContract.counter("checkpoint_restores"));
-    try std.testing.expectEqual(@as(usize, 0), destroys.count.load(.acquire));
+    // The Run needs the Task's intent rebound, and the apply does not end.
+    const runs = RecoveryContract.counter("run_calls");
+    try std.testing.expectEqual(.accepted, (try c.control.sendInput("on-the-other-model", task.durable.id, .{ .text = "on the other model" })).outcome);
+    try c.waitUntil(task, struct {
+        fn began(current: *task_state.Task) bool {
+            return current.input_submissions.items.len == 0;
+        }
+    }.began);
+    try c.waitUntil(runs + 1, struct {
+        fn ran(expected: usize) bool {
+            return RecoveryContract.counter("run_calls") >= expected;
+        }
+    }.ran);
+    try std.testing.expectEqual(.apply, c.runtime.mcp_operation.phase);
+    try std.testing.expectEqual(restores + 1, RecoveryContract.counter("checkpoint_restores"));
+    try std.testing.expectEqual(runs + 1, RecoveryContract.counter("run_calls"));
+    try std.testing.expectEqualStrings("other-model", task.durable.execution_model);
 }
 
 test "recovery contract: a restore runs on the inputs it froze at admission (PA §4.6)" {

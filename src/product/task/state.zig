@@ -1587,10 +1587,26 @@ pub const OwnedFileDelivery = struct {
     last_error_fn: ?*const fn (*anyopaque) ?anyerror = null,
     /// Whether a file is at its path, asked without reading the file.
     stamp_fn: ?*const fn (*anyopaque, []const u8, *const std.atomic.Value(bool)) OutputStamp = null,
-    /// The names of the files right in a folder, empty for the Workspace
-    /// root, that have one of these sizes. Null when the folder was not looked
-    /// through to the end. Allocated in the caller's arena.
-    files_of_size_fn: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u64, *const std.atomic.Value(bool)) ?[]const []const u8 = null,
+    /// Capabilities required together to follow a renamed output in a bounded
+    /// background scan. Grouping them prevents a file source from supplying
+    /// folder lookup without retain or file identity numbers.
+    rename_search: ?RenameSearch = null,
+
+    pub const Facts = @FieldType(agent.FileDeliveryInspection, "verified");
+
+    pub const RenameSearch = struct {
+        /// Retains the frozen source for a bounded background check. A retained
+        /// copy may finish after its Run has released the original.
+        retain_fn: *const fn (*anyopaque) void,
+        /// The names of the files right in a folder, empty for the Workspace
+        /// root, that have one of these sizes. Null when the folder was not looked
+        /// through to the end. Allocated in the caller's arena.
+        files_of_size_fn: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u64, *const std.atomic.Value(bool)) ?[]const []const u8,
+        /// The number the disk has for the file an inspection of this capability
+        /// found at a path, by the facts it gave. Null when none gave them there,
+        /// when two different files did, and on a disk without numbers.
+        inode_fn: *const fn (*anyopaque, []const u8, *const Facts) ?std.Io.File.INode,
+    };
 
     pub const OutputStamp = union(enum) {
         /// The check at the end of a Run reads a file again only when these
@@ -1666,6 +1682,10 @@ pub const MediaJob = struct {
     /// is now, and the credential the gateway did not know it under.
     looked_at_ms: ?u64 = null,
     fetching: bool = false,
+    /// An inspection failed; a newer background root check must decide
+    /// whether this saved file waits or is truly lost.
+    inspect_failure_after: ?u64 = null,
+    workspace_missing: bool = false,
     refused_generation: ?u64 = null,
 };
 
@@ -1699,9 +1719,11 @@ pub const RunExecution = struct {
 pub const MissingOutputs = struct {
     arena: ?std.heap.ArenaAllocator = null,
     items: []const Entry = &.{},
+    settled_ids: []const [32]u8 = &.{},
+    recovered_ids: []const [32]u8 = &.{},
 
-    /// `now` is where the same content is; null for an output of that Run
-    /// whose content is nowhere.
+    /// `now` is where the same file is; null for an output of that Run whose
+    /// file is certainly nowhere it was looked for.
     pub const Entry = struct { path: []const u8, now: ?[]const u8 };
 
     pub fn deinit(self: *MissingOutputs) void {
@@ -1710,13 +1732,19 @@ pub const MissingOutputs = struct {
     }
 };
 
+pub fn settledMissingIndex(ids: []const [32]u8, needle: [32]u8) ?usize {
+    for (ids, 0..) |id, index| if (std.mem.eql(u8, id[0..], needle[0..])) return index;
+    return null;
+}
+
 pub const TrackedOutput = struct {
     id: [32]u8,
     locator: []u8,
-    /// What the last Run to touch the file left in it, as far as recorded.
-    recorded: ?OutputRecord.Digest = null,
+    /// This identity was absent after a complete rename search. Continue
+    /// ordinary content observation and the original-path stamp.
+    rename_settled: bool = false,
     /// What the file was as the Run began.
-    before: ?@FieldType(agent.FileDeliveryInspection, "verified") = null,
+    before: ?OwnedFileDelivery.Facts = null,
     /// What the Run left in the file, once it changed it.
     after: ?OutputRecord.Digest = null,
 };
@@ -2421,7 +2449,6 @@ pub const MessageIdentity = @import("product_task_view_contract").MessageIdentit
 
 pub const ApprovalRecoveryWait = union(enum) {
     session_close: u64,
-    mcp_apply,
 };
 
 pub const ApprovalChange = struct {
@@ -2475,6 +2502,8 @@ pub const OfficeRequest = struct {
 pub const Task = struct {
     durable: DurableTaskRecord,
     runtime: RuntimeAttachment,
+    /// Complete, negative rename searches in this application launch only.
+    settled_missing_output_ids: std.ArrayList([32]u8) = .empty,
     /// One synchronous model-intent history overlay may own this Task at a time.
     model_intent_prepared: bool = false,
     /// Product Control has a model choice for this Task that waits for the
@@ -2660,7 +2689,7 @@ pub const Task = struct {
 /// A prepared Run may already appear in a history candidate while acceptance
 /// still owns its input. Publish only the execution's copy of that message.
 pub fn submissionHasExecution(task: *const Task, operation_id: []const u8) bool {
-    for (task.durable.runs) |entry| if (entry) |run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (run.submission) |submission| if (std.mem.eql(u8, operation_id, submission.operationId())) return true;
         for (run.additional_inputs) |additional| if (additional) |record| {
             if (std.mem.eql(u8, operation_id, record.operationId())) return true;
@@ -2710,10 +2739,23 @@ pub const CompactProjectionFacts = struct {
     terminal: ?*const CompactTerminalPayload,
 };
 
+/// Test-only handshake; the address can name a copied Run without adding a
+/// field to every RunRecord or changing the production record size.
+pub var terminal_read_test_probe: if (@import("builtin").is_test) struct {
+    target_run_id: std.atomic.Value(u64) = .init(0),
+    observed_address: std.atomic.Value(usize) = .init(0),
+} else void = if (@import("builtin").is_test) .{} else {};
+
 pub fn terminalPayload(run: *const RunRecord) ?*const TerminalPayload {
     while (true) switch (run.terminal_publication.load(.acquire)) {
         .open => return null,
-        .publishing => std.atomic.spinLoopHint(),
+        .publishing => {
+            if (@import("builtin").is_test) {
+                if (run.id == terminal_read_test_probe.target_run_id.load(.acquire))
+                    terminal_read_test_probe.observed_address.store(@intFromPtr(run), .release);
+            }
+            std.atomic.spinLoopHint();
+        },
         .published => return &run.terminal_payload,
     };
 }

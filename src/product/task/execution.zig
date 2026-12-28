@@ -4,6 +4,7 @@
 //! never retain a composition aggregate or Task runtime pointer.
 
 const std = @import("std");
+const log = @import("metawork_log_contract");
 const credential_match = @import("product_credential_match");
 const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
@@ -142,6 +143,8 @@ pub const RunJob = struct {
     /// Owning Task, copied for the fault breadcrumb: the Run record alone does
     /// not carry its Task identity, and a fault handler cannot go looking.
     task_id: u64,
+    workspace_id: u64,
+    log_sink: ?log.Sink,
     run_trace: RunTrace,
     lease: worker_lease.WorkerLease,
     checkpoint_lease: ?worker_lease.WorkerLease,
@@ -261,9 +264,11 @@ pub fn executeRun(context: *anyopaque) void {
     observeOutputs(run, .before, &.{}, job.exiting);
     var terminal = agent_run.execute();
     if (terminal.coreWasInvoked()) {
-        findMissingOutputs(run, terminal.receipts.shown.items, job.exiting);
+        findMissingOutputs(job.checkpoint.io, run, terminal.receipts.shown.items, job.exiting, job.workspace_id, job.task_id, job.log_sink);
         refreshShownOutputs(run, terminal.receipts.shown.items, job.exiting);
         observeOutputs(run, .after, terminal.receipts.shown.items, job.exiting);
+        if (job.exiting.load(.acquire) or run.pending_termination.load(.acquire) != .none)
+            run.execution.?.missing_outputs.deinit();
     }
     run.agent_handoff.store(.finishing, .release);
     // Core had nothing to retry: the Conversation never held this Run, so
@@ -290,15 +295,32 @@ pub fn executeRun(context: *anyopaque) void {
 }
 
 /// Finds where the files of the Task's outputs went that are no longer at
-/// their paths, by the content each was last known with: so before the files
+/// their paths, by the file each was when it was shown: so before the files
 /// this Run showed are read again. Cut short, it says nothing of any.
-fn findMissingOutputs(run: *state.RunRecord, shown: []const agent.OutputReceipt, exiting: *const std.atomic.Value(bool)) void {
+fn findMissingOutputs(io: std.Io, run: *state.RunRecord, shown: []const agent.OutputReceipt, exiting: *const std.atomic.Value(bool), workspace_id: u64, task_id: u64, log_sink: ?log.Sink) void {
     const delivery = run.file_delivery orelse return;
     const execution = run.execution orelse return;
     const missing = &execution.missing_outputs;
-    missing.arena = .init(execution.allocator);
-    missing.items = missing_outputs.find(missing.arena.?.allocator(), &delivery, shown, execution.tracked_outputs, exiting) catch &.{};
-    if (endCheckCut(run, exiting)) missing.deinit();
+    var capacity_waited_ms: ?u64 = null;
+    const found = missing_outputs.findBounded(io, workspace_id, &delivery, shown, execution.tracked_outputs, &run.pending_termination, exiting, &capacity_waited_ms) orelse {
+        if (capacity_waited_ms) |waited_ms| if (log_sink) |sink| sink.record(.info, .@"run.output_rename_capacity_timeout", .{
+            .task_id = task_id,
+            .run_id = run.id,
+            .workspace_id = workspace_id,
+            .waited_ms = waited_ms,
+            .capacity = missing_outputs.max_inflight_rename_scans,
+        });
+        return;
+    };
+    if (exiting.load(.acquire) or run.pending_termination.load(.acquire) != .none) {
+        var arena = found.arena;
+        arena.deinit();
+        return;
+    }
+    missing.arena = found.arena;
+    missing.items = found.result.items;
+    missing.settled_ids = found.result.settled_ids;
+    missing.recovered_ids = found.result.recovered_ids;
 }
 
 /// Reads every file this Run showed once more as it ended, so its record
@@ -354,9 +376,8 @@ fn observeOutputs(run: *state.RunRecord, phase: enum { before, after }, shown: [
     }
 }
 
-/// Whether the check of a Run's files as it ends goes no further: only when
-/// the application exits. A Run stopped before that keeps the reason it was
-/// stopped for, so the exit is asked about on its own too.
+/// The other end-of-Run observations still run on a stopped Run; only exit
+/// cuts them short. Rename searching has its own stop gate.
 fn endCheckCut(run: *const state.RunRecord, exiting: *const std.atomic.Value(bool)) bool {
     return exiting.load(.acquire) or run.pending_termination.load(.acquire) == .app_shutdown;
 }
@@ -451,6 +472,32 @@ test "the end of a Run reads a shown file again only when its size or modificati
     }
 }
 
+test "a restored settled output remains tracked for a later content update" {
+    const Source = struct {
+        byte: u8 = 1,
+        fn inspect(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return .{ .verified = .{ .size_bytes = 4, .sha256 = @splat(self.byte), .kind = .file, .modified_ns = self.byte } };
+        }
+        fn stamp(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) state.OwnedFileDelivery.OutputStamp {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return .{ .file = .{ .size_bytes = 4, .modified_ns = self.byte } };
+        }
+        fn release(_: *anyopaque) void {}
+    };
+    var source: Source = .{};
+    var tracked = [_]state.TrackedOutput{.{ .id = @splat('a'), .locator = @constCast("restored.txt"), .rename_settled = true }};
+    var execution: state.RunExecution = .{ .tracked_outputs = &tracked };
+    var run: state.RunRecord = undefined;
+    run.execution = &execution;
+    run.pending_termination = .init(.none);
+    run.file_delivery = .{ .input = .{ .context = &source, .inspect_fn = Source.inspect }, .release_fn = Source.release, .stamp_fn = Source.stamp };
+    observeOutputs(&run, .before, &.{}, &never_exiting);
+    source.byte = 2;
+    observeOutputs(&run, .after, &.{}, &never_exiting);
+    try std.testing.expectEqual(@as(u8, 2), tracked[0].after.?.sha256[0]);
+}
+
 test "a Run is checked as it ends whatever stopped it, except the exit" {
     const Source = struct {
         modified_ns: i96 = 10,
@@ -467,7 +514,11 @@ test "a Run is checked as it ends whatever stopped it, except the exit" {
         fn filesOfSize(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u64, _: *const std.atomic.Value(bool)) ?[]const []const u8 {
             return &.{};
         }
+        fn inodeOf(_: *anyopaque, _: []const u8, _: *const state.OwnedFileDelivery.Facts) ?std.Io.File.INode {
+            return null;
+        }
         fn release(_: *anyopaque) void {}
+        fn retain(_: *anyopaque) void {}
     };
     for (std.enums.values(state.PendingInterruption)) |reason| for ([_]bool{ false, true }) |exits| {
         errdefer std.debug.print("{t}, exits {}\n", .{ reason, exits });
@@ -481,7 +532,11 @@ test "a Run is checked as it ends whatever stopped it, except the exit" {
             .input = .{ .context = &source, .inspect_fn = Source.inspect },
             .release_fn = Source.release,
             .stamp_fn = Source.stamp,
-            .files_of_size_fn = Source.filesOfSize,
+            .rename_search = .{
+                .retain_fn = Source.retain,
+                .files_of_size_fn = Source.filesOfSize,
+                .inode_fn = Source.inodeOf,
+            },
         };
         var shown = [_]agent.OutputReceipt{try .init(("02" ** 8).*, "report.docx", .{ .size_bytes = 4, .sha256 = @splat(10), .kind = .file, .modified_ns = 10 })};
         observeOutputs(&run, .before, &.{}, &never_exiting);
@@ -502,12 +557,13 @@ test "a Run is checked as it ends whatever stopped it, except the exit" {
         try std.testing.expectEqual(@as(u8, if (checked) 11 else 10), shown[0].sha256[0]);
         try std.testing.expectEqual(checked, tracked[0].after != null);
 
-        // Nothing is given up by a search the exit cut short.
+        // Nothing is given up by a rename search that stop or exit cut short.
         const deleted = [_]agent.OutputReceipt{try .init(("03" ** 8).*, "deleted.docx", .{ .size_bytes = 4, .sha256 = @splat(10), .kind = .file, .modified_ns = 10 })};
-        findMissingOutputs(&run, &deleted, &exiting);
+        findMissingOutputs(std.testing.io, &run, &deleted, &exiting, 1, 1, null);
         defer execution.missing_outputs.deinit();
-        try std.testing.expectEqual(@as(usize, if (checked) 1 else 0), execution.missing_outputs.items.len);
-        if (checked) try std.testing.expect(execution.missing_outputs.items[0].now == null);
+        const search_checked = !exits and reason == .none;
+        try std.testing.expectEqual(@as(usize, if (search_checked) 1 else 0), execution.missing_outputs.items.len);
+        if (search_checked) try std.testing.expect(execution.missing_outputs.items[0].now == null);
     };
 }
 

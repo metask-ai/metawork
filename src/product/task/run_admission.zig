@@ -260,6 +260,8 @@ pub fn prepareRun(
     job.* = .{
         .run = run_record,
         .task_id = task.durable.id,
+        .workspace_id = task.durable.workspace_id,
+        .log_sink = self.log_sink,
         .run_trace = effects.worker.run_trace,
         .lease = run_lease.take(),
         .checkpoint_lease = checkpoint_lease.take(),
@@ -962,6 +964,13 @@ pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edit
         if (recorded == position and run.id < edited_run_id and (run.coverage == .excluded or !task_policy.turnTakenIn(run))) continue;
         run.superseded_by_run_id = by_run_id;
         run.noteProjectionChange();
+        // Its outputs leave the visible conversation. Their process-local
+        // negative rename markers no longer have a record to describe.
+        for (run.outputs.items) |output| {
+            const id = std.fmt.bytesToHex(output.id, .lower);
+            if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id)) |index|
+                _ = task.settled_missing_output_ids.swapRemove(index);
+        }
         // The one explicit resend a retired message gets is offered in its own
         // turn's card, and this turn no longer has one. Nothing can reach that
         // text again, so it is released here instead of being held for a
@@ -1603,7 +1612,6 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
                 break :rebind .{ .rebind = .{
                     .candidate = candidate,
                     .continuation_source_id = if (admission.stage == .continuation_rebind) admission.origin.continuation else null,
-                    .asks_mcp = admission.stage == .rebind,
                 } };
             });
             var published = false;
@@ -1904,18 +1912,15 @@ fn settleMcp(self: *Runtime, admission: *Admission, result: protocol.McpReferenc
             self.updateTaskMcp(task_id, epoch, replacement.selection, replacement.digest, replacement.authority) catch |err| {
                 out.effect(.discard_mcp_reference);
                 switch (err) {
-                    // A refresh or apply is in flight, or published a
-                    // generation this admission has not installed yet.
-                    error.McpRefreshInProgress, error.StaleMcpSelection => {
-                        if (replacement.removes) return refuse(self, admission, error.CatalogLoading, out);
-                    },
-                    // Core refused this selection and kept the previous one.
-                    error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => {
+                    // The Session keeps the selection it had, and the Run goes
+                    // with that: it never waits for the connectors. Where that
+                    // one has, or may have, what the user took away, the Run
+                    // goes without any.
+                    error.StaleMcpSelection, error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => {
                         if (err == error.InvalidMcpSelection or err == error.McpNotRefreshed)
                             out.effect(.recover_expired_mcp_catalog);
                         if (replacement.removes) {
                             self.updateTaskMcp(task_id, epoch, null, replacement.empty_digest, .unavailable) catch |fallback| return refuse(self, admission, switch (fallback) {
-                                error.McpRefreshInProgress, error.StaleMcpSelection => error.CatalogLoading,
                                 error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => error.McpSelectionUpdateFailed,
                                 error.SessionNotIdle => error.TaskBusy,
                                 else => fallback,

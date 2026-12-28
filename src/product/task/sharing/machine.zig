@@ -431,7 +431,7 @@ fn stepViewer(state: *State, viewer: *Viewer, event: Event, now_ms: i64, out: *A
                     viewer.takeover = .{ .requesting = .{ .id = id, .deadline_ms = now_ms + takeover_wait_ms } };
                 },
                 .refused => |reason| {
-                    viewer.takeover = .{ .refused = reason };
+                    viewer.takeover = if (cancelled) .none else .{ .refused = reason };
                     out.add(.look);
                 },
             }
@@ -1745,6 +1745,60 @@ test "an idle Session is given to who asks, a busy one is not" {
         try walk.send(.{ .requested = asked }, case.expected);
         try walk.expect(.busy);
     }
+}
+
+test "leaving the screen while writing closes after release, and a late look cannot reopen it" {
+    const asked: facts.Request = .{ .id = request_id, .product = metacodes };
+    var walk = try Walk.idle();
+    try walk.send(.unviewed, &.{});
+    try walk.expect(.idle);
+    try walk.send(.{ .requested = asked }, &.{.{ .prepare_yield = request_id }});
+    try walk.send(.unviewed, &.{});
+    try walk.expect(.yielding);
+    try walk.send(.{ .yield_answered = .{ .ready = .{ .content_id = version("8:a:b") } } }, &.{.{ .close_session = version("8:a:b") }});
+    try walk.send(.released, &.{.look});
+    try walk.expect(.handing_over);
+    try walk.send(.unviewed, &.{});
+    try walk.expect(.closed);
+    try walk.send(.{ .observed = seen(other) }, &.{});
+    try walk.expect(.closed);
+    try walk.send(.viewed, &.{.look});
+    try walk.expect(.unavailable);
+    try walk.send(.{ .observed = seen(other) }, &.{.read});
+    try walk.expect(.held_idle);
+    try walk.send(.takeover_pressed, &.{.write_request});
+    try testing.expect(walk.state.viewer.takeover == .asking);
+
+    var lost = try Walk.idle();
+    try lost.send(.execution_lost, &.{.look});
+    try lost.expect(.unavailable);
+    try lost.send(.unviewed, &.{});
+    try lost.expect(.closed);
+}
+
+test "an opening or an unanswered takeover keeps its viewer after leaving the screen" {
+    var opening_case = try Walk.free();
+    try opening_case.send(.{ .open = null }, &.{.{ .prepare_open = .{} }});
+    try opening_case.send(.unviewed, &.{});
+    try testing.expect(opening_case.state == .viewer);
+    try testing.expect(opening_case.state.viewer.opening != null);
+
+    var takeover = try Walk.free();
+    try takeover.send(.{ .observed = seen(other) }, &.{});
+    try takeover.send(.takeover_pressed, &.{.write_request});
+    try takeover.send(.unviewed, &.{});
+    try testing.expect(takeover.state == .viewer);
+    try testing.expect(takeover.state.viewer.takeover == .asking);
+    try testing.expect(takeover.state.viewer.takeover.asking.cancelled);
+    try takeover.send(.{ .takeover_answered = .{ .refused = .failed } }, &.{.look});
+    try testing.expect(takeover.state.viewer.takeover == .none);
+    try takeover.send(.unviewed, &.{});
+    try testing.expect(takeover.state == .closed);
+
+    try opening_case.send(.execution_lost, &.{.look});
+    try testing.expect(opening_case.state.viewer.opening == null);
+    try opening_case.send(.unviewed, &.{});
+    try testing.expect(opening_case.state == .closed);
 }
 
 test "a yield that is not ready goes back to where it came from" {

@@ -1290,9 +1290,9 @@ test "canonical MCP replacement of an idle Session's selection reaches its next 
     try std.testing.expectEqual(@as(usize, 0), try case.run(session, .second_echo, .allow_once));
     try std.testing.expectEqual(@as(usize, 1), try case.calls("second.jsonl"));
 
-    // Refusals keep the selection and its grants: a refresh in flight, a
-    // selection the refresh made stale, and a Core rejection of a selector
-    // set that is only partly valid.
+    // While the catalog is listed again the one before is still good, for a
+    // replacement as for a new Session: it is taken, and Runs call its tools
+    // before that listing is over.
     tmp.dir.deleteFile(std.testing.io, "catalog.release") catch {};
     tmp.dir.deleteFile(std.testing.io, "catalog.waiting") catch {};
     const Refresh = struct {
@@ -1311,7 +1311,13 @@ test "canonical MCP replacement of an idle Session's selection reaches its next 
         };
         break;
     } else return error.TestUnexpectedResult;
-    try std.testing.expectError(error.McpRefreshInProgress, session.updateMcpSelection(all));
+    try session.updateMcpSelection(all);
+    try std.testing.expectEqual(@as(usize, 3), try case.tools(session.raw.?));
+    try std.testing.expectEqual(@as(usize, 1), try case.run(session, .second_echo, .allow_once));
+    try std.testing.expectEqual(@as(usize, 2), try case.calls("second.jsonl"));
+    try std.testing.expectEqual(@as(usize, 0), try case.run(session, .echo, .allow_once));
+    try session.updateMcpSelection(without_second);
+    try std.testing.expectEqual(.refresh, runtime.mcp_operation.phase);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "catalog.release", .data = "release" });
     refresh_thread.join();
     switch (refresh.outcome orelse return error.TestUnexpectedResult) {
@@ -1321,6 +1327,8 @@ test "canonical MCP replacement of an idle Session's selection reaches its next 
         },
         else => return error.TestUnexpectedResult,
     }
+    // Refusals keep the selection and its grants: one the refresh made stale,
+    // and a Core rejection of a selector set that is only partly valid.
     try std.testing.expectError(error.StaleMcpSelection, session.updateMcpSelection(all));
     {
         var description = try MembershipCase.describe(runtime, session.raw.?);
@@ -1376,6 +1384,40 @@ test "canonical MCP replacement of an idle Session's selection reaches its next 
         try restored.session.close(.session_close);
         try runtime.releaseClosedSession(restored.session);
     }
+
+    // AgentCore has a new catalog a moment before that is noted here. It
+    // refuses a tool that is gone, and the Session keeps what it had.
+    const last = try runtime.createSession(open: {
+        var options_now = open;
+        options_now.mcp_selection = current;
+        options_now.operation_id_floor = .{ .last_run_id = case.last_run };
+        break :open options_now;
+    });
+    defer {
+        last.close(.session_close) catch {};
+        runtime.releaseClosedSession(last) catch {};
+    }
+    const kept = try runtime.createMcpAdmissionSelection(activation, &.{
+        .{ .id = "deterministic-http", .tools = &.{"echo"} },
+        .{ .id = "second-http", .tools = &.{"echo"} },
+    }) orelse return error.TestUnexpectedResult;
+    defer kept.deinit();
+    const before = activation.catalogGeneration();
+    try tmp.dir.deleteFile(std.testing.io, "catalog.extra");
+    const shrunk = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    activation.deinit();
+    activation = shrunk;
+    const noted = runtime.mcp_operation;
+    runtime.mcp_operation = .{ .phase = .refresh, .current_generation = before };
+    defer runtime.mcp_operation = noted;
+    try std.testing.expectError(error.InvalidMcpSelection, last.updateMcpSelection(current));
+    try std.testing.expectEqual(agent.SessionState.idle, last.snapshot().state);
+    // One whose tools are all still there is taken.
+    try last.updateMcpSelection(kept);
+    try std.testing.expectEqual(@as(usize, 2), try case.tools(last.raw.?));
 }
 
 const MembershipRequest = struct { offered: []const []const u8 };
@@ -2061,6 +2103,20 @@ fn expectMcpAdmissionDuringApply(reject_candidate: bool) !void {
         .mcp_selection = host_selection,
     };
     try expectHostMcpCreateAndRestore(runtime, host_options);
+    // So is a replacement of an idle Session's selection, whichever way.
+    {
+        const idle = try runtime.createSession(host_options);
+        defer {
+            idle.close(.session_close) catch {};
+            runtime.releaseClosedSession(idle) catch {};
+        }
+        var case: MembershipCase = .{ .runtime = runtime, .session = idle, .tmp = &tmp };
+        try std.testing.expectEqual(@as(usize, 1), try case.tools(idle.raw.?));
+        try idle.updateMcpSelection(null);
+        try std.testing.expectEqual(@as(usize, 0), try case.tools(idle.raw.?));
+        try idle.updateMcpSelection(host_selection);
+        try std.testing.expectEqual(@as(usize, 1), try case.tools(idle.raw.?));
+    }
     try std.testing.expect(!apply.done.load(.acquire));
     const during_apply = try tmp.dir.readFileAlloc(std.testing.io, "healthy.jsonl", std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(during_apply);
@@ -2081,6 +2137,106 @@ fn expectMcpAdmissionDuringApply(reject_candidate: bool) !void {
     const settled_trace = try tmp.dir.readFileAlloc(std.testing.io, "healthy.jsonl", std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(settled_trace);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, settled_trace, "\"method\":\"tools/call\""));
+}
+
+test "canonical MCP opens, restores and runs a Session while the first configuration is being applied" {
+    var http_engine: @import("metawork_http_transport").Engine = undefined;
+    http_engine.init(std.testing.allocator, std.testing.io);
+    defer http_engine.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const trace = try std.fmt.allocPrint(std.testing.allocator, "{s}/provider.jsonl", .{root});
+    defer std.testing.allocator.free(trace);
+    const silent_trace = try std.fmt.allocPrint(std.testing.allocator, "{s}/silent.jsonl", .{root});
+    defer std.testing.allocator.free(silent_trace);
+    const gate = try std.fmt.allocPrint(std.testing.allocator, "{s}/first", .{root});
+    defer std.testing.allocator.free(gate);
+    var provider = try HttpFixture.start("2026-07-28", "json", trace);
+    defer provider.deinit();
+    var silent = try HttpFixture.startWithGate("2026-07-28", "json", silent_trace, 60_000, "text", gate);
+    defer silent.deinit();
+    var preparation = try MembershipCase.preparation(silent.endpoint, null);
+    defer preparation.deinit();
+    @constCast(preparation.registry.?.value.servers)[0].timeout_ms = 30_000;
+    var build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{ .http_engine = &http_engine });
+    defer build.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "first.armed", .data = "armed" });
+    var apply: ConfigurationApplyProbe = .{ .runtime = runtime, .input = &build.input.? };
+    const thread = try std.Thread.spawn(.{}, ConfigurationApplyProbe.run, .{&apply});
+    var joined = false;
+    defer if (!joined) {
+        tmp.dir.writeFile(std.testing.io, .{ .sub_path = "first.release", .data = "release" }) catch {};
+        thread.join();
+    };
+    for (0..5000) |_| {
+        _ = tmp.dir.statFile(std.testing.io, "first.waiting", .{}) catch {
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            continue;
+        };
+        break;
+    } else return error.TestUnexpectedResult;
+
+    try std.testing.expectEqual(agent.Runtime.RestoreAdmission.available, runtime.restoreAdmission(null));
+    const open: agent.SessionOpenOptions = .{
+        .task_id = test_task_id,
+        .binding_epoch = test_binding_epoch,
+        .model_binding = .{ .target = .{ .provider_id = "fixture-provider", .protocol = .anthropic_messages, .base_url = provider.provider_endpoint, .model = "membership-model" }, .credential = "fixture-credential" },
+        .permission_mode = .accept_edits,
+        .shell_policy = .unrestricted,
+        .workspace = .{ .canonical_root = root, .trust = .explicitly_trusted },
+    };
+    const session = try runtime.createSession(open);
+    var case: MembershipCase = .{ .runtime = runtime, .session = session, .tmp = &tmp };
+    _ = try case.run(session, null, .allow_once);
+    try session.updateMcpSelection(null);
+    var bytes = RestoreBytes{};
+    defer bytes.bytes.deinit(std.testing.allocator);
+    var id: []u8 = &.{};
+    defer std.testing.allocator.free(id);
+    var generation: u64 = 0;
+    try case.exportCheckpoint(&bytes, &id, &generation);
+    try session.close(.session_close);
+    try runtime.releaseClosedSession(session);
+
+    var restore_open = open;
+    restore_open.operation_id_floor = .{ .last_run_id = case.last_run };
+    const restored = try runtime.restoreSessionRoute(.{
+        .session = restore_open,
+        .checkpoint_limits = membership_limits,
+        .source = .{ .context = &bytes, .read_fn = RestoreBytes.read },
+        .expectation = .{ .logical_session_id = id, .checkpoint_generation = generation, .last_run_id = case.last_run, .last_compact_id = 0, .model = "membership-model" },
+    });
+    defer {
+        restored.session.close(.session_close) catch {};
+        runtime.releaseClosedSession(restored.session) catch {};
+    }
+    _ = try case.run(restored.session, null, .allow_once);
+    try std.testing.expect(!apply.done.load(.acquire));
+
+    // What the apply brings is there for the next Run.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "first.release", .data = "release" });
+    thread.join();
+    joined = true;
+    if (apply.failure) |err| return err;
+    try std.testing.expectEqual(agent.McpConfigurationApplyOutcome.applied, apply.result.?);
+    const activation = switch (try runtime.activateMcp()) {
+        .activated => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    defer activation.deinit();
+    const selection = activation.takeSelection() orelse return error.TestUnexpectedResult;
+    defer selection.deinit();
+    try restored.session.updateMcpSelection(selection);
+    try std.testing.expectEqual(@as(usize, 1), try case.tools(restored.session.raw.?));
+    _ = try case.run(restored.session, .echo, .allow_once);
+    try std.testing.expectEqual(@as(usize, 1), try case.calls("silent.jsonl"));
 }
 
 test "canonical MCP ABI adds a healthy server after an already loaded server becomes unreachable" {
@@ -6325,9 +6481,8 @@ const WakingCoordinatorHost = struct {
     }
 };
 
-test "a queued message waits while the Coordinator applies MCP configuration and restores on the wakes that follow (D3)" {
+test "a message's Session is restored and its Run begins while the Coordinator applies MCP configuration" {
     const WakeLoop = @import("lifecycle_fixture").LifecycleWakeLoop;
-    const task_state = product_task.testing.state_module;
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
     defer http_engine.deinit();
@@ -6336,14 +6491,14 @@ test "a queued message waits while the Coordinator applies MCP configuration and
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(root);
-    const trace = try std.fmt.allocPrint(a, "{s}/d3.jsonl", .{root});
+    const trace = try std.fmt.allocPrint(a, "{s}/apply.jsonl", .{root});
     defer a.free(trace);
-    const gate = try std.fmt.allocPrint(a, "{s}/d3-gate", .{root});
+    const gate = try std.fmt.allocPrint(a, "{s}/apply-gate", .{root});
     defer a.free(gate);
     // The server MCP runs. After its first catalog request it holds each
-    // further one until `d3-gate.release` exists; until the test says so it
+    // further one until `apply-gate.release` exists; until the test says so it
     // does.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "d3-gate.release", .data = "release" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "apply-gate.release", .data = "release" });
     var server = try HttpFixture.startWithGate("2026-07-28", "json", trace, 60_000, "text", gate);
     defer server.deinit();
     var preparation = try prepareHttpFixtureWithNegotiation(server.endpoint, "modern_only");
@@ -6423,7 +6578,7 @@ test "a queued message waits while the Coordinator applies MCP configuration and
                 c.control.inspectMcpDesiredConfiguration().?.runtime_alignment == .current;
         }
     };
-    // Setup, not what D3 is about: MCP has no catalog refresh under way,
+    // Setup, not what this is about: MCP has no catalog refresh under way,
     // which would refuse the user's edit.
     for (0..60_000) |_| {
         _ = coordinator.drain();
@@ -6435,48 +6590,46 @@ test "a queued message waits while the Coordinator applies MCP configuration and
     try std.testing.expectEqual(.saved, try control.setMcpServerEnabled(control.inspectMcpDesiredConfiguration().?.desired_generation.?, .{ .server_id = "deterministic-http", .enabled = false }));
     try commandTurn(&coordinator, &control);
     try turnUntil(&wakes, &coordinator, &control, &coordinator, Settled.done);
-    try tmp.dir.deleteFile(std.testing.io, "d3-gate.release");
-    tmp.dir.deleteFile(std.testing.io, "d3-gate.waiting") catch {};
+    try tmp.dir.deleteFile(std.testing.io, "apply-gate.release");
+    tmp.dir.deleteFile(std.testing.io, "apply-gate.waiting") catch {};
     try std.testing.expectEqual(.saved, try control.setMcpServerEnabled(control.inspectMcpDesiredConfiguration().?.desired_generation.?, .{ .server_id = "deterministic-http", .enabled = true }));
     try commandTurn(&coordinator, &control);
     const Gate = struct {
         fn held(dir: std.Io.Dir) bool {
-            dir.access(std.testing.io, "d3-gate.waiting", .{}) catch return false;
+            dir.access(std.testing.io, "apply-gate.waiting", .{}) catch return false;
             return true;
         }
     };
     try turnUntil(&wakes, &coordinator, &control, tmp.dir, Gate.held);
-    try std.testing.expect(control.mcpHoldsRestores());
+    // As right after a launch: an apply under way, and nothing listed before.
+    const applying = struct {
+        fn now(core: *agent.Runtime) !void {
+            try std.testing.expectEqual(.apply, core.mcp_operation.phase);
+            try std.testing.expectEqual(null, core.mcp_operation.current_generation);
+        }
+    }.now;
+    try applying(runtime);
 
     const attempts_before = control.task_runtime.next_restore_attempt_id;
-    const accepted = try control.sendInput("d3-queued", task_id, .{ .text = "sent while MCP applies" });
+    const accepted = try control.sendInput("during-apply", task_id, .{ .text = "sent while MCP applies" });
     try std.testing.expectEqual(.accepted, accepted.outcome);
     try commandTurn(&coordinator, &control);
-    // However many wakes come meanwhile, the message only waits.
-    while (wakes.pending.load(.acquire) != 0) try mainLoopTurn(&wakes, &coordinator, &control);
-    const waiting = for (task.input_submissions.items) |*record| {
-        if (std.mem.eql(u8, record.submission.operationId(), "d3-queued")) break record;
-    } else return error.TestUnexpectedResult;
-    try std.testing.expectEqual(.waiting, waiting.state);
-    try std.testing.expectEqual(task_state.InputWaitReason.session_recovering, waiting.waiting_reason.?);
-    try std.testing.expect(!waiting.preparation_attempted);
-    try std.testing.expectEqual(attempts_before, control.task_runtime.next_restore_attempt_id);
-    try std.testing.expect(task.runtime.attachment == .detached);
-
-    // The server answers; the apply ends. From here only the wakes the
-    // Coordinator and Product's own owners ask for move the message.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "d3-gate.release", .data = "release" });
+    // From here only the wakes Product's own owners ask for move the message.
     while (for (task.input_submissions.items) |record| {
-        if (std.mem.eql(u8, record.submission.operationId(), "d3-queued")) break true;
+        if (std.mem.eql(u8, record.submission.operationId(), "during-apply")) break true;
     } else false) try mainLoopTurn(&wakes, &coordinator, &control);
-    try std.testing.expect(!control.mcpHoldsRestores());
+    try applying(runtime);
+    try std.testing.expect(coordinator.configuration_apply_job != null);
     // One restore, and the message is the first Run of the restored Session.
     try std.testing.expectEqual(attempts_before + 1, control.task_runtime.next_restore_attempt_id);
     var run_found = false;
     for (task.durable.runs) |entry| if (entry) |run| if (run.submission) |submission| {
-        if (std.mem.eql(u8, submission.operationId(), "d3-queued")) run_found = true;
+        if (std.mem.eql(u8, submission.operationId(), "during-apply")) run_found = true;
     };
     try std.testing.expect(run_found);
+    // The server answers, and the apply ends.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "apply-gate.release", .data = "release" });
+    try turnUntil(&wakes, &coordinator, &control, &coordinator, Settled.done);
 }
 
 test "real Coordinator settles eligibility loss and edit without self waking" {

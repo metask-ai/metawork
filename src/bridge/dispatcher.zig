@@ -589,6 +589,7 @@ pub const Dispatcher = struct {
     bootstrap_window_id: native_sdk.platform.WindowId,
     delivery: product_delivery.Delivery,
     pending_notification_task: ?u64 = null,
+    last_media_scope_task: ?u64 = null,
     callbacks: callback_gate.State = .{},
     grants: workspace_grant.State = .{},
     skill_grants: skill_grant.State = .{},
@@ -997,6 +998,7 @@ pub const Dispatcher = struct {
     }
 
     pub fn breakConnection(self: *Dispatcher) void {
+        self.last_media_scope_task = null;
         self.finishMcpHttpDraft("unavailable");
         self.cancelMcpDraftAdd();
         self.closeWebPages();
@@ -1186,6 +1188,7 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(renderer_errors.Report, invocation.request.payload);
         defer parsed.deinit();
         try parsed.value.validate();
+        const task_id = if (parsed.value.taskId) |id| try handlers.parseWireId(id) else null;
         if (self.log_sink) |sink| {
             const now_ns = self.now();
             const window = &self.renderer_error_window;
@@ -1197,7 +1200,7 @@ pub const Dispatcher = struct {
                 // window if the platform cannot schedule its one-shot timer.
                 self.platform.start_timer_fn(self.platform.context, renderer_errors_timer_id, interval, false) catch {};
             }
-            window.add(sink, parsed.value);
+            window.add(sink, parsed.value, task_id);
         }
         return "{}";
     }
@@ -2009,6 +2012,10 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         var receipt_queries: [64]product_control.ViewReceiptQuery = undefined;
         var view = ViewWriteContext{ .control = try self.requireProductControl(), .request = try parsed.value.product(&receipt_queries) };
+        if (view.request.task_id != self.last_media_scope_task) {
+            self.last_media_scope_task = view.request.task_id;
+            if (view.request.task_id) |task_id| view.control.attendMediaWorkspace(task_id);
+        }
         const descriptor = self.delivery.publishSnapshot(
             invocation.source.window_id,
             view.control.projectionSecurityEpoch(),
@@ -2765,7 +2772,7 @@ pub const Dispatcher = struct {
             .busy => "busy",
             .missing => "missing",
             .restricted => "restricted",
-            .unsupported, .image_limit, .animated_image => "unsupported",
+            .unsupported, .image_limit, .animated_image, .document_limit => "unsupported",
             .changing => "changing",
             .stale_security, .capacity, .failed => "error",
         };
@@ -2824,9 +2831,11 @@ pub const Dispatcher = struct {
         image,
         video,
         audio,
+        document,
 
         fn of(media_type: []const u8) PreviewMediaKind {
             if (std.mem.startsWith(u8, media_type, "video/")) return .video;
+            if (std.mem.startsWith(u8, media_type, "application/")) return .document;
             return if (std.mem.startsWith(u8, media_type, "audio/")) .audio else .image;
         }
     };
@@ -2896,7 +2905,7 @@ pub const Dispatcher = struct {
             .stale_security => "stale_security",
             .missing => "missing",
             .restricted => "restricted",
-            .unsupported, .image_limit, .animated_image => "unsupported",
+            .unsupported, .image_limit, .animated_image, .document_limit => "unsupported",
             .changing => "changing",
             .capacity, .failed => "error",
         };
@@ -2932,7 +2941,7 @@ pub const Dispatcher = struct {
             .ready => "ready",
             .busy => "busy",
             .missing => "missing",
-            .restricted, .unsupported, .image_limit, .animated_image => "restricted",
+            .restricted, .unsupported, .image_limit, .animated_image, .document_limit => "restricted",
             .changing => "changing",
             .stale_security, .capacity, .failed => "error",
         };
@@ -2954,7 +2963,7 @@ pub const Dispatcher = struct {
         try writer.print("{{\"state\":\"{s}\",\"content\":", .{filePreviewStateName(state)});
         try std.json.Stringify.value(if (state == .ready) content else "", .{}, writer);
         switch (state) {
-            .image_limit, .animated_image, .capacity => try writer.print(",\"reason\":\"{s}\"", .{@tagName(state)}),
+            .image_limit, .animated_image, .document_limit, .capacity => try writer.print(",\"reason\":\"{s}\"", .{@tagName(state)}),
             else => {},
         }
         if (state == .ready) if (media) |descriptor| try writePreviewMedia(address_base, writer, descriptor);
@@ -7802,7 +7811,6 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
         // not known yet, or a Session still closing or none free.
         @field(commands.Name, commands.run), @field(commands.Name, commands.restore_task) => switch (err) {
             error.RestoreBusy,
-            error.McpRestoreBusy,
             error.TaskPersistenceOutcomeUnknown,
             error.RecoveryUnavailable,
             error.SessionReleasing,
@@ -9180,6 +9188,17 @@ test "file preview async response preserves the exact bounded wire shape" {
     const audio_encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, audio.value.object.get("result").?, .{});
     defer std.testing.allocator.free(audio_encoded);
     try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_audio.fixture"), "\r\n"), audio_encoded);
+    capture.reset();
+    _ = Dispatcher.respondFilePreview(preview_base, responder, "preview-document", .ready, "", false, false, .{ .token = descriptor.token, .media = .{ .id = 5, .size_bytes = 51712, .media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document", .security_epoch = 1, .version = 0xa5 } });
+    var document = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
+    defer document.deinit();
+    const document_encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, document.value.object.get("result").?, .{});
+    defer std.testing.allocator.free(document_encoded);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_document.fixture"), "\r\n"), document_encoded);
+    // One too large is a file, with its reason and nothing of it.
+    capture.reset();
+    _ = Dispatcher.respondFilePreview(preview_base, responder, "preview-large", .document_limit, "", false, false, null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "{\"state\":\"unsupported\",\"content\":\"\",\"reason\":\"document_limit\",\"truncated\":false,\"redacted\":false}") != null);
 
     const described = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @embedFile("file_description.fixture"), .{});
     defer described.deinit();

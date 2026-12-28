@@ -286,7 +286,7 @@ pub fn writeSummary(writer: *std.Io.Writer, task: *const task_state.Task, text: 
     const active_compact = if (task.runtime.active_operation == .compact) task.runtime.active_operation.compact else null;
     var active_phase: ?task_state.CompactPhase = null;
     var last_phase: ?task_state.CompactPhase = null;
-    for (task.durable.compacts) |entry| if (entry) |*compact| {
+    for (task.durable.compacts) |*entry| if (entry.*) |*compact| {
         last_phase = task_state.compactProjectionFacts(compact).phase;
         if (active_compact == compact.id) active_phase = last_phase;
     };
@@ -1613,10 +1613,16 @@ fn writeMediaJobs(writer: *std.Io.Writer, jobs: []const task_state.MediaJob) std
     for (std.enums.values(agent.MediaJobKind), 0..) |kind, index| {
         var making: usize = 0;
         var lost: usize = 0;
+        var waiting_for_workspace: usize = 0;
+        var saved_waiting_for_workspace: usize = 0;
         for (jobs) |*job| if (job.kind == kind) {
-            if (job.lost) lost += 1 else making += 1;
+            if (job.lost) {
+                lost += 1;
+            } else if (job.workspace_missing) {
+                if (job.saved == null) waiting_for_workspace += 1 else saved_waiting_for_workspace += 1;
+            } else making += 1;
         };
-        try writer.print("{s}\"{t}\":{{\"making\":{d},\"lost\":{d}}}", .{ if (index == 0) ",\"mediaJobs\":{" else ",", kind, making, lost });
+        try writer.print("{s}\"{t}\":{{\"making\":{d},\"lost\":{d},\"waitingForWorkspace\":{d},\"savedWaitingForWorkspace\":{d}}}", .{ if (index == 0) ",\"mediaJobs\":{" else ",", kind, making, lost, waiting_for_workspace, saved_waiting_for_workspace });
     }
     try writer.writeByte('}');
 }
@@ -1895,7 +1901,7 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         .bash_output, .kill_shell => parse(BackgroundJobInput, "job_id", allocator, tool),
         .web_search => parse(WebSearchInput, "query", allocator, tool),
         .web_fetch => parse(WebFetchInput, "url", allocator, tool),
-        .skill => parse(struct { skill: []const u8 }, "skill", allocator, tool),
+        .skill => skillInvocationName(allocator, tool.input),
         // The server an add or a remove names; a list names none.
         .manage_mcp => parse(struct { name: ?[]const u8 = null }, "name", allocator, tool),
         .scheduled_tasks => parse(struct { title: ?[]const u8 = null }, "title", allocator, tool),
@@ -1905,6 +1911,16 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         // `writeProcessTarget` names a connector's tool.
         .mcp, .generate_image, .generate_video, .generate_audio => null,
     };
+}
+
+/// Both the live step and its paged record name the invocation the model
+/// requested, even after the Skill catalog changes.
+fn skillInvocationName(allocator: std.mem.Allocator, input: []const u8) ?[]const u8 {
+    const args = std.json.parseFromSliceLeaky(struct { name: std.json.Value }, allocator, input, .{ .ignore_unknown_fields = true }) catch return null;
+    if (args.name != .string) return null;
+    const name = args.name.string;
+    if (name.len == 0 or name.len > 128 or std.mem.indexOfAny(u8, name, " \t\r\n") != null) return null;
+    return name;
 }
 
 fn writeProcessTarget(w: *std.Io.Writer, text: TextProjection, tool: *const ToolProjection, scratch: *JsonScratch) Error!void {
@@ -2521,7 +2537,7 @@ fn writeToolPresentation(
 
     // Bash has its own presentation; unsupported tools must not initialize
     // the generic parser scratch merely to return a null presentation.
-    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch, ManageScheduledTasks, ManageMemory }, tool.name) orelse {
+    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch, Skill, ManageScheduledTasks, ManageMemory }, tool.name) orelse {
         writer.writeAll("null") catch return error.SnapshotTooLarge;
         return false;
     };
@@ -2644,6 +2660,17 @@ fn writeToolPresentation(
         redacted = text.containsSensitive(value.query);
         writer.writeAll("{\"kind\":\"web_search\",\"query\":") catch return error.SnapshotTooLarge;
         try text.writeJson(writer, value.query);
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+        return redacted;
+    }
+    if (kind == .Skill) {
+        const name = skillInvocationName(allocator.allocator(), tool.input) orelse {
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
+            return false;
+        };
+        redacted = text.containsSensitive(name);
+        writer.writeAll("{\"kind\":\"skill\",\"target\":") catch return error.SnapshotTooLarge;
+        try text.writeJson(writer, if (redacted) "***" else name);
         writer.writeByte('}') catch return error.SnapshotTooLarge;
         return redacted;
     }
@@ -2973,10 +3000,13 @@ fn writeUiHistory(
         task.durable.ui_history_next
     else
         0;
+    var count: usize = 0;
     for (0..task.durable.ui_history_count) |offset| {
-        if (offset != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-        const index = (start + offset) % history.len;
-        try writeUiRecord(writer, text, &(history[index] orelse unreachable));
+        const record = &(history[(start + offset) % history.len] orelse unreachable);
+        if (!task_policy.requestProjected(task, record)) continue;
+        if (count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        count += 1;
+        try writeUiRecord(writer, text, record);
     }
 }
 
@@ -3217,6 +3247,47 @@ test "a policy answer names its basis and no other answer does, as the Renderer 
     }
     try writer.writeByte(']');
     try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").permission_policy_records, "\r\n"), writer.buffered());
+}
+
+test "what a turn asked is not projected once an edited message replaced the turn" {
+    const allocator = std.testing.allocator;
+    var runs: [3]?task_state.RunRecord = @splat(null);
+    for (&runs, 1..) |*slot, id| {
+        slot.* = @as(task_state.RunRecord, undefined);
+        slot.*.?.id = id;
+        slot.*.?.coverage = .covered;
+        slot.*.?.superseded_by_run_id = null;
+        slot.*.?.shared_copy = .unknown;
+    }
+    var history: [4]?task_state.UiRecord = undefined;
+    for (&history, [_]u64{ 2, 3, 1, 2 }, 1..) |*slot, run_id, id|
+        slot.* = .{ .request_id = id, .run_id = run_id, .order = id, .kind = .permission, .state = .allowed_once, .answered_by = .user };
+    var task: task_state.Task = undefined;
+    task.durable.runs = &runs;
+    task.durable.shared = .none;
+    task.durable.ui_history = &history;
+    task.durable.ui_history_count = history.len;
+    // The oldest record is the third: the ring has gone round.
+    task.durable.ui_history_next = 2;
+    const expectRequests = struct {
+        fn check(of: *const task_state.Task, expected: []const u64) !void {
+            var storage: [4096]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&storage);
+            try writer.writeByte('[');
+            try writeUiHistory(&writer, FixtureText.projection, of);
+            try writer.writeByte(']');
+            const parsed = try std.json.parseFromSlice([]const struct { requestId: []const u8 }, allocator, writer.buffered(), .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            try std.testing.expectEqual(expected.len, parsed.value.len);
+            for (expected, parsed.value) |id, record| try std.testing.expectEqual(id, try std.fmt.parseInt(u64, record.requestId, 10));
+        }
+    }.check;
+    try expectRequests(&task, &.{ 3, 4, 1, 2 });
+    runs[1].?.superseded_by_run_id = 3;
+    try expectRequests(&task, &.{ 3, 2 });
+    // The edit came to nothing, and the turn is back with what it asked.
+    runs[2].?.coverage = .excluded;
+    try expectRequests(&task, &.{ 3, 4, 1, 2 });
 }
 
 test "a sensitive read MetaWork leaves to a person matches the independent Renderer fixture" {
@@ -3480,7 +3551,13 @@ const ExcerptTestText = struct {
 
 test "Product view process tool kinds and in-flight groups match the Renderer fixture" {
     const allocator = std.testing.allocator;
-    const fixture = try std.json.parseFromSlice(struct { kinds: std.json.Value, segment: std.json.Value, connectorSegment: std.json.Value, connectorTool: std.json.Value }, allocator, @import("task_view_fixture").process_tools, .{});
+    const fixture = try std.json.parseFromSlice(struct {
+        kinds: std.json.Value,
+        segment: std.json.Value,
+        connectorSegment: std.json.Value,
+        connectorTool: std.json.Value,
+        skillTool: std.json.Value,
+    }, allocator, @import("task_view_fixture").process_tools, .{});
     defer fixture.deinit();
     var covered = std.EnumSet(ToolKind).initEmpty();
     var cases = fixture.value.kinds.object.iterator();
@@ -3553,6 +3630,43 @@ test "Product view process tool kinds and in-flight groups match the Renderer fi
     const connector_tool = try std.json.Stringify.valueAlloc(allocator, fixture.value.connectorTool, .{});
     defer allocator.free(connector_tool);
     try std.testing.expectEqualStrings(connector_tool, writer.buffered());
+
+    // A single call names the same Skill in the live step, group and record.
+    var skill: ToolProjection = .{
+        .route_digest = agent.toolRouteDigest("skill-1"),
+        .id = @constCast("skill-1"),
+        .name = @constCast("Skill"),
+        .order = 1,
+        .after_output_count = 0,
+        .input = @constCast("{\"name\":\"frontend-design\",\"values\":[\"argument\"]}"),
+        .progress = &.{},
+        .content = @constCast("Skill contents"),
+        .state = .completed,
+    };
+    writer = std.Io.Writer.fixed(&storage);
+    try writeToolPageEntry(&writer, text.projection(), &skill, null, false);
+    const skill_tool = try std.json.Stringify.valueAlloc(allocator, fixture.value.skillTool, .{});
+    defer allocator.free(skill_tool);
+    try std.testing.expectEqualStrings(skill_tool, writer.buffered());
+
+    skill.state = .running;
+    run.in_flight.clearRetainingCapacity();
+    try run.in_flight.append(allocator, skill.route_digest);
+    writer = std.Io.Writer.fixed(&storage);
+    _ = try writeProcessSegments(&writer, text.projection(), &run, true, &.{.{ .tool = &skill }}, &.{}, allocator);
+    try std.testing.expectEqual(2, std.mem.count(u8, writer.buffered(), "\"target\":\"frontend-design\""));
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "argument") == null);
+
+    skill.input_truncated = true;
+    writer = std.Io.Writer.fixed(&storage);
+    try writeToolPageEntry(&writer, text.projection(), &skill, null, false);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"presentation\":null") != null);
+    skill.input_truncated = false;
+    skill.input = @constCast("{\"name\":\"fixture-\\u0073ecret\"}");
+    writer = std.Io.Writer.fixed(&storage);
+    try writeToolPageEntry(&writer, text.projection(), &skill, null, false);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"target\":\"***\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "fixture-") == null);
 }
 
 test "file links leave out paths holding a known credential, so no two read the same" {

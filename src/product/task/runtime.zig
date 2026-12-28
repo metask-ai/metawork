@@ -1327,7 +1327,20 @@ pub fn findTaskConst(self: *const Runtime, task_id: u64) ?*const task_state.Task
     return self.findConst(task_id);
 }
 
+fn forgetSettledPresentAtRunStart(task: *task_state.Task, tracked: []const task_state.TrackedOutput) void {
+    for (tracked) |output| if (output.rename_settled and output.before != null) {
+        if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, output.id)) |index|
+            _ = task.settled_missing_output_ids.swapRemove(index);
+    };
+}
+
 pub const Runtime = struct {
+    /// Called after Run workers have joined; a remaining scan owns only its
+    /// retained file source and Io backend, not a Task or Runtime reference.
+    pub fn renameScanDetached(_: *const Runtime, io: std.Io) bool {
+        return task_execution.missing_outputs.hasDetachedScans(io);
+    }
+
     log_sink: ?log.Sink = null,
     log_clock: RunClock = .{},
     process_number_for_session: ?*const fn (u64) ?u32 = null,
@@ -1763,12 +1776,9 @@ pub const Runtime = struct {
         const task = self.findConst(task_id) orelse return false;
         if (task.deletion != .idle) return false;
         if (task.runtime.active_run_id == run_id and task.runtime.cancel_requested) return false;
-        for (task.durable.runs) |entry| if (entry) |run| {
-            if (run.id != run_id) continue;
-            const phase = task_state.runPhase(&run);
-            return phase != .stopped and phase != .cancelled and phase != .stopping;
-        };
-        return false;
+        const run = task_state.findRunConst(task.durable.runs, run_id) orelse return false;
+        const phase = task_state.runPhase(run);
+        return phase != .stopped and phase != .cancelled and phase != .stopping;
     }
 
     /// What Control needs of a Run to answer its ManageScheduledTasks call.
@@ -2537,7 +2547,7 @@ pub const Runtime = struct {
         const task = self.findConst(task_id) orelse return null;
         const binding = task.durable.shared.bindingConst() orelse return null;
         var last_run: ?u64 = null;
-        for (task.durable.runs) |entry| if (entry) |run| {
+        for (task.durable.runs) |*entry| if (entry.*) |*run| {
             last_run = @max(last_run orelse 0, run.id);
         };
         return .{
@@ -2561,6 +2571,21 @@ pub const Runtime = struct {
             .asking = task.sharing == .viewer and task.sharing.viewer.takeover == .requesting,
             .remote = if (task.sharing == .viewer) task.sharing.viewer.remote else null,
         };
+    }
+
+    /// A viewer has no unfinished shared transaction or input to protect from
+    /// the screen's ordinary `unviewed` transition. Control supplies the
+    /// separate screen fact; Task owns all of the pending-work facts here.
+    pub fn sharedViewerMayClose(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        if (task.durable.shared.bindingConst() == null or task.sharing != .viewer) return false;
+        const viewer = task.sharing.viewer;
+        if (viewer.opening != null or viewer.takeover != .none or viewer.notice != .none) return false;
+        // An accepted edit can have left the queue but still be the active Run.
+        if (input_queue.hasInputWork(self, task) or task.runtime.active_operation != .none) return false;
+        return !task.leaves_large_copy and !task.sharing_commit_pending and
+            task.sharing_job == null and task.sharing_answer == null and
+            task.sharing_open_at_ms == null and !task.sharing_open_wanted;
     }
 
     /// `sharing_runtime.lastTurn`. Reads the message, so not for every pass.
@@ -3477,8 +3502,8 @@ pub const Runtime = struct {
 
     fn retiredCredentialOf(task: *const task_state.Task) ?[]u8 {
         if (task.runtime.active_operation != .none or task.runtime.worker_leases.hasLive()) return null;
-        for (task.durable.runs) |entry| if (entry) |run| if (run.execution != null) return null;
-        for (task.durable.compacts) |entry| if (entry) |compact| {
+        for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.execution != null) return null;
+        for (task.durable.compacts) |*entry| if (entry.*) |*compact| {
             if (compact.redaction_secret.len != 0 and !compact.event_stream_finalized) return null;
         };
         const execution = task.runtime.executionConst() orelse return null;
@@ -4034,8 +4059,36 @@ pub const Runtime = struct {
         return media_jobs.sync(self, now_unix_ms);
     }
 
-    pub fn nextMediaJob(self: *Runtime, now_ms: u64, interval_ms: u64) ?media_jobs.Due {
-        return media_jobs.next(self, now_ms, interval_ms);
+    pub fn nextMediaJob(self: *Runtime, cursor: *media_jobs.Cursor, now_ms: u64, now_unix_ms: ?u64, interval_ms: u64, saved_missing_interval_ms: u64) ?media_jobs.Due {
+        return media_jobs.next(self, cursor, now_ms, now_unix_ms, interval_ms, saved_missing_interval_ms);
+    }
+
+    pub fn markMediaJobLooked(self: *Runtime, due: *const media_jobs.Due, now_ms: u64) void {
+        media_jobs.markLooked(self, due, now_ms);
+    }
+
+    pub fn beginMediaJobFetch(self: *Runtime, due: *const media_jobs.Due, now_ms: u64, now_unix_ms: ?u64) bool {
+        return media_jobs.beginFetch(self, due, now_ms, now_unix_ms);
+    }
+
+    pub fn mediaInspectionFailed(self: *Runtime, due: *const media_jobs.Due, receipt: agent.MediaJobReceipt, probe_serial: u64) void {
+        media_jobs.inspectionFailed(self, due, receipt, probe_serial);
+    }
+
+    pub fn resolveMediaInspectionFailure(self: *Runtime, due: *const media_jobs.Due, probe_serial: u64, root_present: bool) bool {
+        return media_jobs.resolveInspectionFailure(self, due, probe_serial, root_present);
+    }
+
+    pub fn mediaWorkspaceMissing(self: *Runtime, workspace_id: u64, workspace_epoch: u64, missing: bool) bool {
+        return media_jobs.workspaceMissing(self, workspace_id, workspace_epoch, missing);
+    }
+
+    pub fn mediaTaskWaitsForWorkspace(self: *const Runtime, task_id: u64, workspace_id: u64, workspace_epoch: u64) bool {
+        return media_jobs.taskWaitsForWorkspace(self, task_id, workspace_id, workspace_epoch);
+    }
+
+    pub fn retryMissingMediaWorkspace(self: *Runtime, workspace_id: u64, workspace_epoch: u64) void {
+        media_jobs.retryMissingWorkspace(self, workspace_id, workspace_epoch);
     }
 
     pub fn mediaJobWanted(self: *const Runtime, due: *const media_jobs.Due) bool {
@@ -4955,8 +5008,22 @@ pub const Runtime = struct {
         for (execution.terminal_receipts.shown.items) |*receipt| {
             if (try refreshOutput(run, receipt)) changed = true;
         }
+        // A file seen at the start may have disappeared again by the end.
+        // Even an interrupted or timed-out rename search must not preserve
+        // the old negative cache after that definite observation.
+        forgetSettledPresentAtRunStart(task, execution.tracked_outputs);
         // Last, those whose files were no longer where they were shown.
-        if (task_events.adoptMissingOutputs(&context, task, run, execution.missing_outputs.items)) changed = true;
+        if (run.pending_termination.load(.acquire) == .none) {
+            if (task_events.adoptMissingOutputs(&context, task, run, execution.missing_outputs.items)) changed = true;
+            for (execution.missing_outputs.recovered_ids) |id| {
+                if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id)) |index|
+                    _ = task.settled_missing_output_ids.swapRemove(index);
+            }
+            for (execution.missing_outputs.settled_ids) |id| {
+                if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id) == null)
+                    task.settled_missing_output_ids.append(self.allocator, id) catch {};
+            }
+        }
         execution.terminal_receipts.deinit(execution.allocator);
         return changed;
     }
@@ -5407,8 +5474,8 @@ pub const Runtime = struct {
         var reference_count: usize = 0;
         for (self.tasks) |entry| {
             const task = entry orelse continue;
-            for (task.durable.runs) |run_entry| {
-                const run = run_entry orelse continue;
+            for (task.durable.runs) |*run_entry| {
+                const run = &(run_entry.* orelse continue);
                 for (run.file_changes) |change_entry| {
                     const change = change_entry orelse continue;
                     if (change.artifact != null) reference_count += 1;
@@ -5423,8 +5490,8 @@ pub const Runtime = struct {
         var index: usize = 0;
         for (self.tasks) |entry| {
             const task = entry orelse continue;
-            for (task.durable.runs) |run_entry| {
-                const run = run_entry orelse continue;
+            for (task.durable.runs) |*run_entry| {
+                const run = &(run_entry.* orelse continue);
                 for (run.file_changes) |change_entry| {
                     const change = change_entry orelse continue;
                     const artifact = change.artifact orelse continue;
@@ -6165,12 +6232,12 @@ pub const Runtime = struct {
     fn runBounds(task: *const task_state.Task, before_run_id: ?u64, limit: u8) error{InvalidViewRequest}!RunBounds {
         if (limit == 0 or limit > 4) return error.InvalidViewRequest;
         var end: usize = 0;
-        for (task.durable.runs, 0..) |entry, index| if (entry != null) {
+        for (task.durable.runs, 0..) |*entry, index| if (entry.* != null) {
             end = index + 1;
         };
         if (before_run_id) |id| {
-            end = for (task.durable.runs, 0..) |entry, index| {
-                if (entry != null and entry.?.id == id) break index;
+            end = for (task.durable.runs, 0..) |*entry, index| {
+                if (entry.*) |*run| if (run.id == id) break index;
             } else return error.InvalidViewRequest;
         }
         var start = end;
@@ -8264,7 +8331,7 @@ fn failedDeletionCanBeAbandoned(task: *const task_state.Task) bool {
 }
 
 pub fn inputContinuationSlot(task: *const task_state.Task) ?usize {
-    for (task.durable.runs, 0..) |entry, slot| if (entry) |run| {
+    for (task.durable.runs, 0..) |*entry, slot| if (entry.*) |*run| {
         if (run.input_continuation_pending) return slot;
     };
     return null;
@@ -8384,7 +8451,7 @@ pub fn idleSessionReleasable(task: *const task_state.Task) bool {
     // AgentCore lets go of it only with everything saved.
     const checkpointed = if (task.durable.checkpoint) |record| task_policy.checkpointMatchesCurrentHistory(task, record) else freshConversationAllowed(task);
     if (!checkpointed and !holding.holds(task)) return false;
-    for (task.durable.runs) |entry| if (entry) |run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (run.input_continuation_pending or run.pending_file_change_artifacts != 0 or
             run.checkpoint.lease != null or run.execution != null) return false;
     };
@@ -8922,6 +8989,7 @@ pub fn deinitTask(
     }
     task.input_submissions.deinit(self.allocator);
     task.input_submissions = .empty;
+    task.settled_missing_output_ids.deinit(self.allocator);
     if (task.initial_personal_catalog) |catalog| self.allocator.free(catalog.revision);
     releaseAttachmentNoFail(self, task, effects, .cold_start);
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
@@ -9073,6 +9141,135 @@ fn testModelIntentTask() task_state.Task {
         },
         .runtime = .{},
     };
+}
+
+test "MCP installation source reads the original Run across terminal publication" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    const run_id: u64 = 0xd7ac_0000_0000_0009;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(run_id, "install")};
+    var task = testModelIntentTask();
+    task.durable.runs = &runs;
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    const run = &runs[0].?;
+    run.terminal_payload = .{
+        .exclude_on_product_terminal = false,
+        .phase = .stopped,
+        .outcome = .stopped,
+        .cause = null,
+        .session_disposition_at_completion = .reusable,
+    };
+
+    var writer_ready: std.atomic.Value(bool) = .init(false);
+    var release_writer: std.atomic.Value(bool) = .init(false);
+    var reader_done: std.atomic.Value(bool) = .init(false);
+    var reader_result: std.atomic.Value(bool) = .init(false);
+    const observed_address = &task_state.terminal_read_test_probe.observed_address;
+    observed_address.store(0, .release);
+    task_state.terminal_read_test_probe.target_run_id.store(run_id, .release);
+    defer task_state.terminal_read_test_probe.target_run_id.store(0, .release);
+    const writer = try std.Thread.spawn(.{}, struct {
+        fn write(record: *task_state.RunRecord, ready: *std.atomic.Value(bool), release: *std.atomic.Value(bool)) void {
+            record.terminal_publication.store(.publishing, .release);
+            ready.store(true, .release);
+            while (!release.load(.acquire)) std.atomic.spinLoopHint();
+            record.terminal_payload = .{
+                .exclude_on_product_terminal = false,
+                .phase = .stopped,
+                .outcome = .stopped,
+                .cause = null,
+                .session_disposition_at_completion = .reusable,
+            };
+            record.terminal_publication.store(.published, .release);
+        }
+    }.write, .{ run, &writer_ready, &release_writer });
+    var writer_joined = false;
+    defer if (!writer_joined) {
+        release_writer.store(true, .release);
+        writer.join();
+    };
+    // Thread scheduling on a busy CI host can take longer than publication.
+    for (0..10_000) |_| {
+        if (writer_ready.load(.acquire)) break;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expect(writer_ready.load(.acquire));
+    const reader = try std.Thread.spawn(.{}, struct {
+        fn read(source: *const Runtime, source_run_id: u64, done: *std.atomic.Value(bool), result: *std.atomic.Value(bool)) void {
+            result.store(source.mcpInstallationSourceAvailable(1, source_run_id), .release);
+            done.store(true, .release);
+        }
+    }.read, .{ &runtime, run_id, &reader_done, &reader_result });
+    for (0..10_000) |_| {
+        if (observed_address.load(.acquire) != 0) break;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    const entered_address = observed_address.load(.acquire);
+    release_writer.store(true, .release);
+    writer.join();
+    writer_joined = true;
+    for (0..1000) |_| {
+        if (reader_done.load(.acquire)) break;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    // A regression leaves the copied record in .publishing forever. The
+    // probe names that copy so the test can release and join its reader first.
+    if (!reader_done.load(.acquire) and entered_address != 0 and entered_address != @intFromPtr(run)) {
+        const copied: *task_state.RunRecord = @ptrFromInt(entered_address);
+        copied.terminal_publication.store(.published, .release);
+    }
+    for (0..1000) |_| {
+        if (reader_done.load(.acquire)) break;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    if (!reader_done.load(.acquire)) {
+        std.debug.print("MCP installation source reader did not finish within the test limit\n", .{});
+        std.process.exit(1);
+    }
+    reader.join();
+    try std.testing.expect(entered_address != 0);
+    try std.testing.expectEqual(@intFromPtr(run), entered_address);
+    // The terminal is published, but Product has not finalized the event
+    // stream yet, so this source is still in its finalizing phase.
+    try std.testing.expect(reader_result.load(.acquire));
+}
+
+test "MCP installation source keeps stopped cancelled stopping and missing unavailable" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "install")};
+    var task = testModelIntentTask();
+    task.durable.runs = &runs;
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    const run = &runs[0].?;
+    try std.testing.expect(!runtime.mcpInstallationSourceAvailable(1, 10));
+    try std.testing.expect(!runtime.mcpInstallationSourceAvailable(2, 9));
+    try std.testing.expect(runtime.mcpInstallationSourceAvailable(1, 9));
+    run.active_phase = .stopping;
+    try std.testing.expect(!runtime.mcpInstallationSourceAvailable(1, 9));
+    run.event_stream_finalized = true;
+    for ([_]task_state.RunOutcome{ .stopped, .cancelled, .completed }) |outcome| {
+        const phase: task_state.RunPhase = switch (outcome) {
+            .stopped => .stopped,
+            .cancelled => .cancelled,
+            .completed => .completed,
+            else => unreachable,
+        };
+        run.terminal_payload = .{
+            .exclude_on_product_terminal = false,
+            .phase = phase,
+            .outcome = outcome,
+            .cause = null,
+            .session_disposition_at_completion = .reusable,
+        };
+        run.terminal_publication.store(.published, .release);
+        try std.testing.expectEqual(outcome == .completed, runtime.mcpInstallationSourceAvailable(1, 9));
+    }
+    task.runtime.active_run_id = 9;
+    task.runtime.cancel_requested = true;
+    try std.testing.expect(!runtime.mcpInstallationSourceAvailable(1, 9));
 }
 
 const Sharing = struct {
@@ -10002,12 +10199,11 @@ test "approval recovery waits for the observed blocker before admitting one atte
         task: *task_state.Task,
         outcome: Runtime.ApprovalRecoveryOutcome,
         calls: usize = 0,
-        applying: bool = false,
 
         /// The detached change's step, with the restore it asks for coming
         /// to `outcome` as the restore's admission reports it to the change.
         fn advance(self: *@This(), runtime: *Runtime) bool {
-            switch (approval.detachedRecovery(runtime, self.task.durable.id, self.applying)) {
+            switch (approval.detachedRecovery(runtime, self.task.durable.id)) {
                 .unchanged => return false,
                 .changed => return true,
                 .start => {
@@ -10046,20 +10242,12 @@ test "approval recovery waits for the observed blocker before admitting one atte
     blocker.runtime.close_thread.?.join();
     blocker.runtime.close_thread = null;
 
-    // MCP apply can start while waiting for the Session. Re-evaluate it as a
-    // separate blocker without assigning an attempt to either wait.
-    harness.outcome = .{ .waiting = .mcp_apply };
-    harness.applying = true;
-    try std.testing.expect(harness.advance(&runtime));
-    try std.testing.expect(!harness.advance(&runtime));
-    try std.testing.expectEqual(@as(usize, 2), harness.calls);
     harness.outcome = .started;
-    harness.applying = false;
     try std.testing.expect(harness.advance(&runtime));
     try std.testing.expectEqual(@as(?u64, 8), task.approval_change.?.recovery_attempt_id);
     task.runtime.active_operation = .{ .restore = .{ .id = 8 } };
     try std.testing.expect(!harness.advance(&runtime));
-    try std.testing.expectEqual(@as(usize, 3), harness.calls);
+    try std.testing.expectEqual(@as(usize, 2), harness.calls);
 
     task.runtime.active_operation = .none;
     task.approval_change = .{ .revision = 3, .target = .auto_review, .phase = .recovering };
@@ -10070,7 +10258,7 @@ test "approval recovery waits for the observed blocker before admitting one atte
     try std.testing.expect(!harness.advance(&runtime));
 
     task.approval_change = .{ .revision = 3, .target = .auto_review };
-    harness.outcome = .{ .waiting = .mcp_apply };
+    harness.outcome = .{ .waiting = .{ .session_close = 2 } };
     try std.testing.expect(harness.advance(&runtime));
     const waiting_calls = harness.calls;
     task.durable.binding_epoch += 1;
@@ -11578,14 +11766,6 @@ test "Task queue logs a message's waits as they change and nothing after its Run
     // Back to an earlier reason is a change too.
     try Check.logged(&harness, &records, leaves, "task_busy");
 
-    // A message whose Session has to come back first waits while MCP
-    // applies its configuration, and asks for no restore meanwhile (D3).
-    harness.authority.model_rebind_required = true;
-    harness.authority.restore_capacity = .{ .admission = .mcp_busy };
-    try Check.logged(&harness, &records, leaves, "session_recovering");
-    harness.authority.restore_capacity = .{ .admission = .available };
-    harness.authority.model_rebind_required = false;
-
     var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "")};
     defer task.durable.runs = &.{};
     harness.runs = &runs;
@@ -12564,6 +12744,60 @@ test "checking an output compares the file with what its path last showed" {
     try std.testing.expectEqual(@as(u64, 11), runtime.outputFileReference(1, 1, @splat(1)).?.size_bytes.?);
 }
 
+test "a complete negative rename search skips the old output until restart" {
+    var task = testModelIntentTask();
+    defer task.settled_missing_output_ids.deinit(std.testing.allocator);
+    const base: task_state.RunRecord = .{ .id = 1, .generation = 1, .execution_generation = 1, .execution_protocol = .anthropic_messages, .execution_model = "m", .permission_profile = .approval_required, .permission_interaction = .interactive, .input = .{ .text = .{ .value = &.{} } }, .commentary_ends = &.{}, .tools = &.{}, .terminal_diagnostic = &.{} };
+    var output = [_]task_state.OutputRecord{.{ .id = @splat(1), .locator = @constCast("gone.txt"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 4, .sha256 = @splat(1) } }};
+    var runs = [_]?task_state.RunRecord{base};
+    runs[0].?.outputs = .fromOwnedSlice(&output);
+    task.durable.runs = &runs;
+    const first = try captureTrackedOutputs(std.testing.allocator, &task);
+    defer freeTrackedOutputs(std.testing.allocator, first);
+    try std.testing.expectEqual(@as(usize, 1), first.len);
+    try task.settled_missing_output_ids.append(std.testing.allocator, first[0].id);
+    const next = try captureTrackedOutputs(std.testing.allocator, &task);
+    defer freeTrackedOutputs(std.testing.allocator, next);
+    try std.testing.expectEqual(@as(usize, 1), next.len);
+    try std.testing.expect(next[0].rename_settled);
+    task.settled_missing_output_ids.deinit(std.testing.allocator);
+    task.settled_missing_output_ids = .empty;
+    const after_restart = try captureTrackedOutputs(std.testing.allocator, &task);
+    defer freeTrackedOutputs(std.testing.allocator, after_restart);
+    try std.testing.expectEqual(@as(usize, 1), after_restart.len);
+    try std.testing.expect(!after_restart[0].rename_settled);
+    try task.settled_missing_output_ids.append(std.testing.allocator, first[0].id);
+    var seen_at_run_start = [_]task_state.TrackedOutput{next[0]};
+    seen_at_run_start[0].before = .{ .size_bytes = 4, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 };
+    forgetSettledPresentAtRunStart(&task, &seen_at_run_start);
+    try std.testing.expectEqual(@as(usize, 0), task.settled_missing_output_ids.items.len);
+}
+
+test "editing away a Run discards only its settled missing output ids" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    defer task.settled_missing_output_ids.deinit(std.testing.allocator);
+    var first = reviewHistoryTestRun(1, "first");
+    first.conversation_position = 1;
+    first.coverage = .covered;
+    var second = reviewHistoryTestRun(2, "second");
+    second.conversation_position = 0;
+    second.coverage = .covered;
+    var first_output = [_]task_state.OutputRecord{.{ .id = @splat(1), .locator = @constCast("first.txt"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 4, .sha256 = @splat(1) } }};
+    var second_output = [_]task_state.OutputRecord{.{ .id = @splat(2), .locator = @constCast("second.txt"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 4, .sha256 = @splat(2) } }};
+    first.outputs = .fromOwnedSlice(&first_output);
+    second.outputs = .fromOwnedSlice(&second_output);
+    var runs = [_]?task_state.RunRecord{ first, second };
+    task.durable.runs = &runs;
+    const first_id = std.fmt.bytesToHex(first_output[0].id, .lower);
+    const second_id = std.fmt.bytesToHex(second_output[0].id, .lower);
+    try task.settled_missing_output_ids.appendSlice(std.testing.allocator, &.{ first_id, second_id });
+    run_admission.supersedeFrom(&runtime, &task, 1, 1, 3, false);
+    try std.testing.expectEqual(@as(usize, 1), task.settled_missing_output_ids.items.len);
+    try std.testing.expectEqualSlices(u8, &second_id, &task.settled_missing_output_ids.items[0]);
+}
+
 test "an output takes its place in the Task's order and a path shown again moves to its latest place" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
@@ -12697,7 +12931,7 @@ test "an approval change whose history capture keeps failing ends or asks for it
     // confirmed write failing every time. Without a live Run the change
     // fails; with one it must restore the committed mode, so it goes on to
     // its restore in the same pass, through the restore's one admission:
-    // refused, the change fails; held back by MCP's apply, it waits on it.
+    // refused, the change fails.
     const Leaf = struct {
         fn ignoreOrder(_: *anyopaque, _: u64) void {}
         fn ignoreRedaction(_: []u8, _: []const u8) bool {
@@ -12708,25 +12942,18 @@ test "an approval change whose history capture keeps failing ends or asks for it
     const Row = struct {
         /// The Run that was live when the mode changed.
         live_run_id: ?u64,
-        /// The Task has a model intent Models resolves, and MCP is applying
-        /// its configuration while the restore is admitted.
-        mcp_applying: bool = false,
-        /// How the change ended; null while it waits on MCP's apply.
-        reason: ?task_state.ApprovalFailureReason,
+        /// How the change ended.
+        reason: task_state.ApprovalFailureReason,
     };
     const rows = [_]Row{
         .{ .live_run_id = null, .reason = .persistence_failed },
         // This Task's model is not authorized: the admission refuses it.
         .{ .live_run_id = 7, .reason = .recovery_failed },
-        .{ .live_run_id = 7, .mcp_applying = true, .reason = null },
     };
     for (rows) |row| {
         var runtime = try Runtime.init(std.testing.allocator, 1);
         defer runtime.deinitStorage();
         var task_fixture = testModelIntentTask();
-        var source_id = "metask".*;
-        var model_id = "target-model".*;
-        if (row.mcp_applying) task_fixture.durable.model_intent = .{ .source_id = &source_id, .model_id = &model_id, .revision = 4 };
         runtime.tasks[0] = &task_fixture;
         defer runtime.tasks[0] = null;
         var records: log.testing.Records = .{ .only = .@"task.approval_steps_exhausted" };
@@ -12746,21 +12973,12 @@ test "an approval change whose history capture keeps failing ends or asks for it
         };
         const facts: protocol.TaskFacts = .{
             .shutting_down = false,
-            .authority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = if (row.mcp_applying) .mcp_busy else .available }, .authority_stable = true, .model_selection_availability = .available },
-            // The intent's target, on no installed binding: a restore.
-            .binding = if (row.mcp_applying) .{ .target = .{
-                .source_id = models_contract.metask_source_id,
-                .model_id = "target-model",
-                .protocol = .anthropic_messages,
-                .base_url = "https://synthetic.invalid/v1",
-                .declared = .{},
-                .source_generation = 1,
-            } } else null,
+            .authority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .restore_capacity = .{ .admission = .available }, .authority_stable = true, .model_selection_availability = .available },
+            .binding = null,
             .workspace = .available,
             .history_blocked = false,
             .checkpoint_detach_open = true,
             .workspace_catalog = .{ .refused = error.CatalogUnavailable },
-            .mcp_applying = row.mcp_applying,
         };
         _ = runtime.reapApprovalJobs(.{ .lane = lane, .store = null, .shutting_down = false });
         var captures: usize = 0;
@@ -12781,17 +12999,6 @@ test "an approval change whose history capture keeps failing ends or asks for it
                             captures += 1;
                             break :persisted .{ .persist = .{ .failed = error.TaskStoreEncodeFailed } };
                         },
-                        // Models resolves the intent's target.
-                        .resolve_binding => .{ .binding = .{ .candidate = .{ .value = try models_contract.OwnedSourceCandidate.initOwned(
-                            std.testing.allocator,
-                            .metask,
-                            .anthropic_messages,
-                            try std.testing.allocator.dupe(u8, "target-model"),
-                            try std.testing.allocator.dupe(u8, "https://synthetic.invalid/v1"),
-                            1,
-                            try std.testing.allocator.dupe(u8, "target-secret"),
-                            "",
-                        ) } } },
                         else => return error.TestUnexpectedResult,
                     };
                     const settled = runtime.settle(need.ticket, outcome, leaves);
@@ -12805,20 +13012,10 @@ test "an approval change whose history capture keeps failing ends or asks for it
         try std.testing.expectEqual(@as(usize, 0), records.count);
         try std.testing.expect(runtime.restore_command == null);
         try std.testing.expect(runtime.approval_write == null);
-        if (row.reason) |reason| {
-            try std.testing.expect(task.approval_change == null);
-            try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
-            // A failed restore is the only way the change ends recovery_failed.
-            try std.testing.expectEqual(reason, task.approval_result.?.reason.?);
-        } else {
-            // The change waits on MCP's apply with its restore still to come,
-            // and asks for it again once the apply ends.
-            try std.testing.expect(task.approval_result == null);
-            try std.testing.expectEqual(.recovering, task.approval_change.?.phase);
-            try std.testing.expectEqual(.mcp_apply, std.meta.activeTag(task.approval_change.?.recovery_wait.?.reason));
-            try std.testing.expect(task.approval_change.?.recovery_attempt_id == null);
-            try std.testing.expectEqual(.idle, std.meta.activeTag(runtime.step(1, &facts, leaves)));
-        }
+        try std.testing.expect(task.approval_change == null);
+        try std.testing.expectEqual(.failed, task.approval_result.?.outcome);
+        // A failed restore is the only way the change ends recovery_failed.
+        try std.testing.expectEqual(row.reason, task.approval_result.?.reason.?);
     }
 }
 
@@ -13991,12 +14188,10 @@ test "restore filters that could not be borrowed are not unchanged filters" {
         },
         .skill = inputs,
         .mcp = null,
-        .mcp_catalog_generation = null,
     };
     const current: Runtime.RestoreFilters = .{
         .skill = inputs,
         .mcp = null,
-        .mcp_catalog_generation = null,
     };
 
     // The failure a default would have produced: two empty id lists have
@@ -15162,7 +15357,8 @@ test "a file fetched after the conversation went on elsewhere joins its own turn
         }
         const wanted = now == .shared or now == .only_here;
         try std.testing.expectEqual(wanted, runtime.syncMediaJobs(2).waiting);
-        const due = runtime.nextMediaJob(10, 30_000);
+        var cursor: media_jobs.Cursor = .{};
+        const due = runtime.nextMediaJob(&cursor, 10, 2, 30_000, 600_000);
         try std.testing.expectEqual(wanted, due != null);
         if (due) |*job| {
             try std.testing.expectEqual(@as(u64, 1), job.run_id);
@@ -16658,7 +16854,8 @@ test "a file fetched for an ended turn puts off no reading of the shared copy, n
         task.shared_tail = task_state.SharedTail.of(task.durable.shared.bindingConst().?, &reading, run.id).?;
         runtime.passSharedTails(0);
         try std.testing.expect(runtime.syncMediaJobs(2).waiting);
-        const job = runtime.nextMediaJob(0, 30_000) orelse return error.NothingToFetch;
+        var cursor: media_jobs.Cursor = .{};
+        const job = runtime.nextMediaJob(&cursor, 0, 2, 30_000, 600_000) orelse return error.NothingToFetch;
         try std.testing.expect(runtime.takeWantedSharedTail(false) == null);
 
         const receipt = try agent.OutputReceipt.init(@splat(1), "generated-videos/one.mp4", .{ .size_bytes = 28, .sha256 = @splat(2), .kind = .video, .modified_ns = 0 });

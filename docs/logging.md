@@ -124,6 +124,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 
 产品代码通过 Foundation 的有类型 Sink 写入注册事件。代码守卫检查产品源码中的旧日志 scope。标准库和依赖的 `std.log` 使用 Zig 默认输出。
 
+改名查找占满四个在途名额且等到本轮 2 秒截止仍没有空位时记 `run.output_rename_capacity_timeout`（info），只含 Task、Run、Workspace 内部数字 id、等待毫秒数与名额数，不记路径；正常等待、单个查找超时和停止均不记。
+
 会话限额事件 `run.budget_limit` 标记宿主输入、追加、准入或执行阶段，用 Task/Run 身份关联，记录该阶段可获得的宿主输入字节数、单轮上限、Core status、stop reason、checkpoint outcome 及持久用量和所需字节数。准入的 required 可为占位值。Core 未发布序列化请求大小和 Skill 展开大小。checkpoint 导出超限使用 `task.checkpoint_limit`，记录上次成功保存的 Run。
 
 共享任务没有完整进入共享会话目录时记 `task.shared_copy_degraded`（warn），任务照常使用：`task_id`、`run_id`、`kind`（`not_saved` 是这一轮或这次压缩没存进去，`details_behind` 是对话已经存下、只有标题等信息还没更新，`not_shared` 是新任务建不了共享会话、改为只在 MetaWork 保存，`tail_unread` 是存好以后没能读回最后一条消息，或读回来时已经不能确定它还属于当时那一版），这两种带 `failure`。不带路径、会话编号和内容。
@@ -241,8 +243,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 ## 10. Renderer 错误
 
 - Renderer 在主 bundle 加载前安装全局 `error` 和 `unhandledrejection` 监听器，并用顶层错误边界捕获渲染错误。专用上报命令允许在 Bridge 连接前调用，早期报告先缓冲，连接后交付。wire 由 [Renderer Bridge 合同](renderer-bridge-contract.md) 定义。
-- 只有 MetaWork 自己的 Error 子类可记录 message，使用 §5.2 的 `RendererText`。这类消息必须满足 §5 隐私要求，可附组件栈中的组件名。其他错误只记录名称、message 的字节数和出错位置。位置限定为应用包内的文件、行、列。
-- Bridge 按 `(kind, location)` 分组，首次立即记录，重复次数按分钟汇总。每个窗口最多立即记录 20 组。窗口结束或正常退出时，只对有重复的组补记重复次数，超出 20 组的报告另记一条总数。
+- 只有 MetaWork 自己的 Error 子类可记录 message，使用 §5.2 的 `RendererText`。这类消息必须满足 §5 隐私要求，可附组件栈中的组件名。界面拒绝一个 Task 的内容时，message 只有出错的字段路径和它违反的规则，两者都是写在解码器里的固定文字，不含该字段的值，也不含多出来的键名；同时记录 `task_id`，与该 Task 的其他事件对应。打开一次最多记一条，每次重新加载最多再记一条。其他错误只记录名称、message 的字节数和出错位置。位置限定为应用包内的文件、行、列。
+- Bridge 按 `(kind, location, task_id)` 分组，首次立即记录，重复次数按分钟汇总。每个窗口最多立即记录 20 组。窗口结束或正常退出时，只对有重复的组补记重复次数，超出 20 组的报告另记一条总数。
 - 错误边界之后的界面呈现由 [UI 设计规范](ui-design.md) 定义。
 
 ## 11. Native SDK 运行时轨迹
@@ -335,7 +337,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - 全局指令读写因系统原因失败时记 `instructions.operation_failed`。保存区分读取原文件、建目录、命名、创建、写入、保留权限、同步、改名；读取只记 `io_error`。冲突、过长、非文本、含凭据这些编辑器自己的答复不记。
 - HTML 成果的本机网页服务只记站点的生命周期，不记单个请求，也不记路径、文件名或 URL。
   - 站点开始服务（第一次交给浏览器或右侧栏的网页）记 `web_site.serving`（info，`port`）。
-  - 站点停止记 `web_site.stopped`（info）：`port`、`reason`（`workspace_revoked`、`evicted`、`shutdown`），以及它按规则拒绝过的请求数 `refused`（只算 400、403、405）。从没交出去就停掉的站点不记。
+  - 站点停止记 `web_site.stopped`（info）：`port`、`reason`（`workspace_revoked`、`evicted`、`closed`、`shutdown`，`closed` 是显示 PDF 的最后一个网页关闭了），以及它按规则拒绝过的请求数 `refused`（只算 400、403、405）。从没交出去就停掉的站点不记。
   - 原来的端口被别人占着、换了新端口，记 `web_site.address_changed`（warn，`from_port`、`port`）。
   - 打开时站点起不来记 `web_site.start_failed`（error）：`stage`（`folder`、`registry`、`bind`、`ports`、`commit`、`capacity`、`start`）、`error`、`origin`。界面得到的打开失败另由 `file.operation_failed` 记一次。
 - 设置的保存和旧设置导入写入失败时记 `settings.operation_failed`，阶段取文件层的步骤。设置存储在启动时就不可用的，已在打开时记过，不再记。
