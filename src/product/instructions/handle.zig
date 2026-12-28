@@ -62,7 +62,9 @@ fn openWithoutWaiting(io: std.Io, path: []const u8) OpenError!std.Io.File {
         switch (posix.errno(rc)) {
             .SUCCESS => break @intCast(rc),
             .INTR => continue,
-            .NOENT, .NOTDIR => return error.FileNotFound,
+            // Match std.posix.openatZ: macOS may report SRCH for a vanished
+            // file, which the standard wrapper also calls FileNotFound.
+            .NOENT, .NOTDIR, .SRCH => return error.FileNotFound,
             .ACCES, .PERM => return error.AccessDenied,
             .ISDIR => return error.NotRegularFile,
             // A device or FIFO can refuse open without a reader; neither is

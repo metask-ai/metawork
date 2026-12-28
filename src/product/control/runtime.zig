@@ -8640,19 +8640,17 @@ pub const Runtime = struct {
                 .write_fn = writeTaskCatalogProjection,
             },
             .max_pending_ui_json_bytes = self.limits.max_pending_ui_json_bytes,
-            .turn_start_fn = writeTurnStartProjection,
             .office = office_requests.facts(self),
         };
     }
 
-    fn writeTurnStartProjection(context: *anyopaque, task_id: u64, writer: *std.Io.Writer) product_task.ProjectionError!void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.turn_start_closed) return writer.writeAll("null") catch error.SnapshotTooLarge;
+    pub fn turnStartProjection(self: *Runtime, task_id: u64) ?task_runtime.ProjectionEffects.TurnStart {
+        if (self.turn_start_closed) return null;
         // Returning a stopped message takes precedence over a later queue
         // head. Otherwise its one-shot notice could disappear before the
         // Renderer has merged the message with the current draft.
-        var selected: ?turn_start.Manager.Wait = null;
-        for (self.turn_start_reads.waits.items) |wait| {
+        var selected: ?*const turn_start.Manager.Wait = null;
+        for (self.turn_start_reads.waits.items) |*wait| {
             if (wait.task_id == task_id and wait.missing_reference) {
                 selected = wait;
                 break;
@@ -8662,7 +8660,7 @@ pub const Runtime = struct {
             var index = self.turn_start_reads.waits.items.len;
             while (index > 0) {
                 index -= 1;
-                const wait = self.turn_start_reads.waits.items[index];
+                const wait = &self.turn_start_reads.waits.items[index];
                 if (wait.task_id == task_id) {
                     selected = wait;
                     break;
@@ -8670,35 +8668,31 @@ pub const Runtime = struct {
             }
         }
         if (selected) |wait| {
-            const global_reason: ?[]const u8 = if (wait.global_result) |source| if (source.observation == .failed) @tagName(source.observation.failed) else null else if (wait.global_unreadable) "io_error" else null;
-            const project_reason: ?[]const u8 = if (wait.project_result) |source| if (source.observation == .failed) @tagName(source.observation.failed) else null else if (wait.unreadable_project) "io_error" else null;
-            const state: []const u8 = if (wait.question)
-                "question"
-            else if (wait.active and wait.notice_shown)
-                "reading"
-            else if (wait.missing_reference)
-                "returned"
-            else if (!wait.active and (wait.skill_skipped or project_reason != null or global_reason != null))
-                "notice"
-            else
-                return writer.writeAll("null") catch error.SnapshotTooLarge;
-            const operation_id: ?[]const u8 = if (wait.identity == .queued) wait.identity.queued.bytes[0..wait.identity.queued.len] else null;
-            var revision_buf: [32]u8 = undefined;
-            const revision = std.fmt.bufPrint(&revision_buf, "{d}", .{wait.revision}) catch unreachable;
-            std.json.Stringify.value(.{
-                .state = state,
-                .operationId = operation_id,
-                .revision = revision,
-                .projectUnreadable = wait.unreadable_project,
-                .referencesUnresolved = wait.unresolved_references,
-                .previousUnreturned = wait.previous_unreturned,
-                .projectReason = project_reason,
-                .globalReason = global_reason,
-                .skillSkipped = wait.skill_skipped,
-            }, .{}, writer) catch return error.SnapshotTooLarge;
-            return;
+            const global_reason: ?product_instructions.Unreadable = if (wait.global_result) |source| if (source.observation == .failed) source.observation.failed else null else if (wait.global_unreadable) .io_error else null;
+            const project_reason: ?product_instructions.Unreadable = if (wait.project_result) |source| if (source.observation == .failed) source.observation.failed else null else if (wait.unreadable_project) .io_error else null;
+            const state: task_runtime.ProjectionEffects.TurnStart = .{
+                .state = if (wait.question)
+                    .question
+                else if (wait.active and wait.notice_shown)
+                    .reading
+                else if (wait.missing_reference)
+                    .returned
+                else if (!wait.active and (wait.skill_skipped or project_reason != null or global_reason != null))
+                    .notice
+                else
+                    return null,
+                .operation_id = if (wait.identity == .queued) wait.identity.queued.bytes[0..wait.identity.queued.len] else null,
+                .revision = wait.revision,
+                .project_unreadable = wait.unreadable_project,
+                .references_unresolved = wait.unresolved_references,
+                .previous_unreturned = wait.previous_unreturned,
+                .project_reason = project_reason,
+                .global_reason = global_reason,
+                .skill_skipped = wait.skill_skipped,
+            };
+            return state;
         }
-        writer.writeAll("null") catch return error.SnapshotTooLarge;
+        return null;
     }
 
     fn skillImportBlocker(context: *const anyopaque, scope: skill_runtime.ManagementScope) ?skill_runtime.ImportReason {

@@ -21703,7 +21703,12 @@ fn waitInstructionQuestion(control: *product_control.Runtime, task_id: u64) !voi
     while (true) {
         try control.drainAgentEvents();
         control.syncLifecycle();
-        if (control.turn_start_reads.currentWait(task_id)) |wait| if (wait.question) return;
+        if (control.turn_start_reads.currentWait(task_id)) |wait| if (wait.question) {
+            var output: [512 * 1024]u8 = undefined;
+            const page = try control.writeViewFixture(&output, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, page, "\"turnStart\":{\"state\":\"question\"") != null);
+            return;
+        };
         try wakes.next();
     }
 }

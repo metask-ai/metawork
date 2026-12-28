@@ -1138,6 +1138,20 @@ pub const OfficeAnswer = union(enum) {
 pub const OfficeAnswerResult = enum { refused, declined, continued };
 
 pub const ProjectionEffects = struct {
+    /// A borrowed, process-local fact for the Task page. Control computes it
+    /// before entering Task projection; Task only serializes the value.
+    pub const TurnStart = struct {
+        state: enum { reading, question, returned, notice },
+        operation_id: ?[]const u8,
+        revision: u64,
+        project_unreadable: bool,
+        references_unresolved: bool,
+        previous_unreturned: bool,
+        project_reason: ?product_instructions.Unreadable,
+        global_reason: ?product_instructions.Unreadable,
+        skill_skipped: bool,
+    };
+
     now_ms: ?u64 = null,
     checkpoint_health: checkpoint_store.Health = .unavailable,
     max_pending_inputs_per_task: usize = 64,
@@ -1148,8 +1162,7 @@ pub const ProjectionEffects = struct {
     file_open: ?task_view.FileOpen = null,
     catalog: task_view.CatalogProjection,
     max_pending_ui_json_bytes: usize,
-    /// Process-local turn start state, owned and serialized by Control.
-    turn_start_fn: ?*const fn (*anyopaque, u64, *std.Io.Writer) task_view.Error!void = null,
+    turn_start: ?TurnStart = null,
     /// The Office component's facts, for the card of the Task's request.
     office: office_request.Facts = .{},
 
@@ -6440,10 +6453,21 @@ pub const Runtime = struct {
             .file_references = self.allocator,
         });
         writer.writeAll(",\"turnStart\":") catch return error.SnapshotTooLarge;
-        if (effects.turn_start_fn) |write_turn_start|
-            try write_turn_start(effects.context, task_id, writer)
-        else
-            writer.writeAll("null") catch return error.SnapshotTooLarge;
+        if (effects.turn_start) |turn| {
+            var revision_buf: [32]u8 = undefined;
+            const revision = std.fmt.bufPrint(&revision_buf, "{d}", .{turn.revision}) catch unreachable;
+            std.json.Stringify.value(.{
+                .state = turn.state,
+                .operationId = turn.operation_id,
+                .revision = revision,
+                .projectUnreadable = turn.project_unreadable,
+                .referencesUnresolved = turn.references_unresolved,
+                .previousUnreturned = turn.previous_unreturned,
+                .projectReason = turn.project_reason,
+                .globalReason = turn.global_reason,
+                .skillSkipped = turn.skill_skipped,
+            }, .{}, writer) catch return error.SnapshotTooLarge;
+        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
         // The card of the Task's Office request, under the Run that raised
         // it. Continuing is a message: what would refuse one refuses it.
         writer.writeAll(",\"officeRequest\":") catch return error.SnapshotTooLarge;
