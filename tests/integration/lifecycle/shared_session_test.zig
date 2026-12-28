@@ -8594,6 +8594,56 @@ test "a completed shared read after closing is discarded and a new view reads ag
     try metacodes.finish();
 }
 
+test "an offscreen message reads again after an old view read returns" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    try rig.host.control.watchShared(task_id, &.{});
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    try rig.takeElsewhere(&metacodes, &id);
+    _ = try rig.watch(task_id, Rig.canTakeOver);
+    // Force a harmless old-view read without adding unseen peer messages,
+    // which would correctly return the offscreen input to its draft.
+    rig.task(task_id).sharing.viewer.shown_hint = null;
+    stuck.hold_shared_read.store(true, .release);
+    defer stuck.shared_read_goes.set(io);
+    try std.testing.expect(rig.host.control.actOnShared(task_id, .retry));
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (!stuck.shared_read_waiting.load(.acquire)) {
+        try rig.passWithoutTimers();
+        if (began.durationTo(.now(io, .awake)).toMilliseconds() > 10_000) return error.ReadNeverStarted;
+    }
+    const entry = rig.host.control.shared_watch.entries.getPtr(task_id).?;
+    try std.testing.expect(entry.reading);
+    try rig.host.control.watchShared(null, &.{});
+    try std.testing.expect(rig.task(task_id).sharing == .closed);
+    try std.testing.expect(entry.reading_generation != entry.opening_generation);
+    try metacodes.close();
+    try metacodes.finish();
+    const before = Rig.latestRun(rig.task(task_id));
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("offscreen-read", task_id, .{ .text = "Turn 02" })).outcome);
+    while (!entry.read_wanted) {
+        try rig.passWithoutTimers();
+        if (began.durationTo(.now(io, .awake)).toMilliseconds() > 10_000) return error.OpeningDidNotAskToRead;
+    }
+    try std.testing.expect(entry.reading);
+    try std.testing.expect(rig.host.control.shared_watch.screen == null);
+    const first_reads = stuck.shared_reads.load(.acquire);
+    stuck.hold_shared_read.store(false, .release);
+    stuck.shared_read_goes.set(io);
+    while (stuck.shared_reads.load(.acquire) == first_reads) {
+        try rig.passWithoutTimers();
+        if (began.durationTo(.now(io, .awake)).toMilliseconds() > 10_000) return error.NewReadNeverStarted;
+    }
+    try std.testing.expect(!entry.read_wanted);
+    try std.testing.expect(try rig.settled(task_id, "offscreen-read", before));
+    try std.testing.expect(began.durationTo(.now(io, .awake)).toMilliseconds() < 30_000);
+}
+
 test "a read from before closing cannot fill a reopened view or delay its new read" {
     var rig: Rig = undefined;
     try rig.init();

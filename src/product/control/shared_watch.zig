@@ -899,7 +899,9 @@ fn settle(self: *Runtime, job: *Job) bool {
             const entry = watch.entries.getPtr(done.target.task_id) orelse return false;
             entry.reading = false;
             if (entry.opening_generation != done.opening_generation) {
-                if (watch.screen == done.target.task_id and entry.read_wanted) _ = read(self, done.target.task_id);
+                const now = current(self, done.target) orelse return false;
+                if (now.role != .closed and entry.read_wanted)
+                    if (!read(self, done.target.task_id)) _ = shared_tasks.send(self, done.target.task_id, .read_failed);
                 return false;
             }
             const now = current(self, done.target) orelse return false;
