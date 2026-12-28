@@ -900,8 +900,9 @@ fn settle(self: *Runtime, job: *Job) bool {
             entry.reading = false;
             if (entry.opening_generation != done.opening_generation) {
                 const now = current(self, done.target) orelse return false;
-                if (now.role != .closed and entry.read_wanted)
+                if (now.role != .closed and entry.read_wanted) {
                     if (!read(self, done.target.task_id)) _ = shared_tasks.send(self, done.target.task_id, .read_failed);
+                }
                 return false;
             }
             const now = current(self, done.target) orelse return false;

@@ -1777,11 +1777,11 @@ test "leaving the screen while writing closes after release, and a late look can
 }
 
 test "an opening or an unanswered takeover keeps its viewer after leaving the screen" {
-    var opening = try Walk.free();
-    try opening.send(.{ .open = null }, &.{.{ .prepare_open = .{} }});
-    try opening.send(.unviewed, &.{});
-    try testing.expect(opening.state == .viewer);
-    try testing.expect(opening.state.viewer.opening != null);
+    var opening_case = try Walk.free();
+    try opening_case.send(.{ .open = null }, &.{.{ .prepare_open = .{} }});
+    try opening_case.send(.unviewed, &.{});
+    try testing.expect(opening_case.state == .viewer);
+    try testing.expect(opening_case.state.viewer.opening != null);
 
     var takeover = try Walk.free();
     try takeover.send(.{ .observed = seen(other) }, &.{});
