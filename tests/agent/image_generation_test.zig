@@ -4435,7 +4435,7 @@ const MissingTemporaryStatIo = struct {
 test "GenerateVideo does not retry a missing temporary-file stat when its Workspace root exists" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(std.testing.io, "workspace");
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
     const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(base);
     const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });
@@ -4454,7 +4454,7 @@ test "GenerateVideo does not retry a missing temporary-file stat when its Worksp
 test "GenerateVideo stops after a temporary file disappears while its Workspace root remains" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(std.testing.io, "workspace");
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
     const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(base);
     const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });

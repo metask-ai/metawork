@@ -29679,6 +29679,17 @@ fn waitMediaTestEvent(event: *const std.Io.Event) !void {
     return error.TestTimeout;
 }
 
+/// A completed directory probe needs another Control pass before it starts
+/// the fetch. Stop at the worker's gate, before any pass can admit its file.
+fn waitMediaTestEventDuringLifecycle(control: *Runtime, event: *const std.Io.Event) !void {
+    for (0..5_000) |_| {
+        control.syncLifecycle();
+        if (event.isSet()) return;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    return error.TestTimeout;
+}
+
 const MediaFetchHarness = struct {
     const Answer = enum { pending, done, unreachable_gateway, unknown_job, failed, refused_file, unwritable, temp_file_missing, held, held_query, held_file };
     const Workspace = enum(u8) { present, missing, blocked, replaced_by_file, held };
@@ -30232,7 +30243,7 @@ test "media fetch: a root moved after its check keeps a downloaded or already sa
         try harness.submitted("video_one");
         if (already_saved) try harness.saved("video_one", "generated-videos/video-already-saved.mp4");
         try harness.finish(&control);
-        try waitMediaTestEvent(&harness.inspect_entered);
+        try waitMediaTestEventDuringLifecycle(&control, &harness.inspect_entered);
         harness.workspace.store(.missing, .release);
         harness.inspect_release.set(std.testing.io);
         try harness.settle(&control);
@@ -30533,7 +30544,7 @@ test "media fetch: shutdown never joins a stuck Workspace probe" {
     try harness.start(&control);
     try harness.submitted("video_one");
     try harness.finish(&control);
-    try waitMediaTestEvent(&harness.entered);
+    try waitMediaTestEventDuringLifecycle(&control, &harness.entered);
     harness.unix_ms += 24 * std.time.ms_per_hour;
     control.onMediaFetchTimer();
     try std.testing.expect(control.testTask(3).?.durable.runs[0].?.media_jobs.items[0].lost);
@@ -30600,7 +30611,7 @@ test "media fetch: probe revocation does not wait for a Host wake lock" {
     try harness.start(&control);
     try harness.submitted("video_one");
     try harness.finish(&control);
-    try waitMediaTestEvent(&harness.entered);
+    try waitMediaTestEventDuringLifecycle(&control, &harness.entered);
     host.direct_entered.reset();
     const holder = try std.Thread.spawn(.{}, Host.hold, .{&host});
     var holder_joined = false;
@@ -30638,7 +30649,7 @@ test "media fetch: a completed Workspace probe wakes Control without waiting for
     try harness.start(&control);
     try harness.submitted("video_one");
     try harness.finish(&control);
-    try waitMediaTestEvent(&harness.entered);
+    try waitMediaTestEventDuringLifecycle(&control, &harness.entered);
     const armed = harness.armed;
     var wait = beginTestControlWait(&control);
     harness.release.set(std.testing.io);
@@ -30661,7 +30672,7 @@ test "media fetch: a permanently stuck volume has a bounded number of probe thre
     try harness.start(&control);
     try harness.submitted("video_one");
     try harness.finish(&control);
-    try waitMediaTestEvent(&harness.entered);
+    try waitMediaTestEventDuringLifecycle(&control, &harness.entered);
     for (0..12) |_| {
         harness.now_ms += 35_000;
         harness.unix_ms += 35_000;
@@ -30690,7 +30701,7 @@ test "media fetch: two Workspaces each serve later videos while another is still
     try stuck.submitted("video_one");
     try stuck.submitted("video_two");
     try stuck.finish(&first);
-    try waitMediaTestEvent(&stuck.entered);
+    try waitMediaTestEventDuringLifecycle(&first, &stuck.entered);
 
     var ready: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .workspace_id = 2, .answer = .done, .pending_id = "video_one" };
     defer ready.deinit();
@@ -31092,7 +31103,7 @@ test "media fetch: a file that was just fetched as MetaWork quits is in the last
     try harness.submitted("video_one");
     try harness.finish(&control);
     // The file is saved, and no pass has taken it in before the quit begins.
-    try waitMediaTestEvent(&harness.entered);
+    try waitMediaTestEventDuringLifecycle(&control, &harness.entered);
     harness.release.set(std.testing.io);
     try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "generated-videos/video-1.mp4") == null);
     control.shutdownExecutor();
