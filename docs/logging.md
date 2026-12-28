@@ -340,6 +340,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 打开时站点起不来记 `web_site.start_failed`（error）：`stage`（`folder`、`registry`、`bind`、`ports`、`commit`、`capacity`、`start`）、`error`、`origin`。界面得到的打开失败另由 `file.operation_failed` 记一次。
 - 设置的保存和旧设置导入写入失败时记 `settings.operation_failed`，阶段取文件层的步骤。设置存储在启动时就不可用的，已在打开时记过，不再记。
 - 自动工作区根目录在启动时打不开、或恢复后与已有工作区冲突时，记一次 `workspace.operation_failed`（warn）。选择、重置、重试根目录的命令失败仍由 `bridge.command_failed` 记录。
+- 一条交互消息等后台读取名额满四个，直到自己的 10 秒截止仍未得到名额时，记一次 `workspace.operation_failed`（warn，`operation=turn_start_reader_capacity`、`error=ReaderCapacity`、`origin=internal` 和 Workspace 编号）。不记工作目录路径、文件名、用户消息或等候者数量；同一条消息只记一次。
 - `workspace.open_failed` 带平台给的错误名，Host 自身的问题记 `internal`。打开外部链接失败时记一次 `bridge.command_failed`，不记地址。
 - Skill 的操作在界面上显示失败时，Skill 记一次 `skill.operation_failed`。
   - 字段：`operation`、`stage`、界面得到的 `reason`、`error`、`origin`，以及能拿到的 Workspace 编号和导入准备编号。不记 Skill 名称、安装标识和路径。
