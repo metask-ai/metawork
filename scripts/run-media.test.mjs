@@ -256,23 +256,46 @@ test("a failed or stopped generation says why while the turn works, and leaves n
 test("a file the turn ended without reads after the files it has, in two plain words of each language", () => {
   const ended = mediaTiles([generated(2, 6), generated(3, 7)], null, true);
   assert.deepEqual(
-    tileLabels([...ended, ...leftMedia({ making: 2, lost: 1 })]),
+    tileLabels([
+      ...ended,
+      ...leftMedia({
+        making: 2,
+        lost: 1,
+        waitingForWorkspace: 1,
+        savedWaitingForWorkspace: 1,
+      }),
+    ]),
     [
       "output:out-2=out-2",
       "output:out-3=out-3",
       "making:0=making",
       "making:1=making",
+      "waitingForWorkspace:0=waitingForWorkspace",
+      "savedWaitingForWorkspace:0=savedWaitingForWorkspace",
       "lost:0=lost",
     ],
   );
   assert.deepEqual(leftMedia(undefined), []);
-  assert.deepEqual(leftMedia({ making: 0, lost: 0 }), []);
+  assert.deepEqual(
+    leftMedia({
+      making: 0,
+      lost: 0,
+      waitingForWorkspace: 0,
+      savedWaitingForWorkspace: 0,
+    }),
+    [],
+  );
   const zh = (id) => translate("zh-CN", id);
   assert.equal(
     zh("media.making"),
     "还在生成。提交后停不了，做完会放在这里，照常扣费",
   );
   assert.equal(zh("media.lost"), "没能取回");
+  assert.match(zh("media.waitingForWorkspace"), /提交满 24 小时后就取不到了/);
+  assert.match(
+    zh("media.savedWaitingForWorkspace"),
+    /关闭 MetaWork 前放回原处/,
+  );
   assert.match(en("media.making"), /^Still generating\. .*charged as usual$/);
   assert.equal(en("media.lost"), "Couldn't be retrieved");
 });
@@ -466,15 +489,20 @@ test("a turn that ended with no file at all still shows what it ended without, b
         }),
       ),
     );
-  const none = { making: 0, lost: 0 };
-  assert.deepEqual(ended({ video: { making: 1, lost: 0 }, audio: none }), [
+  const none = {
+    making: 0,
+    lost: 0,
+    waitingForWorkspace: 0,
+    savedWaitingForWorkspace: 0,
+  };
+  assert.deepEqual(ended({ video: { ...none, making: 1 }, audio: none }), [
     [0],
     "group",
     "7:media:video[]",
     "supplement",
   ]);
   assert.deepEqual(
-    ended({ video: { making: 0, lost: 1 }, audio: { making: 2, lost: 0 } }),
+    ended({ video: { ...none, lost: 1 }, audio: { ...none, making: 2 } }),
     [[0], "group", "7:media:video[]", "7:media:audio[]", "supplement"],
   );
   assert.equal(

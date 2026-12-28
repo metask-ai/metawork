@@ -28,7 +28,10 @@ pub const Due = struct {
     workspace_epoch: u64,
     /// The credential the gateway did not know the job under.
     refused_generation: ?u64,
+    inspect_failure_after: ?u64,
 };
+
+pub const Cursor = struct { task_index: usize = 0, run_index: usize = 0, job_index: usize = 0 };
 
 /// What looking at a job came to.
 pub const Found = union(enum) {
@@ -44,6 +47,8 @@ pub const Sync = struct {
     changed: bool,
     /// A job waits to be fetched, now or later.
     waiting: bool,
+    /// Only saved files awaiting an absent root remain after their deadline.
+    long_wait_only: bool,
 };
 
 fn indexOf(run: *const task_state.RunRecord, id: *const agent.MediaJobId) ?usize {
@@ -99,50 +104,156 @@ fn fetchable(task: *const task_state.Task, run: *const task_state.RunRecord) boo
 /// Settles what is kept of every job as of now.
 pub fn sync(self: *Runtime, now_unix_ms: ?u64) Sync {
     var waiting = false;
+    var long_wait_only = true;
     for (self.tasks) |entry| if (entry) |task| for (task.durable.runs) |*slot| if (slot.*) |*run| {
         takeNotes(self, run);
         if (!fetchable(task, run)) continue;
         for (run.media_jobs.items) |*job| if (!job.lost) {
-            if (!job.fetching and job.saved == null and (now_unix_ms orelse 0) -| job.submitted_at_unix_ms >= asked_about_ms) {
+            const expired = (now_unix_ms orelse 0) -| job.submitted_at_unix_ms >= asked_about_ms;
+            if (expired and job.saved == null and !job.fetching) {
                 job.lost = true;
+                job.workspace_missing = false;
                 changed(self, run);
-            } else waiting = true;
+            } else {
+                waiting = true;
+                if (!expired or job.saved == null or !job.workspace_missing) long_wait_only = false;
+            }
         };
     };
     defer self.media_jobs_changed = false;
-    return .{ .changed = self.media_jobs_changed, .waiting = waiting };
+    return .{ .changed = self.media_jobs_changed, .waiting = waiting, .long_wait_only = waiting and long_wait_only };
 }
 
-/// The next job not looked at for `interval_ms`. `settle` follows for every
-/// one handed out.
-pub fn next(self: *Runtime, now_ms: u64, interval_ms: u64) ?Due {
-    for (self.tasks) |entry| if (entry) |task| for (task.durable.runs) |*slot| if (slot.*) |*run| {
-        if (!fetchable(task, run)) continue;
-        for (run.media_jobs.items) |*job| {
-            if (job.lost or job.fetching) continue;
-            if (job.looked_at_ms) |at| if (now_ms -| at < interval_ms) continue;
-            job.looked_at_ms = now_ms;
-            job.fetching = true;
-            return .{
-                .task_id = task.durable.id,
-                .run_id = run.id,
-                .kind = job.kind,
-                .id = job.id,
-                .saved = job.saved,
-                .workspace_id = task.durable.workspace_id,
-                .workspace_epoch = task.durable.workspace_epoch,
-                .refused_generation = job.refused_generation,
-            };
+fn dueNow(job: *const task_state.MediaJob, now_ms: u64, now_unix_ms: ?u64, interval_ms: u64, saved_missing_interval_ms: u64) bool {
+    const delay = if (job.saved != null and job.workspace_missing and (now_unix_ms orelse 0) -| job.submitted_at_unix_ms >= asked_about_ms) saved_missing_interval_ms else interval_ms;
+    if (job.looked_at_ms) |at| return now_ms -| at >= delay;
+    return true;
+}
+
+/// Peek without consuming a turn. A directory probe and a full download lane
+/// cannot move looked_at: every due job behind them keeps its place.
+pub fn next(self: *Runtime, cursor: *Cursor, now_ms: u64, now_unix_ms: ?u64, interval_ms: u64, saved_missing_interval_ms: u64) ?Due {
+    for (self.tasks[cursor.task_index..], cursor.task_index..) |entry, task_index| {
+        const task = entry orelse continue;
+        const run_start = if (task_index == cursor.task_index) cursor.run_index else 0;
+        for (task.durable.runs[run_start..], run_start..) |*slot, run_index| {
+            const run = if (slot.*) |*value| value else continue;
+            if (!fetchable(task, run)) continue;
+            const job_start = if (task_index == cursor.task_index and run_index == cursor.run_index) cursor.job_index else 0;
+            for (run.media_jobs.items[job_start..], job_start..) |*job, job_index| {
+                cursor.* = .{ .task_index = task_index, .run_index = run_index, .job_index = job_index + 1 };
+                if (job.lost or job.fetching) continue;
+                if (!dueNow(job, now_ms, now_unix_ms, interval_ms, saved_missing_interval_ms)) continue;
+                return .{
+                    .task_id = task.durable.id,
+                    .run_id = run.id,
+                    .kind = job.kind,
+                    .id = job.id,
+                    .saved = job.saved,
+                    .workspace_id = task.durable.workspace_id,
+                    .workspace_epoch = task.durable.workspace_epoch,
+                    .refused_generation = job.refused_generation,
+                    .inspect_failure_after = job.inspect_failure_after,
+                };
+            }
         }
-    };
+    }
     return null;
+}
+
+/// A completed absent or undecidable root check covers every due job of the
+/// root, including jobs after the first one in scan order.
+pub fn markLooked(self: *Runtime, due: *const Due, now_ms: u64) void {
+    const task = runtime_module.findTask(self, due.task_id) orelse return;
+    const run = task_state.findRun(task.durable.runs, due.run_id) orelse return;
+    const job = &run.media_jobs.items[indexOf(run, &due.id) orelse return];
+    if (!job.lost and !job.fetching) job.looked_at_ms = now_ms;
+}
+
+/// A probe is not a download. The deadline can settle it, while an already
+/// running fetch may finish and register its file.
+pub fn beginFetch(self: *Runtime, due: *const Due, now_ms: u64, now_unix_ms: ?u64) bool {
+    const task = runtime_module.findTask(self, due.task_id) orelse return false;
+    const run = task_state.findRun(task.durable.runs, due.run_id) orelse return false;
+    const job = &run.media_jobs.items[indexOf(run, &due.id) orelse return false];
+    if (job.lost or job.fetching or job.inspect_failure_after != null or (job.saved == null and (now_unix_ms orelse 0) -| job.submitted_at_unix_ms >= asked_about_ms)) return false;
+    job.fetching = true;
+    job.looked_at_ms = now_ms;
+    return true;
+}
+
+/// A downloaded file stays in memory while an independent root check decides
+/// why inspection failed. It must not be downloaded a second time.
+pub fn inspectionFailed(self: *Runtime, due: *const Due, receipt: agent.MediaJobReceipt, probe_serial: u64) void {
+    const task = runtime_module.findTask(self, due.task_id) orelse return;
+    const run = task_state.findRun(task.durable.runs, due.run_id) orelse return;
+    const job = &run.media_jobs.items[indexOf(run, &due.id) orelse return];
+    if (job.lost) return;
+    job.saved = receipt;
+    job.fetching = false;
+    job.looked_at_ms = null;
+    job.inspect_failure_after = probe_serial;
+}
+
+/// Only a root check started after the failed inspection can classify it.
+/// A missing or unknown root leaves the saved path for a later inspection.
+pub fn resolveInspectionFailure(self: *Runtime, due: *const Due, probe_serial: u64, root_present: bool) bool {
+    const task = runtime_module.findTask(self, due.task_id) orelse return false;
+    const run = task_state.findRun(task.durable.runs, due.run_id) orelse return false;
+    const job = &run.media_jobs.items[indexOf(run, &due.id) orelse return false];
+    const after = job.inspect_failure_after orelse return false;
+    if (job.lost or probe_serial <= after) return false;
+    job.inspect_failure_after = null;
+    if (!root_present) return false;
+    job.lost = true;
+    changed(self, run);
+    return true;
+}
+
+/// This is a memory-only observation, recomputed after restart. Only a
+/// definite missing root changes the words shown for its pending files.
+pub fn workspaceMissing(self: *Runtime, workspace_id: u64, workspace_epoch: u64, missing: bool) bool {
+    var changed_view = false;
+    for (self.tasks) |entry| if (entry) |task| {
+        if (task.durable.workspace_id != workspace_id or task.durable.workspace_epoch != workspace_epoch) continue;
+        for (task.durable.runs) |*slot| if (slot.*) |*run| for (run.media_jobs.items) |*job| {
+            if (job.lost or job.workspace_missing == missing) continue;
+            job.workspace_missing = missing;
+            run.noteProjectionChange();
+            changed_view = true;
+        };
+    };
+    return changed_view;
+}
+
+pub fn taskWaitsForWorkspace(self: *const Runtime, task_id: u64, workspace_id: u64, workspace_epoch: u64) bool {
+    const task = runtime_module.findTaskConst(self, task_id) orelse return false;
+    if (task.durable.workspace_id != workspace_id or task.durable.workspace_epoch != workspace_epoch) return false;
+    for (task.durable.runs) |*slot| if (slot.*) |*run| {
+        if (!fetchable(task, run)) continue;
+        for (run.media_jobs.items) |job| if (!job.lost and job.workspace_missing) return true;
+    };
+    return false;
+}
+
+pub fn retryMissingWorkspace(self: *Runtime, workspace_id: u64, workspace_epoch: u64) void {
+    for (self.tasks) |entry| if (entry) |task| {
+        if (task.durable.workspace_id != workspace_id or task.durable.workspace_epoch != workspace_epoch) continue;
+        for (task.durable.runs) |*slot| if (slot.*) |*run| {
+            if (!fetchable(task, run)) continue;
+            for (run.media_jobs.items) |*job| {
+                if (!job.lost and job.workspace_missing and !job.fetching) job.looked_at_ms = null;
+            }
+        };
+    };
 }
 
 /// Whether the file of a job handed out is still wanted.
 pub fn wanted(self: *const Runtime, due: *const Due) bool {
     const task = runtime_module.findTaskConst(self, due.task_id) orelse return false;
     const run = task_state.findRunConst(task.durable.runs, due.run_id) orelse return false;
-    return fetchable(task, run) and indexOf(run, &due.id) != null;
+    const index = indexOf(run, &due.id) orelse return false;
+    return fetchable(task, run) and !run.media_jobs.items[index].lost;
 }
 
 /// A file joins the end of its Run's reply as its job leaves the record.

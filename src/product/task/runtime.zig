@@ -4059,8 +4059,36 @@ pub const Runtime = struct {
         return media_jobs.sync(self, now_unix_ms);
     }
 
-    pub fn nextMediaJob(self: *Runtime, now_ms: u64, interval_ms: u64) ?media_jobs.Due {
-        return media_jobs.next(self, now_ms, interval_ms);
+    pub fn nextMediaJob(self: *Runtime, cursor: *media_jobs.Cursor, now_ms: u64, now_unix_ms: ?u64, interval_ms: u64, saved_missing_interval_ms: u64) ?media_jobs.Due {
+        return media_jobs.next(self, cursor, now_ms, now_unix_ms, interval_ms, saved_missing_interval_ms);
+    }
+
+    pub fn markMediaJobLooked(self: *Runtime, due: *const media_jobs.Due, now_ms: u64) void {
+        media_jobs.markLooked(self, due, now_ms);
+    }
+
+    pub fn beginMediaJobFetch(self: *Runtime, due: *const media_jobs.Due, now_ms: u64, now_unix_ms: ?u64) bool {
+        return media_jobs.beginFetch(self, due, now_ms, now_unix_ms);
+    }
+
+    pub fn mediaInspectionFailed(self: *Runtime, due: *const media_jobs.Due, receipt: agent.MediaJobReceipt, probe_serial: u64) void {
+        media_jobs.inspectionFailed(self, due, receipt, probe_serial);
+    }
+
+    pub fn resolveMediaInspectionFailure(self: *Runtime, due: *const media_jobs.Due, probe_serial: u64, root_present: bool) bool {
+        return media_jobs.resolveInspectionFailure(self, due, probe_serial, root_present);
+    }
+
+    pub fn mediaWorkspaceMissing(self: *Runtime, workspace_id: u64, workspace_epoch: u64, missing: bool) bool {
+        return media_jobs.workspaceMissing(self, workspace_id, workspace_epoch, missing);
+    }
+
+    pub fn mediaTaskWaitsForWorkspace(self: *const Runtime, task_id: u64, workspace_id: u64, workspace_epoch: u64) bool {
+        return media_jobs.taskWaitsForWorkspace(self, task_id, workspace_id, workspace_epoch);
+    }
+
+    pub fn retryMissingMediaWorkspace(self: *Runtime, workspace_id: u64, workspace_epoch: u64) void {
+        media_jobs.retryMissingWorkspace(self, workspace_id, workspace_epoch);
     }
 
     pub fn mediaJobWanted(self: *const Runtime, due: *const media_jobs.Due) bool {
@@ -15329,7 +15357,8 @@ test "a file fetched after the conversation went on elsewhere joins its own turn
         }
         const wanted = now == .shared or now == .only_here;
         try std.testing.expectEqual(wanted, runtime.syncMediaJobs(2).waiting);
-        const due = runtime.nextMediaJob(10, 30_000);
+        var cursor: media_jobs.Cursor = .{};
+        const due = runtime.nextMediaJob(&cursor, 10, 2, 30_000, 600_000);
         try std.testing.expectEqual(wanted, due != null);
         if (due) |*job| {
             try std.testing.expectEqual(@as(u64, 1), job.run_id);
@@ -16825,7 +16854,8 @@ test "a file fetched for an ended turn puts off no reading of the shared copy, n
         task.shared_tail = task_state.SharedTail.of(task.durable.shared.bindingConst().?, &reading, run.id).?;
         runtime.passSharedTails(0);
         try std.testing.expect(runtime.syncMediaJobs(2).waiting);
-        const job = runtime.nextMediaJob(0, 30_000) orelse return error.NothingToFetch;
+        var cursor: media_jobs.Cursor = .{};
+        const job = runtime.nextMediaJob(&cursor, 0, 2, 30_000, 600_000) orelse return error.NothingToFetch;
         try std.testing.expect(runtime.takeWantedSharedTail(false) == null);
 
         const receipt = try agent.OutputReceipt.init(@splat(1), "generated-videos/one.mp4", .{ .size_bytes = 28, .sha256 = @splat(2), .kind = .video, .modified_ns = 0 });

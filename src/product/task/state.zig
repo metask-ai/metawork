@@ -1682,6 +1682,10 @@ pub const MediaJob = struct {
     /// is now, and the credential the gateway did not know it under.
     looked_at_ms: ?u64 = null,
     fetching: bool = false,
+    /// An inspection failed; a newer background root check must decide
+    /// whether this saved file waits or is truly lost.
+    inspect_failure_after: ?u64 = null,
+    workspace_missing: bool = false,
     refused_generation: ?u64 = null,
 };
 

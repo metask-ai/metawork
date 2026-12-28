@@ -890,7 +890,7 @@ pub fn build(b: *std.Build) void {
         if (spec.root_module == test_modules.output_file) {
             const output_file_step = b.step("test-output-file", "Run Workspace output file tests, and what the end of a Run makes of missing ones");
             output_file_step.dependOn(&b.addRunArtifact(tests).step);
-            output_file_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-file-delivery", .root_module = test_modules.app, .filters = &.{"Application file delivery"} })).step);
+            output_file_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-file-delivery", .root_module = test_modules.app, .filters = &.{ "Application file delivery", "media Workspace probe" } })).step);
         }
         if (spec.root_module == test_modules.image_output)
             b.step("test-image-output", "Run Workspace image output tests").dependOn(&b.addRunArtifact(tests).step);
@@ -2233,6 +2233,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     cases.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
     cases.addImport("image_output", modules.image_output);
     cases.addImport("media_job_output", modules.media_job_output);
+    cases.addImport("metawork_product_control_ports", existingImport(modules.app, "metawork_product_control_ports"));
     cases.addImport("app_output_file", modules.output_file);
     cases.addImport("product_control_file_preview", modules.product_control_file_preview);
     cases.addImport("account_coordinator", modules.account_coordinator);
