@@ -1381,8 +1381,8 @@ pub const Runtime = struct {
     /// refresh, shutdown, or Session release from changing the validated
     /// Runtime generation while AgentCore copies the selection. A refresh or
     /// apply under way does not hold it back, as it does not hold back a
-    /// Session that is created or restored: AgentCore answers for the
-    /// selection from the catalog it has.
+    /// Session that is created or restored: the published catalog is good
+    /// until another is, and AgentCore answers for what it no longer has.
     pub fn updateSessionMcpSelection(
         self: *Runtime,
         session: *Session,
@@ -1392,6 +1392,7 @@ pub const Runtime = struct {
         defer self.sessions_mutex.unlock(self.io);
         if (self.shutting_down.load(.acquire))
             return error.RuntimeShuttingDown;
+
         var found = false;
         for (self.sessions) |entry| if (entry == session) {
             found = true;
@@ -1401,7 +1402,8 @@ pub const Runtime = struct {
         if (selection) |value| {
             if (!mcp_catalog.belongsTo(value, self.mcp_owner_id))
                 return error.McpCatalogBindingMismatch;
-            if (!self.acceptsMcpGeneration(mcp_catalog.selectionGeneration(value)))
+            if (self.mcp_operation.current_generation == null or
+                mcp_catalog.selectionGeneration(value) != self.mcp_operation.current_generation.?)
                 return error.StaleMcpSelection;
         }
 

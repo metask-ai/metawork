@@ -200,6 +200,8 @@ const Provider = struct {
     }
 };
 
+const connector_id = "echoes";
+
 /// A connector with the one tool `echo`, over HTTP. It is there for longer than
 /// any launch of the app, and each connects to it anew.
 const Connector = struct {
@@ -287,12 +289,12 @@ const Connector = struct {
     }
 
     fn connect(self: *Connector, runtime: Stuck.RuntimePort) !Connection {
-        var preparation = try self.approved();
+        var preparation = try self.approved(connector_id, 20_000);
         errdefer preparation.deinit();
         var manifest = (try mcp_configuration.RuntimeManifest.candidate(allocator, &preparation)).?;
         errdefer manifest.deinit();
         self.build = try mcp_platform.buildRuntime(io, allocator, &preparation, .{ .http_engine = &self.engine });
-        var membership = try runtime.prepareMcpMembership(1, &self.build.?.input.?, &.{"echoes"});
+        var membership = try runtime.prepareMcpMembership(1, &self.build.?.input.?, &.{connector_id});
         defer membership.deinit();
         try std.testing.expectEqual(.applied, try runtime.applyMcpConfiguration(&membership));
         const activation = switch (try runtime.activateMcp()) {
@@ -309,11 +311,11 @@ const Connector = struct {
     }
 
     /// The user has added the connector and allowed its tool.
-    fn approved(self: *const Connector) !mcp_configuration.Preparation {
+    fn approved(self: *const Connector, id: []const u8, timeout_ms: u32) !mcp_configuration.Preparation {
         const registry_json = try std.fmt.allocPrint(
             allocator,
-            "{{\"schema_version\":{d},\"generation\":1,\"oauth_operation\":null,\"servers\":[{{\"id\":\"echoes\",\"namespace\":\"echoes\",\"display_name\":\"Echoes\",\"enabled\":true,\"negotiation\":\"automatic\",\"timeout_ms\":20000,\"transport\":{{\"kind\":\"streamable_http\",\"url\":\"{s}\",\"headers\":[]}},\"auth\":{{\"kind\":\"none\",\"oauth\":null}},\"connection_approval\":{{\"fingerprint\":\"\"}},\"tools\":[\"echo\"]}}]}}",
-            .{ mcp_configuration.schema_version, self.endpoint },
+            "{{\"schema_version\":{d},\"generation\":1,\"oauth_operation\":null,\"servers\":[{{\"id\":\"{s}\",\"namespace\":\"{s}\",\"display_name\":\"Echoes\",\"enabled\":true,\"negotiation\":\"automatic\",\"timeout_ms\":{d},\"transport\":{{\"kind\":\"streamable_http\",\"url\":\"{s}\",\"headers\":[]}},\"auth\":{{\"kind\":\"none\",\"oauth\":null}},\"connection_approval\":{{\"fingerprint\":\"\"}},\"tools\":[\"echo\"]}}]}}",
+            .{ mcp_configuration.schema_version, id, id, timeout_ms, self.endpoint },
         );
         defer allocator.free(registry_json);
         const registry = try std.json.parseFromSlice(mcp_configuration.RegistryWire, allocator, registry_json, .{ .allocate = .alloc_always });
@@ -2116,14 +2118,10 @@ const Rig = struct {
             self.enablement = .{ .file = self.configuration.file(.skill_enablement) };
             if (rig.skills) configuration.skill_enablement = .{ .file_store = &self.enablement };
             configuration.shared_watch = .{ .root_context = rig, .root_fn = watchedRoot, .place_wait_ms = rig.place_wait_ms };
-            const port = switch (self.core) {
-                .here => |runtime| runtime.runtimePort(),
-                .there => |*owner| owner.runtimePort(),
-            };
-            var connection: ?Connector.Connection = if (self.connector) |connector| try connector.connect(port) else null;
+            var connection: ?Connector.Connection = if (self.connector) |connector| try connector.connect(self.port()) else null;
             errdefer if (connection) |*value| value.deinit();
             if (connection) |*value| configuration.mcp = value.startup();
-            self.control = try control_api.Runtime.init(allocator, io, stuck.around(port), .{
+            self.control = try control_api.Runtime.init(allocator, io, stuck.around(self.port()), .{
                 .worker_count = 1,
                 .queue_capacity = 4,
                 .max_tasks = 4,
@@ -2146,6 +2144,13 @@ const Rig = struct {
                 self.control.openMemory(files, files.ensureDir(io, rig.dir, "memory", null), self.configuration.file(.memory));
             }
             try self.control.startCustomProviders(f.models_ports.testing.files(self.configuration.path()), rig.vault.capability());
+        }
+
+        fn port(self: *Host) Stuck.RuntimePort {
+            return switch (self.core) {
+                .here => |runtime| runtime.runtimePort(),
+                .there => |*owner| owner.runtimePort(),
+            };
         }
 
         fn close(self: *Host) void {
@@ -5237,6 +5242,229 @@ fn connectorDoesNotAnswer(across_link: bool) !void {
     }
 }
 
+/// The user turns the connector off.
+fn turnOff(rig: *Rig) !void {
+    const control = &rig.host.control;
+    try std.testing.expectEqual(.saved, try control.setMcpServerEnabled(control.inspectMcpDesiredConfiguration().?.desired_generation.?, .{ .server_id = connector_id, .enabled = false }));
+}
+
+/// The connectors' configuration being applied, which does not end by itself:
+/// one of them does not answer.
+const Applying = struct {
+    listing: Listing,
+    silent: Connector,
+    preparation: mcp_configuration.Preparation,
+    membership: f.lifecycle.McpRuntimeInput,
+    port: Stuck.RuntimePort,
+    thread: ?std.Thread = null,
+    over: std.atomic.Value(bool) = .init(false),
+
+    fn init(self: *Applying) !void {
+        self.thread = null;
+        try self.listing.init();
+        errdefer self.listing.deinit();
+        try self.listing.folder.dir.writeFile(io, .{ .sub_path = "listing.armed", .data = "" });
+        try self.silent.startGated(self.listing.gate);
+    }
+
+    /// Once the app that was launched last is gone.
+    fn deinit(self: *Applying) void {
+        self.silent.disconnected();
+        self.silent.deinit();
+        self.listing.deinit();
+    }
+
+    /// Of what was applied before, `stays` is still in it. Once for a launch.
+    fn begin(self: *Applying, rig: *Rig, stays: []const []const u8) !void {
+        const folder = self.listing.folder.dir;
+        for ([_][]const u8{ "listing.release", "listing.waiting" }) |name| folder.deleteFile(io, name) catch |err| if (err != error.FileNotFound) return err;
+        self.silent.disconnected();
+        self.port = rig.host.port();
+        self.preparation = try self.silent.approved("silent", 120_000);
+        errdefer self.preparation.deinit();
+        self.silent.build = try mcp_platform.buildRuntime(io, allocator, &self.preparation, .{ .http_engine = &self.silent.engine });
+        const members = try std.mem.concat(allocator, []const u8, &.{ stays, &.{"silent"} });
+        defer allocator.free(members);
+        self.membership = try self.port.prepareMcpMembership(2, &self.silent.build.?.input.?, members);
+        errdefer self.membership.deinit();
+        self.over.store(false, .release);
+        self.thread = try std.Thread.spawn(.{}, apply, .{self});
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (true) {
+            if (folder.access(io, "listing.waiting", .{})) |_| break else |err| if (err != error.FileNotFound) return err;
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.NotApplied;
+            try rig.pass();
+        }
+        try self.expectUnderWay();
+    }
+
+    fn apply(self: *Applying) void {
+        _ = self.port.applyMcpConfiguration(&self.membership) catch {};
+        self.over.store(true, .release);
+    }
+
+    fn expectUnderWay(self: *Applying) !void {
+        try std.testing.expect(!self.over.load(.acquire));
+    }
+
+    /// The connector answers. Also where nothing is applied.
+    fn end(self: *Applying) void {
+        const thread = self.thread orelse return;
+        self.thread = null;
+        self.listing.folder.dir.writeFile(io, .{ .sub_path = "listing.release", .data = "" }) catch {};
+        thread.join();
+        self.membership.deinit();
+        self.preparation.deinit();
+    }
+};
+
+/// Makes room for another Session, for which the one of `task_id` is let go: no
+/// other has been idle for longer.
+fn letSessionGo(rig: *Rig, task_id: u64) !void {
+    const task = rig.task(task_id);
+    try std.testing.expect(try rig.host.control.task_runtime.releaseIdleSession(null, .{ .context = &rig.host.wakes, .notify_fn = f.ControlWakes.changed }));
+    try std.testing.expect(task.runtime.close_thread != null);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (task.runtime.attachment != .detached or task.runtime.close_thread != null) try rig.passSince(began, task_id, "the Session to be let go");
+    try std.testing.expect(task.runtime.parked_capabilities != null);
+}
+
+test "right after a launch no message waits for the first configuration of the connectors to be applied" {
+    for (wheres) |across_link| for ([_]bool{ true, false }) |shared| {
+        errdefer std.debug.print("across the link: {}, shared: {}\n", .{ across_link, shared });
+        var applying: Applying = undefined;
+        try applying.init();
+        defer applying.deinit();
+        var rig: Rig = undefined;
+        try rig.initWith(across_link);
+        defer rig.deinit();
+        defer applying.end();
+        rig.new_tasks_share = shared;
+        try applying.begin(&rig, &.{});
+        // A new Task, and one more message in it.
+        const task_id = try rig.create();
+        try rig.say(task_id, "Turn 01");
+        try rig.say(task_id, "Turn 02");
+        try applying.expectUnderWay();
+        applying.end();
+        // One there was before the launch.
+        try rig.restart();
+        try applying.begin(&rig, &.{});
+        try rig.say(task_id, "Turn 03");
+        try rig.provider.expectTurns("Turn 01,Turn 02,Turn 03");
+        try applying.expectUnderWay();
+    };
+}
+
+test "a Session is opened, restored, given connectors and relieved of them while others are applied" {
+    for (wheres) |across_link| {
+        errdefer std.debug.print("across the link: {}\n", .{across_link});
+        var applying: Applying = undefined;
+        try applying.init();
+        defer applying.deinit();
+        var connector: Connector = undefined;
+        try connector.start();
+        defer connector.deinit();
+        var rig: Rig = undefined;
+        try rig.initWith(across_link);
+        defer rig.deinit();
+        defer applying.end();
+        rig.connector = &connector;
+        try rig.restart();
+        rig.new_tasks_share = false;
+        const open = try rig.create();
+        const away = try rig.create();
+        for ([_]u64{ away, open }) |task_id| try rig.say(task_id, "Turn 01");
+        try letSessionGo(&rig, away);
+        try applying.begin(&rig, &.{connector_id});
+        rig.new_tasks_share = true;
+        const fresh = try rig.create();
+        for ([_]u64{ fresh, away, open }, [_][]const u8{ "in a new Task", "restored", "still open" }) |task_id, text| {
+            errdefer std.debug.print("{s}\n", .{text});
+            const call = try std.fmt.allocPrint(allocator, "{{\"text\":\"{s}\"}}", .{text});
+            defer allocator.free(call);
+            try rig.provider.call(connector_tool, call);
+            try rig.say(task_id, "Turn 02");
+            try rig.provider.expectResult(text);
+        }
+        // The Session of a new Task was given them, once; now all go without.
+        try turnOff(&rig);
+        const given = stuck.selections.load(.acquire);
+        for ([_]u64{ fresh, away, open }) |task_id| {
+            try rig.say(task_id, "Turn 03");
+            try std.testing.expect(!try offered(&rig));
+        }
+        try std.testing.expectEqual(given + 3, stuck.selections.load(.acquire));
+        try applying.expectUnderWay();
+    }
+}
+
+/// Whether the last turn could use the connector, whatever turns before it did.
+fn offered(rig: *Rig) !bool {
+    const reply = try rig.provider.ask("offered " ++ connector_tool);
+    defer allocator.free(reply);
+    return std.mem.eql(u8, reply, "true");
+}
+
+test "a connector is in no turn from when the user turns it off or removes it, while that is being applied too" {
+    for (wheres) |across_link| for (std.enums.values(TakenAway)) |way| for ([_]bool{ true, false }) |before| {
+        errdefer std.debug.print("across the link: {}, {t}, a Session of before: {}\n", .{ across_link, way, before });
+        try takenAway(across_link, way, before);
+    };
+}
+
+const TakenAway = enum { turned_off, removed };
+
+fn takenAway(across_link: bool, way: TakenAway, before: bool) !void {
+    var applying: Applying = undefined;
+    try applying.init();
+    defer applying.deinit();
+    var connector: Connector = undefined;
+    try connector.start();
+    defer connector.deinit();
+    var rig: Rig = undefined;
+    try rig.initWith(across_link);
+    defer rig.deinit();
+    defer applying.end();
+    rig.connector = &connector;
+    try rig.restart();
+    const control = &rig.host.control;
+    rig.new_tasks_share = false;
+    const again = try rig.create();
+    try rig.say(again, "Turn 01");
+    try std.testing.expect(try offered(&rig));
+    try letSessionGo(&rig, again);
+    var others: [2]u64 = undefined;
+    if (before) {
+        // A Session that has had a turn with the connector, one restored with
+        // it, and one made with it; the last two without a turn since.
+        others[0] = try rig.create();
+        try rig.say(others[0], "Turn 01");
+        _ = try control.restoreTaskConversation(again, rig.task(again).durable.binding_epoch);
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (!rig.task(again).runtime.hasAttachedSession() or rig.task(again).runtime.active_operation != .none) try rig.passSince(began, again, "the Session to be restored");
+        others[1] = try rig.create();
+        try std.testing.expectEqual(.ready_with_selection, (try control.taskMcpAuthority(others[1])).?);
+    }
+    const generation = control.inspectMcpDesiredConfiguration().?.desired_generation.?;
+    try std.testing.expectEqual(.saved, switch (way) {
+        .turned_off => try control.setMcpServerEnabled(generation, .{ .server_id = connector_id, .enabled = false }),
+        .removed => try control.removeMcpServer(generation, connector_id),
+    });
+    try applying.begin(&rig, &.{});
+    // Otherwise the first is restored only now, and the others are made.
+    if (!before) for (&others, [_]bool{ false, true }) |*task_id, shared| {
+        rig.new_tasks_share = shared;
+        task_id.* = try rig.create();
+    };
+    for ([_]u64{ again, others[0], others[1] }, 0..) |task_id, index| {
+        errdefer std.debug.print("Task {d} of them\n", .{index});
+        try rig.say(task_id, "Turn 02");
+        try std.testing.expect(!try offered(&rig));
+        try applying.expectUnderWay();
+    }
+}
+
 test "what happens to the connectors while a conversation is opened again keeps no message back, and one turned off meanwhile is not in its turn" {
     const Change = enum {
         /// Their tools were listed again.
@@ -5288,7 +5516,7 @@ test "what happens to the connectors while a conversation is opened again keeps 
         switch (change) {
             .listed => try listing.end(&rig),
             .gone => {},
-            .turned_off => try std.testing.expectEqual(.saved, try control.setMcpServerEnabled(control.inspectMcpDesiredConfiguration().?.desired_generation.?, .{ .server_id = "echoes", .enabled = false })),
+            .turned_off => try turnOff(&rig),
         }
         stuck.open_goes.set(io);
         try std.testing.expect(try rig.settled(task_id, "opens", before));
@@ -5331,16 +5559,15 @@ test "a turn whose Session does not take other connectors goes on with those it 
             try rig.say(task_id, "Turn 01");
             try std.testing.expect((try rig.provider.carried(connector_tool)).anywhere);
         }
-        const server = "echoes";
         const generation = control.inspectMcpDesiredConfiguration().?.desired_generation.?;
         switch (case.change) {
             .added => {
                 try listing.folder.dir.writeFile(io, .{ .sub_path = "listing.extra", .data = "" });
                 try listing.begin(&rig, .due);
                 try listing.end(&rig);
-                try std.testing.expectEqual(.saved, try control.setMcpAllowedTools(generation, .{ .server_id = server, .tools = &.{ "echo", "new_echo" } }));
+                try std.testing.expectEqual(.saved, try control.setMcpAllowedTools(generation, .{ .server_id = connector_id, .tools = &.{ "echo", "new_echo" } }));
             },
-            .turned_off => try std.testing.expectEqual(.saved, try control.setMcpServerEnabled(generation, .{ .server_id = server, .enabled = false })),
+            .turned_off => try turnOff(&rig),
             .opened => {},
         }
         stuck.refuse_selections = case.refuses;

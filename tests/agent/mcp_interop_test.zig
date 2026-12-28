@@ -1210,7 +1210,7 @@ test "canonical MCP replacement of an idle Session's selection reaches its next 
     const before_run = case.last_run;
     try case.exportCheckpoint(&before_bytes, &before_id, &before_generation);
 
-    // A selection from just before a refresh is as good as the one it brought.
+    // A selection from before a refresh is refused and changes nothing.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "catalog.extra", .data = "extra" });
     const expanded = switch (try runtime.activateMcp()) {
         .activated => |value| value,
@@ -1218,7 +1218,7 @@ test "canonical MCP replacement of an idle Session's selection reaches its next 
     };
     activation.deinit();
     activation = expanded;
-    try session.updateMcpSelection(echo_only);
+    try std.testing.expectError(error.StaleMcpSelection, session.updateMcpSelection(echo_only));
     try std.testing.expectEqual(@as(usize, 1), try case.tools(session.raw.?));
 
     // Adding a tool: the next Run is offered it and calls it; the grant on
@@ -1327,10 +1327,9 @@ test "canonical MCP replacement of an idle Session's selection reaches its next 
         },
         else => return error.TestUnexpectedResult,
     }
-    // Refusals keep the selection and its grants: one from before the last
-    // refresh but one, and a Core rejection of a selector set that is only
-    // partly valid.
-    try std.testing.expectError(error.StaleMcpSelection, session.updateMcpSelection(with_new));
+    // Refusals keep the selection and its grants: one the refresh made stale,
+    // and a Core rejection of a selector set that is only partly valid.
+    try std.testing.expectError(error.StaleMcpSelection, session.updateMcpSelection(all));
     {
         var description = try MembershipCase.describe(runtime, session.raw.?);
         defer description.deinit();
