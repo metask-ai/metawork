@@ -17944,7 +17944,7 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
                 var cancelled: std.atomic.Value(bool) = .init(false);
                 var source = try store.openVerified(baseline, &cancelled);
                 source.deinit();
-                try std.testing.expectError(error.TaskBusy, control.runTask(task_id, .{ .text = "unconfirmed baseline cannot execute" }));
+                try std.testing.expectError(error.TaskBusy, fixture.runPreparedTaskOutcome(&control, task_id, .{ .text = "unconfirmed baseline cannot execute" }));
                 // The writer reads the baseline back once by itself. It stays
                 // unknown, and the next readback waits for the writer's timer
                 // or the user.
