@@ -786,7 +786,7 @@ test "an automatic turn checks its root but discovers only personal Skills" {
 test "a turn without a home still probes its working directory" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(std.testing.io, "gone");
+    try tmp.dir.createDir(std.testing.io, "gone", .default_dir);
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, "gone", std.testing.allocator);
     defer std.testing.allocator.free(root);
     try tmp.dir.deleteDir(std.testing.io, "gone");

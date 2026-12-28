@@ -237,7 +237,7 @@ test "default bases must be canonical existing directories" {
 test "a displaced Skill base cannot certify roots at its old path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(std.testing.io, "workspace");
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
     defer std.testing.allocator.free(path);
     const held = try openCanonicalBase(std.testing.io, path, false);
@@ -247,6 +247,6 @@ test "a displaced Skill base cannot certify roots at its old path" {
         return err;
     };
     try std.testing.expect(!sameCanonicalBase(std.testing.io, path, held));
-    try tmp.dir.createDir(std.testing.io, "workspace");
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
     try std.testing.expect(!sameCanonicalBase(std.testing.io, path, held));
 }

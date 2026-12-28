@@ -914,7 +914,7 @@ test "a turn checks workspace references with a typed result" {
 test "a moved Workspace handle cannot prove a reference missing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(std.testing.io, "workspace");
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
     defer std.testing.allocator.free(path);
     var held = try std.Io.Dir.openDirAbsolute(std.testing.io, path, .{ .follow_symlinks = false });
@@ -924,7 +924,7 @@ test "a moved Workspace handle cannot prove a reference missing" {
         return err;
     };
     try std.testing.expectEqual(ReferenceCheck.unresolved, missingIfRootReadable(std.testing.io, held, path));
-    try tmp.dir.createDir(std.testing.io, "workspace");
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
     try std.testing.expectEqual(ReferenceCheck.unresolved, missingIfRootReadable(std.testing.io, held, path));
 }
 

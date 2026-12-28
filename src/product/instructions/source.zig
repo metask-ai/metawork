@@ -478,7 +478,7 @@ fn sameProjectRoot(io: std.Io, workspace: []const u8, inode: std.Io.File.INode) 
 test "an absent project file is not certified by a displaced directory" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(std.testing.io, "workspace");
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
     defer std.testing.allocator.free(path);
     var held = try std.Io.Dir.openDirAbsolute(std.testing.io, path, .{ .follow_symlinks = false });
@@ -489,7 +489,7 @@ test "an absent project file is not certified by a displaced directory" {
         return err;
     };
     try std.testing.expect(!sameProjectRoot(std.testing.io, path, inode));
-    try tmp.dir.createDir(std.testing.io, "workspace");
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
     try std.testing.expect(!sameProjectRoot(std.testing.io, path, inode));
 }
 
@@ -661,7 +661,7 @@ test "one instruction source can be published before the other source is read" {
 test "project AGENTS absence requires its directory to still exist" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(testing.io, "workspace");
+    try tmp.dir.createDir(testing.io, "workspace", .default_dir);
     const root = try tmp.dir.realPathFileAlloc(testing.io, "workspace", testing.allocator);
     defer testing.allocator.free(root);
     const path = try std.fs.path.join(testing.allocator, &.{ root, "AGENTS.md" });
@@ -680,7 +680,7 @@ test "project AGENTS absence requires its directory to still exist" {
 test "two independently read sources preserve the existing instruction preparation" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(testing.io, ".metawork");
+    try tmp.dir.createDir(testing.io, ".metawork", .default_dir);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".metawork/AGENTS.md", .data = "Global instruction." });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "AGENTS.md", .data = "Project instruction." });
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
@@ -712,7 +712,7 @@ test "an unchanged project body is not read, while a changed global source needs
     };
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(testing.io, ".metawork");
+    try tmp.dir.createDir(testing.io, ".metawork", .default_dir);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".metawork/AGENTS.md", .data = "Global." });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "AGENTS.md", .data = "Project." });
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
@@ -765,7 +765,7 @@ test "an unchanged project body is not read, while a changed global source needs
 test "a project omitted after a timeout leaves exact global text and is restored next turn" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(testing.io, ".metawork");
+    try tmp.dir.createDir(testing.io, ".metawork", .default_dir);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".metawork/AGENTS.md", .data = "Global rule." });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "AGENTS.md", .data = "Project rule." });
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
