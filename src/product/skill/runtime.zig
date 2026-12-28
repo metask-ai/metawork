@@ -2492,7 +2492,7 @@ pub const Runtime = struct {
         errdefer if (builtin_root) |value| self.allocator.free(value);
         const lifetime = self.ports.source_roots.builtin_lifetime;
         if (lifetime != null and builtin_root == null) return error.CatalogUnavailable;
-        if (lifetime) |value| value.retain() catch return error.OutOfMemory;
+        if (lifetime) |value| value.retain() catch return error.CatalogUnavailable;
         errdefer if (lifetime) |value| value.release();
         var owned = self.ports.source_roots;
         owned.builtin_root = builtin_root;

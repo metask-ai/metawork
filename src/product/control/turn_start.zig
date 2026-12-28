@@ -4,7 +4,7 @@ const agent = @import("metawork_agent_contract");
 const instructions = @import("metawork_product_instructions").source;
 const sources = @import("metawork_product_skill").sources;
 const skill_ports = @import("metawork_product_skill").ports;
-const file_target = @import("file_target.zig");
+const file_target = @import("product_control_file_target");
 const files = @import("files.zig");
 const protocol = @import("metawork_product_task").protocol;
 
