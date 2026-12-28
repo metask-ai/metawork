@@ -10,13 +10,15 @@
 // that is no tool call. After `half` the next such answer stops in its middle,
 // and no more of it comes. After `refuse summaries` a summary is answered with an
 // error, and between `fail` and `answer` so is every turn. After `hold` a turn
-// is reported at once and answered only by `release`.
+// is reported at once and answered only by `release`; after `hold <count>` that
+// many are answered first.
 // Each line on stdin is answered with one line: the turns the last turn
 // request carried, in order, and how many summaries were asked for so far.
 // `request` is also told which turns the summary in that request was made of.
 // A summary names them as #01, which is not the way a turn is said. `carried
 // <text>` is answered with whether the last turn request held it, and whether
-// the result of a tool did.
+// the result of a tool did, and `offered <tool>` with whether it could call one
+// whose name begins with that.
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
@@ -38,6 +40,7 @@ let turns = [];
 let summaries = 0;
 let summarized = [];
 let held = null;
+let free = 0;
 let refuseSummaries = false;
 let failing = false;
 let last = {};
@@ -127,8 +130,11 @@ const server = createServer((request, response) => {
           `"input_tokens":${reported ? steps.tokens : inputTokens}`,
         ),
       );
-    if (held) held.push(answer);
-    else answer();
+    if (held && free === 0) held.push(answer);
+    else {
+      if (held) free -= 1;
+      answer();
+    }
   });
 });
 
@@ -136,7 +142,10 @@ const commands = createInterface({ input: process.stdin });
 commands.on("line", (line) => {
   const [command, ...values] = line.split(" ");
   if (command === "usage") inputTokens = Number(values[0]);
-  if (command === "hold") held = [];
+  if (command === "hold") {
+    held = [];
+    free = Number(values[0] ?? 0);
+  }
   if (command === "release") {
     for (const answer of held ?? []) answer();
     held = null;
@@ -161,6 +170,12 @@ commands.on("line", (line) => {
         ),
         result: resultsOf(last).some((result) => result.includes(text)),
       }) + "\n",
+    );
+    return;
+  }
+  if (command === "offered") {
+    process.stdout.write(
+      `${(last.tools ?? []).some(({ name }) => name.startsWith(values[0]))}\n`,
     );
     return;
   }
