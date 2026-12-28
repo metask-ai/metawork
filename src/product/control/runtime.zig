@@ -33726,6 +33726,54 @@ const McpCooldownControlHarness = struct {
         }
         try self.control.drainAgentEvents();
     }
+
+    fn runPrepared(self: *@This(), task_id: u64, input: TaskRunInput, expected_enqueues: ?usize) !u64 {
+        var wait = beginTestControlWait(&self.control);
+        while (true) {
+            return self.control.runTask(task_id, input) catch |err| switch (err) {
+                error.CatalogLoading => {
+                    if (expected_enqueues) |count| try std.testing.expectEqual(count, self.capture.enqueues);
+                    try self.control.drainAgentEvents();
+                    try wait.next();
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
+
+    fn runPreparedAtBinding(self: *@This(), task_id: u64, binding_epoch: u64, input: TaskRunInput, expected_enqueues: ?usize) !u64 {
+        var wait = beginTestControlWait(&self.control);
+        while (true) {
+            return self.control.runTaskAtBinding(task_id, binding_epoch, input) catch |err| switch (err) {
+                error.CatalogLoading => {
+                    if (expected_enqueues) |count| try std.testing.expectEqual(count, self.capture.enqueues);
+                    try self.control.drainAgentEvents();
+                    try wait.next();
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
+
+    fn waitForRunsPrepared(self: *@This(), expected: usize) !void {
+        var wait = beginTestControlWait(&self.control);
+        while (self.agent.runs_prepared < expected) {
+            try self.control.drainAgentEvents();
+            if (self.agent.runs_prepared >= expected) break;
+            try wait.next();
+        }
+    }
+
+    fn waitForFailNextPrepareCleared(self: *@This()) !void {
+        var wait = beginTestControlWait(&self.control);
+        while (self.agent.fail_next_prepare_run) {
+            try self.control.drainAgentEvents();
+            if (!self.agent.fail_next_prepare_run) break;
+            try wait.next();
+        }
+    }
 };
 
 test "MCP all-servers-down consecutive_failures pause retries on foreground return with 1m/5m/15m cooldown and resets on recovery" {
@@ -33818,7 +33866,7 @@ test "MCP sendInput on unrecovered old Task admits and starts Run before trigger
 
     const selection = try TestSupport.fixtureModelSelection(&h.control);
     const task_id = try h.control.createTaskInWorkspace(1, 1, selection, null, null, .{ .interactive = null });
-    const prior_run_id = try h.control.runTask(task_id, .{ .text = "before restart" });
+    const prior_run_id = try h.runPrepared(task_id, .{ .text = "before restart" }, null);
     try h.waitUntilTaskIdle(task_id);
     const runs_before = h.agent.runs_prepared;
 
@@ -33919,7 +33967,7 @@ test "MCP cooldown retry covers createTask, runTask, sendInput, retryTaskInput, 
 
     // 3. runTask triggers after 5m cooldown, and admits/starts the Run first.
     h.refresh_timer.now_ms += 300_000;
-    const run1_id = try h.control.runTask(task_id, .{ .text = "run task entry" });
+    const run1_id = try h.runPrepared(task_id, .{ .text = "run task entry" }, expected_enqueues);
     try std.testing.expect(run1_id != 0);
     try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
     expected_enqueues += 1;
@@ -33930,7 +33978,7 @@ test "MCP cooldown retry covers createTask, runTask, sendInput, retryTaskInput, 
 
     // 4. runTaskAtBinding triggers after 15m cooldown, and admits/starts the Run first.
     h.refresh_timer.now_ms += 900_000;
-    const run2_id = try h.control.runTaskAtBinding(task_id, 1, .{ .text = "run at binding" });
+    const run2_id = try h.runPreparedAtBinding(task_id, 1, .{ .text = "run at binding" }, expected_enqueues);
     try std.testing.expect(run2_id != 0);
     try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
     expected_enqueues += 1;
@@ -33944,6 +33992,7 @@ test "MCP cooldown retry covers createTask, runTask, sendInput, retryTaskInput, 
     const runs_before_send = h.agent.runs_prepared;
     const sent = try h.control.sendInput("send-attached", task_id, .{ .text = "send input entry" });
     try std.testing.expectEqual(.accepted, sent.outcome);
+    try h.waitForRunsPrepared(runs_before_send + 1);
     try std.testing.expectEqual(runs_before_send + 1, h.agent.runs_prepared);
     try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
     expected_enqueues += 1;
@@ -33960,6 +34009,7 @@ test "MCP cooldown retry covers createTask, runTask, sendInput, retryTaskInput, 
     const runs_before_edit = h.agent.runs_prepared;
     const edited = try h.control.editTaskInput("edit-entry", task_id, edited_run_id, .{ .text = "edited message" });
     try std.testing.expectEqual(.accepted, edited.outcome);
+    try h.waitForRunsPrepared(runs_before_edit + 1);
     try std.testing.expectEqual(runs_before_edit + 1, h.agent.runs_prepared);
     try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
     expected_enqueues += 1;
@@ -33972,11 +34022,13 @@ test "MCP cooldown retry covers createTask, runTask, sendInput, retryTaskInput, 
     h.agent.fail_next_prepare_run = true;
     const queued_for_fail = try h.control.sendInput("failed-op", task2_id, .{ .text = "retry me" });
     try std.testing.expectEqual(.accepted, queued_for_fail.outcome);
+    try h.waitForFailNextPrepareCleared();
     try std.testing.expect(!h.agent.fail_next_prepare_run);
     h.refresh_timer.now_ms += 900_000;
     const runs_before_retry = h.agent.runs_prepared;
     const retried = try h.control.retryTaskInput(task2_id, "failed-op", "retry-entry");
     try std.testing.expectEqual(.accepted, retried.outcome);
+    try h.waitForRunsPrepared(runs_before_retry + 1);
     try std.testing.expectEqual(runs_before_retry + 1, h.agent.runs_prepared);
     try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
     expected_enqueues += 1;
