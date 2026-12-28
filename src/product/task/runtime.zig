@@ -1337,7 +1337,7 @@ fn forgetSettledPresentAtRunStart(task: *task_state.Task, tracked: []const task_
 pub const Runtime = struct {
     /// Called after Run workers have joined; a remaining scan owns only its
     /// retained file source and Io backend, not a Task or Runtime reference.
-    pub fn renameScanDetached(_: *Runtime, io: std.Io) bool {
+    pub fn renameScanDetached(_: *const Runtime, io: std.Io) bool {
         return task_execution.missing_outputs.hasDetachedScans(io);
     }
 

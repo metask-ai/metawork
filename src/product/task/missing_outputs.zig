@@ -710,6 +710,24 @@ test "a renamed output is still found within the shared deadline" {
     try std.testing.expectEqualStrings("images/new.png", found.items[0].now.?);
 }
 
+test "a retained file source finds a renamed output through the bounded worker" {
+    const Retain = struct {
+        fn keep(_: *anyopaque) void {}
+    };
+    var disk: Disk = .{ .files = &.{.{ .path = "images/new.png", .byte = 1 }} };
+    var delivery = disk.delivery();
+    delivery.retain_fn = Retain.keep;
+    const shown = [_]agent.OutputReceipt{try .init(@splat(1), "images/old.png", .{ .size_bytes = 4, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 })};
+    const pending: std.atomic.Value(state.PendingInterruption) = .init(.none);
+    const exiting: Cancelled = .init(false);
+    var capacity_waited_ms: ?u64 = null;
+    var found = findBoundedFor(std.testing.io, 91, &delivery, &shown, &.{}, &pending, &exiting, std.math.maxInt(u64), &capacity_waited_ms) orelse return error.TestUnexpectedResult;
+    defer found.arena.deinit();
+    try std.testing.expectEqual(@as(usize, 1), found.result.items.len);
+    try std.testing.expectEqualStrings("images/new.png", found.result.items[0].now.?);
+    try std.testing.expectEqual(@as(?u64, null), capacity_waited_ms);
+}
+
 test "stop and exit abandon an OS-stuck scan without accumulating threads" {
     const Source = struct {
         pending: *std.atomic.Value(state.PendingInterruption),

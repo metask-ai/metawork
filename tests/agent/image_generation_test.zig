@@ -4768,11 +4768,13 @@ const output_file = @import("app_output_file");
 
 const ProductDeliveryEffect = struct {
     reader: DeliveryReader,
-    released: usize = 0,
+    refs: std.atomic.Value(usize) = .init(0),
+    released: std.atomic.Value(usize) = .init(0),
     fn prepare(context: *anyopaque, authority: image_product.fixture_api.product_workspace.TaskAuthority) ?image_product.task_api.OwnedFileDelivery {
         const self: *@This() = @ptrCast(@alignCast(context));
         if (!std.mem.eql(u8, self.reader.root, authority.canonical_root)) return null;
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
+        _ = self.refs.fetchAdd(1, .acq_rel);
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .retain_fn = retain, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
     }
     fn request(self: *const @This(), path: []const u8) output_file.Request {
         return .{ .workspace_root = self.reader.root, .relative_path = path, .main_thread_id = self.reader.main_thread_id };
@@ -4791,11 +4793,32 @@ const ProductDeliveryEffect = struct {
         const self: *@This() = @ptrCast(@alignCast(context));
         return DeliveryReader.inspect(&self.reader, path, cancelled);
     }
+    fn retain(context: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        _ = self.refs.fetchAdd(1, .acq_rel);
+    }
     fn release(context: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(context));
-        self.released += 1;
+        if (self.refs.fetchSub(1, .acq_rel) == 1) _ = self.released.fetchAdd(1, .acq_rel);
     }
 };
+
+test "an execution process file source stays owned until its rename scan releases it" {
+    var effect: ProductDeliveryEffect = .{ .reader = .{ .root = "workspace", .main_thread_id = std.Thread.getCurrentId() } };
+    var delivery = ProductDeliveryEffect.prepare(&effect, .{
+        .id = 1,
+        .epoch = 1,
+        .kind = .manual,
+        .canonical_root = "workspace",
+        .trust = .explicitly_trusted,
+    }).?;
+    const retain = delivery.retain_fn orelse return error.TestUnexpectedResult;
+    retain(delivery.input.context);
+    delivery.deinit();
+    try std.testing.expectEqual(@as(usize, 0), effect.released.load(.acquire));
+    ProductDeliveryEffect.release(&effect);
+    try std.testing.expectEqual(@as(usize, 1), effect.released.load(.acquire));
+}
 
 test "GenerateVideo canonical Product prepares an ordinary Run and presents its MP4 through PresentFiles" {
     try expectProductMediaJob(.video, false);
@@ -5263,7 +5286,7 @@ fn expectProductMediaJob(comptime tool: enum { video, audio }, over_link: bool) 
     const terminal = image_product.task_api.testing.state_module.productTerminalFacts(run) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(image_product.task_api.RunOutcome.completed, terminal.outcome);
     try std.testing.expect(job.* == null and run.file_delivery == null);
-    try std.testing.expectEqual(@as(usize, 1), delivery.released);
+    try std.testing.expectEqual(@as(usize, 1), delivery.released.load(.acquire));
 
     const media_path = saved_path orelse return error.TestUnexpectedResult;
     // Saved by the tool and then presented: one record for the path, and
@@ -5517,7 +5540,7 @@ fn canonicalProductDelivery(content: []const u8, checked: ?CheckedXlsxReport, st
     }
     try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
     try std.testing.expect(run.file_delivery == null);
-    try std.testing.expectEqual(@as(usize, 1), delivery.released);
+    try std.testing.expectEqual(@as(usize, 1), delivery.released.load(.acquire));
     try std.testing.expect(task.durable.checkpoint != null);
     control.setFileDeliveryPreparation(null);
     control.stopCustomProviders();

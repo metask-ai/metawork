@@ -443,46 +443,68 @@ const Studio = struct {
     }
 
     fn delivery(context: *anyopaque, _: Authority) ?task_api.OwnedFileDelivery {
-        return .{ .input = .{ .context = context, .inspect_fn = inspect }, .release_fn = keep, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
-    }
-
-    fn keep(_: *anyopaque) void {}
-
-    fn at(self: *const Studio, path: []const u8) output_file.Request {
-        return .{ .workspace_root = self.workspace, .relative_path = path, .main_thread_id = main_thread };
-    }
-
-    fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) task_api.OwnedFileDelivery.OutputStamp {
         const self: *const Studio = @ptrCast(@alignCast(context));
-        const proof = output_file.locate(io, self.at(path), cancelled) catch |err|
-            return if (output_file.isGone(io, self.workspace, err)) .gone else .unknown;
-        return .{ .file = .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds } };
+        const source = std.heap.page_allocator.create(FileSource) catch return null;
+        const root = std.heap.page_allocator.dupe(u8, self.workspace) catch {
+            std.heap.page_allocator.destroy(source);
+            return null;
+        };
+        source.* = .{ .workspace = root };
+        return .{ .input = .{ .context = source, .inspect_fn = FileSource.inspect }, .release_fn = FileSource.release, .retain_fn = FileSource.retain, .stamp_fn = FileSource.stamp, .files_of_size_fn = FileSource.filesOfSize };
     }
 
-    fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ?[]const []const u8 {
-        const self: *const Studio = @ptrCast(@alignCast(context));
-        return output_file.filesOfSize(io, arena, self.at(folder), sizes, cancelled) catch null;
-    }
+    const FileSource = struct {
+        workspace: []u8,
+        refs: std.atomic.Value(usize) = .init(1),
 
-    fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) f.lifecycle.FileDeliveryInspection {
-        const self: *const Studio = @ptrCast(@alignCast(context));
-        const found = output_file.inspect(io, self.at(path), cancelled) catch |err| return .{ .failed = switch (err) {
-            error.FileNotFound => .missing,
-            error.Cancelled => .cancelled,
-            else => .read_failed,
-        } };
-        return .{ .verified = .{
-            .size_bytes = found.size_bytes,
-            .sha256 = found.sha256,
-            .kind = switch (@import("product_control_file_preview").outputKind(found.headerView(), found.size_bytes)) {
-                .image => .image,
-                .video => .video,
-                .audio => .audio,
-                .file => .file,
-            },
-            .modified_ns = found.modified.nanoseconds,
-        } };
-    }
+        fn retain(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            _ = self.refs.fetchAdd(1, .acq_rel);
+        }
+
+        fn release(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            std.heap.page_allocator.free(self.workspace);
+            std.heap.page_allocator.destroy(self);
+        }
+
+        fn at(self: *const @This(), path: []const u8) output_file.Request {
+            return .{ .workspace_root = self.workspace, .relative_path = path, .main_thread_id = main_thread };
+        }
+
+        fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) task_api.OwnedFileDelivery.OutputStamp {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            const proof = output_file.locate(io, self.at(path), cancelled) catch |err|
+                return if (output_file.isGone(io, self.workspace, err)) .gone else .unknown;
+            return .{ .file = .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds } };
+        }
+
+        fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ?[]const []const u8 {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            return output_file.filesOfSize(io, arena, self.at(folder), sizes, cancelled) catch null;
+        }
+
+        fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) f.lifecycle.FileDeliveryInspection {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            const found = output_file.inspect(io, self.at(path), cancelled) catch |err| return .{ .failed = switch (err) {
+                error.FileNotFound => .missing,
+                error.Cancelled => .cancelled,
+                else => .read_failed,
+            } };
+            return .{ .verified = .{
+                .size_bytes = found.size_bytes,
+                .sha256 = found.sha256,
+                .kind = switch (@import("product_control_file_preview").outputKind(found.headerView(), found.size_bytes)) {
+                    .image => .image,
+                    .video => .video,
+                    .audio => .audio,
+                    .file => .file,
+                },
+                .modified_ns = found.modified.nanoseconds,
+            } };
+        }
+    };
 
     /// Where the app runs, which is where a file is not read.
     var main_thread: std.Thread.Id = undefined;
