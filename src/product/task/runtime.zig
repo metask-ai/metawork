@@ -2523,6 +2523,8 @@ pub const Runtime = struct {
         closing: bool,
         /// Somebody was asked to let go, and has not answered.
         asking: bool,
+        /// A queued message (including an edit) still needs this conversation.
+        waiting_input: bool,
         /// Who has it, for one that is watched.
         remote: ?task_sharing.machine.Remote,
         /// Its last Run: what is new in the conversation now follows it.
@@ -2559,6 +2561,7 @@ pub const Runtime = struct {
             .role = task.sharing,
             .closing = task.runtime.hasClosingSession() and !task.runtime.close_failed and !task.runtime.close_overdue,
             .asking = task.sharing == .viewer and task.sharing.viewer.takeover == .requesting,
+            .waiting_input = hasWaitingInputs(task),
             .remote = if (task.sharing == .viewer) task.sharing.viewer.remote else null,
         };
     }

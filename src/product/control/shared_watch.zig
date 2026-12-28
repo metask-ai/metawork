@@ -1158,7 +1158,7 @@ pub fn attend(self: *Runtime, screen: ?u64, rows: []const u64) Allocator.Error!v
 
 /// The Task left the screen. Its row goes on telling who had it, and what was
 /// read of it is given back.
-fn leave(self: *Runtime, task_id: u64) void {
+pub fn leave(self: *Runtime, task_id: u64) void {
     const target = self.task_runtime.sharedTarget(task_id) orelse return;
     const remote = target.remote orelse .free;
     _ = shared_tasks.send(self, task_id, .unviewed);
@@ -1257,7 +1257,7 @@ fn advance(self: *Runtime) void {
 pub fn arm(self: *Runtime) void {
     const watch = &self.shared_watch;
     const timer = watch.configuration.timer;
-    if (watch.armed or watch.stopped or self.shutting_down or !timer.enabled) return;
+    if (watch.stopped or self.shutting_down or !timer.enabled) return;
     var wanted: ?u64 = null;
     var after: u64 = 0;
     while (self.task_runtime.nextSharedTask(after)) |task_id| : (after = task_id) {
@@ -1266,7 +1266,12 @@ pub fn arm(self: *Runtime) void {
         if (pace == null and target.role == .closed) continue;
         wanted = @min(wanted orelse 1_000, if (pace == .asking) @as(u64, 500) else 1_000);
     }
-    if (wanted) |delay| watch.armed = timer.arm_after(timer.context, delay);
+    if (wanted) |delay| {
+        if (!watch.armed) watch.armed = timer.arm_after(timer.context, delay);
+    } else if (watch.armed) {
+        timer.cancel(timer.context);
+        watch.armed = false;
+    }
 }
 
 const testing = std.testing;

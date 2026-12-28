@@ -5947,12 +5947,14 @@ test "who asks for a conversation with a message waiting in it is told so at onc
     } else return error.ModelNotAsked;
     try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("send-waiting", task_id, .{ .text = "Turn 02" })).outcome);
     try rig.pass();
+    try rig.host.control.watchShared(null, &.{});
 
     var metacodes = try rig.startElsewhere();
     defer metacodes.deinit();
     const refused = try rig.refusedElsewhere(arena, &metacodes, &id);
     try std.testing.expectEqualStrings("host_queue", refused.reason);
     try std.testing.expect(refused.waited_ms < 5_000);
+    try std.testing.expect(rig.task(task_id).sharing == .writer);
 
     // The message was not lost for it, and then the conversation is free to go.
     try rig.provider.release();
@@ -8372,10 +8374,15 @@ test "a name given elsewhere is not written over by a title nobody gave, while M
                 stuck.title_answer = .failed;
                 try rig.say(task_id, "Turn 01");
                 try rig.untilNothingAsked();
+                try rig.host.control.watchShared(task_id, &.{});
                 var metacodes = try rig.startElsewhere();
                 defer metacodes.deinit();
                 try rig.takeElsewhere(&metacodes, &id);
+                const began = std.Io.Timestamp.now(io, .awake);
+                while (rig.task(task_id).sharing != .viewer or rig.task(task_id).sharing.viewer.remote != .held)
+                    try rig.passSince(began, task_id, "MetaWork to see the other holder");
                 try rig.host.control.watchShared(null, &.{});
+                try std.testing.expect(rig.task(task_id).sharing == .closed);
                 try metacodes.close();
                 try metacodes.rename(&id, "Their name");
                 try metacodes.finish();
@@ -8397,6 +8404,123 @@ test "a name given elsewhere is not written over by a title nobody gave, while M
         try expectTitled(&rig, arena, task_id, "Their name");
         try std.testing.expectEqual(false, rig.task(task_id).durable.title_by_user.?);
     }
+}
+
+const WatchTimerProbe = struct {
+    armed: bool = false,
+    arms: usize = 0,
+    cancels: usize = 0,
+
+    fn arm(context: ?*anyopaque, delay_ms: u64) bool {
+        const self: *WatchTimerProbe = @ptrCast(@alignCast(context.?));
+        std.debug.assert(delay_ms == 1_000);
+        self.armed = true;
+        self.arms += 1;
+        return true;
+    }
+
+    fn cancel(context: ?*anyopaque) void {
+        const self: *WatchTimerProbe = @ptrCast(@alignCast(context.?));
+        self.armed = false;
+        self.cancels += 1;
+    }
+};
+
+test "a shared Task left before release closes even when its one look comes back late" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var timer: WatchTimerProbe = .{};
+    rig.host.control.shared_watch.configuration.timer = .{ .context = &timer, .enabled = true, .arm_after = WatchTimerProbe.arm, .cancel = WatchTimerProbe.cancel };
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    stuck.title_answer = .failed;
+    try rig.say(task_id, "Turn 01");
+    try rig.untilNothingAsked();
+    try rig.host.control.watchShared(task_id, &.{});
+    try rig.host.control.watchShared(null, &.{});
+    try std.testing.expect(rig.task(task_id).sharing == .writer);
+    stuck.look_waiting.store(false, .release);
+    stuck.hold_look.store(true, .release);
+    defer stuck.look_goes.set(io);
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    try rig.takeElsewhere(&metacodes, &id);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (!stuck.look_waiting.load(.acquire)) try rig.passSince(began, task_id, "the release look to wait");
+    stuck.hold_look.store(false, .release);
+    try std.testing.expect(rig.task(task_id).sharing == .closed);
+    try std.testing.expect(!rig.host.control.shared_watch.armed);
+    // Model a callback already queued when the final Task stopped needing it.
+    rig.host.control.shared_watch.armed = true;
+    timer.armed = true;
+    try rig.host.control.watchShared(null, &.{});
+    try std.testing.expect(timer.cancels > 0);
+    try std.testing.expect(!rig.host.control.shared_watch.armed);
+    try std.testing.expect(!timer.armed);
+    const arm_count = timer.arms;
+    rig.host.control.onSharedWatchTimer();
+    try std.testing.expectEqual(arm_count, timer.arms);
+    stuck.look_goes.set(io);
+    while (rig.host.control.shared_watch.entries.getPtr(task_id).?.looking)
+        try rig.passSince(began, task_id, "the stale look to return");
+    try std.testing.expect(rig.task(task_id).sharing == .closed);
+    try metacodes.close();
+    try metacodes.rename(&id, "Their name");
+    try metacodes.finish();
+    stuck.title_answer = null;
+    rig.task(task_id).shared_progress.rename_tried = null;
+    try expectTitled(&rig, arena, task_id, "Their name");
+    try std.testing.expect(!timer.armed);
+    try rig.host.control.watchShared(task_id, &.{});
+    try std.testing.expect(rig.task(task_id).sharing == .viewer);
+    try std.testing.expect(timer.armed);
+}
+
+test "an offscreen title attempt while MetaCodes holds the Session changes no shared file" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    stuck.title_answer = .failed;
+    try rig.say(task_id, "Turn 01");
+    try rig.untilNothingAsked();
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    try rig.takeElsewhere(&metacodes, &id);
+    try std.testing.expect(rig.task(task_id).sharing == .closed);
+    const before = try rig.sharedFiles(arena);
+    const directory = try rig.sessionDirectory(arena, &id);
+    const transcript = try std.fs.path.join(arena, &.{ directory, "transcript.jsonl" });
+    const metadata = try std.fs.path.join(arena, &.{ directory, "meta.json" });
+    const transcript_before = try rig.dir.readFileAlloc(io, transcript, arena, .limited(16 * 1024 * 1024));
+    const metadata_before = try rig.dir.readFileAlloc(io, metadata, arena, .limited(1024 * 1024));
+    stuck.title_answer = null;
+    const own_title = "A name of my own";
+    const binding = rig.binding(task_id).?;
+    const direct = stuck.port.vtable.change_saved(stuck.port.context, .{
+        .place = .{ .cwd = rig.task(task_id).durable.workspace_root, .id = binding.session_id },
+        .root = binding.root,
+    }, .{ .rename = .{ .title = own_title, .yields_to = .nobody } });
+    try std.testing.expect(direct == .in_use);
+    try rig.host.control.renameTask(task_id, own_title);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (rig.task(task_id).shared_progress.asking != null or
+        (if (rig.task(task_id).shared_progress.rename_tried) |tried| tried.title != std.hash.Wyhash.hash(0, own_title) else true))
+        try rig.passSince(began, task_id, "the refused title attempt");
+    try std.testing.expectEqual(null, rig.binding(task_id).?.synced);
+    try std.testing.expectEqualSlices(u8, transcript_before, try rig.dir.readFileAlloc(io, transcript, arena, .limited(16 * 1024 * 1024)));
+    try std.testing.expectEqualSlices(u8, metadata_before, try rig.dir.readFileAlloc(io, metadata, arena, .limited(1024 * 1024)));
+    try expectSameFiles(before, try rig.sharedFiles(arena));
+    try metacodes.close();
+    try metacodes.finish();
 }
 
 /// The first turn is said, and AgentCore is asked to write the title that made.

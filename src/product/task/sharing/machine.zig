@@ -1747,6 +1747,51 @@ test "an idle Session is given to who asks, a busy one is not" {
     }
 }
 
+test "leaving the screen while writing closes after release, and a late look cannot reopen it" {
+    const asked: facts.Request = .{ .id = request_id, .product = metacodes };
+    var walk = try Walk.idle();
+    try walk.send(.unviewed, &.{});
+    try walk.expect(.idle);
+    try walk.send(.{ .requested = asked }, &.{.{ .prepare_yield = request_id }});
+    try walk.send(.unviewed, &.{});
+    try walk.expect(.yielding);
+    try walk.send(.{ .yield_answered = .{ .ready = .{ .content_id = version("8:a:b") } } }, &.{.{ .close_session = version("8:a:b") }});
+    try walk.send(.released, &.{.look});
+    try walk.expect(.handing_over);
+    try walk.send(.unviewed, &.{});
+    try walk.expect(.closed);
+    try walk.send(.{ .observed = seen(other) }, &.{});
+    try walk.expect(.closed);
+    try walk.send(.viewed, &.{.look});
+    try walk.expect(.unavailable);
+    try walk.send(.{ .observed = seen(other) }, &.{});
+    try walk.expect(.held_idle);
+    try walk.send(.takeover_pressed, &.{.write_request});
+    try testing.expect(walk.state.viewer.takeover == .asking);
+
+    var lost = try Walk.idle();
+    try lost.send(.execution_lost, &.{.look});
+    try lost.expect(.unavailable);
+    try lost.send(.unviewed, &.{});
+    try lost.expect(.closed);
+}
+
+test "an opening or an unanswered takeover keeps its viewer after leaving the screen" {
+    var opening = try Walk.free();
+    try opening.send(.{ .open = null }, &.{.{ .prepare_open = .{} }});
+    try opening.send(.unviewed, &.{});
+    try testing.expect(opening.state == .viewer);
+    try testing.expect(opening.state.viewer.opening != null);
+
+    var takeover = try Walk.free();
+    try takeover.send(.{ .observed = seen(other) }, &.{});
+    try takeover.send(.takeover_pressed, &.{.write_request});
+    try takeover.send(.unviewed, &.{});
+    try testing.expect(takeover.state == .viewer);
+    try testing.expect(takeover.state.viewer.takeover == .asking);
+    try testing.expect(takeover.state.viewer.takeover.asking.cancelled);
+}
+
 test "a yield that is not ready goes back to where it came from" {
     const Case = struct { reason: @FieldType(YieldAnswer, "refused"), code: Code };
     for ([_]Case{

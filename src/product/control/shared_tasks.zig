@@ -120,6 +120,7 @@ fn leave(self: *Runtime, task_id: u64) sharing.machine.Leaving {
 /// Tells the Task what happened and carries out what follows. On the main
 /// thread. True when the Task shares a conversation.
 pub fn send(self: *Runtime, task_id: u64, event: Event) bool {
+    const was_writer = if (self.task_runtime.sharedTarget(task_id)) |target| target.role == .writer else false;
     var queue: [max_immediate]Event = undefined;
     queue[0] = event;
     var len: usize = 1;
@@ -137,6 +138,17 @@ pub fn send(self: *Runtime, task_id: u64, event: Event) bool {
             }
             queue[len] = answer;
             len += 1;
+        }
+    }
+    // Leaving the screen while holding or releasing a Session cannot close it
+    // then. Once every immediate answer has landed, reconcile with the screen
+    // fact through the same unviewed path as an ordinary screen change.
+    if (was_writer and self.shared_watch.screen != task_id) {
+        if (self.task_runtime.sharedTarget(task_id)) |target| {
+            if (target.role == .viewer and !target.waiting_input) {
+                shared_watch.leave(self, task_id);
+                return true;
+            }
         }
     }
     shared_watch.publish(self, task_id);
