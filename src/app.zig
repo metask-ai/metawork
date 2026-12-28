@@ -8,6 +8,7 @@ const file_preview = @import("product_control_file_preview");
 const product_task = @import("metawork_product_task");
 const product_workspace = @import("metawork_product_workspace");
 const product_control = @import("metawork_product_control");
+const control_ports = @import("metawork_product_control_ports");
 const models_contract = @import("metawork_product_models_contract");
 const models_ports = @import("product_models_ports");
 const mcp_configuration = @import("metawork_product_mcp").contract;
@@ -263,6 +264,49 @@ const FrozenFileDelivery = struct {
     fn release(context: *anyopaque) void {
         const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
         std.debug.assert(std.Thread.getCurrentId() == self.main_thread_id);
+        std.heap.c_allocator.free(self.root);
+        std.heap.c_allocator.destroy(self);
+    }
+};
+
+/// A detached directory probe owns only its path. It cannot refer to App or
+/// the main Io, because a disconnected volume may outlive shutdown.
+const FrozenMediaWorkspaceProbe = struct {
+    root: []u8,
+    main_thread_id: std.Thread.Id,
+
+    fn prepare(context: *anyopaque, authority: product_workspace.TaskAuthority) ?control_ports.MediaWorkspaceProbe {
+        const self: *App = @ptrCast(@alignCast(context));
+        if (std.Thread.getCurrentId() != self.main_thread_id) return null;
+        const allocator = std.heap.c_allocator;
+        const root = allocator.dupe(u8, authority.canonical_root) catch return null;
+        const probe = allocator.create(FrozenMediaWorkspaceProbe) catch {
+            allocator.free(root);
+            return null;
+        };
+        probe.* = .{ .root = root, .main_thread_id = self.main_thread_id };
+        return .{ .context = probe, .check_fn = check, .release_fn = release };
+    }
+
+    fn check(context: *anyopaque) control_ports.MediaWorkspaceState {
+        const self: *FrozenMediaWorkspaceProbe = @ptrCast(@alignCast(context));
+        std.debug.assert(std.Thread.getCurrentId() != self.main_thread_id);
+        // This instance belongs to this detached thread; the global single-
+        // threaded instance explicitly does not support concurrent callers.
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        defer threaded.deinit();
+        const io = threaded.io();
+        var root = output_file.openRoot(io, self.root) catch |err| return switch (err) {
+            error.FileNotFound, error.NetworkNotFound => .missing,
+            error.NotDir, error.InvalidWorkspaceRoot, error.SymLinkLoop, error.AccessDenied, error.PermissionDenied => .unwritable,
+            else => .unknown,
+        };
+        root.close(io);
+        return .ready;
+    }
+
+    fn release(context: *anyopaque) void {
+        const self: *FrozenMediaWorkspaceProbe = @ptrCast(@alignCast(context));
         std.heap.c_allocator.free(self.root);
         std.heap.c_allocator.destroy(self);
     }
@@ -580,6 +624,7 @@ const App = struct {
         control_storage.setAccountUnauthorizedReport(account.unauthorizedReport());
         models_management.setUnauthorizedReport(account.unauthorizedReport());
         control_storage.setFileDeliveryPreparation(.{ .context = self, .prepare_fn = prepareFileDelivery, .validate_path_fn = output_file.validatePath });
+        control_storage.setMediaWorkspaceProbePreparation(.{ .context = self, .prepare_fn = FrozenMediaWorkspaceProbe.prepare });
         control_storage.setFileEffects(self.platform.fileEffects());
         control_storage.setFileSave(self.platform.fileSave());
         control_storage.setWorkspaceRevocation(.{ .context = self, .revoke_fn = workspaceRevoked });
@@ -2186,6 +2231,10 @@ pub fn run(init: std.process.Init) !void {
             .context = &app.platform,
             .wake = app_platform.Adapter.notifyMainLoop,
         },
+        .media_probe_notifier = .{
+            .context = &app.platform,
+            .wake = app_platform.Adapter.notifyAgentEvents,
+        },
         .directories = .{
             .canonical_user_home = paths_state.canonical_user_home,
             .product_data_root = paths_state.dataDir(),
@@ -2494,6 +2543,37 @@ test "a generated file's clock reads the system's own time and zone on a worker"
     try std.testing.expect(reading.unix_seconds >= before);
     const zone: product_control.SystemTimeZone = .{ .context = &platform, .read_fn = app_platform.Adapter.systemTimeZone };
     try std.testing.expectEqual(zone.utcOffsetSeconds(reading.unix_seconds), reading.utc_offset_seconds);
+}
+
+test "media Workspace probe distinguishes an absent root, a file, and a replacement directory" {
+    const Check = struct {
+        fn run(probe: *FrozenMediaWorkspaceProbe, result: *control_ports.MediaWorkspaceState) void {
+            result.* = FrozenMediaWorkspaceProbe.check(probe);
+        }
+        fn state(probe: *FrozenMediaWorkspaceProbe) !control_ports.MediaWorkspaceState {
+            var result: control_ports.MediaWorkspaceState = undefined;
+            (try std.Thread.spawn(.{}, @This().run, .{ probe, &result })).join();
+            return result;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });
+    defer std.testing.allocator.free(root);
+    var probe = FrozenMediaWorkspaceProbe{ .root = root, .main_thread_id = std.Thread.getCurrentId() };
+    try std.testing.expectEqual(control_ports.MediaWorkspaceState.missing, try Check.state(&probe));
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+    // The generated-videos child is absent; save will create it.
+    try std.testing.expectEqual(control_ports.MediaWorkspaceState.ready, try Check.state(&probe));
+    try tmp.dir.deleteDir(std.testing.io, "workspace");
+    const file = try tmp.dir.createFile(std.testing.io, "workspace", .{});
+    file.close(std.testing.io);
+    try std.testing.expectEqual(control_ports.MediaWorkspaceState.unwritable, try Check.state(&probe));
+    try tmp.dir.deleteFile(std.testing.io, "workspace");
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+    try std.testing.expectEqual(control_ports.MediaWorkspaceState.ready, try Check.state(&probe));
 }
 
 test "Application canonical paths test roots" {
@@ -3335,7 +3415,6 @@ test "main-loop wake consumes catalog completion and fairly schedules MCP recove
     const fixture = @import("lifecycle_fixture");
     fixture.fake_core.reset();
     const mcp = @import("metawork_product_mcp");
-    const control_ports = @import("metawork_product_control_ports");
     const Effects = struct {
         now_ms: u64 = 0,
         maintenances: usize = 0,

@@ -91,13 +91,20 @@ export function mediaCallFailure(call: MediaCall, kind: MediaKind): MessageId {
  * A file the turn ended without: the gateway still makes it and it joins the
  * turn once it is done, or it will not come.
  */
-export type LeftMedia = { state: "making" } | { state: "lost" };
+export type LeftMedia = {
+  state: "making" | "lost" | "waitingForWorkspace" | "savedWaitingForWorkspace";
+};
 export type MediaStatus = MediaCall | LeftMedia;
 
 export type MediaTile =
   { key: string; output: OutputView } | { key: string; call: MediaStatus };
 
-const leftStates = ["making", "lost"] as const;
+const leftStates = [
+  "making",
+  "waitingForWorkspace",
+  "savedWaitingForWorkspace",
+  "lost",
+] as const;
 export function leftMedia(counts: LeftMediaCounts | undefined): MediaTile[] {
   return leftStates.flatMap((state) =>
     Array.from({ length: counts?.[state] ?? 0 }, (_, index) => ({

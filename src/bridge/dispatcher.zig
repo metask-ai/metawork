@@ -589,6 +589,7 @@ pub const Dispatcher = struct {
     bootstrap_window_id: native_sdk.platform.WindowId,
     delivery: product_delivery.Delivery,
     pending_notification_task: ?u64 = null,
+    last_media_scope_task: ?u64 = null,
     callbacks: callback_gate.State = .{},
     grants: workspace_grant.State = .{},
     skill_grants: skill_grant.State = .{},
@@ -997,6 +998,7 @@ pub const Dispatcher = struct {
     }
 
     pub fn breakConnection(self: *Dispatcher) void {
+        self.last_media_scope_task = null;
         self.finishMcpHttpDraft("unavailable");
         self.cancelMcpDraftAdd();
         self.closeWebPages();
@@ -2009,6 +2011,10 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         var receipt_queries: [64]product_control.ViewReceiptQuery = undefined;
         var view = ViewWriteContext{ .control = try self.requireProductControl(), .request = try parsed.value.product(&receipt_queries) };
+        if (view.request.task_id != self.last_media_scope_task) {
+            self.last_media_scope_task = view.request.task_id;
+            if (view.request.task_id) |task_id| view.control.attendMediaWorkspace(task_id);
+        }
         const descriptor = self.delivery.publishSnapshot(
             invocation.source.window_id,
             view.control.projectionSecurityEpoch(),

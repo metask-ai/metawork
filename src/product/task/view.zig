@@ -1613,10 +1613,16 @@ fn writeMediaJobs(writer: *std.Io.Writer, jobs: []const task_state.MediaJob) std
     for (std.enums.values(agent.MediaJobKind), 0..) |kind, index| {
         var making: usize = 0;
         var lost: usize = 0;
+        var waiting_for_workspace: usize = 0;
+        var saved_waiting_for_workspace: usize = 0;
         for (jobs) |*job| if (job.kind == kind) {
-            if (job.lost) lost += 1 else making += 1;
+            if (job.lost) {
+                lost += 1;
+            } else if (job.workspace_missing) {
+                if (job.saved == null) waiting_for_workspace += 1 else saved_waiting_for_workspace += 1;
+            } else making += 1;
         };
-        try writer.print("{s}\"{t}\":{{\"making\":{d},\"lost\":{d}}}", .{ if (index == 0) ",\"mediaJobs\":{" else ",", kind, making, lost });
+        try writer.print("{s}\"{t}\":{{\"making\":{d},\"lost\":{d},\"waitingForWorkspace\":{d},\"savedWaitingForWorkspace\":{d}}}", .{ if (index == 0) ",\"mediaJobs\":{" else ",", kind, making, lost, waiting_for_workspace, saved_waiting_for_workspace });
     }
     try writer.writeByte('}');
 }

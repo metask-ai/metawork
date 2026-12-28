@@ -1565,6 +1565,10 @@ export const zhCN: Record<MessageId, string> = {
   "media.failed": "生成失败",
   "media.stopped": "已停止",
   "media.making": "还在生成。提交后停不了，做完会放在这里，照常扣费",
+  "media.waitingForWorkspace":
+    "找不到工作文件夹，暂时存不下来。放回原处后会自动取回；提交满 24 小时后就取不到了。",
+  "media.savedWaitingForWorkspace":
+    "找不到工作文件夹。文件已经存好，关闭 MetaWork 前放回原处，会自动显示。",
   "media.lost": "没能取回",
   "media.reason.insufficient_balance": "余额不足",
   "media.reason.quota_exhausted": "授权额度已用完",

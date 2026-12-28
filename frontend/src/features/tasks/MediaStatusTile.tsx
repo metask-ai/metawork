@@ -19,7 +19,12 @@ export function MediaStatusTile({
   call: MediaStatus;
 }) {
   const { t } = useI18n();
-  if (call.state === "making" || call.state === "lost")
+  if (
+    call.state === "making" ||
+    call.state === "lost" ||
+    call.state === "waitingForWorkspace" ||
+    call.state === "savedWaitingForWorkspace"
+  )
     return (
       <div className="reply-media-status" data-state={call.state}>
         {t(`media.${call.state}`)}

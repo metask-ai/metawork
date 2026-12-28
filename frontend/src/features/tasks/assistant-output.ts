@@ -300,7 +300,12 @@ function runMedia(run: RunView, active: boolean) {
     const left = media === "image" ? undefined : run.mediaJobs?.[media];
     return outputs.length > 0 ||
       generating ||
-      (left && left.making + left.lost > 0)
+      (left &&
+        left.making +
+          left.lost +
+          left.waitingForWorkspace +
+          left.savedWaitingForWorkspace >
+          0)
       ? [
           {
             kind: "media",
