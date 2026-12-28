@@ -21695,6 +21695,92 @@ fn waitInstructionQuestion(control: *product_control.Runtime, task_id: u64) !voi
     }
 }
 
+test "chmod 000 on workspace, global, or both reports the right instruction skip and model profile" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const Case = struct {
+        name: []const u8,
+        lock_project: bool,
+        lock_global: bool,
+        want_project_reason: ?[]const u8,
+        want_global_reason: ?[]const u8,
+        want_project_in_model: bool,
+        want_global_in_model: bool,
+    };
+    const cases = [_]Case{
+        .{
+            .name = "project_only",
+            .lock_project = true,
+            .lock_global = false,
+            .want_project_reason = "\"projectReason\":\"access_denied\"",
+            .want_global_reason = "\"globalReason\":null",
+            .want_project_in_model = false,
+            .want_global_in_model = true,
+        },
+        .{
+            .name = "global_only",
+            .lock_project = false,
+            .lock_global = true,
+            .want_project_reason = "\"projectReason\":null",
+            .want_global_reason = "\"globalReason\":\"access_denied\"",
+            .want_project_in_model = true,
+            .want_global_in_model = false,
+        },
+        .{
+            .name = "both",
+            .lock_project = true,
+            .lock_global = true,
+            .want_project_reason = "\"projectReason\":\"access_denied\"",
+            .want_global_reason = "\"globalReason\":\"access_denied\"",
+            .want_project_in_model = false,
+            .want_global_in_model = false,
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case={s}\n", .{case.name});
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var files = try InstructionFiles.init();
+        defer files.deinit();
+        try files.write(InstructionFiles.global_path, "Global rule.");
+        try files.write(InstructionFiles.project_path, "Project rule.");
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = files.home;
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 2,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        const ws_lock = if (case.lock_project) try files.tmp.dir.openDir(std.testing.io, "workspace", .{}) else null;
+        defer if (ws_lock) |d| {
+            d.setPermissions(std.testing.io, @enumFromInt(0o755)) catch {};
+            d.close(std.testing.io);
+        };
+        const g_lock = if (case.lock_global) try files.tmp.dir.openDir(std.testing.io, "home/.metawork", .{}) else null;
+        defer if (g_lock) |d| {
+            d.setPermissions(std.testing.io, @enumFromInt(0o755)) catch {};
+            d.close(std.testing.io);
+        };
+        if (ws_lock) |d| try d.setPermissions(std.testing.io, @enumFromInt(0o000));
+        if (g_lock) |d| try d.setPermissions(std.testing.io, @enumFromInt(0o000));
+        _ = try runInstructionTurn(&control, task_id, "check chmod");
+        var output: [512 * 1024]u8 = undefined;
+        const page = try control.writeViewFixture(&output, .{ .task_id = task_id });
+        errdefer std.debug.print("page turnStart mismatch for {s}: {s}\n", .{ case.name, page });
+        try std.testing.expect(std.mem.indexOf(u8, page, case.want_project_reason.?) != null);
+        try std.testing.expect(std.mem.indexOf(u8, page, case.want_global_reason.?) != null);
+        try std.testing.expectEqual(case.want_project_in_model, instructionProfile().find("host:user-instructions-project") != null);
+        try std.testing.expectEqual(case.want_global_in_model, instructionProfile().find("host:user-instructions-global") != null);
+    }
+}
+
 test "sending without unreadable project rules refuses an old project profile but can be resent" {
     for ([_]bool{ true, false }) |had_project| {
         fake_core.reset();
