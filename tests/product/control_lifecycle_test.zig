@@ -22533,6 +22533,11 @@ test "an explicit Run rebinds its Session and runs while the connectors' configu
             return current.input_submissions.items.len == 0;
         }
     }.began);
+    try c.waitUntil(runs + 1, struct {
+        fn ran(expected: usize) bool {
+            return RecoveryContract.counter("run_calls") >= expected;
+        }
+    }.ran);
     try std.testing.expectEqual(.apply, c.runtime.mcp_operation.phase);
     try std.testing.expectEqual(restores + 1, RecoveryContract.counter("checkpoint_restores"));
     try std.testing.expectEqual(runs + 1, RecoveryContract.counter("run_calls"));
