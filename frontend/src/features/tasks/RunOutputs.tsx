@@ -411,13 +411,16 @@ function OutputRow({
           : {
               delivery: {
                 opensInBrowser: output.open === "browser",
-                viewSource:
-                  output.open === "browser" && onViewSource
-                    ? () => {
-                        if (opener.current) onViewSource(opener.current);
-                      }
-                    : undefined,
               },
+              viewHtml:
+                output.open === "browser" && onViewSource
+                  ? {
+                      mode: "source",
+                      open: () => {
+                        if (opener.current) onViewSource(opener.current);
+                      },
+                    }
+                  : undefined,
             }),
       };
   return (

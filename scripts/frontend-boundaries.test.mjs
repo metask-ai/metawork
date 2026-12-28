@@ -12,6 +12,7 @@ import {
   layerOf,
   layers,
   nativeSdkImportExceptions,
+  officeComponentModule,
   registeredDirectories,
 } from "./test-support/frontend-boundaries.mjs";
 
@@ -69,6 +70,8 @@ test("Renderer modules preserve the approved dependency direction", async () => 
   // An R12 exception names a file that exists.
   for (const path of nativeSdkImportExceptions)
     assert.equal(tree.has(path), true, path);
+  // So does the one module R13 lets name the Office component.
+  assert.equal(tree.has(officeComponentModule), true);
   // An R7 exception is still needed: without it, its file breaks R7.
   assert.deepEqual(
     checkBoundaries(tree, { hostAccessExceptions: {} })
@@ -662,6 +665,22 @@ const violationSamples = [
     },
   ],
   ["R12", { "vite-env.d.ts": 'import "@native-sdk/cli";\nexport {};' }],
+  // R13: one module names the Office component, types included.
+  [
+    "R13",
+    {
+      "features/task-panel/a.ts":
+        'export const load = () => import("@silurus/ooxml/xlsx");',
+    },
+  ],
+  [
+    "R13",
+    {
+      "features/x/a.ts":
+        'import type { XlsxWorkbook } from "@silurus/ooxml/xlsx";',
+    },
+  ],
+  ["R13", { "app/App.tsx": 'import "@silurus/ooxml";' }],
 ];
 
 test("each boundary rule rejects its synthetic violation", () => {

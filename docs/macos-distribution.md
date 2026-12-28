@@ -151,4 +151,4 @@ DMG 里的应用是正式版身份 `com.metask.metawork`，数据在 `~/Library/
 
 ## Office Skill
 
-Office 能力由[产品需求](requirements.md#53-task)拥有，Skill 的加载与失败边界由 [Product Skill 合同](product-architecture.md#内置-office-skill)拥有。应用在 `Contents/Resources/skills` 携带内置 Skill（现在只有 `office/SKILL.md`），打包验收（`scripts/package-macos.mjs`，对应用和 DMG 里的应用）要求它与源目录 `src/product/skill/builtin` 的文件集合和字节一致。主包不携带 Python、文档库、脚本或旧 Skill 归档；创作用的 Python 是独立发布、按需下载的组件，见[发布流程](release.md#office-python-组件)。
+Office 能力由[产品需求](requirements.md#53-task)拥有，Skill 的加载与失败边界由 [Product Skill 合同](product-architecture.md#内置-office-skill)拥有。应用在 `Contents/Resources/skills` 携带内置 Skill（现在只有 `office/SKILL.md`），打包验收（`scripts/package-macos.mjs`，对应用和 DMG 里的应用）要求它与源目录 `src/product/skill/builtin` 的文件集合和字节一致。主包不携带 Python、给脚本用的文档库、脚本或旧 Skill 归档（显示 Office 文档的界面组件随 Renderer 构建，不在此列）；创作用的 Python 是独立发布、按需下载的组件，见[发布流程](release.md#office-python-组件)。
