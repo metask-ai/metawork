@@ -11427,3 +11427,97 @@ test "AgentCore says which directory MetaCodes keeps its sessions in" {
         .unknown => return error.NotTold,
     }
 }
+
+test "an unconfirmed first turn is not shown twice after archiving while its folder is away" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.waitsToRead();
+    rig.readsNoneByItself();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+
+    try rig.say(task_id, "ORIGINAL");
+    try std.testing.expectEqual(.saved, rig.runOf(task_id, Rig.latestRun(rig.task(task_id))).shared_copy);
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+    try std.testing.expect(rig.task(task_id).shared_tail != null);
+
+    // Move the workspace away before the tail read completes, then archive and
+    // restore while it is missing.
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try std.testing.expect(try rig.archive(task_id));
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+    try rig.host.control.setTaskArchived(task_id, false);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(shown.content != null);
+    try std.testing.expectEqual(2, shown.content.?.total);
+    try std.testing.expectEqual(2, shown.content.?.begins);
+    try std.testing.expectEqual(0, shown.loaded);
+
+    rig.readsAsUsual();
+    try rig.say(task_id, "USER_AFTER");
+    try rig.expectConversation(&id, &.{ "ORIGINAL", "USER_AFTER" });
+    try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+}
+
+test "another application continuing after an unconfirmed first turn is shown without repeating the first turn" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.waitsToRead();
+    rig.readsNoneByItself();
+
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    const first_run = Rig.latestRun(rig.task(task_id));
+    try rig.say(task_id, "ORIGINAL");
+    const run_id = Rig.latestRun(rig.task(task_id));
+    try std.testing.expect(run_id != first_run);
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try std.testing.expect(try rig.archive(task_id));
+    try std.testing.expect(rig.binding(task_id).?.own == null);
+    try rig.host.control.setTaskArchived(task_id, false);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    try std.testing.expectEqual(wire.STATUS_OK, try metacodes.open(&id, .transcript, false));
+    try metacodes.beginRun(1, "ELSEWHERE");
+    try metacodes.endRun();
+    try metacodes.finish();
+
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(shown.content != null);
+    try std.testing.expectEqual(4, shown.content.?.total);
+    try std.testing.expectEqual(2, shown.content.?.begins);
+    try std.testing.expectEqual(run_id, shown.content.?.after_run);
+    try rig.expectText(task_id, shown.content.?.version, &.{"ELSEWHERE"}, &.{"ORIGINAL"});
+}
+
+test "a confirmed first turn and moving the folder without archiving do not duplicate the turn" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "ORIGINAL");
+    try rig.untilRead(task_id);
+    try std.testing.expect(rig.binding(task_id).?.own != null);
+
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try std.testing.expect(try rig.archive(task_id));
+    try rig.host.control.setTaskArchived(task_id, false);
+    try rig.dir.rename("away", rig.dir, "workspace", io);
+
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(shown.content == null or shown.content.?.begins == shown.content.?.total);
+    try std.testing.expectEqual(0, shown.loaded);
+
+    try rig.say(task_id, "USER_AFTER");
+    try rig.expectConversation(&id, &.{ "ORIGINAL", "USER_AFTER" });
+    try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+}

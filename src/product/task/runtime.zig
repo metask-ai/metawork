@@ -2573,6 +2573,22 @@ pub const Runtime = struct {
         return sharing_runtime.leastCount(self.findConst(task_id) orelse return 0);
     }
 
+    /// `sharing_runtime.placeRead`. Reuses `adoption.adopt` on read-only viewings.
+    pub fn placeSharedRead(
+        self: *const Runtime,
+        allocator: std.mem.Allocator,
+        task_id: u64,
+        content_id: []const u8,
+        count: u64,
+        first: u64,
+        own_tail_same: bool,
+        turns: []const task_sharing.adoption.Turn,
+        last_writer: task_sharing.adoption.Writer,
+    ) std.mem.Allocator.Error!?sharing_runtime.ReadPlacement {
+        const task = self.findConst(task_id) orelse return null;
+        return sharing_runtime.placeRead(allocator, task, content_id, count, first, own_tail_same, turns, last_writer);
+    }
+
     /// The Task after `after` that shares a conversation; 0 starts over.
     pub fn nextSharedTask(self: *const Runtime, after: u64) ?u64 {
         var next: ?u64 = null;
@@ -15954,6 +15970,110 @@ test "MetaWork's last turn is compared only where what was typed is all there wa
         try std.testing.expectEqual(null, sharing_runtime.lastTurn(&task));
     }
     runs[1].?.input = typed;
+}
+
+test "a viewer places an unconfirmed saved turn with the same adoption rules as opening" {
+    const allocator = std.testing.allocator;
+    const digest = agent.saved_session.textInputDigest;
+    const Turn = task_sharing.adoption.Turn;
+    const original = digest("ORIGINAL");
+    const other = digest("OTHER");
+
+    var task = testModelIntentTask();
+    var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "ORIGINAL"), reviewHistoryTestRun(2, "SECOND") };
+    for (&runs, [_]u64{ 1, 3 }) |*slot, position| {
+        const run = &slot.*.?;
+        run.terminal_payload = .{
+            .exclude_on_product_terminal = false,
+            .phase = .completed,
+            .outcome = .completed,
+            .cause = null,
+            .session_disposition_at_completion = .reusable,
+        };
+        run.terminal_publication = .init(.published);
+        run.conversation_position = position;
+        run.coverage = .covered;
+        run.shared_copy = .saved;
+        run.core_handoff = .init(.handed);
+    }
+    task.durable.runs = runs[0..1];
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(allocator);
+    defer task.durable.foreign_segments.deinit(allocator);
+
+    // Unconfirmed first turn written by MetaWork: recognized, nothing shown twice.
+    const one_turn = [_]Turn{.{ .at = 0, .input = original }};
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 2, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, "v1", 2, 0, false, &one_turn, .metawork),
+    );
+    // Same question written by someone else: their answer is never hidden.
+    for ([_]task_sharing.adoption.Writer{ .metacodes, .other }) |writer| {
+        try std.testing.expectEqualDeep(
+            @as(?sharing_runtime.ReadPlacement, .{ .begins = 1, .after_run = 1 }),
+            try sharing_runtime.placeRead(allocator, &task, "v1", 2, 0, false, &one_turn, writer),
+        );
+    }
+    // Someone else added a turn after the unconfirmed one: only theirs is shown.
+    const two_turns = [_]Turn{ .{ .at = 0, .input = original }, .{ .at = 2, .input = other } };
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 2, .after_run = 1 }),
+        try sharing_runtime.placeRead(allocator, &task, "v1", 4, 0, false, &two_turns, .metacodes),
+    );
+    // Different question in the same place: shown in full from message 0.
+    const replaced = [_]Turn{.{ .at = 0, .input = other }};
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 0, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, "v1", 2, 0, false, &replaced, .metacodes),
+    );
+    // Unclear input in the shared copy: never hidden.
+    const unclear = [_]Turn{.{ .at = 0, .input = null }};
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 0, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, "v1", 2, 0, false, &unclear, .metawork),
+    );
+    // Incomplete reading that does not start at own_count: leave as read.
+    try std.testing.expectEqual(
+        @as(?sharing_runtime.ReadPlacement, null),
+        try sharing_runtime.placeRead(allocator, &task, "v1", 2, 1, false, &.{}, .metawork),
+    );
+
+    // An interrupted turn keeps its recovery notice.
+    runs[0].?.terminal_payload.phase = .interrupted;
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 0, .after_run = 1 }),
+        try sharing_runtime.placeRead(allocator, &task, "v1", 2, 0, false, &one_turn, .metawork),
+    );
+    runs[0].?.terminal_payload.phase = .completed;
+
+    // A turn whose input cannot be compared (e.g. redacted credential) is only
+    // treated as MetaWork's when MetaWork wrote last.
+    const saved_input = runs[0].?.input;
+    runs[0].?.input.text.redacted = true;
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 2, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, "v1", 2, 0, false, &one_turn, .metawork),
+    );
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 1, .after_run = 1 }),
+        try sharing_runtime.placeRead(allocator, &task, "v1", 2, 0, false, &one_turn, .metacodes),
+    );
+    runs[0].?.input = saved_input;
+
+    // Turn 1 confirmed, Turn 2 saved but unconfirmed, reading starts at message 2.
+    task.durable.runs = &runs;
+    try task.durable.shared.binding().?.setOwn(allocator, "v1", 2, @splat(7));
+    const second_turn = [_]Turn{.{ .at = 2, .input = digest("SECOND") }};
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 4, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, "v2", 4, 2, true, &second_turn, .metawork),
+    );
+    // Without a recorded tail digest, a partial read starting at 2 cannot decide.
+    try task.durable.shared.binding().?.setOwn(allocator, "v1", 2, null);
+    try std.testing.expectEqual(
+        @as(?sharing_runtime.ReadPlacement, null),
+        try sharing_runtime.placeRead(allocator, &task, "v2", 4, 2, false, &second_turn, .metawork),
+    );
 }
 
 test "a conversation as long as it was, and with the same end, is MetaWork's own only while every turn of it is there" {

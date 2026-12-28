@@ -228,19 +228,14 @@ fn start(self: *Runtime, task_id: u64, work: sharing_job.Work, agent_runtime: ag
     task.sharing_job = job;
 }
 
-/// Sorts the conversation into what is MetaWork's own and what is not, and
-/// records it. Applied as a whole or not at all: `Unstorable` when the history
-/// could not keep it. The history is written for every Task at once, so what one
-/// of them could not keep would hold back all the others.
-pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way, turns: *const agent.SavedTurns) (std.mem.Allocator.Error || error{Unstorable})!void {
-    const allocator = self.allocator;
-    const binding = task.durable.shared.binding() orelse return;
-    const edit = if (way == .transcript) editWrittenLater(task, binding, turns) else null;
+fn ownRuns(
+    allocator: std.mem.Allocator,
+    task: *const task_state.Task,
+    way: sharing.opening.Way,
+    edit: ?*const task_state.RunRecord,
+) std.mem.Allocator.Error![]adoption.OwnRun {
     var runs: std.ArrayList(adoption.OwnRun) = .empty;
-    defer runs.deinit(allocator);
-    // The digests of what was added to them.
-    var arena: std.heap.ArenaAllocator = .init(allocator);
-    defer arena.deinit();
+    errdefer runs.deinit(allocator);
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         // One still waiting to be sent has no place yet.
         const terminal = task_state.terminalPayload(run) orelse continue;
@@ -259,7 +254,7 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
             .unbegun = run.core_handoff.load(.acquire) == .not_handed,
             .covered = run.coverage == .covered,
             .copy = run.shared_copy,
-            .added = try addedDigests(arena.allocator(), run),
+            .added = try addedDigests(allocator, run),
         });
     };
     std.mem.sort(adoption.OwnRun, runs.items, {}, struct {
@@ -267,6 +262,79 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
             return left.id < right.id;
         }
     }.earlier);
+    return runs.toOwnedSlice(allocator);
+}
+
+pub const ReadPlacement = struct {
+    /// Where what is not MetaWork's own begins; equal to `count` when
+    /// everything read belongs to MetaWork's saved Runs.
+    begins: u64,
+    /// The Run it follows; null before the first one.
+    after_run: ?u64,
+};
+
+/// Where what a viewer read belongs, by the same rules as `takeOver`
+/// (`adoption.adopt`). Returns null when the reading cannot be placed without
+/// guessing, so the caller shows what it read as-is.
+pub fn placeRead(
+    allocator: std.mem.Allocator,
+    task: *const task_state.Task,
+    content_id: []const u8,
+    count: u64,
+    first: u64,
+    own_tail_same: bool,
+    turns: []const adoption.Turn,
+    last_writer: adoption.Writer,
+) std.mem.Allocator.Error!?ReadPlacement {
+    const binding = task.durable.shared.bindingConst() orelse return null;
+    const own_count = if (binding.own) |own| own.count else 0;
+    if (first > own_count) return null;
+    const unchanged = if (binding.own) |own| std.mem.eql(u8, own.content_id, content_id) else false;
+    const tail: adoption.Tail = if (binding.own) |own| (if (unchanged)
+        .same
+    else if (own.tail_digest == null)
+        .unknown
+    else if (own_tail_same)
+        .same
+    else
+        .changed) else .same;
+    if (tail == .unknown and own_count > 0 and first > 0) return null;
+    if (tail == .changed and first > 0) return null;
+
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const runs = try ownRuns(arena.allocator(), task, .transcript, null);
+    var result = try adoption.adopt(allocator, .{
+        .way = .transcript,
+        .runs = runs,
+        .own_count = own_count,
+        .own_tail = tail,
+        .count = count,
+        .turns = turns,
+        .last_writer = if (unchanged) .metawork else last_writer,
+        .placed_after = if (task.durable.foreign_segments.getLastOrNull()) |last| last.after_run_id orelse 0 else 0,
+        .placed_to = if (task.durable.foreign_segments.getLastOrNull()) |last| last.last_message +| 1 else 0,
+    });
+    defer result.deinit(allocator);
+    if (result.drop_segments) return null;
+    if (result.segments.len == 0) return .{ .begins = count, .after_run = null };
+    return .{
+        .begins = result.segments[0].first_message,
+        .after_run = result.segments[0].after_run_id,
+    };
+}
+
+/// Sorts the conversation into what is MetaWork's own and what is not, and
+/// records it. Applied as a whole or not at all: `Unstorable` when the history
+/// could not keep it. The history is written for every Task at once, so what one
+/// of them could not keep would hold back all the others.
+pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way, turns: *const agent.SavedTurns) (std.mem.Allocator.Error || error{Unstorable})!void {
+    const allocator = self.allocator;
+    const binding = task.durable.shared.binding() orelse return;
+    const edit = if (way == .transcript) editWrittenLater(task, binding, turns) else null;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const runs = try ownRuns(arena.allocator(), task, way, edit);
     const seen = try allocator.alloc(adoption.Turn, turns.turns.len);
     defer allocator.free(seen);
     for (seen, turns.turns) |*target, turn| target.* = .{ .at = turn.at, .input = turn.input };
@@ -275,7 +343,7 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
     const unchanged = if (binding.own) |own| std.mem.eql(u8, own.content_id, turns.content_id.slice()) else false;
     var result = try adoption.adopt(allocator, .{
         .way = way,
-        .runs = runs.items,
+        .runs = runs,
         .own_count = own_count,
         .own_tail = tail: {
             if (edit != null) break :tail .unknown;
@@ -289,7 +357,7 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
                 // did, so its turns say whether it changed before that or was
                 // only written anew, as a compaction does.
                 const ends_alike = turns.count == own.count and std.meta.eql(turns.last_digest, own.tail_digest);
-                break :tail if (ends_alike and adoption.turnsKept(runs.items, seen, own.count)) .same else .changed;
+                break :tail if (ends_alike and adoption.turnsKept(runs, seen, own.count)) .same else .changed;
             };
             break :tail if (std.mem.eql(u8, &expected, &found)) .same else .changed;
         },
