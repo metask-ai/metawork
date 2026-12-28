@@ -188,6 +188,7 @@ const FrozenFileDelivery = struct {
     io: std.Io,
     main_thread_id: std.Thread.Id,
     root: []u8,
+    refs: std.atomic.Value(usize) = .init(1),
     /// A Run may inspect through one delivery from two workers; only the
     /// file actions, which inspect once per delivery, read this back.
     last_error: std.atomic.Value(ErrorCode) = .init(0),
@@ -202,7 +203,13 @@ const FrozenFileDelivery = struct {
             return null;
         };
         self.* = .{ .io = io, .main_thread_id = main_thread_id, .root = owned };
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError, .stamp_fn = stamp, .files_of_size_fn = filesOfSize, .inode_fn = inodeOf };
+        return .{
+            .input = .{ .context = self, .inspect_fn = inspect },
+            .release_fn = release,
+            .last_error_fn = lastError,
+            .stamp_fn = stamp,
+            .rename_search = .{ .retain_fn = retain, .files_of_size_fn = filesOfSize, .inode_fn = inodeOf },
+        };
     }
 
     fn inodeOf(context: *anyopaque, path: []const u8, facts: *const product_task.OwnedFileDelivery.Facts) ?std.Io.File.INode {
@@ -267,9 +274,14 @@ const FrozenFileDelivery = struct {
         } };
     }
 
+    fn retain(context: *anyopaque) void {
+        const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
+        _ = self.refs.fetchAdd(1, .acq_rel);
+    }
+
     fn release(context: *anyopaque) void {
         const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
-        std.debug.assert(std.Thread.getCurrentId() == self.main_thread_id);
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         self.readings.deinit();
         std.heap.c_allocator.free(self.root);
         std.heap.c_allocator.destroy(self);
@@ -1145,10 +1157,9 @@ const App = struct {
     }
 
     /// What is left to close once the runner returns, in the one order every
-    /// exit takes. Product Control is composed last and reads Account until
-    /// its own teardown ends, so it closes first and Account is released only
-    /// after it. True when Account left a worker running: its Runtime is
-    /// kept, and the process has to end without waiting for that thread.
+    /// exit takes. A detached file scan owns its frozen source and Io backend
+    /// until the OS call returns. If one remains after Run workers join, end
+    /// the process before run() returns and its Io backend can be released.
     fn closeAfterRunner(self: *App, account_runtime: *account_api.Runtime) bool {
         if (self.mcp_management) |*coordinator| {
             coordinator.deinit();
@@ -1160,6 +1171,7 @@ const App = struct {
         }
         const control: ?*product_control.Runtime = if (self.control_initialized) self.control_storage.? else null;
         if (control) |initialized| initialized.shutdownExecutor();
+        const rename_scan_detached = if (control) |initialized| initialized.renameScanDetached() else false;
         // Ending the link is the execution process's shutdown, and it cannot
         // fail: whatever Sessions the process held end with it.
         if (!self.agent_shutdown) {
@@ -1183,7 +1195,7 @@ const App = struct {
         if (account_runtime.detached()) return true;
         account_runtime.deinit();
         std.heap.c_allocator.destroy(account_runtime);
-        return false;
+        return rename_scan_detached;
     }
 
     /// Product no longer lets the Workspace at `root` be read: nothing is
@@ -1884,15 +1896,14 @@ pub fn run(init: std.process.Init) !void {
     var launch_report: instance.LaunchReport = .{};
     var log_arbitration_failure = true;
     errdefer |err| if (log_arbitration_failure) logSecondary(init.io, launch, &launch_report, err);
-    // Closing may leave an Account request running that no cancel reaches.
-    // What it uses lives on the heap and is not freed then, and once every
-    // other part of closing has run the process ends here: returning would
-    // wait for that thread, which may still touch what this frame held.
-    var account_detached = false;
-    defer if (account_detached) std.process.exit(0);
-    errdefer if (account_detached) std.process.exit(1);
+    // Closing may leave an Account request or a file scan in an OS call that
+    // cancellation cannot wake. Their owned sources survive close; after
+    // other cleanup the process exits here, before init.io can be torn down.
+    var background_detached = false;
+    defer if (background_detached) std.process.exit(0);
+    errdefer if (background_detached) std.process.exit(1);
     const http_engine = try std.heap.c_allocator.create(@import("metawork_http_transport").Engine);
-    defer if (!account_detached) std.heap.c_allocator.destroy(http_engine);
+    defer if (!background_detached) std.heap.c_allocator.destroy(http_engine);
     var app = App{
         .env_map = init.environ_map,
         .io = init.io,
@@ -2025,7 +2036,7 @@ pub fn run(init: std.process.Init) !void {
     }
     http_engine.init(std.heap.c_allocator, init.io);
     http_engine.log_sink = logging.sink();
-    defer if (!account_detached) http_engine.deinit();
+    defer if (!background_detached) http_engine.deinit();
     errdefer app.exit_reason = .startup_failed;
 
     // Fault capture belongs to the instance that owns the data root, and only
@@ -2343,7 +2354,7 @@ pub fn run(init: std.process.Init) !void {
     // so it is released after it: Control reads Account until it is gone.
     const account_http = try std.heap.c_allocator.create(metask_http_transport.Adapter);
     account_http.* = .{ .http = http_engine };
-    defer if (!account_detached) std.heap.c_allocator.destroy(account_http);
+    defer if (!background_detached) std.heap.c_allocator.destroy(account_http);
     var account_loopback = oauth_loopback_transport.Adapter.init(init.io);
     defer account_loopback.deinit();
     const account_runtime = try std.heap.c_allocator.create(account_api.Runtime);
@@ -2359,7 +2370,7 @@ pub fn run(init: std.process.Init) !void {
         },
     );
     account_runtime.log_sink = logging.sink();
-    defer account_detached = app.closeAfterRunner(account_runtime);
+    defer background_detached = app.closeAfterRunner(account_runtime);
 
     var account_coordinator_state = account_coordinator.Coordinator.init(
         account_runtime,

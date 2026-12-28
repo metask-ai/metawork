@@ -178,6 +178,8 @@ pub const PortMethod = struct { name: []const u8, category: PortCategory };
 /// this list and fails on a call it does not name). A new call is added
 /// here, with its category, only after review.
 pub const task_port = [_]PortMethod{
+    // Shutdown asks Task whether its detached file scan still holds the Io backend.
+    .{ .name = "renameScanDetached", .category = .query },
     .{ .name = "admissionInFlight", .category = .protocol },
     .{ .name = "authorityQuery", .category = .protocol },
     .{ .name = "hasInputWork", .category = .protocol },

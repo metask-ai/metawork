@@ -3718,6 +3718,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    task_execution.addImport("metawork_log_contract", metawork_log_contract);
     task_execution.addImport("product_credential_match", credential_match);
     task_execution.addImport("metawork_agent_contract", agent_contract);
     task_execution.addImport("product_task_checkpoint_record", checkpoint_record);
