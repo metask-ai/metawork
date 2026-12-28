@@ -9,7 +9,7 @@ import {
   type FilePreviewViewState,
 } from "./FilePreviewView.tsx";
 import { taskPanelFile, type TaskPanelControl } from "./hooks.ts";
-import { htmlFileTab } from "./task-panel-state.ts";
+import { htmlFileTab, pageFileTab } from "./task-panel-state.ts";
 import { TaskPanel } from "./TaskPanel.tsx";
 import { WebPageView } from "./WebPageView.tsx";
 import { WorkspaceFileTree } from "./WorkspaceFileTree.tsx";
@@ -79,7 +79,7 @@ export function TaskSidePanel({
         panelTarget.path === previewTarget.path));
   const reviewTab =
     target.activeTab?.kind === "review" ? target.activeTab : null;
-  const htmlTab = htmlFileTab(target.activeTab);
+  const pageTab = pageFileTab(target.activeTab);
   const shownPage = target.activeTab && panel.webPageShown(target.activeTab);
   const title =
     panelTarget.kind === "empty"
@@ -90,8 +90,8 @@ export function TaskSidePanel({
           ? t("outputs.title")
           : panelTarget.kind === "web"
             ? t("web_page.title")
-            : htmlTab
-              ? htmlTab.displayPath
+            : pageTab
+              ? pageTab.displayPath
               : previewMatchesTarget && filePreviewViewState
                 ? filePreviewViewState.selected.displayPath
                 : t("file_preview.title");
@@ -102,8 +102,8 @@ export function TaskSidePanel({
       pageId={shownPage}
       onOpenInBrowser={onOpenInBrowser}
       fileAt={(path) =>
-        htmlTab?.displayPath === path
-          ? taskPanelFile(htmlTab)
+        pageTab?.displayPath === path
+          ? taskPanelFile(pageTab)
           : panel.treeFile(path)
       }
     />

@@ -157,6 +157,12 @@ pub fn openKind(path: []const u8) ?OpenKind {
     return null;
 }
 
+/// Whether a page of the Task panel shows the file: a web page, or a PDF,
+/// which the web component of both systems shows by itself.
+pub fn shownInPage(path: []const u8) bool {
+    return openKind(path) == .browser or std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".pdf");
+}
+
 pub const OfficeKind = enum {
     word,
     excel,
@@ -1182,6 +1188,11 @@ test "the open list names every type once and decides by the last extension alon
         defer std.testing.allocator.free(name);
         try std.testing.expectEqual(types.kind == .office, OfficeKind.fromPath(name) != null);
     };
+}
+
+test "a page shows web pages and PDF files, by the last extension alone" {
+    for ([_][]const u8{ "a.html", "成果/季报.HTM", "a.pdf", "成果/合同.v2.PDF" }) |path| try std.testing.expect(shownInPage(path));
+    for ([_][]const u8{ "a.pdf.exe", "a.docx", "a.svg", "a.md", ".pdf", "pdf", "a.pdf/README", "" }) |path| try std.testing.expect(!shownInPage(path));
 }
 
 test "opening reads only Office documents and refuses what the list does not name" {

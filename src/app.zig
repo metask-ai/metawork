@@ -2651,7 +2651,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
     const chosen = try chosen_dir.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(chosen);
     const own = data.fixture.paths.automaticWorkspaceSystemRoot().?;
-    for ([_][]const u8{ "report.html", "other.html", "private.json" }) |name| {
+    for ([_][]const u8{ "report.html", "other.html", "private.json", "paper.pdf" }) |name| {
         try cleanup.Site.makeFile(own, key, name);
         try chosen_dir.dir.writeFile(io, .{ .sub_path = name, .data = "kept words" });
     }
@@ -2691,7 +2691,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
         states: [8]product_control.FileActionState = undefined,
         count: usize = 0,
         /// Which pages were last told to be incomplete.
-        incomplete: [4]bool = @splat(false),
+        incomplete: [6]bool = @splat(false),
         released: [2]u64 = undefined,
         released_count: usize = 0,
         logged: std.ArrayList(u8) = .empty,
@@ -2788,7 +2788,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
         }
     };
     pages.incompleteChanged();
-    try std.testing.expectEqualSlices(bool, &.{ false, false, true, true }, &seen.incomplete);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, true }, seen.incomplete[0..4]);
     const file_url = pages.pages[1].file.?.site.url();
     Second.at(pages, "https://example.com/", false);
     try std.testing.expect(!seen.incomplete[2]);
@@ -2820,6 +2820,20 @@ test "web pages show a file only as far as its Workspace allows, and end with it
     try std.testing.expectEqual(.restricted, try Open.run(control, &seen, 5, Open.target(2, "../report.html")));
     try std.testing.expectEqual(3, harness.null_platform.webview_count);
 
+    // A PDF is given alone even from a directory served whole, and its site
+    // goes with the page. The default browser has no part in it.
+    try std.testing.expectEqual(.opened, try Open.run(control, &seen, 4, Open.target(1, "paper.pdf")));
+    try std.testing.expectEqual(200, try Seen.status(pages, 3, "paper.pdf"));
+    try std.testing.expectEqual(404, try Seen.status(pages, 3, "report.html"));
+    try std.testing.expectEqual(@as(usize, 0), Browser.url_len);
+    var paper: [web_site.max_url_bytes]u8 = undefined;
+    const paper_url = try std.fmt.bufPrint(&paper, "{s}", .{pages.pages[3].file.?.site.url()});
+    pages.host().close_fn(pages, 4);
+    try Seen.refused(paper_url);
+    // Shown again it is another opening, which ends with its Workspace.
+    try std.testing.expectEqual(.opened, try Open.run(control, &seen, 5, Open.target(1, "paper.pdf")));
+    const reopened_url = try std.fmt.bufPrint(&paper, "{s}", .{pages.pages[3].file.?.site.url()});
+
     var urls: [3][web_site.max_url_bytes]u8 = undefined;
     var served: [3][]const u8 = undefined;
     for (&urls, &served, 0..) |*buffer, *url, index| url.* = try std.fmt.bufPrint(buffer, "{s}", .{pages.pages[index].file.?.site.url()});
@@ -2827,8 +2841,9 @@ test "web pages show a file only as far as its Workspace allows, and end with it
     pages.navigated(.{ .window_id = 1, .label = web_pages.policies[1].label, .url = "https://example.com/", .can_go_back = true, .can_go_forward = false });
 
     try control.deleteTask(1);
-    try std.testing.expectEqualSlices(u64, &.{1}, seen.released[0..seen.released_count]);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 5 }, seen.released[0..seen.released_count]);
     try Seen.refused(served[0]);
+    try Seen.refused(reopened_url);
     try std.testing.expectEqual(200, try Seen.status(pages, 1, "report.html"));
     seen.released_count = 0;
     try control.removeWorkspace(3);
@@ -2839,7 +2854,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
 
     // The logs say that sites served and stopped, and nothing of what.
     try std.testing.expect(std.mem.indexOf(u8, seen.logged.items, "web_site.serving") != null);
-    for ([_][]const u8{ "127.0.0.1", "http", "report", "other", "private", "missing", "incomplete", key, std.fs.path.basename(chosen) }) |secret|
+    for ([_][]const u8{ "127.0.0.1", "http", "report", "other", "private", "paper", "missing", "incomplete", key, std.fs.path.basename(chosen) }) |secret|
         try std.testing.expect(std.mem.indexOf(u8, seen.logged.items, secret) == null);
 }
 

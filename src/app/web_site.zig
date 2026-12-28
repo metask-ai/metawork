@@ -9,11 +9,16 @@
 //! page's to read. A directory MetaWork made for one Task is served whole,
 //! root included, as any folder is.
 //!
+//! A PDF the Task panel shows is a site of its one file wherever it is, and
+//! only for as long as a page shows it. It has no storage to keep, so its port
+//! is a passing one and nothing remembers it.
+//!
 //! What a request may ask for is web_site_request.zig's. This file owns the
 //! listeners and connections: their threads (one std.Io.Threaded of their
 //! own, bounded), their deadlines, and when they stop: a Workspace revoked,
-//! a site evicted for a newer one, or Application exiting. It logs only
-//! that lifecycle, never a request, a path or a URL.
+//! a site evicted for a newer one, the last page of a PDF closed, or
+//! Application exiting. It logs only that lifecycle, never a request, a path
+//! or a URL.
 //!
 //! Threads: `prepare` runs on Product's file worker, everything else that
 //! changes the set of sites on the main loop. `lock` guards that set and is
@@ -49,6 +54,10 @@ pub fn portsFor(kind: app_identity.ArtifactKind) PortRange {
     };
 }
 
+/// The systems' dynamic ports, which no identity hands out: whatever a site
+/// takes from here for a while, no page ever stored anything behind it.
+const passing_ports: PortRange = .{ .first = 49152, .last = 65535 };
+
 /// Sites with a listener. Past it, opening another stops the one whose last
 /// request is oldest; its port stays its own.
 pub const max_live_sites = 16;
@@ -79,7 +88,7 @@ pub const Options = struct {
     pub const Notifier = struct { context: *anyopaque, wake_fn: *const fn (*anyopaque) void };
 };
 
-pub const StopReason = enum { workspace_revoked, evicted, shutdown };
+pub const StopReason = enum { workspace_revoked, evicted, closed, shutdown };
 
 /// One open prepared on a worker: the site it reached and the URL its
 /// entry page opens at. The main loop activates it, and releases it once
@@ -132,6 +141,9 @@ const Site = struct {
     owner: *Sites,
     /// Its path is the site's own.
     extent: Extent,
+    /// Its port is its own for good, and it serves on after what opened it.
+    /// One that does not last stops once nothing holds it.
+    lasting: bool,
     port: u16,
     listener: net.Server,
     accept: ?std.Io.Future(void) = null,
@@ -264,6 +276,34 @@ pub const Sites = struct {
         self.registry = candidate;
         adopted = true;
         if (changed_from) |port| self.record(.warn, .@"web_site.address_changed", .{ .from_port = port, .port = bound.port });
+        listener_owned = false;
+        return self.start(extent, bound, true, name);
+    }
+
+    /// Worker. Makes the one file `relative` a site that lasts as long as the
+    /// opens and pages that hold it. The site answers 503 until `activate`.
+    pub fn prepareAlone(self: *Sites, root: []const u8, relative: []const u8, cancelled: *const std.atomic.Value(bool)) !Prepared {
+        const slash = std.mem.lastIndexOfScalar(u8, relative, '/');
+        const name = relative[if (slash) |index| index + 1 else 0..];
+        if (!rules.entryAllowed(name)) return error.FileOpenFailed;
+        var path_buffer: [registry.max_path_bytes]u8 = undefined;
+        const extent = self.locate(root, if (slash) |index| relative[0..index] else null, name, true, &path_buffer) catch |err| return self.startFailed(.folder, err);
+        const io_value = self.io();
+        self.registry_lock.lockUncancelable(io_value);
+        defer self.registry_lock.unlock(io_value);
+        if (cancelled.load(.acquire)) return error.Cancelled;
+        // Opened again while a page shows it, it is read again at its address.
+        if (self.reuse(extent.identity)) |live| return prepared(live.id, live.port, name);
+        return self.start(extent, try self.borrow(), false, name);
+    }
+
+    /// Starts a site at `bound`, which it takes over, held by the open that
+    /// asked for it.
+    fn start(self: *Sites, extent: Extent, bound: Bound, lasting: bool, name: []const u8) !Prepared {
+        const io_value = self.io();
+        var listener = bound.listener;
+        var listener_owned = true;
+        defer if (listener_owned) loopback_listen.close(&listener, io_value);
         try self.makeRoom();
         const site = self.allocator.create(Site) catch |err| return self.startFailed(.start, err);
         const site_path = self.allocator.dupe(u8, extent.identity.path) catch |err| {
@@ -274,8 +314,9 @@ pub const Sites = struct {
             .id = 0,
             .owner = self,
             .extent = .{ .identity = .{ .path = site_path, .file = extent.identity.file }, .folder_len = extent.folder_len },
+            .lasting = lasting,
             .port = bound.port,
-            .listener = bound.listener,
+            .listener = listener,
             .pending = 1,
         };
         listener_owned = false;
@@ -305,8 +346,8 @@ pub const Sites = struct {
         return open.url();
     }
 
-    /// Main loop. Ends one prepared open, performed or not. A site that no
-    /// open ever activated, and that no other open is preparing, stops.
+    /// Main loop. Ends one prepared open, performed or not. With the last one
+    /// a site stops that no open ever activated, or that does not last.
     pub fn release(self: *Sites, open: *const Prepared) void {
         const io_value = self.io();
         self.lock.lockUncancelable(io_value);
@@ -315,13 +356,13 @@ pub const Sites = struct {
             return;
         };
         site.pending -= 1;
-        if (site.pending != 0 or site.active.load(.acquire)) {
+        if (site.pending != 0 or (site.lasting and site.active.load(.acquire))) {
             self.lock.unlock(io_value);
             return;
         }
         self.take(site);
         self.lock.unlock(io_value);
-        self.stopSite(site, null);
+        self.stopSite(site, .closed);
     }
 
     /// Whether the site an open reached still serves.
@@ -404,6 +445,22 @@ pub const Sites = struct {
             }
         }
         return self.startFailed(.ports, error.PortsExhausted);
+    }
+
+    /// A port for a site that does not last, bound. One that is held or
+    /// refused is passed over, a bounded number of times.
+    fn borrow(self: *Sites) !Bound {
+        var refusal: anyerror = undefined;
+        for (0..max_refused_ports) |_| {
+            const port = self.randomPort(passing_ports);
+            if (self.bind(port)) |listener| {
+                return .{ .listener = listener, .port = port };
+            } else |err| switch (err) {
+                error.AddressInUse, error.AccessDenied => refusal = err,
+                else => return self.startFailed(.bind, err),
+            }
+        }
+        return self.startFailed(.ports, refusal);
     }
 
     fn randomPort(self: *Sites, ports: PortRange) u16 {
@@ -533,7 +590,7 @@ pub const Sites = struct {
         if (site.accept) |*accept| accept.cancel(io_value);
         site.connections.cancel(io_value);
         loopback_listen.close(&site.listener, io_value);
-        // A site never handed to the browser served nothing.
+        // A site never handed over served nothing.
         if (reason) |why| if (site.active.load(.acquire))
             self.record(.info, .@"web_site.stopped", .{ .port = site.port, .reason = why, .refused = site.refused.load(.monotonic) });
         self.allocator.free(site.extent.identity.path);
@@ -760,6 +817,7 @@ fn serveFile(connection: *Connection, request: rules.Request, chunk: *[chunk_byt
         .content_type = rules.mimeType(name).?,
         .content_length = size,
         .html = rules.isHtml(name),
+        .stored = connection.site.lasting,
         .accept_ranges = true,
     };
     var offset: u64 = 0;
@@ -1328,6 +1386,118 @@ test "web site: a file's page is incomplete once it asked for a file beside it, 
     }
     fixture.sites.shutdown();
     try testing.expect(!fixture.sites.incomplete(&a));
+}
+
+test "web site: a PDF is served alone from a passing port, and only while something holds it" {
+    // Nothing remembers it, so a registry that cannot be used is no matter.
+    const fixture = try Fixture.create(.{});
+    defer fixture.destroy();
+    fixture.sites.options.registry = error.AccessDenied;
+    inline for (.{ "a.pdf", "b.pdf", "page.html", "site/a.pdf", "site/index.html" }) |name| try fixture.write(name, name);
+    const first = try fixture.sites.prepareAlone(fixture.workspace, "a.pdf", &fixture.cancelled);
+    const nested = try fixture.sites.prepareAlone(fixture.workspace, "site/a.pdf", &fixture.cancelled);
+    try testing.expect(first.site != nested.site and portOf(&first) != portOf(&nested));
+    for ([_]*const Prepared{ &first, &nested }) |open| {
+        for ([_]app_identity.ArtifactKind{ .release, .development, .automation }) |kind| try testing.expect(!portsFor(kind).contains(portOf(open)));
+        {
+            const early = try get(portOf(open), "/a.pdf", "");
+            defer early.deinit();
+            try testing.expectEqual(503, early.status());
+        }
+        _ = try fixture.sites.activate(open);
+        // It has nothing but the file, whatever lies beside it.
+        inline for (.{ .{ "/a.pdf", 200 }, .{ "/b.pdf", 404 }, .{ "/index.html", 404 }, .{ "/", 404 }, .{ "/site/a.pdf", 404 } }) |row| {
+            const response = try get(portOf(open), row[0], "");
+            defer response.deinit();
+            try testing.expectEqual(row[1], response.status());
+        }
+    }
+    {
+        const whole = try get(portOf(&nested), "/a.pdf", "");
+        defer whole.deinit();
+        try testing.expectEqualStrings("site/a.pdf", whole.body());
+        try testing.expectEqualStrings("application/pdf", whole.header("Content-Type").?);
+        try testing.expectEqualStrings("no-store", whole.header("Cache-Control").?);
+        const part = try get(portOf(&nested), "/a.pdf", "Range: bytes=5-9\r\n");
+        defer part.deinit();
+        try testing.expectEqual(206, part.status());
+        try testing.expectEqualStrings("a.pdf", part.body());
+        // What another site's page asks for stays refused.
+        const other = try get(portOf(&nested), "/a.pdf", "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: embed\r\n");
+        defer other.deinit();
+        try testing.expectEqual(403, other.status());
+    }
+
+    // Opened again it is read again at the same address, and stops with the
+    // last of its holders, whichever that is.
+    const again = try fixture.sites.prepareAlone(fixture.workspace, "a.pdf", &fixture.cancelled);
+    try testing.expectEqual(first.site, again.site);
+    fixture.sites.release(&first);
+    try fixture.write("a.pdf", "changed");
+    {
+        const response = try get(portOf(&again), "/a.pdf", "");
+        defer response.deinit();
+        try testing.expectEqualStrings("changed", response.body());
+    }
+    fixture.sites.release(&again);
+    try testing.expect(!fixture.sites.serving(&again));
+    try expectNotListening(portOf(&again));
+    try testing.expect(fixture.sites.serving(&nested));
+    var fields: [512]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, fixture.events.of(.@"web_site.stopped", &fields), "\"reason\":\"closed\"") != null);
+
+    // One nobody ever showed stops without a word.
+    const unused = try fixture.sites.prepareAlone(fixture.workspace, "b.pdf", &fixture.cancelled);
+    fixture.sites.release(&unused);
+    try expectNotListening(portOf(&unused));
+    try testing.expectEqual(1, fixture.events.countOf(.@"web_site.stopped"));
+
+    // A Workspace that may no longer be read takes it along.
+    fixture.sites.revokeWorkspace(fixture.workspace);
+    try expectNotListening(portOf(&nested));
+    fixture.sites.release(&nested);
+    // No port was remembered for any of it.
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, "data/" ++ comptime config_file.Config.web_sites.fileName(), .{}));
+}
+
+test "web site: a passing port that is held or refused is passed over, a bounded number of times" {
+    const fixture = try Fixture.create(.{});
+    defer fixture.destroy();
+    try fixture.write("a.pdf", "a");
+    const Bind = struct {
+        var tries: usize = 0;
+        var free_after: usize = 0;
+        fn answer(port: u16) ?anyerror {
+            std.debug.assert(passing_ports.contains(port));
+            defer tries += 1;
+            if (tries >= free_after) return null;
+            return if (tries % 2 == 0) error.AddressInUse else error.AccessDenied;
+        }
+        fn broken(_: u16) ?anyerror {
+            tries += 1;
+            return error.SystemResources;
+        }
+    };
+    Bind.tries = 0;
+    Bind.free_after = 3;
+    fixture.sites.test_bind = Bind.answer;
+    const open = try fixture.sites.prepareAlone(fixture.workspace, "a.pdf", &fixture.cancelled);
+    // The system can hold one of its own as well.
+    try testing.expect(Bind.tries >= 4);
+    fixture.sites.release(&open);
+
+    Bind.tries = 0;
+    Bind.free_after = std.math.maxInt(usize);
+    try testing.expectError(error.FileOpenFailed, fixture.sites.prepareAlone(fixture.workspace, "a.pdf", &fixture.cancelled));
+    try testing.expectEqual(max_refused_ports, Bind.tries);
+    Bind.tries = 0;
+    fixture.sites.test_bind = Bind.broken;
+    try testing.expectError(error.FileOpenFailed, fixture.sites.prepareAlone(fixture.workspace, "a.pdf", &fixture.cancelled));
+    try testing.expectEqual(1, Bind.tries);
+    for (fixture.sites.live) |slot| try testing.expect(slot == null);
+    var fields: [1024]u8 = undefined;
+    const failed = fixture.events.of(.@"web_site.start_failed", &fields);
+    try testing.expect(std.mem.indexOf(u8, failed, "\"stage\":\"ports\"") != null and std.mem.indexOf(u8, failed, "\"stage\":\"bind\"") != null);
 }
 
 test "web site: a folder replaced by a file of its name is another site" {
