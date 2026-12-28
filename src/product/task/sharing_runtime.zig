@@ -274,7 +274,7 @@ pub const ReadPlacement = struct {
 };
 
 fn hasUnsavedRun(task: *const task_state.Task) bool {
-    for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return true;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.shared_copy == .unsaved) return true;
     return false;
 }
 
