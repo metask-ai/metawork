@@ -57,33 +57,31 @@ pub fn runPreparedTask(control: *product_control.Runtime, task_id: u64, input: p
 /// Advance the same direct input through the asynchronous catalog preparation.
 /// The final result is still the public Run result, including its error.
 pub fn runPreparedTaskOutcome(control: *product_control.Runtime, task_id: u64, input: product_control.TaskRunInput) !u64 {
-    const deadline: std.Io.Clock.Timestamp = .fromNow(fixtureIo(), .{ .raw = .fromSeconds(30), .clock = .awake });
-    while (std.Io.Clock.Timestamp.now(fixtureIo(), .awake).compare(.lt, deadline)) {
+    var wakes = beginControlWait(control);
+    while (true) {
         return control.runTask(task_id, input) catch |err| switch (err) {
             error.CatalogLoading => {
                 try control.drainAgentEvents();
-                try std.Io.sleep(fixtureIo(), .fromMilliseconds(1), .awake);
+                try wakes.next();
                 continue;
             },
             else => return err,
         };
     }
-    return error.TestUnexpectedResult;
 }
 
 pub fn runPreparedTaskAtBinding(control: *product_control.Runtime, task_id: u64, binding_epoch: u64, input: product_control.TaskRunInput) !u64 {
-    const deadline: std.Io.Clock.Timestamp = .fromNow(fixtureIo(), .{ .raw = .fromSeconds(30), .clock = .awake });
-    while (std.Io.Clock.Timestamp.now(fixtureIo(), .awake).compare(.lt, deadline)) {
+    var wakes = beginControlWait(control);
+    while (true) {
         return control.runTaskAtBinding(task_id, binding_epoch, input) catch |err| switch (err) {
             error.CatalogLoading => {
                 try control.drainAgentEvents();
-                try std.Io.sleep(fixtureIo(), .fromMilliseconds(1), .awake);
+                try wakes.next();
                 continue;
             },
             else => return err,
         };
     }
-    return error.TestUnexpectedResult;
 }
 
 /// The catalog follows every Account commit, as the Application wires it.

@@ -10225,14 +10225,14 @@ test "new accepted input does not inherit an abandoned direct Run preparation" {
     // preparation, then leave without admitting that Run.
     probe.hold_queries.store(true, .release);
     var prepared = false;
-    for (0..30_000) |_| {
+    var prep_wakes = beginControlWait(&control);
+    while (true) : (try prep_wakes.next()) {
         try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "abandoned request" }));
         try control.drainAgentEvents();
         if (control.testTask(task_id).?.skill_preparation != null) {
             prepared = true;
             break;
         }
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     try std.testing.expect(prepared);
     probe.hold_queries.store(false, .release);

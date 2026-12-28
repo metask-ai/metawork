@@ -78,6 +78,12 @@ function renderTask(task, turnStart, options = {}) {
     historyUnconfirmed = false,
     renderWaitingActions,
   } = options;
+  const onAnswerTurnStart =
+    "onAnswerTurnStart" in options
+      ? options.onAnswerTurnStart
+      : async () => true;
+  const onCancelTurnStart =
+    "onCancelTurnStart" in options ? options.onCancelTurnStart : () => {};
   return renderToStaticMarkup(
     createElement(
       I18nContext.Provider,
@@ -103,11 +109,21 @@ function renderTask(task, turnStart, options = {}) {
         onReviewFileChanges() {},
         onRespond() {},
         renderWaitingActions,
-        onAnswerTurnStart: async () => true,
-        onCancelTurnStart() {},
+        onAnswerTurnStart,
+        onCancelTurnStart,
       }),
     ),
   );
+}
+
+function counts(markup) {
+  return {
+    history: countOccurrences(markup, "正在确认上一次保存，稍后自动发送。"),
+    starting: countOccurrences(markup, "正在开始…"),
+    reading: countOccurrences(markup, "正在读取工作文件夹…"),
+    question: countOccurrences(markup, "暂时读不到工作文件夹"),
+    takeBack: countOccurrences(markup, "TakeBackBtn"),
+  };
 }
 
 function bubbleMarker(markup, operationId = "op-1") {
@@ -224,7 +240,7 @@ test("removing TurnStartCard while still waiting restores StartingLine without m
   assert.deepEqual(bubbleMarker(reading, "op-1"), bubbleMarker(after, "op-1"));
 });
 
-test("waitsForHistory keeps #814 message and actions", () => {
+test("waitsForHistory with reading shows only history text and take-back action, no reading card", () => {
   const task = makeTask("op-1");
   const markup = renderTask(
     task,
@@ -244,9 +260,80 @@ test("waitsForHistory keeps #814 message and actions", () => {
       renderWaitingActions: () => createElement("button", null, "TakeBackBtn"),
     },
   );
-  assert.equal(
-    countOccurrences(markup, "正在确认上一次保存，稍后自动发送。"),
-    1,
+  assert.deepEqual(counts(markup), {
+    history: 1,
+    starting: 0,
+    reading: 0,
+    question: 0,
+    takeBack: 1,
+  });
+});
+
+test("waitsForHistory with question shows only question card, then history text returns after answer", () => {
+  const task = makeTask("op-1");
+  const opts = {
+    historyUnconfirmed: true,
+    renderWaitingActions: () => createElement("button", null, "TakeBackBtn"),
+  };
+  const questionMarkup = renderTask(
+    task,
+    {
+      state: "question",
+      operationId: "op-1",
+      revision: "2",
+      projectUnreadable: true,
+      referencesUnresolved: false,
+      previousUnreturned: false,
+      projectReason: null,
+      globalReason: null,
+      skillSkipped: false,
+    },
+    opts,
   );
-  assert.equal(countOccurrences(markup, "TakeBackBtn"), 1);
+  assert.deepEqual(counts(questionMarkup), {
+    history: 0,
+    starting: 0,
+    reading: 0,
+    question: 1,
+    takeBack: 0,
+  });
+  const afterAnswer = renderTask(task, null, opts);
+  assert.deepEqual(counts(afterAnswer), {
+    history: 1,
+    starting: 0,
+    reading: 0,
+    question: 0,
+    takeBack: 1,
+  });
+});
+
+test("missing turnStart callbacks keep StartingLine instead of rendering nothing", () => {
+  const task = makeTask("op-1");
+  for (const state of ["reading", "question"]) {
+    const markup = renderTask(
+      task,
+      {
+        state,
+        operationId: "op-1",
+        revision: "1",
+        projectUnreadable: state === "question",
+        referencesUnresolved: false,
+        previousUnreturned: false,
+        projectReason: null,
+        globalReason: null,
+        skillSkipped: false,
+      },
+      {
+        onAnswerTurnStart: undefined,
+        onCancelTurnStart: undefined,
+      },
+    );
+    assert.deepEqual(counts(markup), {
+      history: 0,
+      starting: 1,
+      reading: 0,
+      question: 0,
+      takeBack: 0,
+    });
+  }
 });

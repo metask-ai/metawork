@@ -1239,6 +1239,12 @@ export function TaskContent({
   );
 
   const waitsForHistory = historyUnconfirmed && !isRunInFlight(task);
+  const turnStartCardVisible = Boolean(
+    turnStart &&
+    onAnswerTurnStart &&
+    onCancelTurnStart &&
+    !(waitsForHistory && turnStart.state === "reading"),
+  );
   // They change with every draft: only a message that has them is drawn again
   // for that.
   const waitingActions =
@@ -1254,6 +1260,12 @@ export function TaskContent({
         record.submission.receivedAtUnixMs,
         nowUnixMs,
       );
+      const turnStartReplacesLine =
+        turnStartCardVisible &&
+        turnStart !== null &&
+        turnStart !== undefined &&
+        (turnStart.state === "reading" || turnStart.state === "question") &&
+        turnStart.operationId === record.submission.operationId;
       return (
         <UserInputMessage
           key={record.submission.operationId}
@@ -1270,15 +1282,11 @@ export function TaskContent({
           notice={
             <>
               {record.state === "waiting" ? (
-                waitsForHistory ? (
+                turnStartReplacesLine ? null : waitsForHistory ? (
                   <StartingLine message="input.waiting_for_history">
                     {waitingActions?.(record)}
                   </StartingLine>
-                ) : turnStart &&
-                  (turnStart.state === "reading" ||
-                    turnStart.state === "question") &&
-                  turnStart.operationId ===
-                    record.submission.operationId ? null : (
+                ) : (
                   <StartingLine />
                 )
               ) : (
@@ -1428,6 +1436,7 @@ export function TaskContent({
       task?.compactBlocker,
       waitsForHistory,
       waitingActions,
+      turnStartCardVisible,
       turnStart?.state,
       turnStart?.operationId,
       onCompact,
@@ -2299,15 +2308,18 @@ export function TaskContent({
           </p>
         )}
         {plan?.after.map(renderOutside)}
-        {turnStart && onAnswerTurnStart && onCancelTurnStart && (
-          <TurnStartCard
-            key={`${turnStart.operationId}:${turnStart.revision}:${turnStart.state}`}
-            view={turnStart}
-            disabled={responseDisabled}
-            onAnswer={onAnswerTurnStart}
-            onCancel={onCancelTurnStart}
-          />
-        )}
+        {turnStartCardVisible &&
+          turnStart &&
+          onAnswerTurnStart &&
+          onCancelTurnStart && (
+            <TurnStartCard
+              key={`${turnStart.operationId}:${turnStart.revision}:${turnStart.state}`}
+              view={turnStart}
+              disabled={responseDisabled}
+              onAnswer={onAnswerTurnStart}
+              onCancel={onCancelTurnStart}
+            />
+          )}
         {!task &&
           localSubmissions?.map((entry) => (
             <Fragment key={`submission:${entry.operationId}`}>
