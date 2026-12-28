@@ -21710,6 +21710,61 @@ fn runInstructionTurn(control: *product_control.Runtime, task_id: u64, text: []c
     return run;
 }
 
+test "Reader wake alone advances a direct Run through turn preparation" {
+    const Probe = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn check(context: ?*anyopaque, io: std.Io, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+        }
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    var reader_wakes: ControlWakes = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    // Keep this counter separate from Agent and ordinary Control notifications:
+    // a missing Reader relay must leave the direct Run unable to advance.
+    configuration.turn_start_wake = .{ .context = &reader_wakes, .notify_fn = ControlWakes.changed };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer control.deinit();
+    var probe: Probe = .{};
+    control.turn_start_reads.ops.context = &probe;
+    control.turn_start_reads.ops.probe_fn = Probe.check;
+    defer probe.release.set(std.testing.io);
+    try installControlExecution(&control);
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try waitInitialTaskCatalog(&control, task_id);
+    try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "start when the reader wakes" }));
+    try probe.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    var reader = reader_wakes.begin();
+    reader.deadline = .fromNow(std.testing.io, .{ .raw = .fromSeconds(30), .clock = .awake });
+    probe.release.set(std.testing.io);
+    const run_id = while (true) : (try reader.next()) {
+        try control.drainAgentEvents();
+        break control.runTask(task_id, .{ .text = "start when the reader wakes" }) catch |err| switch (err) {
+            error.CatalogLoading => continue,
+            else => return err,
+        };
+    };
+    try std.testing.expect(run_id != 0);
+    try std.testing.expect(reader_wakes.count.load(.acquire) > 0);
+}
+
 const TemporarilyUnreadableProject = struct {
     fn read(_: ?*anyopaque, _: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
         return .{ .observation = .{ .failed = .io_error }, .outcome = .{ .unreadable = .io_error }, .transient = true };

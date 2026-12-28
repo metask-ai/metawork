@@ -264,10 +264,9 @@ fn retryAfterFinishedTool(restored: bool) !void {
 
     try std.testing.expectEqual(.accepted, (try rig.control.recoverTaskRun(task_id, failed_id, "retry", .retry)).outcome);
     var started = rig.wakes.begin();
-    while (true) {
+    while (true) : (try started.next()) {
         try rig.turn();
         if (latestRun(task).id != failed_id) break;
-        try started.next();
     }
     const retried = try rig.settle(task_id, latestRun(task).id);
     try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(retried).?.outcome);

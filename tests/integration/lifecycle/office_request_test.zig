@@ -377,14 +377,13 @@ const Rig = struct {
     /// Waits for a Run newer than `after` to have its record, and returns it.
     fn waitRunAfter(self: *Rig, task_id: u64, after: u64) !u64 {
         var wait = self.wakes.begin();
-        while (true) {
+        while (true) : (try wait.next()) {
             try self.turn();
             var newest: u64 = 0;
             for (self.task(task_id).durable.runs) |entry| if (entry) |run| {
                 newest = @max(newest, run.id);
             };
             if (newest > after) return newest;
-            try wait.next();
         }
     }
 
