@@ -5022,13 +5022,13 @@ test "execution owner shutdown closes the STDIO connection its process opened" {
     if (!completed) {
         mcp_platform.testing.releaseIgnoredClose();
         done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
-            std.posix.kill(-spawned_pid.load(.acquire), .KILL) catch {};
+            if (@import("builtin").os.tag == .macos) std.posix.kill(-spawned_pid.load(.acquire), .KILL) catch {};
             std.process.exit(1);
         };
     }
     worker.join();
     if (!completed) {
-        std.posix.kill(-spawned_pid.load(.acquire), .KILL) catch {};
+        if (@import("builtin").os.tag == .macos) std.posix.kill(-spawned_pid.load(.acquire), .KILL) catch {};
         std.process.exit(1);
     }
     const deadline = std.Io.Clock.awake.now(std.testing.io).toMilliseconds() + 500;
@@ -5037,7 +5037,7 @@ test "execution owner shutdown closes the STDIO connection its process opened" {
     if (mcp_platform.testing.ignored_close_count.load(.acquire) == 0) {
         // A missing shutdown-to-close wire must fail as an ordinary test
         // process exit; Owner.deinit would assert on its still-open handle.
-        std.posix.kill(-spawned_pid.load(.acquire), .KILL) catch {};
+        if (@import("builtin").os.tag == .macos) std.posix.kill(-spawned_pid.load(.acquire), .KILL) catch {};
         std.process.exit(1);
     }
     mcp_platform.testing.releaseIgnoredClose();
@@ -5086,9 +5086,11 @@ fn verifyProtectedHttpDraft(control: *product_control.Runtime, registry: *Durabl
 const AdmissionAuth = enum { none, static, legacy_empty_header };
 
 fn closeTestPidExists(pid: i32) bool {
-    if (pid <= 0) return false;
-    std.posix.kill(pid, @enumFromInt(0)) catch return false;
-    return true;
+    if (@import("builtin").os.tag == .macos) {
+        if (pid <= 0) return false;
+        std.posix.kill(pid, @enumFromInt(0)) catch return false;
+        return true;
+    } else return false;
 }
 
 fn expectStuckCloseWarning(control: *product_control.Runtime, build: *mcp_platform.RuntimeBuild, server_id: []const u8) !void {

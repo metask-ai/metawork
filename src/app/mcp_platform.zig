@@ -1396,7 +1396,6 @@ const StdioContext = struct {
         stderr_task: std.Io.Future(void),
         job: if (builtin.os.tag == .windows) WindowsJob else void,
         reaper: child_reaper.Lease,
-        test_wait_status: if (builtin.is_test) ?c_int else void = if (builtin.is_test) null else {},
         dead: std.atomic.Value(bool) = .init(false),
 
         fn terminate(self: *Connection) void {
@@ -1440,7 +1439,6 @@ const StdioContext = struct {
                     child_reaper.pause();
                 }
                 const ended = self.reaper.done();
-                if (builtin.is_test) self.test_wait_status = self.reaper.status();
                 self.reaper.finish(ended);
                 self.child.id = null;
             } else self.reaper.abort();
@@ -3302,20 +3300,22 @@ pub const testing = if (builtin.is_test) struct {
         ignore_close_enabled.store(enabled, .release);
     }
     pub fn ignoreCloseSignal(pid: std.posix.pid_t) void {
-        if (builtin.os.tag != .macos) return;
-        if (!ignore_close_enabled.load(.acquire)) {
-            std.posix.kill(-pid, .KILL) catch {};
-            return;
+        if (builtin.os.tag == .macos) {
+            if (!ignore_close_enabled.load(.acquire)) {
+                std.posix.kill(-pid, .KILL) catch {};
+                return;
+            }
+            const index = ignored_close_count.fetchAdd(1, .acq_rel);
+            if (index < ignored_close_pids.len) ignored_close_pids[index].store(pid, .release);
         }
-        const index = ignored_close_count.fetchAdd(1, .acq_rel);
-        if (index < ignored_close_pids.len) ignored_close_pids[index].store(pid, .release);
     }
     pub fn releaseIgnoredClose() void {
-        if (builtin.os.tag != .macos) return;
-        const count = ignored_close_count.swap(0, .acq_rel);
-        for (ignored_close_pids[0..@min(count, ignored_close_pids.len)]) |*entry| {
-            const pid = entry.swap(0, .acq_rel);
-            if (pid > 0) std.posix.kill(-pid, .KILL) catch {};
+        if (builtin.os.tag == .macos) {
+            const count = ignored_close_count.swap(0, .acq_rel);
+            for (ignored_close_pids[0..@min(count, ignored_close_pids.len)]) |*entry| {
+                const pid = entry.swap(0, .acq_rel);
+                if (pid > 0) std.posix.kill(-pid, .KILL) catch {};
+            }
         }
     }
     /// The clock an HTTP client under test times its requests by. It runs with
@@ -3448,7 +3448,9 @@ const CloseLimitFixture = if (builtin.is_test) struct {
     }
 
     fn releaseChild(pid: TestPid) void {
-        std.posix.kill(-pid, .KILL) catch {};
+        if (builtin.os.tag == .macos) {
+            std.posix.kill(-pid, .KILL) catch {};
+        }
     }
 
     fn waitForReap(io: std.Io, before: usize) !void {
@@ -3833,9 +3835,7 @@ test "MCP process observations distinguish missing executable from started STDIO
     try std.testing.expect(StdioContext.pumpExchange(connection, &.{}, &sink) == .completed);
     try std.testing.expectEqual(mcp_configuration.ProcessFact.stdio_closed, slot.snapshot().fact);
     // EOF is a pipe fact; it did not turn into a fabricated exit status.
-    connection.terminate();
-    const status = connection.test_wait_status orelse return error.TestExpectedExitStatus;
-    try std.testing.expectEqual(@as(c_int, 7), (status >> 8) & 0xff);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 7 }, try connection.child.wait(std.testing.io));
 }
 
 test "MCP concurrent connections close independently" {

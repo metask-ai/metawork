@@ -87,7 +87,6 @@ const State = struct {
     armed: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
     wait_failed_logged: std.atomic.Value(bool) = .init(false),
-    status: std.atomic.Value(c_int) = .init(-1),
     idle_waiting: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
     idle_pause_calls: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {},
     // OS-owned blocking state remains valid after the App and its Io are gone.
@@ -186,12 +185,6 @@ pub const Lease = struct {
         return self.state.done.load(.acquire);
     }
 
-    pub fn status(self: *const Lease) ?c_int {
-        if (!self.done()) return null;
-        const value = self.state.status.load(.acquire);
-        return if (value == -1) null else value;
-    }
-
     pub fn setTestWindowsWait(self: *Lease, wait: ?*const fn (windows.HANDLE, u32) u32) void {
         if (builtin.is_test) self.state.test_wait_windows = wait;
     }
@@ -283,7 +276,6 @@ fn monitorPosix(state: *State, pid: Pid) void {
     while (true) {
         const result = posixWait(state, pid, &status, std.c.W.NOHANG);
         if (result.waited == pid) {
-            state.status.store(status, .release);
             return;
         }
         if (result.waited < 0 and result.err != .INTR) {
@@ -299,7 +291,6 @@ fn monitorPosix(state: *State, pid: Pid) void {
     while (true) {
         const result = posixWait(state, pid, &status, 0);
         if (result.waited == pid) {
-            state.status.store(status, .release);
             return;
         }
         if (result.waited < 0 and result.err != .INTR) {
