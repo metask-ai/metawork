@@ -3653,7 +3653,7 @@ const earlierOutput = {
   runId: "2",
 };
 
-test("inline reply files precede the all-outputs link, which leads only to outputs the reply does not show", () => {
+test("completed replies link to all outputs below their files, even for a single output", () => {
   const file = {
     id: "output-1",
     displayPath: "result.png",
@@ -3667,7 +3667,6 @@ test("inline reply files precede the all-outputs link, which leads only to outpu
     conversationOutputs: [earlierOutput, { ...file, runId: completed.id }],
   });
   const options = { outputsEnabled: true, onShowOutputs() {} };
-  // All there is shows in the reply already: the list would repeat it.
   const alone = render(
     taskContentElement(
       { ...value, conversationOutputs: value.conversationOutputs.slice(1) },
@@ -3676,9 +3675,12 @@ test("inline reply files precede the all-outputs link, which leads only to outpu
     ),
   );
   assert.ok(alone.container.querySelector("[data-output-id]"));
-  assert.ok(alone.container.querySelector(".run-outputs-link") === null);
+  assert.equal(
+    alone.container.querySelector(".run-outputs-link")?.textContent,
+    "View all outputs (1)",
+  );
   cleanup();
-  // A working turn has no link either, whatever came before it.
+  // A working turn has no link, whatever came before it.
   const working = render(
     taskContentElement(
       {
@@ -13101,7 +13103,6 @@ test("the conversation outputs link shows the file list without tabs until a pre
   };
   fixture.snapshot.capabilities.typedOutputs = true;
   fixture.snapshot.tasks[0].conversationOutputs = [
-    earlierOutput,
     { ...output, runId: fixture.snapshot.tasks[0].runs[0].id },
   ];
   fixture.snapshot.tasks[0].runs[0].outputs = [output];
@@ -13112,7 +13113,7 @@ test("the conversation outputs link shows the file list without tabs until a pre
     screen.queryByRole("button", { name: "Browse working directory files" }),
     null,
   );
-  fireEvent.click(screen.getByRole("button", { name: "View all outputs (2)" }));
+  fireEvent.click(screen.getByRole("button", { name: "View all outputs (1)" }));
   const panel = within(document.getElementById("task-panel"));
   assertOutputsWithoutTabs(panel);
   assert.equal(listings, 0);

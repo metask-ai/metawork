@@ -2599,11 +2599,10 @@ const RunExchange = memo(function RunExchange({
   const lastDeliveryEntry = [...readingFlow]
     .reverse()
     .find(isDelivery)?.identity;
-  // It leads to what the reply does not show already: other turns' outputs.
   const outputsEntry = outputsEnabled &&
     run.terminal !== null &&
     run.outputs.length > 0 &&
-    outputsCount > run.outputs.length &&
+    outputsCount > 0 &&
     onShowOutputs && (
       <button
         type="button"
