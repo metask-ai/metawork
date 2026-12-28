@@ -1303,8 +1303,6 @@ const WindowsJob = struct {
     extern "kernel32" fn ResumeThread(windows.HANDLE) callconv(.winapi) u32;
     extern "kernel32" fn TerminateJobObject(windows.HANDLE, u32) callconv(.winapi) i32;
     extern "kernel32" fn TerminateProcess(windows.HANDLE, u32) callconv(.winapi) i32;
-    extern "kernel32" fn WaitForSingleObject(windows.HANDLE, u32) callconv(.winapi) u32;
-    extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 
     fn init() error{JobUnavailable}!WindowsJob {
         const handle = CreateJobObjectW(null, null) orelse return error.JobUnavailable;
@@ -1414,10 +1412,10 @@ const StdioContext = struct {
                     if (caller_owns_handle) {
                         while (true) {
                             const remaining = remainingCloseMs(io, deadline);
-                            const waited = if (builtin.is_test) if (self.context.test_wait_windows) |wait| wait(handle, @min(remaining, 10)) else WindowsJob.WaitForSingleObject(handle, @min(remaining, 10)) else WindowsJob.WaitForSingleObject(handle, @min(remaining, 10));
+                            const waited = if (builtin.is_test) if (self.context.test_wait_windows) |wait| wait(handle, @min(remaining, 10)) else child_reaper.waitProcess(handle, @min(remaining, 10)) else child_reaper.waitProcess(handle, @min(remaining, 10));
                             if (waited == 0) break;
                             if (waited != 0x102) {
-                                self.reaper.noteWaitFailure(self.reaper.elapsed(), WindowsJob.GetLastError());
+                                self.reaper.noteWaitFailure(self.reaper.elapsed(), child_reaper.lastWaitError());
                                 break;
                             }
                             if (remaining == 0) break;
@@ -1576,10 +1574,10 @@ const StdioContext = struct {
                 if (caller_owns_handle) {
                     while (true) {
                         const remaining = remainingCloseMs(self.io, deadline);
-                        const waited = WindowsJob.WaitForSingleObject(handle, @min(remaining, 10));
+                        const waited = child_reaper.waitProcess(handle, @min(remaining, 10));
                         if (waited == 0) break;
                         if (waited != 0x102) {
-                            reaper.noteWaitFailure(reaper.elapsed(), WindowsJob.GetLastError());
+                            reaper.noteWaitFailure(reaper.elapsed(), child_reaper.lastWaitError());
                             break;
                         }
                         if (remaining == 0) break;
