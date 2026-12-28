@@ -13589,9 +13589,15 @@ test "File Preview resolves a reference and a Workspace path by one rule" {
     // Only a directory may be the root.
     _ = try control.resolveDirectory(testWorkspacePath(3, 1, ""));
 
+    const targets = [_]FileTarget{ by_reference, by_path };
+    // A Session that is let go takes no file with it.
+    task.runtime.close_requested = true;
+    for (targets) |target| try std.testing.expect(expected.eql(try control.resolveFileTarget(target, &scratch)));
+    _ = try control.resolveDirectory(testWorkspacePath(3, 1, ""));
+    task.runtime.close_requested = false;
+
     // Every fact that held at admission is asked again at completion, so each
     // one has to turn the answer by itself.
-    const targets = [_]FileTarget{ by_reference, by_path };
     task.deletion = .deleting;
     try std.testing.expectError(error.UnknownFile, control.resolveFileTarget(by_reference, &scratch));
     try std.testing.expectError(error.RestrictedFile, control.resolveFileTarget(by_path, &scratch));

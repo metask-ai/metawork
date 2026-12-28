@@ -263,7 +263,6 @@ export function useTaskPanel({
   );
   const workspaceFilesAvailable = Boolean(
     task &&
-    task.lifecycle === "open" &&
     task.deletionStatus === "idle" &&
     workspace?.authorization === "available" &&
     !workspace.redacted &&

@@ -3232,9 +3232,11 @@ pub const Runtime = struct {
         for (self.tasks) |entry| if (entry) |task| try out.append(allocator, task.durable.id);
     }
 
+    /// Whether the Task still reads the files of a Workspace. That its Session
+    /// closes changes nothing: an idle one is let go while its Task stays open.
     pub fn workspaceFileTaskMatches(self: *const Runtime, task_id: u64, workspace_id: u64) bool {
         const task = self.findConst(task_id) orelse return false;
-        return task.deletion == .idle and !task.runtime.close_requested and task.durable.workspace_id == workspace_id;
+        return task.deletion == .idle and task.durable.workspace_id == workspace_id;
     }
 
     pub fn runAdmissionFacts(self: *const Runtime, task_id: u64) error{ UnknownTask, TaskClosing }!struct {

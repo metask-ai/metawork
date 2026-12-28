@@ -31,8 +31,7 @@ export function useTaskPanelTarget(
   function authorizedTab(tab: TaskPanelTab) {
     if (tab.kind !== "workspace" && tab.kind !== "output") return true;
     return (
-      task?.lifecycle === "open" &&
-      task.deletionStatus === "idle" &&
+      task?.deletionStatus === "idle" &&
       workspace?.authorization === "available" &&
       !workspace.redacted &&
       workspace.id === task.workspaceId &&

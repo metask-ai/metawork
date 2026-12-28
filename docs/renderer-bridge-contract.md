@@ -431,7 +431,7 @@ Scheduled Task projection 每项另带 `admission`，精确取 `runnable | waiti
 | 事实 | reference | output | workspace |
 | --- | --- | --- | --- |
 | Task 不存在或正在删除 | `missing` | `missing` | `restricted` |
-| Task 正在关闭 | 不影响 | 不影响 | `restricted` |
+| Task 正在关闭 | 不影响 | 不影响 | 不影响 |
 | Run 不存在或已被取代、引用或成果不存在 | `missing` | `missing` | — |
 | 采用的工作区 | Task 记录的 id、epoch 与根 | 同 reference | 请求的 id 与 epoch；工作区不存在为 `missing`，epoch 与当前不符或不属于该 Task 为 `restricted` |
 | 工作区未授权，或 epoch、根与当前不一致 | `restricted` | `restricted` | `restricted` |
