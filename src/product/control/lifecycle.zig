@@ -194,6 +194,7 @@ pub fn advanceTaskInputs(self: *Runtime) void {
     task_driver.drive(self);
     // A first Run admitted here asks for its title now, beside the Run.
     self.syncAutomaticTitleJobs();
+    self.flushDeferredMcpRetryNoFail();
 }
 
 pub fn reapTaskInputResources(self: *Runtime) void {
