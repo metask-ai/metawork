@@ -3764,8 +3764,9 @@ test "MCP independent STDIO connection opens while an old child remains" {
 fn testingCloseTwoSlow(io: std.Io) !void {
     if (builtin.os.tag != .macos) return;
     try std.testing.expect(shutdown_close_deadline_ms.load(.acquire) != 0);
-    beginShutdownCloseWithLimit(io, 60);
+    // The shared deadline starts below; an earlier reaper must not spend it.
     try CloseLimitFixture.waitForReap(io, 0);
+    beginShutdownCloseWithLimit(io, 60);
     const before = child_reaper.activeCount();
     const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
     var context = try ProcessFixture.context(io, &argv);
