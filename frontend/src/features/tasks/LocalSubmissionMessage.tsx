@@ -3,6 +3,8 @@ import type { MessageQuote } from "../../contracts/message-quotes.ts";
 import { MessageQuotes } from "../../components/QuoteCard.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
+import { MessageInfoBar } from "./MessageInfoBar.tsx";
+import { StartingLine } from "./RunProcess.tsx";
 import {
   MessageText,
   SkillMessageBody,
@@ -63,21 +65,23 @@ export function LocalSubmissionMessage({
     <UserInputMessage
       className="local-input-submissions"
       operationId={entry.operationId}
+      // It has the height the Host's record of the message will have.
+      footer={<MessageInfoBar role="user" />}
       notice={
         <>
-          <p className="projection-note">
-            {t(
-              entry.state === "submitting"
-                ? "input.submitting"
-                : entry.state === "accepted"
-                  ? "input.waiting"
-                  : entry.state === "unknown"
-                    ? "input.unknown"
-                    : entry.state === "cancelled"
-                      ? "input.cancelled"
-                      : "input.unexecuted",
-            )}
-          </p>
+          {entry.state === "submitting" || entry.state === "accepted" ? (
+            <StartingLine />
+          ) : (
+            <p className="projection-note">
+              {t(
+                entry.state === "unknown"
+                  ? "input.unknown"
+                  : entry.state === "cancelled"
+                    ? "input.cancelled"
+                    : "input.unexecuted",
+              )}
+            </p>
+          )}
           {entry.reason && (
             <p className="projection-note">
               {t(`mutation.reason.${entry.reason}` as MessageId, {

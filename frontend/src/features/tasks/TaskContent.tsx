@@ -60,6 +60,7 @@ import {
   runMessageReadingId,
 } from "./conversation-rail.ts";
 import type {
+  WaitingInputView,
   FileReferenceView,
   MediaTarget,
   MessageIdentity,
@@ -92,12 +93,13 @@ import { Button } from "../../components/ui/button.tsx";
 import { useAutosizeTextarea } from "../../components/ui/textarea.tsx";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
-import { isRunInFlight } from "../../stores/selectors.ts";
+import { isRunInFlight, startingInput } from "../../stores/selectors.ts";
 import {
   RunProcess,
   RunStage,
   RunStageAnnouncement,
   RunElapsed,
+  StartingLine,
 } from "./RunProcess.tsx";
 import { liveTarget } from "./live-line.ts";
 import {
@@ -787,6 +789,8 @@ type TaskContentProps = {
   onDiscardInputRetry?: (taskId: string, operationId: string) => void;
   /** Deletes a message the user stopped before it started. */
   onDeleteInput?: (taskId: string, operationId: string) => void;
+  /** What can be done about a message that waits for the history. */
+  renderWaitingActions?: (input: WaitingInputView) => ReactNode;
   /**
    * Replaces one earlier message and reruns the conversation from it. The
    * text is this run's own recorded input as the user edited it; nothing here
@@ -914,6 +918,7 @@ export function TaskContent({
   onReviewFileChanges: onReviewFileChangesProp,
   onRespond,
   renderPendingUi,
+  renderWaitingActions,
   localSubmissions,
   history,
   runManifest = emptyManifest,
@@ -1222,6 +1227,10 @@ export function TaskContent({
   );
 
   const waitsForHistory = historyUnconfirmed && !isRunInFlight(task);
+  // They change with every draft: only a message that has them is drawn again
+  // for that.
+  const waitingActions =
+    waitsForHistory && startingInput(task) ? renderWaitingActions : undefined;
   const renderSubmission = useCallback(
     (record: ReadingSubmission) => {
       // The reading plan places later Run inputs at their submission anchors.
@@ -1248,17 +1257,23 @@ export function TaskContent({
           }
           notice={
             <>
-              <p className="projection-note">
-                {t(
-                  record.state === "waiting"
-                    ? waitsForHistory
-                      ? "input.waiting_for_history"
-                      : "input.waiting"
-                    : record.state === "cancelled"
+              {record.state === "waiting" ? (
+                <StartingLine
+                  message={
+                    waitsForHistory ? "input.waiting_for_history" : undefined
+                  }
+                >
+                  {waitingActions?.(record)}
+                </StartingLine>
+              ) : (
+                <p className="projection-note">
+                  {t(
+                    record.state === "cancelled"
                       ? "input.cancelled"
                       : "input.unexecuted",
-                )}
-              </p>
+                  )}
+                </p>
+              )}
               {record.reason && record.state === "failed" && (
                 <p className="projection-note">
                   {t(`mutation.reason.${record.reason}` as MessageId, {
@@ -1396,6 +1411,7 @@ export function TaskContent({
       taskTitle,
       task?.compactBlocker,
       waitsForHistory,
+      waitingActions,
       onCompact,
       onInspectDraft,
       responseDisabled,
@@ -1438,7 +1454,8 @@ export function TaskContent({
       opening.current.clear();
     }
     if (!task || !taskId) {
-      node.scrollTop = 0;
+      // Only a message whose Task is still to be made reads here.
+      node.scrollTop = node.scrollHeight;
       placed(node);
       setShowJumpLatest(false);
       previousTaskId.current = null;

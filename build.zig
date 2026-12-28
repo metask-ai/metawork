@@ -484,11 +484,12 @@ pub fn build(b: *std.Build) void {
     const shared_renderer_options = b.addOptions();
     shared_renderer_options.addOption([]const u8, "app_path", b.pathFromRoot("tests/fixtures/renderer_app.mjs"));
     shared_renderer_options.addOption([]const u8, "commands_path", b.pathFromRoot("tests/fixtures/renderer_commands.mjs"));
+    shared_renderer_options.addOption([]const u8, "pages_path", b.pathFromRoot("tests/fixtures/renderer_pages.mjs"));
     shared_session_cases.addOptions("shared_renderer_options", shared_renderer_options);
     const shared_session_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-shared-session", .root_module = shared_session_cases }));
     // What the interface is made of, and a server that is started, are no input
     // of the build otherwise.
-    for ([_][]const u8{ "tests/fixtures/host_bridge.mjs", "tests/fixtures/renderer_app.mjs", "tests/fixtures/renderer_commands.mjs", "tests/fixtures/mcp_server.mjs", "frontend/src/contracts/decode-contracts.ts", "frontend/src/features/composer/hooks/submission.ts" }) |path|
+    for ([_][]const u8{ "tests/fixtures/host_bridge.mjs", "tests/fixtures/renderer_app.mjs", "tests/fixtures/renderer_commands.mjs", "tests/fixtures/renderer_pages.mjs", "tests/fixtures/mcp_server.mjs", "frontend/src/contracts/decode-contracts.ts", "frontend/src/features/composer/hooks/submission.ts" }) |path|
         shared_session_tests.addFileInput(b.path(path));
     b.step("test-shared-session", "Run canonical Core, Product and a real history over Tasks kept in the shared sessions directory against a local provider").dependOn(&shared_session_tests.step);
     artifacts.tests.step.dependOn(&shared_session_tests.step);

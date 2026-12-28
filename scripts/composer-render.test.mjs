@@ -1998,8 +1998,8 @@ test("a waiting retry reads as Retry in the queue and can only be removed", () =
   );
 });
 
-test("the first queued message says that it waits for the history, where that is what it waits for", () => {
-  const list = (historyUnconfirmed, phase = "queued", runInFlight = false) =>
+test("no turn is stopped for a queued message while it is unknown whether the history was saved", () => {
+  const interrupts = (historyUnconfirmed) =>
     renderToStaticMarkup(
       createElement(
         I18nContext.Provider,
@@ -2022,30 +2022,15 @@ test("the first queued message says that it waits for the history, where that is
             input: { kind: "text", text: operationId, redacted: false },
             state: "waiting",
             reason: null,
-            queue: { phase, insertBlocker: null, insertNotice: null },
+            queue: { phase: "queued", insertBlocker: null, insertNotice: null },
           })),
           draft: { kind: "text", quotes: [], text: "" },
           draftOf: () => null,
           historyUnconfirmed,
-          runInFlight,
           onAction() {},
         }),
       ),
-    );
-  const note = translate("en-US", "input.waiting_for_history");
-  const said = list(true).split(note);
-  assert.equal(said.length, 2);
-  assert.match(said[0], />first</);
-  assert.doesNotMatch(said[0], />second</);
-  for (const html of [
-    list(false),
-    list(true, "starting"),
-    list(true, "queued", true),
-  ])
-    assert.ok(!html.includes(note));
-  // While a Run is in flight, that is why it is not stopped for one of them.
-  const interrupts = (html) =>
-    html
+    )
       .match(/<button[^>]*>/g)
       .filter((button) =>
         button.includes(
@@ -2054,7 +2039,7 @@ test("the first queued message says that it waits for the history, where that is
       );
   const held = translate("en-US", "queue.interrupt_history_unconfirmed");
   for (const unconfirmed of [false, true]) {
-    const buttons = interrupts(list(unconfirmed, "queued", true));
+    const buttons = interrupts(unconfirmed);
     assert.equal(buttons.length, 2);
     for (const button of buttons) {
       assert.equal(button.includes(`title="${held}"`), unconfirmed);

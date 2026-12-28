@@ -51,6 +51,7 @@ export const rendererOwnedErrorNames = [
   "PreviewCapacityError",
   "PreviewImageSecurityError",
   "RendererBridgeContractError",
+  "TaskDetailContractError",
   "AppScopeSupersededError",
 ] as const;
 export const approvalFailureReasons = [

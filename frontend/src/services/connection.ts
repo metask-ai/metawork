@@ -30,8 +30,9 @@ export type AppConnectionCallbacks = {
   onGeneration?: (generation: string) => void;
   /**
    * A fault for the log, which the window does not detail: the one that
-   * began an outage of a trusted view (once per outage), and a contract
-   * failure.
+   * began an outage of a trusted view (once per outage), a contract failure,
+   * and each time the content of a Task was refused, which is once when it is
+   * opened and once for every retry.
    */
   onFault?: (fault: unknown) => void;
   onSecurityInvalidated?: (securityEpoch: string, generation: string) => void;
@@ -456,6 +457,7 @@ export class AppConnection {
         BigInt(error.securityEpoch) === securityAtStart &&
         BigInt(error.revision) >= target
       ) {
+        this.callbacks.onFault?.(error);
         // No part of this read committed. A fresh global read must stand on
         // its own and cannot acknowledge waiters for the rejected scope.
         if (BigInt(error.revision) > state.requested)

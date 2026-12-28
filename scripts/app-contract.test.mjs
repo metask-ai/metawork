@@ -938,7 +938,7 @@ function endedFixture(phase, ended) {
   return value;
 }
 
-test("process groups require bounded counts, consistent results, their last step and sampled thinking duration", () => {
+test("process groups require consistent counts and results, their last step and sampled thinking duration", () => {
   const view = productViewFixture(fixture);
   const lastTool = {
     order: "21",
@@ -971,13 +971,27 @@ test("process groups require bounded counts, consistent results, their last step
     decodeScopedSnapshot(view).taskPage.task.runs[0].process.segments,
     [group],
   );
+  // However many calls there are between two texts, they are one group.
+  for (const read of [18, 57]) {
+    const lastOrder = String(read + 4);
+    const long = {
+      ...group,
+      lastOrder,
+      tools: { read, write: 1, edit: 2 },
+      lastTool: { ...lastTool, order: lastOrder },
+    };
+    process.segments = [long];
+    assert.deepEqual(
+      decodeScopedSnapshot(view).taskPage.task.runs[0].process.segments,
+      [long],
+    );
+  }
   // Too many changed files to name: only their number is known.
   process.segments = [
     { ...group, completed: { read: 9, write: 1, edit: 2 }, changedFiles: [] },
   ];
   assert.doesNotThrow(() => decodeScopedSnapshot(view));
   for (const change of [
-    { tools: { read: 18, write: 1, edit: 2 } },
     { lastTool: null },
     { lastTool: { ...lastTool, kind: "bash" } },
     { lastTool: { ...lastTool, order: "22" } },
@@ -5862,8 +5876,16 @@ test("active input shared fixture preserves exact receipts and adoption history"
     terminal: terminal("failed"),
   });
   assert.throws(() => decodeAppSnapshot(failedSource));
+  // An edited message replaced the turn it went into, so no page has that Run.
   transferred.tasks[0].runs.pop();
-  assert.throws(() => decodeAppSnapshot(transferred));
+  Object.assign(transferred.tasks[0], {
+    currentRunId: "0",
+    currentRunPhase: null,
+    activeOperation: null,
+  });
+  assert.deepEqual(decodeAppSnapshot(transferred), transferred);
+  sourceRun.additionalInputs[0].transferredToRunId = "1";
+  assert.throws(() => decodeAppSnapshot(transferred), /later Run/);
   assert.throws(() => decodeSendInputResult(wire.accepted, "1", "other"));
   assert.throws(() =>
     decodeSendInputResult(
