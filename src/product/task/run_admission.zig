@@ -343,6 +343,7 @@ fn rewindFor(self: *Runtime, task: *task_state.Task, access: *task_agent_session
         if (err == error.SessionNotIdle) return error.TaskBusy;
         // Core may have done it all the same.
         task.shared_tail = null;
+        task.shared_unconfirmed = null;
         if (task.runtime.attached()) |attached| attached.health = .session_poisoned;
         return err;
     };
@@ -954,6 +955,7 @@ pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edit
     // What is still read of the shared copy is of before. The binding cannot
     // tell: a turn that was never counted there leaves it as it is.
     task.shared_tail = null;
+    task.shared_unconfirmed = null;
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
         if (run.id == by_run_id or task_policy.runSuperseded(task, run)) continue;

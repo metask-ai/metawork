@@ -2560,6 +2560,9 @@ pub const Task = struct {
     /// being read, not whether it waits for that (control/shared_tail.zig).
     shared_tail: ?SharedTail = null,
     shared_tail_reading: bool = false,
+    /// The last version MetaWork saved whose tail read failed. Runtime-only;
+    /// cleared everywhere `shared_tail` is invalidated or confirmed.
+    shared_unconfirmed: ?SharedTail = null,
     /// Since when a saved turn is there of which nothing was read, and when the
     /// reading under way began (`Runtime.shared_tail_ms`).
     shared_tail_unread_ms: ?i64 = null,

@@ -190,6 +190,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "planSharedOpening", .category = .query },
     .{ .name = "sharedFoldersUsed", .category = .query },
     .{ .name = "placeSharedRead", .category = .query },
+    .{ .name = "confirmUnconfirmedShared", .category = .command },
     .{ .name = "openSharedAt", .category = .command },
     .{ .name = "startSharedConfirm", .category = .command },
     .{ .name = "startSharedAdoption", .category = .command },

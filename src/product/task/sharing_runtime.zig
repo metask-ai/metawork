@@ -273,6 +273,11 @@ pub const ReadPlacement = struct {
     after_run: ?u64,
 };
 
+fn hasUnsavedRun(task: *const task_state.Task) bool {
+    for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return true;
+    return false;
+}
+
 /// Where what a viewer read belongs, by the same rules as `takeOver`
 /// (`adoption.adopt`). Returns null when the reading cannot be placed without
 /// guessing, so the caller shows what it read as-is.
@@ -282,28 +287,46 @@ pub fn placeRead(
     content_id: []const u8,
     count: u64,
     first: u64,
-    own_tail_same: bool,
+    before_digest: ?[32]u8,
     turns: []const adoption.Turn,
-    last_writer: adoption.Writer,
 ) std.mem.Allocator.Error!?ReadPlacement {
     const binding = task.durable.shared.bindingConst() orelse return null;
+    const unconfirmed = task.shared_unconfirmed orelse task.shared_tail;
+    // Already confirmed conversations need no main-thread placement pass.
+    if (binding.own != null and unconfirmed == null) return null;
+
+    const exact_own = if (unconfirmed) |*saved| exact: {
+        if (!std.mem.eql(u8, &binding.session_id, &saved.session_id)) break :exact false;
+        if (!std.mem.eql(u8, saved.content_id.slice(), content_id) or saved.count != count) break :exact false;
+        if (hasUnsavedRun(task)) break :exact false;
+        if (binding.own) |own| {
+            const before = if (saved.before) |*known| known else break :exact false;
+            if (own.count != before.count or !std.meta.eql(own.tail_digest, before.tail_digest)) break :exact false;
+            if (!std.mem.eql(u8, own.content_id, saved.content_id.slice()) and !std.mem.eql(u8, own.content_id, before.content_id.slice())) break :exact false;
+        } else if (saved.before != null) break :exact false;
+        break :exact true;
+    } else false;
+
     const own_count = if (binding.own) |own| own.count else 0;
     if (first > own_count) return null;
-    const unchanged = if (binding.own) |own| std.mem.eql(u8, own.content_id, content_id) else false;
-    const tail: adoption.Tail = if (binding.own) |own| (if (unchanged)
-        .same
-    else if (own.tail_digest == null)
-        .unknown
-    else if (own_tail_same)
-        .same
-    else
-        .changed) else .same;
+
+    const tail: adoption.Tail = if (binding.own) |own| tail: {
+        if (exact_own) break :tail .same;
+        if (std.mem.eql(u8, own.content_id, content_id)) break :tail .same;
+        const expected = own.tail_digest orelse break :tail .unknown;
+        const found = before_digest orelse return null;
+        if (!std.mem.eql(u8, &expected, &found)) return null;
+        break :tail .same;
+    } else .same;
+
     if (tail == .unknown and own_count > 0 and first > 0) return null;
-    if (tail == .changed and first > 0) return null;
 
     var arena: std.heap.ArenaAllocator = .init(allocator);
     defer arena.deinit();
     const runs = try ownRuns(arena.allocator(), task, .transcript, null);
+    if (!exact_own) {
+        if (binding.own) |own| if (count == own.count and (first > 0 or !adoption.turnsKept(runs, turns, own.count))) return null;
+    }
     var result = try adoption.adopt(allocator, .{
         .way = .transcript,
         .runs = runs,
@@ -311,7 +334,10 @@ pub fn placeRead(
         .own_tail = tail,
         .count = count,
         .turns = turns,
-        .last_writer = if (unchanged) .metawork else last_writer,
+        // Only trust `.metawork` when this exact `content_id` is the version
+        // MetaWork itself wrote. Otherwise treat the last writer as someone
+        // else so a regenerated answer is never hidden.
+        .last_writer = if (exact_own) .metawork else .other,
         .placed_after = if (task.durable.foreign_segments.getLastOrNull()) |last| last.after_run_id orelse 0 else 0,
         .placed_to = if (task.durable.foreign_segments.getLastOrNull()) |last| last.last_message +| 1 else 0,
     });
@@ -380,6 +406,7 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
     try task.durable.foreign_segments.ensureUnusedCapacity(allocator, result.segments.len);
     // What fails has failed; from here on everything is taken.
     task.shared_tail = null;
+    task.shared_unconfirmed = null;
     task.shared_tail_unread_ms = null;
     task.shared_boundary_before = null;
     if (turns.count != 0 or way != .fresh)

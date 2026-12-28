@@ -891,7 +891,11 @@ fn settle(self: *Runtime, job: *Job) bool {
                 return false;
             }
             var after_run = now.last_run;
-            placeReadContent(self, done.target.task_id, &now, &done.plan, content.?, &after_run);
+            placeReadContent(self, done.target.task_id, &now, content.?, &after_run);
+            if (content.?.tail) |tail_digest| {
+                if (self.task_runtime.confirmUnconfirmedShared(done.target.task_id, content.?.content_id, content.?.total, tail_digest))
+                    self.history_writer.noteDurableChange();
+            }
             const kept = keep(self, entry, job.arena.state, content.?, shown.?, done.plan.own, after_run) catch {
                 _ = shared_tasks.send(self, done.target.task_id, .read_failed);
                 return false;
@@ -964,14 +968,11 @@ fn holderOf(observation: facts.Observation) ?sharing.shown.Product {
 /// Trims messages that `adoption.adopt` already recognizes as MetaWork's own
 /// saved Runs, as when a turn was saved before its last message was read.
 /// Leaves `content` as it was read when it cannot be placed without guessing.
-fn placeReadContent(self: *Runtime, task_id: u64, now: *const SharedTarget, plan: *const reading.Plan, content: *reading.Content, after_run: *?u64) void {
+fn placeReadContent(self: *Runtime, task_id: u64, now: *const SharedTarget, content: *reading.Content, after_run: *?u64) void {
     if (content.continues or content.rewritten or content.messages.len == 0) return;
+    if (now.own_count != null and !now.has_unconfirmed) return;
     const own_count = now.own_count orelse 0;
     if (content.first > own_count) return;
-    const own_tail_same = if (plan.own) |plan_own|
-        plan_own.count == own_count and now.own_tail != null and std.meta.eql(plan_own.tail, now.own_tail)
-    else
-        false;
     var turns: std.ArrayList(sharing.adoption.Turn) = .empty;
     defer turns.deinit(self.allocator);
     for (content.messages) |message| if (message.starts_turn) {
@@ -983,9 +984,8 @@ fn placeReadContent(self: *Runtime, task_id: u64, now: *const SharedTarget, plan
         content.content_id,
         content.total,
         content.first,
-        own_tail_same,
+        content.checked_digest,
         turns.items,
-        writerOf(self, task_id),
     ) catch return) orelse return;
     if (placement.begins < content.first) return;
     var skip: usize = 0;
