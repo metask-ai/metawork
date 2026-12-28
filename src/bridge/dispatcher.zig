@@ -1186,6 +1186,7 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(renderer_errors.Report, invocation.request.payload);
         defer parsed.deinit();
         try parsed.value.validate();
+        const task_id = if (parsed.value.taskId) |id| try handlers.parseWireId(id) else null;
         if (self.log_sink) |sink| {
             const now_ns = self.now();
             const window = &self.renderer_error_window;
@@ -1197,7 +1198,7 @@ pub const Dispatcher = struct {
                 // window if the platform cannot schedule its one-shot timer.
                 self.platform.start_timer_fn(self.platform.context, renderer_errors_timer_id, interval, false) catch {};
             }
-            window.add(sink, parsed.value);
+            window.add(sink, parsed.value, task_id);
         }
         return "{}";
     }

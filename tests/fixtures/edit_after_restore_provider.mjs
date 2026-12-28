@@ -10,7 +10,8 @@
 // that is no tool call. After `half` the next such answer stops in its middle,
 // and no more of it comes. After `refuse summaries` a summary is answered with an
 // error, and between `fail` and `answer` so is every turn. After `hold` a turn
-// is reported at once and answered only by `release`.
+// is reported at once and answered only by `release`; after `hold <count>` that
+// many are answered first.
 // Each line on stdin is answered with one line: the turns the last turn
 // request carried, in order, and how many summaries were asked for so far.
 // `request` is also told which turns the summary in that request was made of.
@@ -38,6 +39,7 @@ let turns = [];
 let summaries = 0;
 let summarized = [];
 let held = null;
+let free = 0;
 let refuseSummaries = false;
 let failing = false;
 let last = {};
@@ -127,8 +129,11 @@ const server = createServer((request, response) => {
           `"input_tokens":${reported ? steps.tokens : inputTokens}`,
         ),
       );
-    if (held) held.push(answer);
-    else answer();
+    if (held && free === 0) held.push(answer);
+    else {
+      if (held) free -= 1;
+      answer();
+    }
   });
 });
 
@@ -136,7 +141,10 @@ const commands = createInterface({ input: process.stdin });
 commands.on("line", (line) => {
   const [command, ...values] = line.split(" ");
   if (command === "usage") inputTokens = Number(values[0]);
-  if (command === "hold") held = [];
+  if (command === "hold") {
+    held = [];
+    free = Number(values[0] ?? 0);
+  }
   if (command === "release") {
     for (const answer of held ?? []) answer();
     held = null;

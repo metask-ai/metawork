@@ -133,6 +133,7 @@ test("the top-level boundary catches a first-render exception", async () => {
     location: { file: "main", line: 8, column: 22 },
     message: null,
     messageBytes: 20,
+    taskId: null,
   });
 });
 
@@ -141,7 +142,7 @@ test("rejections disclose only audited constructor text, on a UTF-8 boundary", a
     await import("../frontend/src/services/renderer-errors.ts");
   const { AttachmentCleanupError } =
     await import("../frontend/src/services/attachment-receive.ts");
-  const { RendererBridgeContractError } =
+  const { RendererBridgeContractError, TaskDetailContractError } =
     await import("../frontend/src/contracts/contract-error.ts");
   const { MetaWorkError } =
     await import("../frontend/src/contracts/metawork-error.ts");
@@ -172,12 +173,26 @@ test("rejections disclose only audited constructor text, on a UTF-8 boundary", a
         super("AttachmentCleanupError", "a".repeat(511) + "界", true);
       }
     }
-    for (const reason of [original, diagnostic, spoof, new LongDiagnostic()]) {
+    // What the decoder says of a Task's content: the field and its rule.
+    const refused = new TaskDetailContractError(
+      "160",
+      "1",
+      "2",
+      "Invalid Host contract at $.taskPage.task: rule",
+    );
+    refused.message = "private-log-sentinel";
+    for (const reason of [
+      original,
+      diagnostic,
+      spoof,
+      new LongDiagnostic(),
+      refused,
+    ]) {
       window.dispatchEvent(
         Object.assign(new window.Event("unhandledrejection"), { reason }),
       );
     }
-    await waitFor(() => assert.equal(seen.length, 4));
+    await waitFor(() => assert.equal(seen.length, 5));
     assert(seen.every((report) => report.kind === "unhandledrejection"));
     assert.equal(seen[0].message, "Attachment cleanup could not be confirmed");
     assert.equal(seen[1].name, "RendererBridgeContractError");
@@ -186,6 +201,15 @@ test("rejections disclose only audited constructor text, on a UTF-8 boundary", a
     assert.equal(seen[2].message, null);
     assert.equal(seen[3].messageBytes, 514);
     assert.equal(seen[3].message, "a".repeat(511));
+    assert.equal(seen[4].name, "TaskDetailContractError");
+    assert.equal(
+      seen[4].message,
+      "Renderer Bridge contract failed: Invalid Host contract at $.taskPage.task: rule",
+    );
+    assert.deepEqual(
+      seen.map((report) => report.taskId),
+      [null, null, null, null, "160"],
+    );
     assert.doesNotMatch(
       JSON.stringify(seen),
       /private-log-sentinel|external\.invalid/,

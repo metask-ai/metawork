@@ -241,8 +241,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 ## 10. Renderer 错误
 
 - Renderer 在主 bundle 加载前安装全局 `error` 和 `unhandledrejection` 监听器，并用顶层错误边界捕获渲染错误。专用上报命令允许在 Bridge 连接前调用，早期报告先缓冲，连接后交付。wire 由 [Renderer Bridge 合同](renderer-bridge-contract.md) 定义。
-- 只有 MetaWork 自己的 Error 子类可记录 message，使用 §5.2 的 `RendererText`。这类消息必须满足 §5 隐私要求，可附组件栈中的组件名。其他错误只记录名称、message 的字节数和出错位置。位置限定为应用包内的文件、行、列。
-- Bridge 按 `(kind, location)` 分组，首次立即记录，重复次数按分钟汇总。每个窗口最多立即记录 20 组。窗口结束或正常退出时，只对有重复的组补记重复次数，超出 20 组的报告另记一条总数。
+- 只有 MetaWork 自己的 Error 子类可记录 message，使用 §5.2 的 `RendererText`。这类消息必须满足 §5 隐私要求，可附组件栈中的组件名。界面拒绝一个 Task 的内容时，message 只有出错的字段路径和它违反的规则，两者都是写在解码器里的固定文字，不含该字段的值，也不含多出来的键名；同时记录 `task_id`，与该 Task 的其他事件对应。打开一次最多记一条，每次重新加载最多再记一条。其他错误只记录名称、message 的字节数和出错位置。位置限定为应用包内的文件、行、列。
+- Bridge 按 `(kind, location, task_id)` 分组，首次立即记录，重复次数按分钟汇总。每个窗口最多立即记录 20 组。窗口结束或正常退出时，只对有重复的组补记重复次数，超出 20 组的报告另记一条总数。
 - 错误边界之后的界面呈现由 [UI 设计规范](ui-design.md) 定义。
 
 ## 11. Native SDK 运行时轨迹
