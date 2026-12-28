@@ -162,6 +162,7 @@ const TASK_CAPABILITIES = [
   "task/view.zig:CatalogProjection",
   "task/view.zig:PendingUiProjection",
   "task/view.zig:FileOpen",
+  "task/view.zig:FileReferencePaths",
   "task/view.zig:Input",
 ];
 

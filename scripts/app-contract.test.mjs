@@ -29,6 +29,7 @@ import {
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { runFileReferenceLinks } from "../frontend/src/stores/run-file-references.ts";
 
 import {
   assertDisconnected,
@@ -76,6 +77,51 @@ const fixture = JSON.parse(
     "utf8",
   ),
 );
+
+test("a reply names the files the Host places in the Workspace, and no name that is not one of them", () => {
+  const read = (name) =>
+    JSON.parse(
+      readFileSync(
+        new URL(
+          `../frontend/src/contracts/__fixtures__/${name}.fixture`,
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
+  const view = read("product-view");
+  const run = view.taskPage.task.runs[0];
+  run.fileReferences = read("run-file-links");
+  const links = runFileReferenceLinks(
+    decodeScopedSnapshot(view).taskPage.task.runs[0],
+  );
+  assert.deepEqual(
+    Object.fromEntries([...links].map(([name, { path }]) => [name, path])),
+    {
+      "图表.md": "docs/图表.md",
+      "./图表.md": "docs/图表.md",
+      "100%25.md": "100%25.md",
+      "./100%25.md": "100%25.md",
+      "报告#2.md": "docs/报告#2.md",
+      "docs/报告#2.md": "docs/报告#2.md",
+      "./docs/报告#2.md": "docs/报告#2.md",
+    },
+  );
+  // A file outside opens nothing, and still takes its name from one inside.
+  run.fileReferences.links.push({
+    id: "inside",
+    title: "",
+    displayPath: "docs/外部.md",
+    path: "docs/外部.md",
+  });
+  const shared = runFileReferenceLinks(
+    decodeScopedSnapshot(view).taskPage.task.runs[0],
+  );
+  assert.equal(shared.has("外部.md"), false);
+  assert.equal(shared.get("docs/外部.md").path, "docs/外部.md");
+  delete run.fileReferences.links[0].path;
+  assert.throws(() => decodeScopedSnapshot(view), /missing \(1\): path/);
+});
 
 test("MCP installation operations are strict safe facts with terminal history", () => {
   const operation = {

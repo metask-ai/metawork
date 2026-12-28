@@ -402,14 +402,14 @@ test("Run link aliases retain exact references and reject ambiguous basenames", 
     ],
   };
   let links = runFileReferenceLinks(withToolSummary(run));
-  assert.equal(links.get("index.html"), latest);
-  assert.equal(links.get("a/index.html"), latest);
-  assert.equal(links.get("./a/index.html"), latest);
+  assert.equal(links.get("index.html").id, "latest");
+  assert.equal(links.get("a/index.html").id, "latest");
+  assert.equal(links.get("./a/index.html").id, "latest");
   run.tools.push({ order: "11", fileRefs: [other] });
   links = runFileReferenceLinks(withToolSummary(run));
   assert.equal(links.has("index.html"), false);
-  assert.equal(links.get("b/index.html"), other);
-  assert.equal(links.get("a/index.html"), latest);
+  assert.equal(links.get("b/index.html").id, "other");
+  assert.equal(links.get("a/index.html").id, "latest");
   assert.equal(runFileReferenceLinks(withToolSummary({ tools: [] })).size, 0);
   assert.equal(run.tools[0].fileRefs[0], latest);
   // A Windows display path gives its file name as an alias too.
@@ -417,8 +417,8 @@ test("Run link aliases retain exact references and reject ambiguous basenames", 
   links = runFileReferenceLinks(
     withToolSummary({ tools: [{ order: "1", fileRefs: [windows] }] }),
   );
-  assert.equal(links.get("main.zig"), windows);
-  assert.equal(links.get("src\\main.zig"), windows);
+  assert.equal(links.get("main.zig").id, "windows");
+  assert.equal(links.get("src\\main.zig").id, "windows");
 });
 
 function localLinkMarkup(source, resolve, names = ["random_1.txt"]) {

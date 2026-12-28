@@ -231,7 +231,7 @@ Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者�
 
 当前开放的思考块携带 `thinkingLive = { order, tail, startedAtMs }`。tail 为已脱敏的 UTF-8 末尾窗口，至多 8 KiB。同一待定段或续写中的文字尚未归类时，思考锚定在已提交的说明之后、最终正文之前。final 之后实际发生的组保留在正文之后。呈现方式见 [UI 设计规范](ui-design.md#72-agent-对话渲染机制)。
 
-taskPage 与 historyPage 中的 Run 另精确发布 `fileReferences = { links, linksComplete }`，条目与 Tool `fileRefs[]` 同形：`links` 是带 displayPath 的引用，从最新记录起按 displayPath 去重，最新在前；显示路径含已知凭据的引用不进入 `links`，因为隐藏凭据后两条不同路径可能读起来一样；源文本合计至多 256 KiB，有路径因此被略去时 `linksComplete = false`。正文中的文件链接只从 `fileReferences` 解析，不等待 Tool 页；成果的位置由 `outputs` 给出。
+taskPage 与 historyPage 中的 Run 另精确发布 `fileReferences = { links, linksComplete }`，条目是 Tool `fileRefs[]` 的形状加 `path`：`links` 是带 displayPath 的引用，从最新记录起按 displayPath 去重，最新在前；显示路径含已知凭据的引用不进入 `links`，因为隐藏凭据后两条不同路径可能读起来一样；源文本合计至多 256 KiB，有路径因此被略去时 `linksComplete = false`。`path` 是这个文件在工作区里的相对路径，与读取 `reference` 身份用同一个函数算出、守同一条路径规则。文件在工作区外、`path` 含已知凭据，或同一个 displayPath 指向不同位置的文件时，`path` 为空：工作区外的文件只以文件名显示，Renderer 不能从 displayPath 推算位置。正文中的文件名只从 `fileReferences` 解析，不等待 Tool 页；`path` 为空的条目不做成链接，但仍参与重名判断，说不清是哪个文件的名字不做成链接。成果的位置由 `outputs` 给出。
 
 Tool 的 `approvalRequestId` 必填且 nullable，指向这次调用请求批准的那条 `uiHistory` 记录（其 `requestId`），不论放行还是没执行；只用于显示，不参与授权。对应关系只取自 AgentCore 权限请求里的 `tool_call_id`：Host 用它认出上报的那次调用，并把那次调用的序号存进这条记录，重启后仍然成立。没有问过的调用为 null。[迁移 0040](product-architecture.md#43-workbench-历史存储) 以前写下的记录没有序号，Host 不推断，对应的调用也为 null。
 
@@ -512,7 +512,7 @@ Host 上的图片从开始读取到副本释放，合计最多 2 份 / 20 MiB（
 
 Renderer 用 `fetch` 一次取完图片，随即释放副本，再以本地 blob URL 交给实际 `<img>` 解码；取不到，或字节数与 `sizeBytes` 不符，按读取失败处理；实际 `decode()` 完成前保持 loading。安全代次变化清除已交付资源；还在展示的待发图片缩略图和打开的附件查看器随即按新代次重新读取一次，转录里的图片随正文重新挂载，都不当作失败；传输中的 `stale_security` 只在观察到更新的 canonical epoch 并重新授权后最多重试一次。关闭、跨 Task、引用/连接失效、内联预览离开保留区域都会取消并释放；打开的标签允许保留 bytes，刷新和关闭后重开重新读取，不建立跨 Task、跨连接或磁盘缓存。模型图片输入准备不属于此协议，继续保持原有策略。
 
-Tool `fileRefs[]`（及 Run `fileReferences` 的条目）精确包含 `{ id, title, displayPath }`，不带来源标记；Host 生成的媒体由 Run `outputs` 给出，该引用的 id 与它登记的成果 id 相同，成果改名后 `displayPath` 不再相同，按 id 对应；更早的历史没有这层对应，按 `displayPath`。AgentCore 可能提供的 kind/range 只可作为 Host 内部历史事实，不进入当前 Renderer wire，Renderer 也不得将其解释为 Files Changed。
+Tool `fileRefs[]` 精确包含 `{ id, title, displayPath }`，Run `fileReferences` 的条目另有 `path`，都不带来源标记；Host 生成的媒体由 Run `outputs` 给出，该引用的 id 与它登记的成果 id 相同，成果改名后 `displayPath` 不再相同，按 id 对应；更早的历史没有这层对应，按 `displayPath`。AgentCore 可能提供的 kind/range 只可作为 Host 内部历史事实，不进入当前 Renderer wire，Renderer 也不得将其解释为 Files Changed。
 
 #### 预览地址
 

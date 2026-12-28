@@ -254,8 +254,19 @@ pub const Input = struct {
     run_start: usize = 0,
     run_end: usize = std.math.maxInt(usize),
     /// Set by range pages: each projected Run then carries its file
-    /// reference index, built with this scratch allocator.
-    file_references: ?std.mem.Allocator = null,
+    /// reference index.
+    file_references: ?FileReferences = null,
+};
+
+pub const FileReferences = struct {
+    scratch: std.mem.Allocator,
+    paths: FileReferencePaths,
+};
+/// Where in the Workspace a reference is read. One rule decides it for the
+/// projection and for the read.
+pub const FileReferencePaths = struct {
+    /// Null for a file outside `root`, and for any other no path reads.
+    path_fn: *const fn (root: []const u8, kind: task_state.FileReferenceLocatorKind, locator: []const u8, storage: []u8) ?[]const u8,
 };
 
 /// Navigation facts deliberately contain no Run text, Tool data, catalog,
@@ -1505,9 +1516,9 @@ pub fn writeRun(
     output_path_validator: ?*const fn ([]const u8) error{InvalidOutputPath}!void,
     file_open: ?FileOpen,
     scratch_allocator: std.mem.Allocator,
-    /// Range pages pass a scratch allocator and carry the Run's file
-    /// reference index; whole-history projections leave it out.
-    file_references: ?std.mem.Allocator,
+    /// Range pages carry the Run's file reference index; whole-history
+    /// projections leave it out.
+    file_references: ?FileReferences,
 ) Error!void {
     const terminal = projection.terminal;
     writer.print("{{\"id\":\"{d}\",\"conversationCoverage\":\"{s}\",\"phase\":\"{s}\",\"permissionProfile\":\"{s}\",\"permissionInteraction\":\"{s}\",\"editAdmitted\":{},\"execution\":{{\"generation\":\"{d}\",\"protocol\":\"{s}\",\"model\":", .{
@@ -1597,7 +1608,7 @@ pub fn writeRun(
         run.usage.cache_creation_input_tokens,
     }) catch return error.SnapshotTooLarge;
     try writeRunProcess(writer, text_projection, task, run, terminal == null, scratch_allocator);
-    if (file_references) |scratch| try writeRunFileReferences(writer, text_projection, run, scratch);
+    if (file_references) |references| try writeRunFileReferences(writer, text_projection, run, task.durable.workspace_root, references);
     writer.writeAll(",\"fileChanges\":") catch return error.SnapshotTooLarge;
     try writeFileChanges(writer, text_projection, task, run, output_path_validator);
     writer.writeAll(",\"outputs\":") catch return error.SnapshotTooLarge;
@@ -1740,13 +1751,18 @@ pub fn writeToolProjection(writer: *std.Io.Writer, text_projection: TextProjecti
     while (state.stage != .done) try writeToolStage(writer, text_projection, tool, &state);
 }
 
-fn writeFileReferenceEntry(writer: *std.Io.Writer, text: TextProjection, reference: *const task_state.FileReferenceView) Error!void {
+/// `path` is a link's; a Tool's references have none.
+fn writeFileReferenceEntry(writer: *std.Io.Writer, text: TextProjection, reference: *const task_state.FileReferenceView, path: ?[]const u8) Error!void {
     writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, reference.id);
     writer.writeAll(",\"title\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, reference.title);
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, reference.display_path);
+    if (path) |value| {
+        writer.writeAll(",\"path\":") catch return error.SnapshotTooLarge;
+        try text.writeJson(writer, value);
+    }
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
@@ -2186,19 +2202,33 @@ pub fn writeThinking(w: *std.Io.Writer, text: TextProjection, block: *const task
 
 /// `links` lets body text open the files the Run referenced: one reference per
 /// display path, the newest kept, newest first, until the source budget is
-/// spent; `linksComplete` says whether any were left.
-fn writeRunFileReferences(writer: *std.Io.Writer, text: TextProjection, run: *const task_state.RunRecord, scratch: std.mem.Allocator) Error!void {
+/// spent; `linksComplete` says whether any were left. `path` is where the file
+/// is in the Workspace. It is empty when there is none to open: the file is
+/// outside, its path holds a credential, or the display path stands for files
+/// in different places, as a file outside shows by its name alone.
+fn writeRunFileReferences(writer: *std.Io.Writer, text: TextProjection, run: *const task_state.RunRecord, root: []const u8, references: FileReferences) Error!void {
     writer.writeAll(",\"fileReferences\":{\"links\":[") catch return error.SnapshotTooLarge;
+    var arena: std.heap.ArenaAllocator = .init(references.scratch);
+    defer arena.deinit();
+    const scratch = arena.allocator();
     const Candidate = struct { order: u64, index: usize, reference: *const task_state.FileReferenceView };
     var candidates: std.ArrayList(Candidate) = .empty;
-    defer candidates.deinit(scratch);
+    var paths: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (run.tools) |*entry| {
         const tool = &(entry.* orelse continue);
         const refs = tool.file_refs orelse continue;
         for (refs, 0..) |*reference_entry, index| {
             const reference = &(reference_entry.* orelse continue);
-            if (reference.display_path.len == 0) continue;
+            // The Renderer keys links by the path it receives. Two different
+            // paths read the same only once a credential in them is hidden, so a
+            // path holding one is no link: what body text could name is hidden.
+            if (reference.display_path.len == 0 or text.containsSensitive(reference.display_path)) continue;
             try candidates.append(scratch, .{ .order = tool.order, .index = index, .reference = reference });
+            const storage = try scratch.alloc(u8, reference.locator.len);
+            const located = references.paths.path_fn(root, reference.locator_kind, reference.locator, storage) orelse "";
+            const path = if (std.mem.eql(u8, located, reference.display_path) or !text.containsSensitive(located)) located else "";
+            const known = try paths.getOrPut(scratch, reference.display_path);
+            if (!known.found_existing) known.value_ptr.* = path else if (!std.mem.eql(u8, known.value_ptr.*, path)) known.value_ptr.* = "";
         }
     }
     const Newest = struct {
@@ -2207,20 +2237,13 @@ fn writeRunFileReferences(writer: *std.Io.Writer, text: TextProjection, run: *co
         }
     };
     std.mem.sort(Candidate, candidates.items, {}, Newest.first);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(scratch);
     var source_bytes: usize = 0;
     var link_count: usize = 0;
     var complete = true;
     for (candidates.items) |candidate| {
         const reference = candidate.reference;
-        // The Renderer keys links by the path it receives. Two different
-        // paths read the same only once a credential in them is hidden, so a
-        // path holding one is no link: what body text could name is hidden.
-        if (text.containsSensitive(reference.display_path)) continue;
-        const known = try seen.getOrPut(scratch, reference.display_path);
-        if (known.found_existing) continue;
-        const bytes = reference.id.len + reference.title.len + reference.display_path.len + file_link_entry_bytes;
+        const path = (paths.fetchRemove(reference.display_path) orelse continue).value;
+        const bytes = reference.id.len + reference.title.len + reference.display_path.len + path.len + file_link_entry_bytes;
         if (bytes > run_file_link_source_bytes - source_bytes) {
             complete = false;
             break;
@@ -2228,7 +2251,7 @@ fn writeRunFileReferences(writer: *std.Io.Writer, text: TextProjection, run: *co
         source_bytes += bytes;
         if (link_count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
         link_count += 1;
-        try writeFileReferenceEntry(writer, text, reference);
+        try writeFileReferenceEntry(writer, text, reference, path);
     }
     writer.print("],\"linksComplete\":{}}}", .{complete}) catch return error.SnapshotTooLarge;
 }
@@ -2292,7 +2315,7 @@ fn writeToolStage(writer: *std.Io.Writer, text_projection: TextProjection, tool:
                 if (file_ref_count != 0) writer.writeByte(',') catch
                     return error.SnapshotTooLarge;
                 file_ref_count += 1;
-                try writeFileReferenceEntry(writer, text_projection, reference);
+                try writeFileReferenceEntry(writer, text_projection, reference, null);
             };
             writer.writeAll("]}") catch return error.SnapshotTooLarge;
         },
@@ -3666,14 +3689,20 @@ test "Product view process tool kinds and in-flight groups match the Renderer fi
 test "file links leave out paths holding a known credential, so no two read the same" {
     // Stored paths can still hold a credential the projection knows; once it
     // is hidden, two different paths would reach the Renderer as one.
+    const Paths = struct {
+        fn of(root: []const u8, _: task_state.FileReferenceLocatorKind, locator: []const u8, _: []u8) ?[]const u8 {
+            return if (std.mem.eql(u8, root, "/workspace")) locator else null;
+        }
+    };
     const text: ExcerptTestText = .{ .secret = "sk-known-secret" };
-    var refs: [3][1]?task_state.FileReferenceView = undefined;
-    var tools: [3]?task_state.ToolView = undefined;
-    for ([_][]const u8{ "src/plain.txt", "src/alpha-sk-known-secret.txt", "src/omega-sk-known-secret.txt" }, 0..) |path, index| {
+    var refs: [4][1]?task_state.FileReferenceView = undefined;
+    var tools: [4]?task_state.ToolView = undefined;
+    for ([_][]const u8{ "src/plain.txt", "src/alpha-sk-known-secret.txt", "src/omega-sk-known-secret.txt", "sk-known-secret/name.txt" }, 0..) |path, index| {
         refs[index] = .{.{
-            .id = @constCast(path),
+            .id = @constCast(if (index == 3) "name" else path),
             .title = @constCast("file"),
-            .display_path = @constCast(path),
+            // The last shows by its name alone, which holds none.
+            .display_path = @constCast(if (index == 3) "name.txt" else path),
             .kind = @constCast("read"),
             .locator_kind = .workspace_path,
             .locator = @constCast(path),
@@ -3705,9 +3734,9 @@ test "file links leave out paths holding a known credential, so no two read the 
     };
     var storage: [1024]u8 = undefined;
     var writer = std.Io.Writer.fixed(&storage);
-    try writeRunFileReferences(&writer, text.projection(), &run, std.testing.allocator);
+    try writeRunFileReferences(&writer, text.projection(), &run, "/workspace", .{ .scratch = std.testing.allocator, .paths = .{ .path_fn = Paths.of } });
     try std.testing.expectEqualStrings(
-        ",\"fileReferences\":{\"links\":[{\"id\":\"src/plain.txt\",\"title\":\"file\",\"displayPath\":\"src/plain.txt\"}],\"linksComplete\":true}",
+        ",\"fileReferences\":{\"links\":[{\"id\":\"name\",\"title\":\"file\",\"displayPath\":\"name.txt\",\"path\":\"\"},{\"id\":\"src/plain.txt\",\"title\":\"file\",\"displayPath\":\"src/plain.txt\",\"path\":\"src/plain.txt\"}],\"linksComplete\":true}",
         writer.buffered(),
     );
 }

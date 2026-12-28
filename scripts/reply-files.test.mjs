@@ -649,7 +649,14 @@ test("a file is referenced only while the interface still shows it", () => {
         id: "7",
         outputs: [output("a", "a.md"), output("h", "", { redacted: true })],
         fileReferences: {
-          links: [{ id: "file-3-1-1-1", title: "", displayPath: "a.md" }],
+          links: [
+            {
+              id: "file-3-1-1-1",
+              title: "",
+              displayPath: "a.md",
+              path: "a.md",
+            },
+          ],
           linksComplete: true,
         },
       },
