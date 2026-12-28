@@ -102,11 +102,21 @@
     text-wrap: balance;
   }
 
-  /* Short expressions stay whole. Leave room for trailing punctuation when
-     an expression is long enough to wrap on its own. */
+  /* Reserve space for trailing punctuation on the outer inline box. */
+  & :not(pre) > code,
+  & .ai-markdown-reference:has(code) {
+    max-width: calc(100% - 1.25em);
+  }
+
+  /* File buttons and table cells size to their contents. Subtracting space
+     inside either one would wrap even a short file name. */
+  & .ai-markdown-reference code,
+  & :is(th, td) .ai-markdown-reference {
+    max-width: 100%;
+  }
+
   & :not(pre) > code {
     display: inline-block;
-    max-width: calc(100% - 1.25em);
     vertical-align: baseline;
     overflow-wrap: anywhere;
     line-height: 1.5;

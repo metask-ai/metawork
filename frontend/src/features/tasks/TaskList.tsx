@@ -54,6 +54,37 @@ function readCollapsedProjects(): Set<string> {
   return new Set();
 }
 
+function SidebarGroupToggle({
+  group,
+  controls,
+  collapsed,
+  onClick,
+}: {
+  group: "pinned" | "projects" | "recent";
+  controls: string;
+  collapsed: boolean;
+  onClick: () => void;
+}) {
+  const { t } = useI18n();
+  const action = t(
+    collapsed ? `task.expand_${group}` : `task.collapse_${group}`,
+  );
+  return (
+    <button
+      type="button"
+      className="section-label focus-ring"
+      aria-label={action}
+      title={action}
+      aria-expanded={!collapsed}
+      aria-controls={controls}
+      onClick={onClick}
+    >
+      {t(`task.${group}`)}
+      <Icon name="chevron" />
+    </button>
+  );
+}
+
 function SidebarGroup({
   id,
   collapsed,
@@ -469,18 +500,10 @@ export function TaskList({
           aria-label={t("task.pinned")}
         >
           <div className="task-list-heading task-projects-heading">
-            <p className="section-label">{t("task.pinned")}</p>
-            <button
-              type="button"
-              className="icon-button focus-ring"
-              aria-label={t(
-                pinnedCollapsed ? "task.expand_pinned" : "task.collapse_pinned",
-              )}
-              title={t(
-                pinnedCollapsed ? "task.expand_pinned" : "task.collapse_pinned",
-              )}
-              aria-expanded={!pinnedCollapsed}
-              aria-controls={pinnedListId}
+            <SidebarGroupToggle
+              group="pinned"
+              controls={pinnedListId}
+              collapsed={pinnedCollapsed}
               onClick={() => {
                 const next = !pinnedCollapsed;
                 setPinnedCollapsed(next);
@@ -489,9 +512,7 @@ export function TaskList({
                   String(next),
                 );
               }}
-            >
-              <Icon name="chevron" />
-            </button>
+            />
           </div>
           <SidebarGroup id={pinnedListId} collapsed={pinnedCollapsed}>
             {pinnedTasks.map((task) => renderTask(task, "pinned"))}
@@ -502,7 +523,19 @@ export function TaskList({
       {(projects.length > 0 || onAddProject) && (
         <section className="task-projects" aria-label={t("task.projects")}>
           <div className="task-list-heading task-projects-heading">
-            <p className="section-label">{t("task.projects")}</p>
+            <SidebarGroupToggle
+              group="projects"
+              controls={projectListId}
+              collapsed={projectsCollapsed}
+              onClick={() => {
+                const collapsed = !projectsCollapsed;
+                setProjectsCollapsed(collapsed);
+                writeLocalPreference(
+                  "metawork.panel.workspaces.projectsCollapsed",
+                  String(collapsed),
+                );
+              }}
+            />
             {onAddProject && (
               <button
                 type="button"
@@ -515,32 +548,6 @@ export function TaskList({
                 <Icon name="plus" />
               </button>
             )}
-            <button
-              type="button"
-              className="icon-button focus-ring"
-              aria-label={t(
-                projectsCollapsed
-                  ? "task.expand_projects"
-                  : "task.collapse_projects",
-              )}
-              title={t(
-                projectsCollapsed
-                  ? "task.expand_projects"
-                  : "task.collapse_projects",
-              )}
-              aria-expanded={!projectsCollapsed}
-              aria-controls={projectListId}
-              onClick={() => {
-                const collapsed = !projectsCollapsed;
-                setProjectsCollapsed(collapsed);
-                writeLocalPreference(
-                  "metawork.panel.workspaces.projectsCollapsed",
-                  String(collapsed),
-                );
-              }}
-            >
-              <Icon name="chevron" />
-            </button>
           </div>
           {addProjectNotice}
           <SidebarGroup id={projectListId} collapsed={projectsCollapsed}>
@@ -556,18 +563,10 @@ export function TaskList({
         onDragOver={(event) => dragOver(event, null)}
         onDrop={(event) => dropProject(event, null)}
       >
-        <p className="section-label">{t("task.recent")}</p>
-        <button
-          type="button"
-          className="icon-button focus-ring"
-          aria-label={t(
-            recentCollapsed ? "task.expand_recent" : "task.collapse_recent",
-          )}
-          title={t(
-            recentCollapsed ? "task.expand_recent" : "task.collapse_recent",
-          )}
-          aria-expanded={!recentCollapsed}
-          aria-controls={recentListId}
+        <SidebarGroupToggle
+          group="recent"
+          controls={recentListId}
+          collapsed={recentCollapsed}
           onClick={() => {
             const collapsed = !recentCollapsed;
             setRecentCollapsed(collapsed);
@@ -576,9 +575,7 @@ export function TaskList({
               String(collapsed),
             );
           }}
-        >
-          <Icon name="chevron" />
-        </button>
+        />
       </div>
       <SidebarGroup id={recentListId} collapsed={recentCollapsed}>
         {visibleTasks.map((task) => renderTask(task, "recent"))}
