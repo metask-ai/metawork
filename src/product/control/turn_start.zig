@@ -794,6 +794,7 @@ test "a disconnected directory is isolated before catalog discovery" {
     const broken = try manager.start(.{ .home = "/home", .root = "/unreachable", .manual = true, .trusted = true });
     errdefer {
         harness.release.set(std.testing.io);
+        broken.skipQuery();
         broken.finished.waitUncancelable(std.testing.io);
     }
     try waitEventWithin(&harness.blocked, std.testing.io);
