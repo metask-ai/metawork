@@ -131,7 +131,8 @@ function recoveringAuthorization(server: McpServer) {
 }
 
 function serverNeedsAttention(server: McpServer, applying: boolean) {
-  if (server.desiredEnabled && server.diagnostic === "process_close_timed_out") return true;
+  if (server.desiredEnabled && server.diagnostic === "process_close_timed_out")
+    return true;
   if (!server.desiredEnabled) return false;
   if (server.connection === null) return true;
   if (server.approvalStatus === "unapproved") return true;

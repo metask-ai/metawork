@@ -384,7 +384,11 @@ test("MCP close timeout uses the existing row, detail and operation notice in bo
     };
     const text = translate(locale, "mcp.diagnostic.process_close_timed_out");
     const view = render(pageElement(management, "", {}, locale));
-    assert.ok(screen.getByRole("region", { name: translate(locale, "mcp.section.disabled") }));
+    assert.ok(
+      screen.getByRole("region", {
+        name: translate(locale, "mcp.section.disabled"),
+      }),
+    );
     assert.ok(screen.getAllByText(text).length >= 2);
     view.rerender(pageElement({ ...management, servers: [] }, "", {}, locale));
     assert.ok(screen.getByText(text));

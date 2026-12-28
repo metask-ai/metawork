@@ -6678,8 +6678,14 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
             "serial",
           ]);
           return {
-            serverId: stringValue(warning.serverId, `${path}.closeWarning.serverId`),
-            serial: decimalString(warning.serial, `${path}.closeWarning.serial`),
+            serverId: stringValue(
+              warning.serverId,
+              `${path}.closeWarning.serverId`,
+            ),
+            serial: decimalString(
+              warning.serial,
+              `${path}.closeWarning.serial`,
+            ),
           };
         })();
   const availability = enumValue(
