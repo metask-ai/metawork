@@ -15,11 +15,14 @@ const app_identity = @import("metawork_app_identity");
 const fs = @import("metawork_fs_contract");
 const catalog_budget = @import("mcp_catalog_budget.zig");
 const process_observation = @import("mcp_process_observation.zig");
+const child_reaper = @import("mcp_child_reaper.zig");
 const connection_observation = @import("mcp_connection_observation.zig");
+const log = @import("metawork_log_contract");
 // The window's one spawn boundary, shared with the execution host. Formal
 // connections and disposable test Runtime connections both go through it.
 const process_spawn = @import("app_process_spawn");
 pub const StdioObservations = process_observation.Collection;
+pub const StdioObservationSlot = process_observation.Slot;
 pub const ConnectionObservations = connection_observation.Collection;
 pub const ConnectionObservation = connection_observation.Observation;
 pub const ConnectionNotifier = connection_observation.Notifier;
@@ -33,6 +36,39 @@ const max_custom_headers: usize = 128;
 const stdio_io_buffer_bytes: usize = 4096;
 const max_stdio_argv_count: usize = 129;
 const max_stdio_argv_bytes: usize = 64 * 1024;
+const close_wait_ms: u32 = 5_000;
+const main_thread_close_wait_ms: u32 = 250;
+var shutdown_close_deadline_ms: std.atomic.Value(i64) = .init(0);
+
+/// All MCP closes in one application shutdown share this deadline. A close
+/// already underway also observes it on its next bounded wait interval.
+pub fn beginShutdownClose(io: std.Io) void {
+    beginShutdownCloseWithLimit(io, close_wait_ms);
+}
+
+fn beginShutdownCloseWithLimit(io: std.Io, limit_ms: u32) void {
+    shutdown_close_deadline_ms.store(std.Io.Clock.awake.now(io).toMilliseconds() + limit_ms, .release);
+    child_reaper.stopReports();
+}
+
+pub fn endShutdownClose() void {
+    shutdown_close_deadline_ms.store(0, .release);
+    if (builtin.is_test) child_reaper.resetReportsForTest();
+}
+
+fn closeDeadline(io: std.Io, requested_ms: u32, main_thread: bool) i64 {
+    const now = std.Io.Clock.awake.now(io).toMilliseconds();
+    const local = now + @as(i64, if (main_thread) @min(requested_ms, main_thread_close_wait_ms) else requested_ms);
+    const shutdown = shutdown_close_deadline_ms.load(.acquire);
+    return if (shutdown == 0) local else @min(local, shutdown);
+}
+
+fn remainingCloseMs(io: std.Io, deadline: i64) u32 {
+    const now = std.Io.Clock.awake.now(io).toMilliseconds();
+    const shutdown = shutdown_close_deadline_ms.load(.acquire);
+    const remaining = @min(deadline, if (shutdown == 0) deadline else shutdown) - now;
+    return if (remaining <= 0) 0 else @intCast(@min(remaining, std.math.maxInt(u32)));
+}
 
 pub const CredentialStore = struct {
     io: std.Io,
@@ -972,6 +1008,10 @@ pub const HostEnvironment = struct {
     http_engine: ?*http_execution.Engine = null,
     process_attempt: u64 = 0,
     process_notifier: ?process_observation.Notifier = null,
+    log_sink: ?log.Sink = null,
+    main_thread_id: ?std.Thread.Id = null,
+    test_close_signal: if (builtin.is_test) ?*const fn (std.posix.pid_t) void else void = if (builtin.is_test) null else {},
+    test_close_wait_limit_ms: if (builtin.is_test) ?u32 else void = if (builtin.is_test) null else {},
     /// Told when AgentCore retires a serving member's connection. Absent for
     /// a connection test, whose Runtime serves no Task.
     connection_notifier: ?connection_observation.Notifier = null,
@@ -1258,8 +1298,13 @@ const WindowsJob = struct {
 
     extern "kernel32" fn CreateJobObjectW(?*const anyopaque, ?[*:0]const u16) callconv(.winapi) ?windows.HANDLE;
     extern "kernel32" fn SetInformationJobObject(windows.HANDLE, u32, *const anyopaque, u32) callconv(.winapi) i32;
+    extern "kernel32" fn QueryInformationJobObject(windows.HANDLE, u32, *anyopaque, u32, ?*u32) callconv(.winapi) i32;
     extern "kernel32" fn AssignProcessToJobObject(windows.HANDLE, windows.HANDLE) callconv(.winapi) i32;
     extern "kernel32" fn ResumeThread(windows.HANDLE) callconv(.winapi) u32;
+    extern "kernel32" fn TerminateJobObject(windows.HANDLE, u32) callconv(.winapi) i32;
+    extern "kernel32" fn TerminateProcess(windows.HANDLE, u32) callconv(.winapi) i32;
+    extern "kernel32" fn WaitForSingleObject(windows.HANDLE, u32) callconv(.winapi) u32;
+    extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 
     fn init() error{JobUnavailable}!WindowsJob {
         const handle = CreateJobObjectW(null, null) orelse return error.JobUnavailable;
@@ -1267,6 +1312,9 @@ const WindowsJob = struct {
         const limits: ExtendedLimits = .{ .basic = .{ .flags = kill_on_job_close } };
         if (SetInformationJobObject(handle, extended_limit_information, &limits, @sizeOf(ExtendedLimits)) == 0)
             return error.JobUnavailable;
+        var installed: ExtendedLimits = .{};
+        if (QueryInformationJobObject(handle, extended_limit_information, &installed, @sizeOf(ExtendedLimits), null) == 0 or
+            (installed.basic.flags & kill_on_job_close) == 0) return error.JobUnavailable;
         return .{ .handle = handle };
     }
 
@@ -1285,11 +1333,25 @@ const WindowsJob = struct {
         if (self.handle) |handle| windows.CloseHandle(handle);
         self.handle = null;
     }
+
+    /// The query in init proved kill-on-close is installed. Explicitly send
+    /// termination as well; if that call fails, closing the only Job handle
+    /// still directs Windows to terminate every assigned process.
+    fn terminate(self: *WindowsJob) void {
+        if (self.handle) |handle| _ = TerminateJobObject(handle, 1);
+        self.deinit();
+    }
 };
 
 const StdioContext = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    main_thread_id: std.Thread.Id,
+    log_sink: ?log.Sink = null,
+    close_wait_limit_ms: u32 = close_wait_ms,
+    test_signal: if (builtin.is_test) ?*const fn (std.posix.pid_t) void else void = if (builtin.is_test) null else {},
+    test_wait_windows: if (builtin.is_test) ?*const fn (std.os.windows.HANDLE, u32) u32 else void = if (builtin.is_test) null else {},
+    test_last_spawned_pid: if (builtin.is_test) std.atomic.Value(i32) else void = if (builtin.is_test) .init(0) else {},
     arena: std.heap.ArenaAllocator,
     environment: std.process.Environ.Map,
     argv: []const []const u8,
@@ -1335,19 +1397,55 @@ const StdioContext = struct {
         stdout_reader: std.Io.File.Reader,
         stderr_task: std.Io.Future(void),
         job: if (builtin.os.tag == .windows) WindowsJob else void,
+        reaper: child_reaper.Lease,
+        test_wait_status: if (builtin.is_test) ?c_int else void = if (builtin.is_test) null else {},
         dead: std.atomic.Value(bool) = .init(false),
 
         fn terminate(self: *Connection) void {
             if (self.dead.swap(true, .acq_rel)) return;
+            const io = self.context.io;
+            const deadline = closeDeadline(io, self.context.close_wait_limit_ms, std.Thread.getCurrentId() == self.context.main_thread_id);
             if (builtin.os.tag == .windows) {
-                self.job.deinit();
-                if (self.child.id != null) self.child.kill(self.context.io);
+                self.job.terminate();
+                var monitor_owned = true;
+                if (self.child.id) |handle| {
+                    self.reaper.setTestWindowsWait(if (builtin.is_test) self.context.test_wait_windows else null);
+                    const caller_owns_handle = self.reaper.armWindows(handle, self.context.closeReport());
+                    if (caller_owns_handle) {
+                        while (true) {
+                            const remaining = remainingCloseMs(io, deadline);
+                            const waited = if (builtin.is_test) if (self.context.test_wait_windows) |wait| wait(handle, @min(remaining, 10)) else WindowsJob.WaitForSingleObject(handle, @min(remaining, 10)) else WindowsJob.WaitForSingleObject(handle, @min(remaining, 10));
+                            if (waited == 0) break;
+                            if (waited != 0x102) {
+                                self.reaper.noteWaitFailure(self.reaper.elapsed(), WindowsJob.GetLastError());
+                                break;
+                            }
+                            if (remaining == 0) break;
+                        }
+                        std.os.windows.CloseHandle(handle);
+                    }
+                    std.os.windows.CloseHandle(self.child.thread_handle);
+                    self.child.id = null;
+                } else {
+                    self.reaper.abort();
+                    monitor_owned = false;
+                }
+                if (monitor_owned) self.reaper.finish(self.reaper.done());
                 return;
             }
             if (self.child.id) |pid| {
-                std.posix.kill(-pid, .KILL) catch {};
-                _ = self.child.wait(self.context.io) catch {};
-            }
+                if (builtin.is_test) {
+                    if (self.context.test_signal) |signal| signal(pid) else std.posix.kill(-pid, .KILL) catch {};
+                } else std.posix.kill(-pid, .KILL) catch {};
+                self.reaper.armPosix(pid, self.context.closeReport());
+                while (!self.reaper.done() and remainingCloseMs(io, deadline) != 0) {
+                    child_reaper.pause();
+                }
+                const ended = self.reaper.done();
+                if (builtin.is_test) self.test_wait_status = self.reaper.status();
+                self.reaper.finish(ended);
+                self.child.id = null;
+            } else self.reaper.abort();
         }
 
         fn deinit(self: *Connection) void {
@@ -1361,6 +1459,15 @@ const StdioContext = struct {
             context.allocator.destroy(self);
         }
     };
+
+    fn closeReport(self: *StdioContext) child_reaper.Report {
+        return .{
+            .slot = self.observation,
+            .sink = self.log_sink,
+            .limit_ms = if (builtin.is_test) self.close_wait_limit_ms else close_wait_ms,
+            .suppress = shutdown_close_deadline_ms.load(.acquire) != 0,
+        };
+    }
 
     fn open(raw: *anyopaque, _: u32) agent.McpStdioOpenOutcome {
         const self: *StdioContext = @ptrCast(@alignCast(raw));
@@ -1381,6 +1488,10 @@ const StdioContext = struct {
             WindowsJob.init() catch return error.ResourceUnavailable
         else {};
         errdefer if (builtin.os.tag == .windows) job.deinit();
+        var reaper = child_reaper.Lease.start() catch {
+            if (self.observation) |slot| slot.record(.host_resource_unavailable);
+            return error.ResourceUnavailable;
+        };
         // std closes temporary child-side handles before spawn returns, and
         // the boundary covers exactly that call: not activation, I/O, or
         // process waiting.
@@ -1395,6 +1506,7 @@ const StdioContext = struct {
             .create_no_window = true,
             .start_suspended = builtin.os.tag == .windows,
         }) catch |err| {
+            reaper.abort();
             if (self.observation) |slot| slot.record(switch (err) {
                 error.FileNotFound => .executable_missing,
                 error.AccessDenied => .access_denied,
@@ -1403,8 +1515,12 @@ const StdioContext = struct {
             });
             return error.SpawnFailed;
         };
-        if (self.observation) |slot| slot.record(.spawned);
-        errdefer child.kill(self.io);
+        if (self.observation) |slot| {
+            if (builtin.is_test and builtin.os.tag != .windows) slot.test_pid.store(child.id.?, .release);
+            slot.record(.spawned);
+        }
+        if (builtin.is_test and builtin.os.tag != .windows) self.test_last_spawned_pid.store(child.id.?, .release);
+        errdefer self.terminatePartialChild(&child, &job, &reaper);
         if (builtin.os.tag == .windows)
             job.attachAndResume(&child) catch return error.ResourceUnavailable;
         const stdin = child.stdin.?;
@@ -1435,6 +1551,7 @@ const StdioContext = struct {
             .stdout_reader = stdout.readerStreaming(self.io, stdout_buffer),
             .stderr_task = undefined,
             .job = job,
+            .reaper = reaper,
         };
         connection.stderr_task = std.Io.concurrent(
             self.io,
@@ -1442,6 +1559,54 @@ const StdioContext = struct {
             .{connection},
         ) catch return error.ResourceUnavailable;
         return connection;
+    }
+
+    /// Runs for a failed open after spawn.  In particular, a suspended child
+    /// that could not join its Job has no descendants and must be terminated
+    /// directly; std.process.Child.kill would wait forever here as well.
+    fn terminatePartialChild(self: *StdioContext, child: *std.process.Child, job: anytype, reaper: anytype) void {
+        const deadline = closeDeadline(self.io, self.close_wait_limit_ms, std.Thread.getCurrentId() == self.main_thread_id);
+        var monitor_owned = true;
+        if (builtin.os.tag == .windows) {
+            job.terminate();
+            if (child.id) |handle| {
+                _ = WindowsJob.TerminateProcess(handle, 1);
+                reaper.setTestWindowsWait(if (builtin.is_test) self.test_wait_windows else null);
+                const caller_owns_handle = reaper.armWindows(handle, self.closeReport());
+                if (caller_owns_handle) {
+                    while (true) {
+                        const remaining = remainingCloseMs(self.io, deadline);
+                        const waited = WindowsJob.WaitForSingleObject(handle, @min(remaining, 10));
+                        if (waited == 0) break;
+                        if (waited != 0x102) {
+                            reaper.noteWaitFailure(reaper.elapsed(), WindowsJob.GetLastError());
+                            break;
+                        }
+                        if (remaining == 0) break;
+                    }
+                    std.os.windows.CloseHandle(handle);
+                }
+                std.os.windows.CloseHandle(child.thread_handle);
+                child.id = null;
+            } else {
+                reaper.abort();
+                monitor_owned = false;
+            }
+        } else if (child.id) |pid| {
+            std.posix.kill(-pid, .KILL) catch {};
+            reaper.armPosix(pid, self.closeReport());
+            while (!reaper.done() and remainingCloseMs(self.io, deadline) != 0) {
+                child_reaper.pause();
+            }
+            child.id = null;
+        } else {
+            reaper.abort();
+            monitor_owned = false;
+        }
+        if (monitor_owned) reaper.finish(reaper.done());
+        if (child.stdin) |pipe| pipe.close(self.io);
+        if (child.stdout) |pipe| pipe.close(self.io);
+        if (child.stderr) |pipe| pipe.close(self.io);
     }
 
     const WaitResult = enum { expired, cancelled };
@@ -1641,6 +1806,7 @@ pub fn createStdioTransportOwner(
     context.* = .{
         .allocator = allocator,
         .io = io,
+        .main_thread_id = if (builtin.is_test) 0 else std.Thread.getCurrentId(),
         .arena = std.heap.ArenaAllocator.init(allocator),
         .environment = std.process.Environ.Map.init(allocator),
         .argv = &.{},
@@ -1683,6 +1849,10 @@ fn createStdioOwner(
     context.* = .{
         .allocator = allocator,
         .io = io,
+        .main_thread_id = host_environment.main_thread_id orelse std.Thread.getCurrentId(),
+        .log_sink = host_environment.log_sink,
+        .test_signal = if (builtin.is_test) host_environment.test_close_signal else {},
+        .close_wait_limit_ms = if (builtin.is_test) host_environment.test_close_wait_limit_ms orelse close_wait_ms else close_wait_ms,
         .arena = std.heap.ArenaAllocator.init(allocator),
         .environment = std.process.Environ.Map.init(allocator),
         .argv = &.{},
@@ -3112,6 +3282,44 @@ test "MCP HTTP ping keeps the original stream lease session deadline and cancell
 }
 
 pub const testing = if (builtin.is_test) struct {
+    pub fn closeReportingOpen() bool {
+        return child_reaper.reportsEnabled() and shutdown_close_deadline_ms.load(.acquire) == 0;
+    }
+    pub const closeTwoSlow = testingCloseTwoSlow;
+    pub fn makeCloseUncooperative(owner: *agent.McpTransportOwner, limit_ms: u32) void {
+        const backend: *agent.McpStdioBackend = @ptrCast(@alignCast(owner.transport.context));
+        const context: *StdioContext = @ptrCast(@alignCast(backend.config.endpoint.context));
+        context.test_signal = ignoreCloseSignal;
+        context.close_wait_limit_ms = limit_ms;
+    }
+    pub fn spawnedPidProbe(owner: *agent.McpTransportOwner) *const std.atomic.Value(i32) {
+        const backend: *agent.McpStdioBackend = @ptrCast(@alignCast(owner.transport.context));
+        const context: *StdioContext = @ptrCast(@alignCast(backend.config.endpoint.context));
+        return &context.test_last_spawned_pid;
+    }
+    pub var ignored_close_count: std.atomic.Value(usize) = .init(0);
+    var ignore_close_enabled: std.atomic.Value(bool) = .init(false);
+    var ignored_close_pids: [64]std.atomic.Value(i32) = @splat(.init(0));
+    pub fn enableIgnoredClose(enabled: bool) void {
+        ignore_close_enabled.store(enabled, .release);
+    }
+    pub fn ignoreCloseSignal(pid: std.posix.pid_t) void {
+        if (builtin.os.tag != .macos) return;
+        if (!ignore_close_enabled.load(.acquire)) {
+            std.posix.kill(-pid, .KILL) catch {};
+            return;
+        }
+        const index = ignored_close_count.fetchAdd(1, .acq_rel);
+        if (index < ignored_close_pids.len) ignored_close_pids[index].store(pid, .release);
+    }
+    pub fn releaseIgnoredClose() void {
+        if (builtin.os.tag != .macos) return;
+        const count = ignored_close_count.swap(0, .acq_rel);
+        for (ignored_close_pids[0..@min(count, ignored_close_pids.len)]) |*entry| {
+            const pid = entry.swap(0, .acq_rel);
+            if (pid > 0) std.posix.kill(-pid, .KILL) catch {};
+        }
+    }
     /// The clock an HTTP client under test times its requests by. It runs with
     /// the machine until the test skips ahead, so a request reaches its
     /// timeout when the test says and not because the machine is slow. The
@@ -3210,7 +3418,7 @@ const ProcessFixture = if (builtin.is_test) struct {
         var environment = std.process.Environ.Map.init(std.testing.allocator);
         errdefer environment.deinit();
         try installStdioHostEnvironment(&environment, std.testing.allocator, testHostEnvironment(), argv[0]);
-        return .{ .allocator = std.testing.allocator, .io = io, .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .environment = environment, .argv = argv, .cwd = .inherit, .backend = undefined };
+        return .{ .allocator = std.testing.allocator, .io = io, .main_thread_id = 0, .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .environment = environment, .argv = argv, .cwd = .inherit, .backend = undefined };
     }
 
     fn cancelled(_: ?*const anyopaque) bool {
@@ -3230,6 +3438,348 @@ const ProcessFixture = if (builtin.is_test) struct {
         return .stop;
     }
 } else struct {};
+
+const CloseLimitFixture = if (builtin.is_test) struct {
+    const TestPid = if (builtin.os.tag == .windows) i32 else std.posix.pid_t;
+    var signal_count: std.atomic.Value(u32) = .init(0);
+    var last_signalled_pid: std.atomic.Value(TestPid) = .init(0);
+
+    fn ignoreSignal(pid: TestPid) void {
+        last_signalled_pid.store(pid, .release);
+        _ = signal_count.fetchAdd(1, .acq_rel);
+    }
+
+    fn releaseChild(pid: TestPid) void {
+        std.posix.kill(-pid, .KILL) catch {};
+    }
+
+    fn waitForReap(io: std.Io, before: usize) !void {
+        const until = std.Io.Clock.awake.now(io).toMilliseconds() + 2_000;
+        while (child_reaper.activeCount() > before and std.Io.Clock.awake.now(io).toMilliseconds() < until)
+            std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }, io) catch {};
+        try std.testing.expectEqual(before, child_reaper.activeCount());
+    }
+
+    const Close = struct {
+        connection: *StdioContext.Connection,
+        done: *std.Io.Event,
+        io: std.Io,
+
+        fn run(self: *@This()) void {
+            self.connection.context.main_thread_id = std.Thread.getCurrentId();
+            self.connection.deinit();
+            self.done.set(self.io);
+        }
+    };
+
+    /// The assertion has a deadline even on the old unbounded implementation.
+    /// Release the test child before failing so no process or blocked test
+    /// thread is left behind. A second deadline exits with a failure code,
+    /// never a panic or a crash dialog.
+    fn closeWithin(io: std.Io, connection: *StdioContext.Connection, pid: TestPid, needs_release: *bool, limit_ms: u32) !void {
+        var done: std.Io.Event = .unset;
+        var call: Close = .{ .connection = connection, .done = &done, .io = io };
+        const thread = try std.Thread.spawn(.{}, Close.run, .{&call});
+        const in_time = blk: {
+            done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(limit_ms), .clock = .awake } }) catch break :blk false;
+            break :blk true;
+        };
+        if (!in_time) {
+            needs_release.* = false;
+            releaseChild(pid);
+            done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
+                std.debug.print("MCP close test could not release its own child\n", .{});
+                std.process.exit(1);
+            };
+        }
+        thread.join();
+        try std.testing.expect(in_time);
+    }
+} else struct {};
+
+test "MCP main-thread caller leaves before a normal late exit without a timeout warning" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const before = child_reaper.activeCount();
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.close_wait_limit_ms = 500;
+    context.test_signal = CloseLimitFixture.ignoreSignal;
+    var records: log.testing.Records = .{ .only = .@"mcp.process_close_timed_out" };
+    context.log_sink = records.sink();
+    const connection = try context.openConnection();
+    const pid = connection.child.id.?;
+    var needs_release = true;
+    defer if (needs_release) CloseLimitFixture.releaseChild(pid);
+    try CloseLimitFixture.closeWithin(io, connection, pid, &needs_release, 400);
+    needs_release = false;
+    CloseLimitFixture.releaseChild(pid);
+    try CloseLimitFixture.waitForReap(io, before);
+    try std.testing.expectEqual(@as(usize, 0), records.count);
+}
+
+test "MCP STDIO exchange cancellation returns while the child keeps every pipe open" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const before = child_reaper.activeCount();
+    ProcessFixture.cancellation.store(false, .release);
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.close_wait_limit_ms = 30;
+    context.test_signal = CloseLimitFixture.ignoreSignal;
+    const connection = try context.openConnection();
+    const pid = connection.child.id.?;
+    var needs_release = true;
+    defer if (needs_release) CloseLimitFixture.releaseChild(pid);
+    const Round = struct {
+        connection: *StdioContext.Connection,
+        context: *StdioContext,
+        done: *std.Io.Event,
+        result: ?agent.McpStdioPerformOutcome = null,
+        fn run(self: *@This()) void {
+            var sink: agent.McpStdioResponseSink = .{ .context = self.context, .feed_fn = ProcessFixture.feed, .finish_fn = ProcessFixture.finish };
+            self.result = StdioContext.exchange(self.context, self.connection, .{
+                .fragments = &.{},
+                .timeout_ms = 5_000,
+                .cancellation = .{ .is_cancelled_fn = ProcessFixture.cancelled },
+            }, &sink);
+            self.done.set(self.context.io);
+        }
+    };
+    var done: std.Io.Event = .unset;
+    var round: Round = .{ .connection = connection, .context = &context, .done = &done };
+    const thread = try std.Thread.spawn(.{}, Round.run, .{&round});
+    std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }, io) catch {};
+    ProcessFixture.cancellation.store(true, .release);
+    const in_time = blk: {
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch break :blk false;
+        break :blk true;
+    };
+    if (!in_time) {
+        needs_release = false;
+        CloseLimitFixture.releaseChild(pid);
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
+    }
+    thread.join();
+    defer connection.deinit();
+    try std.testing.expect(in_time);
+    const outcome = round.result orelse return error.TestExpectedCancellation;
+    switch (outcome) {
+        .failure => |failure| try std.testing.expectEqual(agent.McpStdioPortFailure.cancelled, failure),
+        .completed => return error.TestExpectedCancellation,
+    }
+    try std.testing.expect(connection.dead.load(.acquire));
+    needs_release = false;
+    CloseLimitFixture.releaseChild(pid);
+    try CloseLimitFixture.waitForReap(io, before);
+}
+
+test "MCP Agent transport cancellation reaches the STDIO close owner" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const before = child_reaper.activeCount();
+    ProcessFixture.cancellation.store(false, .release);
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.close_wait_limit_ms = 30;
+    context.test_signal = CloseLimitFixture.ignoreSignal;
+    context.backend = try agent.McpStdioBackend.init(.{ .io = io, .allocator = std.testing.allocator, .endpoint = context.endpoint() });
+    defer context.backend.deinit() catch unreachable;
+    const transport = context.backend.transport();
+    const connection = switch (transport.open_fn(transport.context, .actual, .modern_2026_07_28, 5_000)) {
+        .connection => |value| value,
+        .failure => return error.TestExpectedConnection,
+    };
+    const pid = context.test_last_spawned_pid.load(.acquire);
+    var needs_release = true;
+    defer if (needs_release) CloseLimitFixture.releaseChild(pid);
+    const Request = struct {
+        transport: agent.McpTransport,
+        connection: *anyopaque,
+        done: *std.Io.Event,
+        io: std.Io,
+        result: ?agent.McpExchangeOutcome = null,
+        fn run(self: *@This()) void {
+            self.result = self.transport.request_fn(self.connection, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", 5_000, .{ .is_cancelled_fn = ProcessFixture.cancelled });
+            self.done.set(self.io);
+        }
+    };
+    var done: std.Io.Event = .unset;
+    var request: Request = .{ .transport = transport, .connection = connection, .done = &done, .io = io };
+    const worker = try std.Thread.spawn(.{}, Request.run, .{&request});
+    std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }, io) catch {};
+    ProcessFixture.cancellation.store(true, .release);
+    const in_time = blk: {
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch break :blk false;
+        break :blk true;
+    };
+    if (!in_time) {
+        needs_release = false;
+        CloseLimitFixture.releaseChild(pid);
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
+    }
+    worker.join();
+    transport.close_fn(connection);
+    if (!in_time) return error.TestDeadlineExceeded;
+    try std.testing.expect(request.result.? == .failure);
+    needs_release = false;
+    CloseLimitFixture.releaseChild(pid);
+    try CloseLimitFixture.waitForReap(io, before);
+}
+
+test "MCP STDIO close returns and a late child exit is reaped" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const before = child_reaper.activeCount();
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.close_wait_limit_ms = 30;
+    context.test_signal = CloseLimitFixture.ignoreSignal;
+    const Notifier = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var marker: u8 = 0;
+    const server: mcp_configuration.ServerWire = .{ .id = "local", .namespace = "local", .display_name = "Local", .enabled = true, .negotiation = "modern_only", .timeout_ms = 5000, .transport = .{ .kind = "stdio", .command = "node" }, .auth = .{ .kind = "none", .oauth = null }, .connection_approval = null, .tools = &.{} };
+    const slot = try process_observation.Slot.init(std.testing.allocator, server, 1, .{ .context = &marker, .notify_fn = Notifier.notify });
+    defer slot.release();
+    context.observation = slot;
+    var records: log.testing.Records = .{ .only = .@"mcp.process_close_timed_out" };
+    context.log_sink = records.sink();
+    const connection = try context.openConnection();
+    const pid = connection.child.id.?;
+    var needs_release = true;
+    defer if (needs_release) CloseLimitFixture.releaseChild(pid);
+    try CloseLimitFixture.closeWithin(io, connection, pid, &needs_release, 500);
+    try std.testing.expectEqual(before + 1, child_reaper.activeCount());
+    const timeout_deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 500;
+    while (slot.snapshot().fact != .close_timed_out and std.Io.Clock.awake.now(io).toMilliseconds() < timeout_deadline)
+        std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }, io) catch {};
+    try std.testing.expectEqual(mcp_configuration.ProcessFact.close_timed_out, slot.snapshot().fact);
+    needs_release = false;
+    CloseLimitFixture.releaseChild(pid);
+    try CloseLimitFixture.waitForReap(io, before);
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"mcp.process_close_timed_out", .warn, .{ .wait_limit_ms = 30, .origin = "environment" });
+    const elapsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, records.entries[0].fields.json(), .{});
+    defer elapsed.deinit();
+    const waited_ms = elapsed.value.object.get("waited_ms").?.integer;
+    try std.testing.expect(waited_ms >= 30 and waited_ms < 500);
+}
+
+test "MCP independent STDIO connection opens while an old child remains" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const before = child_reaper.activeCount();
+    CloseLimitFixture.signal_count.store(0, .release);
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var stuck = try ProcessFixture.context(io, &argv);
+    defer stuck.arena.deinit();
+    defer stuck.environment.deinit();
+    stuck.close_wait_limit_ms = 200;
+    stuck.test_signal = CloseLimitFixture.ignoreSignal;
+    const old = try stuck.openConnection();
+    const old_pid = old.child.id.?;
+    var old_needs_release = true;
+    defer if (old_needs_release) CloseLimitFixture.releaseChild(old_pid);
+    var done: std.Io.Event = .unset;
+    var closing: CloseLimitFixture.Close = .{ .connection = old, .done = &done, .io = io };
+    const thread = try std.Thread.spawn(.{}, CloseLimitFixture.Close.run, .{&closing});
+    var other = try ProcessFixture.context(io, &argv);
+    defer other.arena.deinit();
+    defer other.environment.deinit();
+    const changed = try other.openConnection();
+    changed.deinit();
+    const in_time = blk: {
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch break :blk false;
+        break :blk true;
+    };
+    if (!in_time) {
+        old_needs_release = false;
+        CloseLimitFixture.releaseChild(old_pid);
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
+    }
+    thread.join();
+    try std.testing.expect(in_time);
+    try std.testing.expectEqual(old_pid, CloseLimitFixture.last_signalled_pid.load(.acquire));
+    old_needs_release = false;
+    CloseLimitFixture.releaseChild(old_pid);
+    try CloseLimitFixture.waitForReap(io, before);
+    // No signal is sent after waitpid: a future process with this PID cannot
+    // be mistaken for the old connector.
+    try std.testing.expectEqual(@as(u32, 1), CloseLimitFixture.signal_count.load(.acquire));
+}
+
+/// A fake execution owner that closes two unreaped STDIO members while an
+/// App.stop deadline is active. Removing App's deadline makes this fail.
+fn testingCloseTwoSlow(io: std.Io) !void {
+    if (builtin.os.tag != .macos) return;
+    try std.testing.expect(shutdown_close_deadline_ms.load(.acquire) != 0);
+    beginShutdownCloseWithLimit(io, 60);
+    const before = child_reaper.activeCount();
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.close_wait_limit_ms = 350;
+    context.test_signal = CloseLimitFixture.ignoreSignal;
+    const first = try context.openConnection();
+    const first_pid = first.child.id.?;
+    var first_needs_release = true;
+    defer if (first_needs_release) CloseLimitFixture.releaseChild(first_pid);
+    const second = try context.openConnection();
+    const second_pid = second.child.id.?;
+    var second_needs_release = true;
+    defer if (second_needs_release) CloseLimitFixture.releaseChild(second_pid);
+    const started = std.Io.Clock.awake.now(io).toMilliseconds();
+    try CloseLimitFixture.closeWithin(io, first, first_pid, &first_needs_release, 500);
+    try CloseLimitFixture.closeWithin(io, second, second_pid, &second_needs_release, 500);
+    const elapsed = std.Io.Clock.awake.now(io).toMilliseconds() - started;
+    try std.testing.expect(elapsed < 450);
+    first_needs_release = false;
+    CloseLimitFixture.releaseChild(first_pid);
+    second_needs_release = false;
+    CloseLimitFixture.releaseChild(second_pid);
+    try CloseLimitFixture.waitForReap(io, before);
+}
+
+test "MCP STDIO close shares one configured shutdown deadline" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    beginShutdownCloseWithLimit(io, 60);
+    defer endShutdownClose();
+    try testing.closeTwoSlow(io);
+}
+
+test "MCP slow-child capacity is reserved before spawn and released after reap" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const before = child_reaper.activeCount();
+    var leases: [child_reaper.max_children]child_reaper.Lease = undefined;
+    const count = child_reaper.max_children - before;
+    for (leases[0..count]) |*lease| lease.* = try child_reaper.Lease.start();
+    try std.testing.expectError(error.Capacity, child_reaper.Lease.start());
+    for (leases[0..count]) |*lease| lease.abort();
+    try CloseLimitFixture.waitForReap(std.testing.io, before);
+}
 
 test "MCP real process exchange and notify progress without async capacity" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
@@ -3285,7 +3835,9 @@ test "MCP process observations distinguish missing executable from started STDIO
     try std.testing.expect(StdioContext.pumpExchange(connection, &.{}, &sink) == .completed);
     try std.testing.expectEqual(mcp_configuration.ProcessFact.stdio_closed, slot.snapshot().fact);
     // EOF is a pipe fact; it did not turn into a fabricated exit status.
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 7 }, try connection.child.wait(std.testing.io));
+    connection.terminate();
+    const status = connection.test_wait_status orelse return error.TestExpectedExitStatus;
+    try std.testing.expectEqual(@as(c_int, 7), (status >> 8) & 0xff);
 }
 
 test "MCP concurrent connections close independently" {
@@ -3325,6 +3877,80 @@ test "MCP failed stderr task creation releases process resources" {
     defer context.arena.deinit();
     defer context.environment.deinit();
     try std.testing.expectError(error.ResourceUnavailable, context.openConnection());
+}
+
+test "MCP Windows sends Job termination before a simulated wait timeout" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const Probe = struct {
+        extern "kernel32" fn GetProcessId(std.os.windows.HANDLE) callconv(.winapi) u32;
+        extern "kernel32" fn OpenProcess(u32, i32, u32) callconv(.winapi) ?std.os.windows.HANDLE;
+        var waited: std.atomic.Value(bool) = .init(false);
+
+        fn timeout(_: std.os.windows.HANDLE, _: u32) u32 {
+            waited.store(true, .release);
+            return 0x102;
+        }
+    };
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.close_wait_limit_ms = 30;
+    context.test_wait_windows = Probe.timeout;
+    const connection = try context.openConnection();
+    const pid = Probe.GetProcessId(connection.child.id.?);
+    const process = Probe.OpenProcess(0x00100001, 0, pid) orelse return error.TestUnexpectedResult;
+    defer std.os.windows.CloseHandle(process);
+    defer _ = std.os.windows.ntdll.NtTerminateProcess(process, @enumFromInt(1));
+    var done: std.Io.Event = .unset;
+    const Closing = struct {
+        fn run(conn: *StdioContext.Connection, io_value: std.Io, event: *std.Io.Event) void {
+            conn.deinit();
+            event.set(io_value);
+        }
+    };
+    const closer = try std.Thread.spawn(.{}, Closing.run, .{ connection, io, &done });
+    const in_time = blk: {
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch break :blk false;
+        break :blk true;
+    };
+    if (!in_time) {
+        _ = std.os.windows.ntdll.NtTerminateProcess(process, @enumFromInt(1));
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
+    }
+    closer.join();
+    try std.testing.expect(in_time);
+    try std.testing.expect(Probe.waited.load(.acquire));
+    const timeout: std.os.windows.LARGE_INTEGER = -2 * 10_000_000;
+    try std.testing.expectEqual(std.os.windows.NTSTATUS.WAIT_0, std.os.windows.ntdll.NtWaitForSingleObject(process, .FALSE, &timeout));
+}
+
+test "MCP Windows failed child wait records an API error rather than a close timeout" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const Probe = struct {
+        fn failed(_: std.os.windows.HANDLE, _: u32) u32 {
+            return 0xffffffff;
+        }
+    };
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const before = child_reaper.activeCount();
+    const argv = [_][]const u8{ @import("mcp_platform_test_options").node_path, "-e", ProcessFixture.hold };
+    var context = try ProcessFixture.context(io, &argv);
+    defer context.arena.deinit();
+    defer context.environment.deinit();
+    context.test_wait_windows = Probe.failed;
+    var errors: log.testing.Records = .{ .only = .@"mcp.process_close_wait_failed" };
+    context.log_sink = errors.sink();
+    const connection = try context.openConnection();
+    connection.deinit();
+    try CloseLimitFixture.waitForReap(io, before);
+    try std.testing.expectEqual(@as(usize, 1), errors.count);
+    try errors.expect(0, .@"mcp.process_close_wait_failed", .@"error", .{ .origin = "environment" });
 }
 
 test "MCP Windows close terminates descendants after their launcher exits" {

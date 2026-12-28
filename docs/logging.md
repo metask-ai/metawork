@@ -353,6 +353,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 事务日志、凭据和注册表的写入只回报环境是否拒绝，所以这几步的 `error` 为空，`origin` 是 `environment` 或 `unknown`；检查凭据位置时凭据库锁定或拒绝访问，`error` 记 `CredentialStoreLocked` 或 `CredentialStoreAccessDenied`，其他情况为空，`origin` 都是 `environment`；编码出错时记 Zig 错误名，`origin=internal`。
   - 不记：用户输入没通过校验、存储在请求前就已阻塞（变为阻塞时已由 `storage.health_changed` 记过），以及授权、刷新这类 MCP 自己发起的变更（它们有自己的结果记录）。
   - HTTP 草稿探测的应答编码失败、验证后添加的结果编码失败，由 Bridge 记 `bridge.command_failed`。
+- 本机 STDIO 发出结束指令后满 5 秒仍未收走直接子进程，记一次 `mcp.process_close_timed_out`（warn）：`mcp_server_id` 为可用时的 opaque 标识，否则为 null，`waited_ms` 为实际经过的毫秒数，`wait_limit_ms` 为完整判定时限，`origin=environment`。调用方先结束等待不构成超时。Windows 等待 API 或 macOS `waitpid` 返回失败时另记 `mcp.process_close_wait_failed`（error），字段为同一 opaque id、实际 `waited_ms`、`wait_error_code`（Windows 系统错误码或 macOS errno）和 `origin=environment`，不当作子进程未退出。App shutdown 停止这两种迟到报告；退出时没有界面，不产生新的关闭提示或关闭日志。
 - 用户要求的 Models 变更失败时，Models 记一次 `models.operation_failed`。
   - 操作：新建、修改、删除 Provider，测试模型，增、改、删模型，记录测试结果，修改内置 Provider 的地址，替换密钥，保存推理强度。
   - 字段：`operation`、`stage`、界面得到的 `reason`、`error`、`origin`。阶段区分取新代次（随机数）、编码、凭据存储、注册表自身的账目和提交。提交失败记折叠前的系统错误。

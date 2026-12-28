@@ -4095,6 +4095,7 @@ fn wireAgentCore(
     mcp_platform.addImport("metawork_http_transport", metawork_http_transport);
     mcp_platform.addImport("app_process_spawn", app_process_spawn);
     mcp_platform.addImport("app_credential_failure", app_credential_failure);
+    mcp_platform.addImport("metawork_log_contract", metawork_log_contract);
     const mcp_platform_test_options = b.addOptions();
     mcp_platform_test_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for MCP process fixtures"));
     mcp_platform.addOptions("mcp_platform_test_options", mcp_platform_test_options);

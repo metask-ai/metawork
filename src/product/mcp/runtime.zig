@@ -1667,10 +1667,25 @@ pub const Runtime = struct {
 
     pub fn observeProcess(self: *Runtime, observation: configuration.ProcessObservation) Error!bool {
         if (self.shutting_down or observation.attempt == 0) return false;
-        const management = if (self.state.management) |*value| value else return false;
-        const registry = management.desiredRegistry() orelse return false;
-        const server = state_module.findMcpServer(registry.servers, observation.server_id) orelse return false;
-        if (!server.enabled or !std.mem.eql(u8, server.transport.kind, "stdio") or !std.mem.eql(u8, &observation.source, &configuration.runtimeDescriptorFingerprint(server))) return false;
+        var close_warning_changed = false;
+        if (observation.fact == .close_timed_out and (self.state.close_warning_server_id == null or
+            !std.mem.eql(u8, self.state.close_warning_server_id.?, observation.server_id) or
+            !std.mem.eql(u8, &self.state.close_warning_source, &observation.source) or
+            self.state.close_warning_attempt != observation.attempt))
+        {
+            const owned_id = try self.allocator.dupe(u8, observation.server_id);
+            if (self.state.close_warning_server_id) |previous| self.allocator.free(previous);
+            self.state.close_warning_server_id = owned_id;
+            self.state.close_warning_source = observation.source;
+            self.state.close_warning_attempt = observation.attempt;
+            self.state.close_warning_serial +%= 1;
+            close_warning_changed = true;
+            self.markChanged();
+        }
+        const management = if (self.state.management) |*value| value else return close_warning_changed;
+        const registry = management.desiredRegistry() orelse return close_warning_changed;
+        const server = state_module.findMcpServer(registry.servers, observation.server_id) orelse return close_warning_changed;
+        if (!server.enabled or !std.mem.eql(u8, server.transport.kind, "stdio") or !std.mem.eql(u8, &observation.source, &configuration.runtimeDescriptorFingerprint(server))) return close_warning_changed;
         var index: usize = 0;
         while (index < self.state.process_observations.items.len) {
             const old = self.state.process_observations.items[index];
@@ -1682,8 +1697,8 @@ pub const Runtime = struct {
         }
         for (self.state.process_observations.items) |*old| {
             if (!std.mem.eql(u8, old.server_id, observation.server_id)) continue;
-            if (observation.attempt < old.attempt or (observation.attempt > old.attempt and observation.fact != .pending)) return false;
-            if (old.attempt == observation.attempt and old.fact == observation.fact) return false;
+            if (observation.attempt < old.attempt or (observation.attempt > old.attempt and observation.fact != .pending)) return close_warning_changed;
+            if (old.attempt == observation.attempt and old.fact == observation.fact) return close_warning_changed;
             old.attempt = observation.attempt;
             old.fact = observation.fact;
             const origin: ?log.Origin = switch (observation.fact) {
@@ -1691,6 +1706,9 @@ pub const Runtime = struct {
                 .executable_missing, .access_denied, .invalid_executable => .environment,
                 .spawn_failed, .host_resource_unavailable => .unknown,
                 .stdio_closed => .external_service,
+                // The platform records this once when the close actually
+                // expires; observing it is only a UI state update.
+                .close_timed_out => null,
             };
             if (origin) |failure_origin| if (self.ports.log_sink) |sink| sink.record(.@"error", .@"mcp.process_failed", .{
                 .mcp_server_id = log.OpaqueId.mcpServer(observation.server_id),
@@ -1700,7 +1718,7 @@ pub const Runtime = struct {
             self.markChanged();
             return true;
         }
-        if (observation.fact != .pending or self.state.process_observations.items.len >= management.limits.max_servers) return false;
+        if (observation.fact != .pending or self.state.process_observations.items.len >= management.limits.max_servers) return close_warning_changed;
         const owned_id = try self.allocator.dupe(u8, observation.server_id);
         errdefer self.allocator.free(owned_id);
         var owned = observation;
@@ -5456,6 +5474,40 @@ test "MCP process observations reject old attempts and changed sources" {
     observation.source = configuration.runtimeDescriptorFingerprint(server);
     try std.testing.expectEqual(.saved, try runtime.updateStdioConnection(2, .{ .server_id = &id, .display_name = "Local", .command = "other-node", .negotiation = "automatic", .timeout_ms = 30000, .auth_mode = .none }));
     try std.testing.expect(!try runtime.observeProcess(observation));
+}
+
+test "MCP close timeout stays visible through disable and delete without repeating the warning" {
+    var effects = OauthTestEffects{};
+    var harness = TestHarness{};
+    var runtime = try effects.coldRuntime(&harness, "consent_required");
+    defer runtime.deinit();
+    const created = try runtime.createStdioServer(1, .{ .display_name = "Local", .command = "node" });
+    const id = created.server_id.?;
+    const server = runtime.state.management.?.desiredRegistry().?.servers[1];
+    var observation: configuration.ProcessObservation = .{
+        .server_id = &id,
+        .source = configuration.runtimeDescriptorFingerprint(server),
+        .attempt = 1,
+        .fact = .pending,
+    };
+    try std.testing.expect(try runtime.observeProcess(observation));
+    observation.fact = .close_timed_out;
+    try std.testing.expect(try runtime.observeProcess(observation));
+    try std.testing.expectEqual(@as(u64, 1), runtime.state.close_warning_serial);
+    try std.testing.expect(!try runtime.observeProcess(observation));
+    try std.testing.expectEqual(.saved, try runtime.setServerEnabled(2, .{ .server_id = &id, .enabled = false }));
+    try std.testing.expectEqualStrings(&id, runtime.state.close_warning_server_id.?);
+    try std.testing.expectEqual(.saved, try runtime.setServerEnabled(3, .{ .server_id = &id, .enabled = true }));
+    try std.testing.expectEqualStrings(&id, runtime.state.close_warning_server_id.?);
+    try std.testing.expectEqual(.saved, try runtime.removeServer(4, &id));
+    try std.testing.expectEqualStrings(&id, runtime.state.close_warning_server_id.?);
+    try std.testing.expectEqual(@as(u64, 1), runtime.state.close_warning_serial);
+    var projection_bytes: [8192]u8 = undefined;
+    const projection = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try testMcpProjection(&runtime, &projection_bytes), .{});
+    defer projection.deinit();
+    const warning = projection.value.object.get("closeWarning").?.object;
+    try std.testing.expectEqualStrings(&id, warning.get("serverId").?.string);
+    try std.testing.expectEqualStrings("1", warning.get("serial").?.string);
 }
 
 /// One approved, loaded member, as an apply leaves it, with no catalog yet.

@@ -80,6 +80,8 @@ pub const Event = enum {
     @"mcp.authorization_finished",
     @"mcp.apply_finished",
     @"mcp.process_failed",
+    @"mcp.process_close_timed_out",
+    @"mcp.process_close_wait_failed",
     @"mcp.process_observation_unavailable",
     @"mcp.connection_lost",
     @"mcp.connection_restored",
