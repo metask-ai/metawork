@@ -825,17 +825,21 @@ test "a stuck home file does not mark the working directory as stuck" {
             return .{ .observation = .absent, .outcome = .absent };
         }
 
+        fn project(context: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: []const u8, _: ?instructions.Observation, _: ?instructions.Fingerprint, _: bool) anyerror!instructions.SourceResult {
+            return read(context, io, allocator, path, root);
+        }
+
         fn discover(_: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, _: []const u8, _: ?[]const u8) anyerror!sources.Discovery {
             return .{ .allocator = allocator, .default_user = .missing, .default_workspace = .missing };
         }
     };
     var harness: Harness = .{};
-    var manager = try Manager.init(std.testing.io, .{ .context = &harness, .read_fn = Harness.read, .discover_fn = Harness.discover, .probe_fn = FakeProbe.succeeds });
+    var manager = try Manager.init(std.testing.io, .{ .context = &harness, .read_fn = Harness.read, .project_fn = Harness.project, .discover_fn = Harness.discover, .probe_fn = FakeProbe.succeeds });
     defer _ = manager.deinitAfterLink();
     defer harness.release.set(std.testing.io);
-    const first = try manager.start(.{ .home = "/home", .root = "/workspace", .manual = true });
+    const first = try manager.start(.{ .home = "/home", .root = "/workspace", .manual = true, .trusted = true });
     try waitEventWithin(&harness.blocked, std.testing.io);
-    const second = try manager.start(.{ .home = "/home", .root = "/workspace", .manual = true, .now_ms = deadline_ms });
+    const second = try manager.start(.{ .home = "/home", .root = "/workspace", .manual = true, .trusted = true, .now_ms = deadline_ms });
     try waitEventWithin(&second.local_ready, std.testing.io);
     try std.testing.expect(second.skip_global);
     try std.testing.expect(second.project_result != null);
