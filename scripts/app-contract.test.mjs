@@ -1652,6 +1652,7 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
     ],
     ["Write", { kind: "write", target: "/workspace/main.ts" }],
     ["Edit", { kind: "edit", target: "/workspace/main.ts" }],
+    ["Skill", { kind: "skill", target: "frontend-design" }],
     ["Glob", { kind: "glob", pattern: "**/*.ts", scope: "/workspace" }],
     [
       "Grep",

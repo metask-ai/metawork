@@ -2819,6 +2819,8 @@ function toolPresentationKind(name: unknown) {
       return "web_search";
     case "WebFetch":
       return "web_fetch";
+    case "Skill":
+      return "skill";
     case "ManageScheduledTasks":
       return "scheduled_tasks";
     case "ManageMemory":
@@ -2843,6 +2845,7 @@ function decodeToolPresentation(
     "kill_shell",
     "web_search",
     "web_fetch",
+    "skill",
     "scheduled_tasks",
     "memory",
   ] as const);
@@ -2861,6 +2864,7 @@ function decodeToolPresentation(
         limit: item.limit === null ? null : wireId(item.limit, `${path}.limit`),
       };
     }
+    case "skill":
     case "write":
     case "edit": {
       if (

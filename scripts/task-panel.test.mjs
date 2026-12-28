@@ -1,7 +1,11 @@
 import { initialAppState, appReducer } from "../frontend/src/stores/store.ts";
-import { decodeProductStateFixture } from "./test-support/decode-product-state-fixture.mjs";
+import {
+  decodeProductStateFixture,
+  decodeRunToolsFixture,
+} from "./test-support/decode-product-state-fixture.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import {
+  processToolsFixture,
   runToolsCacheFor,
   runToolsLoaderFor,
   withToolSummaries,
@@ -9248,6 +9252,54 @@ test("an expanded group distinguishes MCP management from calling a server tool"
     ),
     ["管理 MCP 服务", "使用 连接器工具"],
   );
+});
+
+test("Skill names appear in the live line, summary and individual steps", () => {
+  const [skill] = decodeRunToolsFixture([processToolsFixture.skillTool]);
+  const group = (value) =>
+    localizedView(
+      createElement(RunProcess, {
+        ...runProcessProps(value),
+        expanded: true,
+        expandedToolIds: new Set([skill.id]),
+      }),
+      "zh-CN",
+    );
+  const view = render(group(run({ tools: [skill] })));
+  const lines = () =>
+    [...view.container.querySelectorAll(".run-line-text")].map(
+      (line) => line.textContent,
+    );
+  const words = "使用技能 frontend-design";
+  assert.deepEqual(lines(), [words, words]);
+  const detail = view.container.querySelector(".run-process-tool-detail");
+  assert.ok(detail.textContent.includes("argument"));
+  assert.ok(detail.textContent.includes("Skill contents"));
+
+  view.rerender(
+    group(
+      run({
+        phase: "running",
+        terminal: null,
+        activity: { kind: "executing_tools", inFlight: "1" },
+        tools: [{ ...skill, state: "running", content: "" }],
+      }),
+    ),
+  );
+  assert.equal(liveLine(), words);
+
+  const second = {
+    ...skill,
+    id: "skill-2",
+    order: "2",
+    input: '{"name":"review"}',
+    presentation: { kind: "skill", target: "review" },
+  };
+  view.rerender(group(run({ tools: [skill, second] })));
+  assert.deepEqual(lines(), ["使用技能 2 次", words, "使用技能 review"]);
+  view.rerender(group(run({ tools: [{ ...skill, presentation: null }] })));
+  assert.deepEqual(lines(), ["使用技能 1 次", "使用技能"]);
+  view.unmount();
 });
 
 /** A call of a connector's tool, as its record is kept. */

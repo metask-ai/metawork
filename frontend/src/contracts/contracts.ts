@@ -612,6 +612,10 @@ export type ToolPresentation =
       target: string;
     }
   | {
+      kind: "skill";
+      target: string;
+    }
+  | {
       kind: "edit";
       target: string;
       lineChanges?: { added: number; removed: number };
