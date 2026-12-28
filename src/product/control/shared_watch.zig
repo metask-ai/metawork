@@ -565,6 +565,12 @@ pub const Watch = struct {
         return found.value_ptr;
     }
 
+    /// A callback during look settlement may insert another entry and move
+    /// the hash table. Never keep an Entry pointer across that callback.
+    fn endSettlingLook(self: *Watch, task_id: u64) void {
+        if (self.entries.getPtr(task_id)) |entry| entry.settling_look = false;
+    }
+
     /// The messages of a version a view names. Null once it is another one.
     pub fn piecesOf(self: *const Watch, task_id: u64, version: u64) ?[]const Piece {
         const entry = self.entries.getPtr(task_id) orelse return null;
@@ -874,7 +880,7 @@ fn settle(self: *Runtime, job: *Job) bool {
             for (looked.tasks, 0..) |target, index| {
                 const entry = watch.entries.getPtr(target.task_id) orelse continue;
                 entry.settling_look = true;
-                defer entry.settling_look = false;
+                defer watch.endSettlingLook(target.task_id);
                 entry.looking = false;
                 const again = entry.look_again;
                 entry.look_again = false;
@@ -1307,6 +1313,24 @@ pub fn arm(self: *Runtime) void {
 }
 
 const testing = std.testing;
+
+test "a look can finish and its viewer can close after another task grows the watch table" {
+    var watch: Watch = .{};
+    defer watch.entries.deinit(testing.allocator);
+    {
+        (try watch.entryOf(testing.allocator, 1)).settling_look = true;
+        defer watch.endSettlingLook(1);
+        const capacity_before = watch.entries.capacity();
+        var other: u64 = 2;
+        while (watch.entries.capacity() == capacity_before) : (other += 1)
+            _ = try watch.entryOf(testing.allocator, other);
+        try testing.expect(watch.entries.capacity() > capacity_before);
+    }
+    try testing.expect(!watch.entries.getPtr(1).?.settling_look);
+    var state: sharing.machine.State = .{ .viewer = .{} };
+    _ = sharing.machine.step(&state, .unviewed, 0);
+    try testing.expect(state == .closed);
+}
 
 const FakePort = struct {
     /// What every session asked for is.
