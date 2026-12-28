@@ -663,7 +663,6 @@ pub fn taskFacts(self: *Runtime, task_id: u64) protocol.TaskFacts {
         .binding = null,
         .workspace = .{ .refused = error.UnknownTask },
         .history_blocked = self.history_writer.blocked(),
-        .mcp_applying = self.mcpApplying(),
         .checkpoint_detach_open = self.history_writer.gate(.checkpoint_detach) == .open,
         .workspace_catalog = .{ .refused = error.UnknownTask },
     };
@@ -676,7 +675,6 @@ pub fn taskFacts(self: *Runtime, task_id: u64) protocol.TaskFacts {
         else |err|
             .{ .refused = err },
         .history_blocked = self.history_writer.blocked(),
-        .mcp_applying = self.mcpApplying(),
         .checkpoint_detach_open = self.history_writer.gate(.checkpoint_detach) == .open,
         .workspace_catalog = if (self.workspaceCatalog(query.workspace_id)) |catalog|
             .{ .projection = catalog }
@@ -735,7 +733,6 @@ fn execute(context: *ExecContext, need: protocol.Need) protocol.Outcome {
                 .workspace_id = admit.workspace_id,
                 .workspace_epoch = admit.workspace_epoch,
                 .source_execution_generation = admit.source_execution_generation,
-                .recheck_mcp = admit.recheck_mcp,
             }, context.slot)) |inputs|
                 .{ .ready = inputs }
             else |err|

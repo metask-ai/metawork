@@ -1612,7 +1612,6 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
                 break :rebind .{ .rebind = .{
                     .candidate = candidate,
                     .continuation_source_id = if (admission.stage == .continuation_rebind) admission.origin.continuation else null,
-                    .asks_mcp = admission.stage == .rebind,
                 } };
             });
             var published = false;
@@ -1913,18 +1912,15 @@ fn settleMcp(self: *Runtime, admission: *Admission, result: protocol.McpReferenc
             self.updateTaskMcp(task_id, epoch, replacement.selection, replacement.digest, replacement.authority) catch |err| {
                 out.effect(.discard_mcp_reference);
                 switch (err) {
-                    // A refresh or apply is in flight, or published a
-                    // generation this admission has not installed yet.
-                    error.McpRefreshInProgress, error.StaleMcpSelection => {
-                        if (replacement.removes) return refuse(self, admission, error.CatalogLoading, out);
-                    },
-                    // Core refused this selection and kept the previous one.
-                    error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => {
+                    // The Session keeps the selection it had, and the Run goes
+                    // with that: it never waits for the connectors. Where that
+                    // one has, or may have, what the user took away, the Run
+                    // goes without any.
+                    error.StaleMcpSelection, error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => {
                         if (err == error.InvalidMcpSelection or err == error.McpNotRefreshed)
                             out.effect(.recover_expired_mcp_catalog);
                         if (replacement.removes) {
                             self.updateTaskMcp(task_id, epoch, null, replacement.empty_digest, .unavailable) catch |fallback| return refuse(self, admission, switch (fallback) {
-                                error.McpRefreshInProgress, error.StaleMcpSelection => error.CatalogLoading,
                                 error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => error.McpSelectionUpdateFailed,
                                 error.SessionNotIdle => error.TaskBusy,
                                 else => fallback,

@@ -74,14 +74,17 @@ const versionPattern = /^[0-9][0-9A-Za-z.+-]{0,63}$/;
 function word<T extends string>(
   value: string,
   allowed: readonly T[],
-  name: string,
+  name: "state" | "reason" | "error" | "authorization",
 ): T {
   if (!(allowed as readonly string[]).includes(value))
     fail(path, `unknown ${name}`);
   return value as T;
 }
 
-function version(value: string, name: string) {
+function version(
+  value: string,
+  name: `${"installed" | "release" | "previous" | "updated" | "failed"} version`,
+) {
   if (!versionPattern.test(value)) fail(path, `invalid ${name}`);
   return value;
 }
@@ -109,7 +112,7 @@ export function decodeUpdateStatus(value: unknown): UpdateStatus {
     const space = line.indexOf(" ");
     const name = space < 0 ? line : line.slice(0, space);
     const text = space < 0 ? "" : line.slice(space + 1);
-    if (seen.has(name)) fail(path, `repeated ${name}`);
+    if (seen.has(name)) fail(path, "repeated field");
     seen.add(name);
     switch (name) {
       case "state":

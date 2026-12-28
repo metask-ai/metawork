@@ -606,7 +606,6 @@ pub const RuntimePort = struct {
     pub const RestoreAdmission = enum {
         available,
         capacity_reached,
-        mcp_busy,
         unavailable,
 
         /// Admitting a restore we cannot reach would hand the caller a
