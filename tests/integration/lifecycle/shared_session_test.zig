@@ -5521,6 +5521,12 @@ test "what happens to the connectors while a conversation is opened again keeps 
         stuck.open_goes.set(io);
         try std.testing.expect(try rig.settled(task_id, "opens", before));
         try std.testing.expectEqual(opens + @as(u32, if (change == .gone) 2 else 1), stuck.opens.load(.acquire));
+        // Tools that were gone are listed again, for which no turn waits: this
+        // one has them if that was quick, and the next one has them.
+        if (change == .gone) {
+            try listing.end(&rig);
+            try rig.say(task_id, "Turn 03");
+        }
         try std.testing.expectEqual(change != .turned_off, (try rig.provider.carried(connector_tool)).anywhere);
     };
 }
