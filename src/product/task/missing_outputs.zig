@@ -807,7 +807,10 @@ test "settled absence still stamps the original path and a restored file can be 
 
 test "a renamed output is still found within the shared deadline" {
     const now_ns: u64 = 0;
-    var disk: Disk = .{ .files = &.{.{ .path = "images/new.png", .byte = 1 }} };
+    var disk: Disk = .{
+        .files = &.{.{ .path = "images/new.png", .byte = 1, .id = 7 }},
+        .known = &.{.{ .path = "images/old.png", .byte = 1, .id = 7 }},
+    };
     const delivery = disk.delivery();
     const shown = [_]agent.OutputReceipt{try .init(@splat(1), "images/old.png", .{ .size_bytes = 4, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 })};
     const cancelled: Cancelled = .init(false);
@@ -816,10 +819,20 @@ test "a renamed output is still found within the shared deadline" {
     const found = try findWithBudget(arena.allocator(), &delivery, &shown, &.{}, &cancelled, .{ .io = std.testing.io, .test_now_ns = &now_ns, .deadline_ns = search_limit_ns });
     try std.testing.expectEqual(@as(usize, 1), found.items.len);
     try std.testing.expectEqualStrings("images/new.png", found.items[0].now.?);
+    var mismatched: Disk = .{
+        .files = &.{.{ .path = "images/new.png", .byte = 1, .id = 8 }},
+        .known = &.{.{ .path = "images/old.png", .byte = 1, .id = 7 }},
+    };
+    const mismatched_delivery = mismatched.delivery();
+    const unfollowed = try findWithBudget(arena.allocator(), &mismatched_delivery, &shown, &.{}, &cancelled, .{ .io = std.testing.io, .test_now_ns = &now_ns, .deadline_ns = search_limit_ns });
+    try std.testing.expectEqual(@as(usize, 0), unfollowed.items.len);
 }
 
 test "a retained file source finds a renamed output through the bounded worker" {
-    var disk: Disk = .{ .files = &.{.{ .path = "images/new.png", .byte = 1 }} };
+    var disk: Disk = .{
+        .files = &.{.{ .path = "images/new.png", .byte = 1, .id = 7 }},
+        .known = &.{.{ .path = "images/old.png", .byte = 1, .id = 7 }},
+    };
     const delivery = disk.delivery();
     const shown = [_]agent.OutputReceipt{try .init(@splat(1), "images/old.png", .{ .size_bytes = 4, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 })};
     const pending: std.atomic.Value(state.PendingInterruption) = .init(.none);
@@ -830,6 +843,14 @@ test "a retained file source finds a renamed output through the bounded worker" 
     try std.testing.expectEqual(@as(usize, 1), found.result.items.len);
     try std.testing.expectEqualStrings("images/new.png", found.result.items[0].now.?);
     try std.testing.expectEqual(@as(?u64, null), capacity_waited_ms);
+    var mismatched: Disk = .{
+        .files = &.{.{ .path = "images/new.png", .byte = 1, .id = 8 }},
+        .known = &.{.{ .path = "images/old.png", .byte = 1, .id = 7 }},
+    };
+    const mismatched_delivery = mismatched.delivery();
+    var unfollowed = findBoundedFor(std.testing.io, 92, &mismatched_delivery, &shown, &.{}, &pending, &exiting, std.math.maxInt(u64), &capacity_waited_ms) orelse return error.TestUnexpectedResult;
+    defer unfollowed.arena.deinit();
+    try std.testing.expectEqual(@as(usize, 0), unfollowed.result.items.len);
 }
 
 test "stop and exit abandon an OS-stuck scan without accumulating threads" {
