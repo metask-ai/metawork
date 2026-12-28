@@ -21,6 +21,7 @@ const failureMessages = {
 const noticeMessages = {
   formulas: "file_preview.document.formulas",
   cell_pictures: "file_preview.document.cell_pictures",
+  pictures: "file_preview.document.pictures",
   equations: "file_preview.document.equations",
   damaged_part: "file_preview.document.damaged_part",
 } as const satisfies Record<OfficeNotice, MessageId>;

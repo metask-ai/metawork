@@ -1690,6 +1690,7 @@ export const zhCN: Record<MessageId, string> = {
   "file_preview.document.formulas":
     "有些公式还没有计算结果，这里显示为空。用 Excel 或 WPS 打开并保存一次就有了。",
   "file_preview.document.cell_pictures": "WPS 单元格图片在这里显示不了",
+  "file_preview.document.pictures": "有些图片在这里显示不了",
   "file_preview.document.equations": "文档里的数学公式在这里显示不了",
   "file_preview.document.damaged_part": "文件有一部分已损坏，没有显示",
   "file_preview.loading": "正在加载预览…",

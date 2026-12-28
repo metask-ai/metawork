@@ -18,7 +18,7 @@ import { webPageAddress } from "./web-page-address.ts";
 
 /** What of a shown document is missing from it. */
 export type OfficeNotice =
-  "formulas" | "cell_pictures" | "equations" | "damaged_part";
+  "formulas" | "cell_pictures" | "pictures" | "equations" | "damaged_part";
 /** Why a document is not shown at all. */
 export type OfficeFailure = "encrypted" | "too_large" | "damaged";
 /** Where the reader was, to come back to in the same or a newer content. */
@@ -73,9 +73,31 @@ const blankEquation = {
   descentEm: 0.2,
 };
 
-function loadOptions(session: Session) {
+/**
+ * What the component draws only when it is given the part that does. Without
+ * these two it leaves a blank or a line in English in their place, and reports
+ * nothing a notice could say.
+ */
+async function loadOptions(session: Session) {
+  const [{ chartEx }, { tiff, isTiffDecodeError }] = await Promise.all([
+    // The charts Excel has had since 2016: waterfall, funnel, treemap, ...
+    import("@silurus/ooxml/chart-ex"),
+    // WebView2 decodes no TIFF of its own.
+    import("@silurus/ooxml/tiff"),
+  ]);
   return {
     cjkFallback: "sc",
+    chartEx,
+    tiff: {
+      // It knows some ways of saving one and not others, JPEG and Deflate among
+      // them. The failure would take the whole page the picture is on.
+      render: (bytes, options) =>
+        tiff.render(bytes, options).catch((error: unknown) => {
+          if (!isTiffDecodeError(error)) throw error;
+          session.notice("pictures");
+          return createImageBitmap(new ImageData(1, 1));
+        }),
+    },
     // Asked for only where the document has an equation.
     math: {
       loadMathJax: async () => session.notice("equations"),
@@ -113,7 +135,7 @@ async function showWord(session: Session): Promise<Shown | null> {
   const { DocxDocument, DocxScrollViewer } =
     await import("@silurus/ooxml/docx");
   const document = await DocxDocument.load(session.data, {
-    ...loadOptions(session),
+    ...(await loadOptions(session)),
     progressiveLayout: true,
   });
   if (session.closed()) {
@@ -166,7 +188,7 @@ async function showPowerPoint(session: Session): Promise<Shown | null> {
     await import("@silurus/ooxml/pptx");
   const presentation = await PptxPresentation.load(
     session.data,
-    loadOptions(session),
+    await loadOptions(session),
   );
   if (session.closed()) {
     presentation.destroy();
@@ -228,7 +250,7 @@ const sheetReference =
 async function showExcel(session: Session): Promise<Shown | null> {
   const { XlsxViewer, XlsxWorkbook } = await import("@silurus/ooxml/xlsx");
   const workbook = await XlsxWorkbook.load(session.data, {
-    ...loadOptions(session),
+    ...(await loadOptions(session)),
     xlsxWorksheetLimits: sheetLimits,
   });
   if (session.closed()) {

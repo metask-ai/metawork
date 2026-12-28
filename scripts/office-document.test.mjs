@@ -65,7 +65,10 @@ export class PptxPresentation extends Engine {}
 export class XlsxWorkbook extends Engine {}
 export class DocxScrollViewer { static fromDocument = Viewer.open; }
 export class PptxScrollViewer { static fromPresentation = Viewer.open; }
-export class XlsxViewer { static fromWorkbook = Viewer.open; }`
+export class XlsxViewer { static fromWorkbook = Viewer.open; }
+export const chartEx = "chart-ex of " + kind;
+export const tiff = { render: (...given) => globalThis.office.decode(...given) };
+export const isTiffDecodeError = (error) => error.code === "ooxml-tiff-decode";`
           : undefined,
     },
   ],
@@ -86,7 +89,7 @@ const { FileMenuScope, FileMenuProvider } = await vite.ssrLoadModule(
 );
 
 // Loaded ahead, so that what a test waits for is the document alone.
-for (const kind of ["docx", "xlsx", "pptx"])
+for (const kind of ["docx", "xlsx", "pptx", "chart-ex", "tiff"])
   await vite.ssrLoadModule(component + kind);
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 const failure = (code) => Object.assign(Error(code), { code });
@@ -312,6 +315,46 @@ test("a document that cannot be shown says why, once", async () => {
     assert.deepEqual(events, [{ failure: reason }]);
     assert.equal(opened.close(), null);
   }
+});
+
+// Without them the component leaves the place blank or in English, and tells no
+// one: neither shows in a notice.
+test("the newer charts and TIFF pictures are drawn in every format", async () => {
+  for (const format of ["docx", "xlsx", "pptx"]) {
+    office = globalThis.office = new Office();
+    open(format);
+    await settle();
+    const { chartEx, tiff } = office.loadOptions;
+    assert.equal(chartEx, "chart-ex of chart-ex");
+    office.decode = async (...given) => given;
+    assert.deepEqual(await tiff.render("bytes", "size"), ["bytes", "size"]);
+  }
+});
+
+test("a TIFF picture that cannot be decoded is left out, and its page is not", async (t) => {
+  t.after(() => {
+    delete globalThis.ImageData;
+    delete globalThis.createImageBitmap;
+  });
+  globalThis.ImageData = class {
+    constructor(...size) {
+      this.size = size;
+    }
+  };
+  globalThis.createImageBitmap = async ({ size }) => ({ blank: size });
+  const { events } = open("docx");
+  await settle();
+  const { tiff } = office.loadOptions;
+  office.decode = async () => {
+    throw failure("ooxml-tiff-decode");
+  };
+  assert.deepEqual(await tiff.render("bytes"), { blank: [1, 1] });
+  assert.deepEqual(events, ["shown", ["pictures"]]);
+  // Any other failure is the component's own to answer.
+  office.decode = async () => {
+    throw failure("ooxml-resource-limit");
+  };
+  await assert.rejects(tiff.render("bytes"), { code: "ooxml-resource-limit" });
 });
 
 test("one sheet past the limits ends the whole workbook, which could show no other", async () => {

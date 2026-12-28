@@ -1916,6 +1916,7 @@ export const enUS = {
     "Some formulas have no result yet and are blank here. Open and save the file once in Excel or WPS to fill them in.",
   "file_preview.document.cell_pictures":
     "WPS pictures inside cells are not shown here",
+  "file_preview.document.pictures": "Some pictures are not shown here",
   "file_preview.document.equations":
     "Equations in this document are not shown here",
   "file_preview.document.damaged_part":
