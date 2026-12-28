@@ -134,6 +134,8 @@ function SemanticToolDetails({ tool }: { tool: ToolView }) {
   const presentation = tool.presentation;
   if (!presentation) return null;
   switch (presentation.kind) {
+    case "skill":
+      return <GenericToolDetails tool={tool} />;
     case "read":
       return (
         <>

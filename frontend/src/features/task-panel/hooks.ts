@@ -31,7 +31,7 @@ import {
   createTaskPanelPreviewTab,
   createTaskPanelReviewTab,
   createTaskPanelWorkspaceTab,
-  htmlFileTab,
+  pageFileTab,
   taskPanelFileTarget,
   type TaskPanelFileTab,
   type TaskPanelTab,
@@ -153,12 +153,12 @@ export function useTaskPanel({
     focusTab(tab.tabId);
   }
   /**
-   * Shows a file in its tab as the result it is: an HTML file as a web page,
-   * any other as its preview. Either way it is read now.
+   * Shows a file in its tab as the result it is: an HTML file or a PDF in a
+   * page, any other as its preview. Either way it is read now.
    */
   function showFile(tab: TaskPanelFileTab) {
     views.showResult(tab.tabId);
-    if (htmlFileTab(tab) && webPagesAvailable)
+    if (pageFileTab(tab) && webPagesAvailable)
       webPages.openFile(tab.tabId, taskPanelFileTarget(tab)!, tab.displayPath);
     else previews.open(tab);
   }
@@ -368,7 +368,7 @@ export function useTaskPanel({
     setOpen(true);
     openWorkspaceFile(path, opener, showSource);
   }
-  // The pages of the web tabs, and of the tabs that show an HTML file. They
+  // The pages of the web tabs, and of the tabs whose file one shows. They
   // live as long as their tabs, whether or not the panel is open.
   const [webPages] = useState(() => new WebPages(client.webPages));
   const webPagesAvailable = Boolean(task && !unavailable);
@@ -582,8 +582,8 @@ export function useTaskPanel({
     /** The pages of the tabs, as the store their views read. */
     webPages,
     /**
-     * The page an HTML file's tab shows now; undefined while it shows the
-     * source, and for any other tab but a web tab.
+     * The page the tab of an HTML file or a PDF shows now; undefined while it
+     * shows the source, and for any other tab but a web tab.
      */
     webPageShown(tab: TaskPanelTab): string | undefined {
       return tab.kind === "web" ||
