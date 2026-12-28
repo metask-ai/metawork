@@ -87,6 +87,24 @@ pub const Discovery = struct {
     owned_sources: [1]agent.CatalogSource = undefined,
     count: usize = 0,
 
+    /// A turn may need another catalog query after a stale generation. The
+    /// reader keeps its observation; each query owns a separate path copy.
+    pub fn clone(self: *const Discovery, allocator: std.mem.Allocator) std.mem.Allocator.Error!Discovery {
+        var copy: Discovery = .{
+            .allocator = allocator,
+            .builtin = self.builtin,
+            .default_user = self.default_user,
+            .default_workspace = self.default_workspace,
+        };
+        errdefer copy.deinit();
+        for (self.owned_sources[0..self.count]) |source| {
+            copy.owned_sources[copy.count] = source;
+            copy.owned_sources[copy.count].canonical_root = try allocator.dupe(u8, source.canonical_root);
+            copy.count += 1;
+        }
+        return copy;
+    }
+
     pub fn rootChecks(self: *const Discovery) RootChecks {
         return .{ .builtin = self.builtin, .default_user = self.default_user, .default_workspace = self.default_workspace };
     }

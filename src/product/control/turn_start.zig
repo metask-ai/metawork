@@ -293,15 +293,23 @@ pub const Job = struct {
         self.publish(.query_wait);
         self.local_ready.set(self.io);
         if (self.abandoned.load(.acquire) or !self.discovery_ok) return;
-        self.mutex.lockUncancelable(self.io);
-        while (self.query_state == .empty and !self.skip_query and !self.abandoned.load(.acquire))
-            self.condition.waitUncancelable(self.io, &self.mutex);
-        const query = self.claimQueryLocked();
-        if (query != null) self.stage.store(.query, .release);
-        self.mutex.unlock(self.io);
-        if (query) |value| {
+        while (true) {
+            self.mutex.lockUncancelable(self.io);
+            while (self.query_state == .empty and !self.skip_query and !self.abandoned.load(.acquire))
+                self.condition.waitUncancelable(self.io, &self.mutex);
+            const query = self.claimQueryLocked();
+            if (query != null) self.stage.store(.query, .release);
+            self.mutex.unlock(self.io);
+            const value = query orelse return;
             self.wake.notify();
             value.execute_fn(value.context);
+            self.mutex.lockUncancelable(self.io);
+            self.query_state = .empty;
+            const again = !self.skip_query and !self.abandoned.load(.acquire);
+            if (again) self.stage.store(.query_wait, .release);
+            self.mutex.unlock(self.io);
+            if (!again) return;
+            self.wake.notify();
         }
     }
 
@@ -360,11 +368,9 @@ pub const Job = struct {
         return result;
     }
 
-    pub fn takeDiscovery(self: *Job) ?sources.Discovery {
+    pub fn cloneDiscovery(self: *const Job) std.mem.Allocator.Error!?sources.Discovery {
         if (@intFromEnum(self.stage.load(.acquire)) < @intFromEnum(Stage.query_wait)) return null;
-        const found = self.discovery;
-        self.discovery = null;
-        return found;
+        return if (self.discovery) |*found| try found.clone(std.heap.c_allocator) else null;
     }
 };
 
@@ -400,6 +406,10 @@ pub const Manager = struct {
         capacity_logged: bool = false,
         notice_shown: bool = false,
         revision: u64 = 1,
+
+        pub fn deadlineReached(self: *const Wait, now_ms: u64) bool {
+            return now_ms -| self.started_ms >= deadline_ms;
+        }
 
         fn deinit(self: *Wait) void {
             if (self.global_result) |*value| value.deinit(std.heap.c_allocator);
@@ -513,6 +523,12 @@ pub const Manager = struct {
         self.wake.mutex.unlock(self.io);
     }
 
+    /// Revoked before the platform relay stops. The lock waits for any
+    /// notification already in progress and excludes every later one.
+    pub fn revokeWake(self: *Manager) void {
+        self.wake.close();
+    }
+
     pub fn queryNotifier(self: *Manager) skill_ports.Notifier {
         return .{ .context = self.wake, .notify_fn = WakeState.notifyQuery };
     }
@@ -594,7 +610,7 @@ pub const Manager = struct {
     /// received `link_closed`; local disk calls can still be stuck forever.
     /// The caller uses the existing process-exit path if any were detached.
     pub fn deinitAfterLink(self: *Manager) bool {
-        self.wake.close();
+        self.revokeWake();
         var detached = false;
         for (self.jobs.items) |job| {
             job.abandon();
@@ -623,6 +639,17 @@ pub const Manager = struct {
 const FakeProbe = struct {
     fn succeeds(_: ?*anyopaque, _: std.Io, _: []const u8) anyerror!void {}
 };
+
+fn waitEventWithin(event: *std.Io.Event, io: std.Io) !void {
+    const deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(5), .clock = .boot } }).toDeadline(io);
+    while (!event.isSet()) {
+        event.waitTimeout(io, deadline) catch |err| {
+            if (err != error.Timeout) return err;
+            if (std.Io.Timestamp.now(io, .boot).nanoseconds >= deadline.deadline.raw.nanoseconds)
+                return error.Timeout;
+        };
+    }
+}
 
 test "four active readers bound blocked work and completion returns a slot" {
     const Harness = struct {
@@ -947,11 +974,109 @@ test "reader revocation does not wait for a host wake" {
     // lock while waiting on host_lock; the timed event fails the test.
     harness.posted.waitUncancelable(std.testing.io);
     const revoker = try std.Thread.spawn(.{}, Harness.revoke, .{ &harness, &wake });
-    const revoked = harness.revoked.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .boot } });
+    const revoked = waitEventWithin(&harness.revoked, std.testing.io);
     harness.host_lock.unlock(std.testing.io);
     reader.join();
     revoker.join();
     relay.join();
     try revoked;
     try std.testing.expect(harness.delivered.isSet());
+}
+
+test "a disk read returning after wake revocation never calls the stopped relay" {
+    const Harness = struct {
+        started: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        calls: std.atomic.Value(u32) = .init(0),
+
+        fn read(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: ?[]const u8) anyerror!instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.started.set(io);
+            self.release.waitUncancelable(io);
+            return instructions.SourceResult.unavailable();
+        }
+
+        fn discover(_: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, _: []const u8, _: ?[]const u8) anyerror!sources.Discovery {
+            return .{ .allocator = allocator, .default_user = .missing, .default_workspace = .missing };
+        }
+
+        fn notify(context: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            return true;
+        }
+    };
+    var harness: Harness = .{};
+    var manager = try Manager.init(std.testing.io, .{ .context = &harness, .read_fn = Harness.read, .discover_fn = Harness.discover, .probe_fn = FakeProbe.succeeds });
+    defer _ = manager.deinitAfterLink();
+    defer harness.release.set(std.testing.io);
+    manager.setWake(.{ .context = &harness, .notify_fn = Harness.notify });
+    const job = try manager.start(.{ .home = "/home", .root = "/workspace" });
+    try waitEventWithin(&harness.started, std.testing.io);
+    manager.revokeWake();
+    job.skipQuery();
+    harness.release.set(std.testing.io);
+    try waitEventWithin(&job.finished, std.testing.io);
+    manager.reap();
+    try std.testing.expectEqual(@as(u32, 0), harness.calls.load(.acquire));
+}
+
+test "a stale catalog query reuses this turn's discovery and deadline" {
+    const Harness = struct {
+        discovery_reads: std.atomic.Value(u32) = .init(0),
+        query_calls: std.atomic.Value(u32) = .init(0),
+        ready_again: std.Io.Event = .unset,
+        second_done: std.Io.Event = .unset,
+
+        fn discover(context: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, _: []const u8, _: ?[]const u8) anyerror!sources.Discovery {
+            const self: *Harness = @ptrCast(@alignCast(context.?));
+            _ = self.discovery_reads.fetchAdd(1, .monotonic);
+            var found: sources.Discovery = .{ .allocator = allocator, .default_user = .missing, .default_workspace = .missing };
+            found.owned_sources[0] = .{ .canonical_root = try allocator.dupe(u8, "/known-source"), .scope = .user, .source_instance_id = sources.builtin_source_instance_id, .priority = 0 };
+            found.count = 1;
+            return found;
+        }
+
+        fn notify(context: ?*anyopaque) bool {
+            const self: *Harness = @ptrCast(@alignCast(context.?));
+            if (self.query_calls.load(.acquire) == 1) self.ready_again.set(std.testing.io);
+            return true;
+        }
+
+        fn query(context: *anyopaque) void {
+            const self: *Harness = @ptrCast(@alignCast(context));
+            if (self.query_calls.fetchAdd(1, .acq_rel) == 1) self.second_done.set(std.testing.io);
+        }
+
+        fn cancel(_: *anyopaque) void {}
+
+        fn port(self: *Harness) skill_ports.Job {
+            return .{ .identity = self, .context = self, .execute_fn = query, .cancel_fn = cancel };
+        }
+    };
+    var harness: Harness = .{};
+    var manager = try Manager.init(std.testing.io, .{ .context = &harness, .discover_fn = Harness.discover, .probe_fn = FakeProbe.succeeds });
+    defer _ = manager.deinitAfterLink();
+    manager.setWake(.{ .context = &harness, .notify_fn = Harness.notify });
+    const wait = try manager.waitFor(7, .command, 1_234);
+    const reader = try manager.start(.{ .home = "/home", .root = "/workspace", .task_id = 7, .now_ms = 1_234 });
+    try waitEventWithin(&reader.local_ready, std.testing.io);
+    var first = (try reader.cloneDiscovery()).?;
+    defer first.deinit();
+    try std.testing.expectEqualStrings("/known-source", (try first.additionalSources())[0].canonical_root);
+    try std.testing.expect(reader.assignQuery(harness.port(), 1_500));
+    try waitEventWithin(&harness.ready_again, std.testing.io);
+    var restarted = (try reader.cloneDiscovery()).?;
+    defer restarted.deinit();
+    try std.testing.expectEqualStrings("/known-source", (try restarted.additionalSources())[0].canonical_root);
+    try std.testing.expect(reader.assignQuery(harness.port(), 2_000));
+    try waitEventWithin(&harness.second_done, std.testing.io);
+    reader.skipQuery();
+    try waitEventWithin(&reader.finished, std.testing.io);
+    try std.testing.expectEqual(@as(u32, 1), harness.discovery_reads.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), harness.query_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1_234), wait.started_ms);
+    try std.testing.expectEqual(@as(u64, 1_234), reader.started_ms);
+    try std.testing.expect(!wait.deadlineReached(11_233));
+    try std.testing.expect(wait.deadlineReached(11_234));
 }

@@ -2831,7 +2831,7 @@ pub const Runtime = struct {
         return input_queue.discardInputPayloads(self, run);
     }
 
-    pub fn hasInputContinuation(self: *Runtime, task_id: u64) bool {
+    pub fn hasInputContinuation(self: *const Runtime, task_id: u64) bool {
         return input_queue.hasInputContinuation(self, task_id);
     }
 

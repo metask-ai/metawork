@@ -4013,6 +4013,12 @@ pub const Runtime = struct {
         self.rearmTurnStartTimerNoFail();
     }
 
+    /// App calls this while the platform wake relay is still alive. A disk
+    /// reader that returns later may finish its own job but cannot touch it.
+    pub fn revokeTurnStartWake(self: *Runtime) void {
+        if (!self.turn_start_closed) self.turn_start_reads.revokeWake();
+    }
+
     /// The execution link is closed before this call. Query-only workers
     /// return on that close; disk-stuck readers retain their C-owned state
     /// until the process uses the existing detached-exit path.
@@ -4146,9 +4152,9 @@ pub const Runtime = struct {
                 return .ready;
             }
         }
-        if (wait.previous_unreturned or now -| wait.started_ms >= turn_start.deadline_ms or wait.unreadable_project or wait.unresolved_references) {
+        if (wait.previous_unreturned or wait.deadlineReached(now) or wait.unreadable_project or wait.unresolved_references) {
             if (self.canonical_user_home != null and wait.global_result == null) wait.global_unreadable = true;
-            if (wait.capacity_waiting and !wait.capacity_logged and now -| wait.started_ms >= turn_start.deadline_ms) {
+            if (wait.capacity_waiting and !wait.capacity_logged and wait.deadlineReached(now)) {
                 wait.capacity_logged = true;
                 if (self.log_sink) |sink| sink.record(.warn, .@"workspace.operation_failed", .{
                     .operation = WorkspaceOperation.turn_start_reader_capacity,
@@ -4196,7 +4202,15 @@ pub const Runtime = struct {
             wait.skill_skipped = true;
             return .unavailable;
         };
-        var discovered = reader.takeDiscovery() orelse {
+        // A completed query may have signalled the main loop just before
+        // the reader returned to query_wait. Its next wake will retry this
+        // start without losing the turn's original local observation.
+        if (reader.stage.load(.acquire) == .query) return .pending;
+        var discovered = (reader.cloneDiscovery() catch {
+            reader.skipQuery();
+            wait.skill_skipped = true;
+            return .{ .refused = error.OutOfMemory };
+        }) orelse {
             wait.skill_skipped = true;
             reader.skipQuery();
             return .unavailable;
@@ -4218,7 +4232,8 @@ pub const Runtime = struct {
             }
         } else {
             discovered.deinit();
-            reader.skipQuery();
+            // Another query owns this generation. Keep the discovery until
+            // Task either accepts it or asks for a fresh generation.
         }
         return if (restart) .{ .restarted = prepared.generation } else .{ .started = prepared.generation };
     }
@@ -4230,7 +4245,7 @@ pub const Runtime = struct {
         if (wait) |turn| {
             const now = self.turnStartNow();
             self.turn_start_reads.noteDeadline(now);
-            if (turn.skill_skipped or now -| turn.started_ms >= turn_start.deadline_ms) {
+            if (turn.skill_skipped or turn.deadlineReached(now)) {
                 turn.skill_skipped = true;
                 return .unavailable;
             }

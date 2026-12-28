@@ -1039,7 +1039,10 @@ const App = struct {
         // now, and it closes last, after the execution process.
         if (self.account_started) if (self.account_coordinator) |coordinator|
             coordinator.beginShutdown();
-        if (self.control) |control| control.beginShutdown();
+        if (self.control) |control| {
+            control.revokeTurnStartWake();
+            control.beginShutdown();
+        }
         if (self.office_component) |*component| {
             if (self.control) |control| control.attachOfficeComponentJobs(null);
             component.deinit();
@@ -1100,8 +1103,8 @@ const App = struct {
         // Every file action has ended above. What is still served from the
         // Workspaces stops before the platform's services are released.
         if (self.platform.web_sites) |sites| sites.shutdown();
-        // Required-wake producers are joined above. Release the relay and
-        // platform references even if Agent shutdown reports an error.
+        // Reader wake was synchronously revoked before this relay stops.
+        // Release platform references even if Agent shutdown reports an error.
         defer self.platform.stop(native_runtime);
         // Ending the link is the execution process's shutdown: it closes
         // every Session it holds and leaves, and the host's grace period

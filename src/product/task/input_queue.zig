@@ -1450,8 +1450,9 @@ pub fn discardInputPayloads(self: *Runtime, run: *task_state.RunRecord) void {
     };
 }
 
-pub fn hasInputContinuation(self: *Runtime, task_id: u64) bool {
-    return inputContinuation(self, task_id) != null;
+pub fn hasInputContinuation(self: *const Runtime, task_id: u64) bool {
+    const task = findConst(self, task_id) orelse return false;
+    return inputContinuationSlot(task) != null;
 }
 
 pub fn inputContinuation(self: *Runtime, task_id: u64) ?*task_state.RunRecord {

@@ -30,6 +30,23 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
+test("App revokes turn reader wake before stopping the platform relay", () => {
+  const source = readFileSync(
+    new URL("../src/app.zig", import.meta.url),
+    "utf8",
+  );
+  const start = source.indexOf("fn stop(context: *anyopaque");
+  const end = source.indexOf("fn closeAfterRunner", start);
+  assert.ok(start >= 0 && end > start);
+  const stop = source.slice(start, end);
+  const revoke = stop.indexOf("control.revokeTurnStartWake()");
+  const relayStop = stop.indexOf("defer self.platform.stop(native_runtime)");
+  assert.ok(revoke >= 0 && relayStop > revoke);
+  assert.ok(
+    source.indexOf("initialized.finishTurnStartAfterLink()", end) > end,
+  );
+});
+
 import {
   assertDisconnected,
   decodeAccountCommandResult,
