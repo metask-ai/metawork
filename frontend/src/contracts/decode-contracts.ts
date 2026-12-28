@@ -6640,6 +6640,7 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
     "applyFailureCount",
     "runtimeUncertain",
     "runtimeTimeoutLimitMs",
+    "closeWarning",
   ]);
   const count = (value: unknown, path: string) => {
     const result = nonNegativeNumber(value, path);
@@ -6668,6 +6669,19 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
     item.runtimeUncertain,
     `${path}.runtimeUncertain`,
   );
+  const closeWarning =
+    item.closeWarning === null
+      ? null
+      : (() => {
+          const warning = object(item.closeWarning, `${path}.closeWarning`, [
+            "serverId",
+            "serial",
+          ]);
+          return {
+            serverId: stringValue(warning.serverId, `${path}.closeWarning.serverId`),
+            serial: decimalString(warning.serial, `${path}.closeWarning.serial`),
+          };
+        })();
   const availability = enumValue(
     item.availability,
     `${path}.availability`,
@@ -7229,6 +7243,7 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
     applyFailureCount,
     runtimeUncertain,
     runtimeTimeoutLimitMs,
+    closeWarning,
   };
 }
 export function decodeSearchCursor(

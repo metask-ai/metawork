@@ -1078,6 +1078,8 @@ export const enUS = {
     "The system doesn't have the resources to start the process. Free some resources and retry the connection.",
   "mcp.diagnostic.process_stdio_closed":
     "The process started, then its standard input and output closed. Check its arguments and dependencies.",
+  "mcp.diagnostic.process_close_timed_out":
+    "The connector did not exit normally. Its previous process may still be running; check resources it uses before reconnecting.",
   "mcp.diagnostic.refresh_not_scheduled":
     "Automatic refresh couldn't be scheduled.",
   "mcp.diagnostic.refresh_paused":

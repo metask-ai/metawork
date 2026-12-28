@@ -960,6 +960,8 @@ export const zhCN: Record<MessageId, string> = {
     "系统资源不足，无法启动进程。请释放资源后重试连接。",
   "mcp.diagnostic.process_stdio_closed":
     "进程启动后，标准输入输出已关闭。请检查启动参数和依赖。",
+  "mcp.diagnostic.process_close_timed_out":
+    "连接器没有正常退出。上次的进程可能仍在运行，重新连接前请检查它占用的资源。",
   "mcp.diagnostic.refresh_not_scheduled": "无法安排自动刷新。",
   "mcp.diagnostic.refresh_paused": "工具目录多次刷新失败，已暂停刷新。",
   "mcp.diagnostic.catalog_expired": "工具目录已过期。",
