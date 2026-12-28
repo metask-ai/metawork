@@ -364,8 +364,7 @@ pub const Job = struct {
         const project = if (@intFromEnum(stage) >= @intFromEnum(Stage.references)) self.project_result else null;
         if (@intFromEnum(stage) >= @intFromEnum(Stage.project)) self.global_result = null;
         if (@intFromEnum(stage) >= @intFromEnum(Stage.references)) self.project_result = null;
-        const result = .{ .global = global, .project = project };
-        return result;
+        return .{ .global = global, .project = project };
     }
 
     pub fn cloneDiscovery(self: *const Job) std.mem.Allocator.Error!?sources.Discovery {
