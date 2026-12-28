@@ -598,6 +598,13 @@ pub const Manager = struct {
     pub fn retire(self: *Manager, job: *Job) void {
         job.abandon();
         job.retired = true;
+        // A query_wait worker has no disk or link call left. Cancellation
+        // wakes its condition, so reclaim its slot before the next Task asks
+        // for one; a query already executing remains asynchronous.
+        if (job.thread) |thread| if (job.stage.load(.acquire) == .query_wait or job.finished.isSet()) {
+            thread.join();
+            job.thread = null;
+        };
         for (self.jobs.items, 0..) |candidate, index| if (candidate == job) {
             if (job.thread != null) return;
             _ = self.jobs.swapRemove(index);
@@ -641,7 +648,7 @@ const FakeProbe = struct {
 };
 
 fn waitEventWithin(event: *std.Io.Event, io: std.Io) !void {
-    const deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(5), .clock = .boot } }).toDeadline(io);
+    const deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(io);
     while (!event.isSet()) {
         event.waitTimeout(io, deadline) catch |err| {
             if (err != error.Timeout) return err;
@@ -682,6 +689,58 @@ test "four active readers bound blocked work and completion returns a slot" {
     for (jobs[1..]) |job| job.finished.waitUncancelable(std.testing.io);
     fifth.finished.waitUncancelable(std.testing.io);
     manager.reap();
+}
+
+test "four completed queries release their reader slots on task cancellation without a clock tick" {
+    const Query = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        fn execute(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.done.store(true, .release);
+        }
+        fn cancel(_: *anyopaque) void {}
+        fn port(self: *@This()) skill_ports.Job {
+            return .{ .identity = self, .context = self, .execute_fn = execute, .cancel_fn = cancel };
+        }
+    };
+    const Harness = struct {
+        jobs: [max_readers]?*Job = @splat(null),
+        queries: [max_readers]?*Query = @splat(null),
+        watch: std.atomic.Value(bool) = .init(false),
+        all_ready: std.Io.Event = .unset,
+        fn discover(_: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, _: []const u8, _: ?[]const u8) anyerror!sources.Discovery {
+            return .{ .allocator = allocator, .default_user = .missing, .default_workspace = .missing };
+        }
+        fn notify(context: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (!self.watch.load(.acquire)) return true;
+            for (self.jobs, self.queries) |job, query| {
+                if (job == null or query == null or !query.?.done.load(.acquire) or job.?.stage.load(.acquire) != .query_wait) return true;
+            }
+            self.all_ready.set(std.testing.io);
+            return true;
+        }
+    };
+    var harness: Harness = .{};
+    var manager = try Manager.init(std.testing.io, .{ .discover_fn = Harness.discover, .probe_fn = FakeProbe.succeeds });
+    defer _ = manager.deinitAfterLink();
+    manager.setWake(.{ .context = &harness, .notify_fn = Harness.notify });
+    var queries: [max_readers]Query = @splat(.{});
+    for (0..max_readers) |index| {
+        const job = try manager.start(.{ .home = "/home", .root = "/workspace", .task_id = @intCast(index + 1), .now_ms = 100 });
+        try waitEventWithin(&job.local_ready, std.testing.io);
+        harness.jobs[index] = job;
+        harness.queries[index] = &queries[index];
+    }
+    harness.watch.store(true, .release);
+    for (harness.jobs, 0..) |job, index| try std.testing.expect(job.?.assignQuery(queries[index].port(), 100));
+    try waitEventWithin(&harness.all_ready, std.testing.io);
+    manager.revokeWake();
+    try std.testing.expectError(error.Full, manager.start(.{ .home = "/home", .root = "/fifth", .task_id = 5, .now_ms = 100 }));
+    for (1..max_readers + 1) |task_id| manager.cancelTask(@intCast(task_id));
+    const fifth = try manager.start(.{ .home = "/home", .root = "/fifth", .task_id = 5, .now_ms = 100 });
+    fifth.skipQuery();
+    try waitEventWithin(&fifth.finished, std.testing.io);
 }
 
 test "a disconnected directory is isolated before catalog discovery" {

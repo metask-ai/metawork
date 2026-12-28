@@ -6731,6 +6731,10 @@ pub const Runtime = struct {
         // then the Task.
         if (self.task_runtime.archiveWaitsForSession(task_id)) _ = shared_tasks.send(self, task_id, .{ .let_go = .archive });
         if (self.syncSharedChanges()) self.bumpRevision();
+        if (archived) {
+            self.pruneTurnStartWaits();
+            self.rearmTurnStartTimerNoFail();
+        }
     }
 
     pub fn markTaskCompletionSeen(
@@ -6754,6 +6758,8 @@ pub const Runtime = struct {
             self.bumpRevision();
             return err;
         };
+        self.pruneTurnStartWaits();
+        self.rearmTurnStartTimerNoFail();
         const requested = switch (began) {
             .unchanged => false,
             .requested => true,

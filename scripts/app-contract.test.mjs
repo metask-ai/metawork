@@ -47,6 +47,25 @@ test("App revokes turn reader wake before stopping the platform relay", () => {
   );
 });
 
+test("archiving and deleting a Task prune turn readers before another deadline", () => {
+  const source = readFileSync(
+    new URL("../src/product/control/runtime.zig", import.meta.url),
+    "utf8",
+  );
+  const archive = source.slice(
+    source.indexOf("pub fn setTaskArchived("),
+    source.indexOf("pub fn markTaskCompletionSeen("),
+  );
+  const deletion = source.slice(
+    source.indexOf("pub fn deleteTask("),
+    source.indexOf("pub fn currentRevision("),
+  );
+  for (const action of [archive, deletion]) {
+    assert.match(action, /self\.pruneTurnStartWaits\(\)/);
+    assert.match(action, /self\.rearmTurnStartTimerNoFail\(\)/);
+  }
+});
+
 import {
   assertDisconnected,
   decodeAccountCommandResult,
