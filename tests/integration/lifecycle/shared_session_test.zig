@@ -4001,6 +4001,8 @@ fn expectPages(rig: *Rig, task_id: u64, expected: []const []const u8) !void {
             page: []const u8,
             phase: []const u8,
             groups: []const struct { calls: usize, read: usize },
+            added: []const []const u8,
+            waits: bool,
             approvals: usize,
         }, arena, turn[1], .{});
         var line: std.Io.Writer.Allocating = .init(arena);
@@ -4010,7 +4012,9 @@ fn expectPages(rig: *Rig, task_id: u64, expected: []const []const u8) !void {
             try std.testing.expectEqual(group.calls, group.read);
             try line.writer.print(", {d} calls", .{group.calls});
         }
+        for (page.added) |became| try line.writer.print(", added {s}", .{became});
         if (page.approvals != 0) try line.writer.print(", {d} asked", .{page.approvals});
+        if (page.waits) try line.writer.writeAll(", asks");
         try read.append(arena, line.written());
     }
     errdefer for (read.items) |line| std.debug.print("  {s}\n", .{line});
@@ -4075,21 +4079,101 @@ test "the interface reads a turn of any number of calls while it works, once it 
     try expectPages(&rig, task_id, &pages);
 }
 
-test "the interface reads a Task after a turn that asked for approval was edited" {
+/// Sends a turn the model is asked for and does not answer until `release`.
+/// The Run it has.
+fn beginTurn(rig: *Rig, task_id: u64, operation_id: []const u8, text: []const u8) !u64 {
+    try rig.provider.hold();
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput(operation_id, task_id, .{ .text = text })).outcome);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (rig.runSaying(task_id, text) == null) try rig.passSince(began, task_id, "the turn to begin");
+    try rig.provider.untilAsked(text);
+    return rig.runSaying(task_id, text).?;
+}
+
+/// Passes until nothing works in the Task any more, however its last turn ended.
+fn untilOver(rig: *Rig, task_id: u64, text: []const u8) !void {
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (rig.runSaying(task_id, text) == null or rig.task(task_id).runtime.active_operation != .none or rig.task(task_id).runtime.worker_leases.hasLive())
+        try rig.passSince(began, task_id, "the turn to be over");
+}
+
+/// The latest turn asks for approval, is given it, and ends.
+fn allowOnce(rig: *Rig, task_id: u64, text: []const u8) !void {
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (rig.task(task_id).runtime.pending_ui_request_id == 0) try rig.passSince(began, task_id, "the step to ask for approval");
+    try rig.host.control.respondUi(task_id, rig.runSaying(task_id, text).?, rig.task(task_id).runtime.pending_ui_request_id, .{ .permission = .allow_once });
+    try untilOver(rig, task_id, text);
+}
+
+test "the interface reads a Task after a turn that took over an added message, and asked for approval, was edited" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
     rig.new_tasks_share = false;
     const task_id = try rig.createIn(.manual);
-    try rig.say(task_id, "Turn 01");
     const asked = try std.fs.path.join(allocator, &.{ rig.root, "asked.txt" });
     defer allocator.free(asked);
+    // The answer was on its way already, so the message goes on in a turn of
+    // its own, which writes a file.
+    _ = try beginTurn(&rig, task_id, "first", "Turn 01");
+    try rig.insert(task_id, "added", "Turn 02");
     try rig.provider.write(asked);
-    try rig.sayAndAllow(task_id, "Turn 02");
-    try expectPages(&rig, task_id, &.{ "latest Turn 01 completed", "latest Turn 02 completed, 1 calls, 1 asked" });
-    // The turn is gone from the conversation, and what it asked with it.
-    _ = try rig.edit(task_id, Rig.latestRun(rig.task(task_id)), "Edited 02");
-    try expectPages(&rig, task_id, &.{ "latest Turn 01 completed", "latest Edited 02 completed" });
+    try rig.provider.release();
+    try allowOnce(&rig, task_id, "Turn 02");
+    try expectPages(&rig, task_id, &.{ "latest Turn 01 completed, added transferred", "latest Turn 02 completed, 1 calls, 1 asked" });
+
+    // The edited turn is gone from the conversation, and what it asked with
+    // it. What the new one asks still waits for its answer.
+    try rig.provider.write(asked);
+    try std.testing.expectEqual(.accepted, (try rig.host.control.editTaskInput("edited", task_id, rig.runSaying(task_id, "Turn 02").?, .{ .text = "Edited 02" })).outcome);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (rig.task(task_id).runtime.pending_ui_request_id == 0) try rig.passSince(began, task_id, "the edited turn to ask");
+    try expectPages(&rig, task_id, &.{ "latest Turn 01 completed, added transferred", "latest Edited 02 waiting_ui, asks" });
+    try allowOnce(&rig, task_id, "Edited 02");
+    try expectPages(&rig, task_id, &.{ "latest Turn 01 completed, added transferred", "latest Edited 02 completed, 1 calls, 1 asked" });
+}
+
+test "the interface reads turns however they ended" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.new_tasks_share = false;
+    const task_id = try rig.create();
+    try rig.say(task_id, "Turn 01");
+    allocator.free(try rig.provider.tell("fail"));
+    _ = try rig.sayAndFail(task_id, "fails", "Turn 02");
+    allocator.free(try rig.provider.tell("answer"));
+
+    // Every call finds the same, which AgentCore does not let go on.
+    try rig.dir.writeFile(io, .{ .sub_path = "workspace/page.html", .data = "<p>line</p>\n" });
+    const path = try std.fs.path.join(allocator, &.{ rig.root, "workspace", "page.html" });
+    defer allocator.free(path);
+    const input = try std.json.Stringify.valueAlloc(allocator, .{ .file_path = path }, .{});
+    defer allocator.free(input);
+    try rig.provider.call("Read", input);
+    for (0..30) |_| try rig.provider.then("Read", input);
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("goes-nowhere", task_id, .{ .text = "Turn 03" })).outcome);
+    try untilOver(&rig, task_id, "Turn 03");
+    // How many it lets pass is AgentCore's to say.
+    var made: usize = 0;
+    for (rig.runOf(task_id, rig.runSaying(task_id, "Turn 03").?).tools) |tool| made += @intFromBool(tool != null);
+    const stopped = try std.fmt.allocPrint(allocator, "latest Turn 03 stopped, {d} calls", .{made});
+    defer allocator.free(stopped);
+
+    // One the user stops, and one the app is closed on.
+    try rig.stopFor(task_id, try beginTurn(&rig, task_id, "stopped", "Turn 04"), null);
+    try untilOver(&rig, task_id, "Turn 04");
+    try rig.provider.release();
+    _ = try beginTurn(&rig, task_id, "left", "Turn 05");
+    try rig.restart();
+    try rig.provider.release();
+    try expectPages(&rig, task_id, &.{
+        "latest Turn 02 failed",
+        stopped,
+        "latest Turn 04 cancelled",
+        "latest Turn 05 interrupted",
+        "earlier Turn 01 completed",
+    });
 }
 
 test "a shared Task's session is made under the id its history already had, also after a crash in between" {

@@ -2,7 +2,8 @@
 // by its own decoders: the latest turns, then each earlier page the way
 // scrolling up asks for it, and the steps of every group the way opening it
 // does. Reports of each turn on which page it was, how it stands, how many
-// calls each of its groups counts and how many of them could be read.
+// calls each of its groups counts and how many of them could be read, what
+// became of the messages added to it, and what it asked and still asks.
 import { BridgeClient } from "../../frontend/src/services/client.ts";
 import { initialViewScope } from "../../frontend/src/contracts/contracts.ts";
 import { hostBridge } from "./host_bridge.mjs";
@@ -51,6 +52,8 @@ try {
           page: latest ? "latest" : "earlier",
           phase: run.phase,
           groups,
+          added: run.additionalInputs.map((input) => input.state),
+          waits: taskPage.task.pendingUi?.runId === run.id,
           approvals: taskPage.task.uiHistory.filter(
             (record) => record.runId === run.id,
           ).length,
