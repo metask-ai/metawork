@@ -3533,6 +3533,9 @@ pub const Runtime = struct {
         for (self.skill_readers) |reader| if (reader) |active| {
             if (active.scope.eql(scope)) return;
         };
+        // A direct Run has not reached Task's Skill preparation yet while its
+        // local Reader is running. Keep the Workspace catalog it will use.
+        if (scope == .project and self.turn_start_reads.hasActiveWorkspaceWait(scope.project.workspace_id, self.turnStartNow())) return;
         if (self.task_runtime.needsCurrentSkillCatalog(if (scope == .project) scope.project.workspace_id else null)) return;
         self.skill.releaseIdleCatalog(scope, self.skillProjectionBudget());
     }
@@ -4059,6 +4062,7 @@ pub const Runtime = struct {
             wait = manager.waitFor(task_id, request.identity, now) catch return .{ .refused = error.OutOfMemory };
         }
         wait.workspace_epoch = request.workspace_epoch;
+        wait.workspace_id = workspace.id;
         wait.binding_epoch = request.binding_epoch;
         defer self.rearmTurnStartTimerNoFail();
         if (wait.send_anyway) return .ready;
@@ -25578,7 +25582,7 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
     try std.testing.expectEqualSlices(u8, converted, resent[1].bytes);
 }
 
-test "a resent Workspace attachment reference is refused by the Host once its file is gone" {
+test "a resent Workspace attachment keeps its identity for the background file check" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -25604,10 +25608,13 @@ test "a resent Workspace attachment reference is refused by the Host once its fi
     resent.borrow.?.rollback();
     try tmp.dir.deleteFile(std.testing.io, "notes.txt");
     var gone: Runtime.StagedTaskInput = .{};
-    try std.testing.expectError(error.UnknownAttachment, control.borrowTaskInput(3, command, &gone, true));
-    // A directory where the file was is not the file either.
+    _ = try control.borrowTaskInput(3, command, &gone, true);
+    gone.borrow.?.rollback();
+    // The identity is still borrowed; the Reader will reject this path.
     try tmp.dir.createDir(std.testing.io, "notes.txt", .default_dir);
-    try std.testing.expectError(error.UnknownAttachment, control.borrowTaskInput(3, command, &gone, true));
+    gone = .{};
+    _ = try control.borrowTaskInput(3, command, &gone, true);
+    gone.borrow.?.rollback();
 }
 
 test "a sent image attachment serves both media tiers from the identity its message persisted" {

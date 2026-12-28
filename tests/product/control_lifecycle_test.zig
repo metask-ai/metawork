@@ -10221,8 +10221,21 @@ test "new accepted input does not inherit an abandoned direct Run preparation" {
     probe.attach(&control);
     defer probe.hold_queries.store(false, .release);
 
-    // A synchronous caller can leave after catalog_loading without retrying.
-    try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "abandoned request" }));
+    // Drive the local Reader until the old direct intent owns its catalog
+    // preparation, then leave without admitting that Run.
+    probe.hold_queries.store(true, .release);
+    var prepared = false;
+    for (0..30_000) |_| {
+        try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "abandoned request" }));
+        try control.drainAgentEvents();
+        if (control.testTask(task_id).?.skill_preparation != null) {
+            prepared = true;
+            break;
+        }
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(prepared);
+    probe.hold_queries.store(false, .release);
     try settleWorkspaceSkillQueries(&control, workspace_id);
     try probe.expectQueries(1);
     try std.testing.expect(control.testTask(task_id).?.skill_preparation != null);
@@ -10843,7 +10856,7 @@ test "Task model selection during a Run persists intent for the next explicit ad
         control.syncLifecycle();
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
     }
-    _ = try control.runTaskAtBinding(id, epoch, .{ .text = "explicit latest intent" });
+    _ = try fixture.runPreparedTaskAtBinding(&control, id, epoch, .{ .text = "explicit latest intent" });
     var completed = false;
     var ended = beginControlWait(&control);
     while (true) : (try ended.next()) {
@@ -15156,7 +15169,7 @@ test "Product Control compact cancellation and Task deletion wait for the Agent 
     try waitControlSnapshot(&control, "\"phase\":\"compacting\"");
     try std.testing.expectError(
         error.TaskBusy,
-        control.runTask(task_id, .{ .text = "must wait" }),
+        fixture.runPreparedTaskOutcome(&control, task_id, .{ .text = "must wait" }),
     );
     try control.deleteTask(task_id);
     try waitTaskDeleted(&control, task_id);
@@ -16440,8 +16453,8 @@ test "expanded text and file limits reach AgentCore intact and reject overflow b
         id.* = descriptor.id;
     }
     const task_id = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
-    try std.testing.expectError(error.ProjectionCapacity, control.runTask(task_id, .{ .text = text }));
-    try std.testing.expectError(error.ProjectionCapacity, control.runTask(task_id, .{
+    try std.testing.expectError(error.ProjectionCapacity, fixture.runPreparedTaskOutcome(&control, task_id, .{ .text = text }));
+    try std.testing.expectError(error.ProjectionCapacity, fixture.runPreparedTaskOutcome(&control, task_id, .{
         .multimodal = .{ .text = text, .attachment_ids = &ids },
     }));
     // The Core receives bounded references, never the 800 MB of file bodies.
@@ -18009,7 +18022,7 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
             old_source.deinit();
             var new_source = try store.openVerified(pending_blob, &cancelled);
             new_source.deinit();
-            try std.testing.expectError(error.TaskBusy, control.runTask(task_id, .{ .text = "unknown mode cannot execute" }));
+            try std.testing.expectError(error.TaskBusy, fixture.runPreparedTaskOutcome(&control, task_id, .{ .text = "unknown mode cannot execute" }));
             const writes = history.mode_writes;
             // The writer reads the mode back once by itself; it stays unknown.
             var resolved = beginControlWait(&control);
@@ -18438,8 +18451,13 @@ test "a refused edit logs the recorded rewind position without the edited text" 
     try settleInputScenario(scenario);
 
     fake_core.forceNextRewindStatus(wire.STATUS_NOT_USER_MESSAGE);
+    var edit_wait = beginControlWait(&scenario.control);
     const result = try scenario.control.editTaskInput("edit-refused", scenario.task_id, run_id, .{ .text = "private-log-sentinel" });
     try std.testing.expectEqual(.accepted, result.outcome);
+    while (true) : (try edit_wait.next()) {
+        try scenario.control.drainAgentEvents();
+        if (findSubmission(task, "edit-refused")) |submission| if (submission.reason != null) break;
+    }
     try std.testing.expectEqual(.rewind_position_rejected, findSubmission(task, "edit-refused").?.reason.?);
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"task.rewind_position_rejected", .@"error", .{ .task_id = scenario.task_id, .position = 1, .refusal = "not_user_message", .source = "core", .origin = "internal", .message_count = 2, .compact_boundary = 0 });
@@ -20767,7 +20785,7 @@ test "image Run follow-up resolves the next configuration and admission rollback
     var image: ImageAdmissionProbe = .{};
     scenario.control.setImageRunPreparation(.{ .context = &image, .prepare_fn = ImageAdmissionProbe.prepare });
     defer scenario.control.setImageRunPreparation(null);
-    try std.testing.expectError(error.InvalidRunInput, scenario.control.runTask(scenario.task_id, .{ .text = "\xff" }));
+    try std.testing.expectError(error.InvalidRunInput, fixture.runPreparedTaskOutcome(&scenario.control, scenario.task_id, .{ .text = "\xff" }));
     try std.testing.expectEqual(@as(usize, 1), image.calls);
     try std.testing.expectEqual(@as(usize, 1), image.released);
     const task = scenario.control.testTask(scenario.task_id).?;
@@ -20831,10 +20849,10 @@ test "image Run duplicate bearer ownership does not revoke the Renderer on admis
             try std.testing.expectEqual(epoch, scenario.control.projectionSecurityEpoch());
         }
         try std.testing.expectEqual(@as(usize, 2), image.released);
-        try std.testing.expectError(error.InvalidRunInput, scenario.control.runTask(scenario.task_id, .{ .text = "\xff" }));
+        try std.testing.expectError(error.InvalidRunInput, fixture.runPreparedTaskOutcome(&scenario.control, scenario.task_id, .{ .text = "\xff" }));
         try std.testing.expectEqual(epoch, scenario.control.projectionSecurityEpoch());
         image.secret = "new-image-bearer";
-        try std.testing.expectError(error.InvalidRunInput, scenario.control.runTask(scenario.task_id, .{ .text = "\xff" }));
+        try std.testing.expectError(error.InvalidRunInput, fixture.runPreparedTaskOutcome(&scenario.control, scenario.task_id, .{ .text = "\xff" }));
         try std.testing.expectEqual(epoch + 1, scenario.control.projectionSecurityEpoch());
     }
 }
@@ -21780,71 +21798,96 @@ test "sending without unreadable project rules refuses an old project profile bu
     }
 }
 
-test "a workspace file removed after reference staging returns the message before a model request" {
-    fake_core.reset();
-    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
-    defer {
-        shutdownTestComposition(runtime) catch unreachable;
-        deinitTestComposition(runtime);
-    }
-    var files = try InstructionFiles.init();
-    defer files.deinit();
-    try files.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/note.txt", .data = "a staged file" });
-    const store_root = try std.fs.path.join(std.testing.allocator, &.{ files.home, "attachments" });
-    defer std.testing.allocator.free(store_root);
-    var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
-    defer store.deinit();
-    var configuration = productControlConfiguration();
-    configuration.directories.canonical_user_home = files.home;
-    configuration.attachment_store = &store;
-    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
-        .worker_count = 1,
-        .queue_capacity = 2,
-        .max_tasks = 1,
-        .max_runs_per_task = 2,
-    }, configuration);
-    defer control.deinit();
-    try installControlExecution(&control);
-    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
-    const workspace_id = control.testTask(task_id).?.durable.workspace_id;
-    const workspace_epoch = control.testTask(task_id).?.durable.workspace_epoch;
-    const staged_id = try control.prepareAttachmentAdd();
-    try control.beginAttachmentReference(41, staged_id, .{ .file = .{ .workspace = .{
-        .task_id = task_id,
-        .workspace_id = workspace_id,
-        .workspace_epoch = workspace_epoch,
-        .path = "note.txt",
-    } } });
-    const Capture = struct {
-        done: bool = false,
-        id: u64 = 0,
-        fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.done = true;
-            if (result == .ready) self.id = result.ready[0].id;
+test "a missing or replaced Workspace reference returns its staged message before a model request" {
+    const Mode = enum { missing_file, file_became_directory, workspace_replaced };
+    for ([_]Mode{ .missing_file, .file_became_directory, .workspace_replaced }) |mode| {
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
         }
-    };
-    var capture: Capture = .{};
-    var wakes = beginControlWait(&control);
-    while (!capture.done) {
-        control.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
-        if (!capture.done) try wakes.next();
+        var files = try InstructionFiles.init();
+        defer files.deinit();
+        try files.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/note.txt", .data = "a staged file" });
+        const store_root = try std.fs.path.join(std.testing.allocator, &.{ files.home, "attachments" });
+        defer std.testing.allocator.free(store_root);
+        var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
+        defer store.deinit();
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = files.home;
+        configuration.attachment_store = &store;
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 2,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        const workspace_id = control.testTask(task_id).?.durable.workspace_id;
+        const workspace_epoch = control.testTask(task_id).?.durable.workspace_epoch;
+        const staged_id = try control.prepareAttachmentAdd();
+        try control.beginAttachmentReference(41, staged_id, .{ .file = .{ .workspace = .{
+            .task_id = task_id,
+            .workspace_id = workspace_id,
+            .workspace_epoch = workspace_epoch,
+            .path = "note.txt",
+        } } });
+        const Capture = struct {
+            done: bool = false,
+            id: u64 = 0,
+            fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.done = true;
+                if (result == .ready) self.id = result.ready[0].id;
+            }
+        };
+        var capture: Capture = .{};
+        var wakes = beginControlWait(&control);
+        while (!capture.done) {
+            control.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
+            if (!capture.done) try wakes.next();
+        }
+        try std.testing.expect(capture.id != 0);
+        try files.tmp.dir.deleteFile(std.testing.io, "workspace/note.txt");
+        if (mode == .file_became_directory)
+            try files.tmp.dir.createDir(std.testing.io, "workspace/note.txt", .default_dir);
+        if (mode == .workspace_replaced) {
+            try files.tmp.dir.rename("workspace", files.tmp.dir, "previous-workspace", std.testing.io);
+            try files.tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+        }
+        const sent = try control.sendInput("missing-reference", task_id, .{ .multimodal = .{ .text = "read the file", .attachment_ids = &.{capture.id} } });
+        try std.testing.expectEqual(.accepted, sent.outcome);
+        const task = control.testTask(task_id).?;
+        var settled = beginControlWait(&control);
+        while (true) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (task.input_submissions.items.len != 0 and task.input_submissions.items[0].state == .cancelled) break;
+            if (mode == .workspace_replaced)
+                if (control.turn_start_reads.currentWait(task_id)) |turn| if (turn.question) break;
+            try settled.next();
+        }
+        try std.testing.expectEqual(@as(usize, 0), fake_core.run_calls);
+        if (mode == .workspace_replaced and task.input_submissions.items[0].state != .cancelled) {
+            try control.stopTask(task_id);
+            try std.testing.expectEqual(.cancelled, task.input_submissions.items[0].state);
+        }
+        try std.testing.expect(task.input_submissions.items[0].retry_payload != null);
+        try std.testing.expectEqualStrings("read the file", task.input_submissions.items[0].input.multimodal.text.?);
+        if (mode == .file_became_directory)
+            try files.tmp.dir.deleteDir(std.testing.io, "workspace/note.txt");
+        if (mode == .workspace_replaced) {
+            try files.tmp.dir.deleteDir(std.testing.io, "workspace");
+            try files.tmp.dir.rename("previous-workspace", files.tmp.dir, "workspace", std.testing.io);
+        }
+        try files.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/note.txt", .data = "restored file" });
+        try std.testing.expectEqual(.accepted, (try control.retryTaskInput(task_id, "missing-reference", "restored-reference")).outcome);
+        try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+        try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
     }
-    try std.testing.expect(capture.id != 0);
-    try files.tmp.dir.deleteFile(std.testing.io, "workspace/note.txt");
-    const sent = try control.sendInput("missing-reference", task_id, .{ .multimodal = .{ .text = "read the file", .attachment_ids = &.{capture.id} } });
-    try std.testing.expectEqual(.accepted, sent.outcome);
-    const task = control.testTask(task_id).?;
-    var settled = beginControlWait(&control);
-    while (true) {
-        try control.drainAgentEvents();
-        control.syncLifecycle();
-        if (task.input_submissions.items.len != 0 and task.input_submissions.items[0].state == .cancelled) break;
-        try settled.next();
-    }
-    try std.testing.expectEqual(@as(usize, 0), fake_core.run_calls);
-    try std.testing.expect(task.input_submissions.items[0].retry_payload != null);
-    try std.testing.expectEqualStrings("read the file", task.input_submissions.items[0].input.multimodal.text.?);
 }
 
 test "a Run carries the user's instruction files, and a later Run replaces them only when a file changed" {

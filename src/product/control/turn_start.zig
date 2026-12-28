@@ -385,6 +385,7 @@ pub const Manager = struct {
     pub const Wait = struct {
         task_id: u64,
         identity: protocol.TurnStartIdentity,
+        workspace_id: u64 = 0,
         workspace_epoch: u64 = 0,
         binding_epoch: u64 = 0,
         started_ms: u64,
@@ -449,6 +450,12 @@ pub const Manager = struct {
                 return &self.waits.items[index];
         }
         return null;
+    }
+
+    pub fn hasActiveWorkspaceWait(self: *const Manager, workspace_id: u64, now_ms: u64) bool {
+        for (self.waits.items) |wait|
+            if (wait.active and wait.workspace_id == workspace_id and !wait.deadlineReached(now_ms)) return true;
+        return false;
     }
 
     pub fn dropWait(self: *Manager, task_id: u64, identity: protocol.TurnStartIdentity) void {
@@ -737,7 +744,9 @@ test "four completed queries release their reader slots on task cancellation wit
     manager.setWake(.{ .context = &harness, .notify_fn = Harness.notify });
     var queries: [max_readers]Query = @splat(.{});
     for (0..max_readers) |index| {
-        const job = try manager.start(.{ .home = "/home", .root = "/workspace", .task_id = @intCast(index + 1), .now_ms = 100 });
+        const task_id: u64 = @intCast(index + 1);
+        _ = try manager.waitFor(task_id, .command, 100);
+        const job = try manager.start(.{ .home = "/home", .root = "/workspace", .task_id = task_id, .now_ms = 100 });
         try waitEventWithin(&job.local_ready, std.testing.io);
         harness.jobs[index] = job;
         harness.queries[index] = &queries[index];

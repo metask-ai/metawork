@@ -2792,14 +2792,7 @@ const McpDeclarationRun = struct {
     to_person: bool = false,
 
     fn run(self: *McpDeclarationRun, control: *product_control.Runtime, wakes: *@import("lifecycle_fixture").ControlWakes, task_id: u64, text: []const u8) !void {
-        var start = wakes.begin();
-        const run_id = while (true) : (try start.next()) {
-            try control.drainAgentEvents();
-            break control.runTask(task_id, .{ .text = text }) catch |err| switch (err) {
-                error.CatalogLoading => continue,
-                else => return err,
-            };
-        };
+        const run_id = try @import("lifecycle_fixture").runPreparedTask(control, task_id, .{ .text = text });
         try self.follow(control, wakes, task_id, run_id);
     }
 
@@ -3117,14 +3110,7 @@ fn exerciseMcpBatch(control: *product_control.Runtime, wakes: *@import("lifecycl
     try text.writer.writeAll("BATCH:");
     for (batch.calls, 0..) |call, index|
         try text.writer.print("{s}{s}{s}", .{ if (index == 0) "" else ",", if (call.via_call_tool) "via=" else "", call.tool });
-    var start = wakes.begin();
-    const run_id = while (true) : (try start.next()) {
-        try control.drainAgentEvents();
-        break control.runTask(task_id, .{ .text = text.written() }) catch |err| switch (err) {
-            error.CatalogLoading => continue,
-            else => return err,
-        };
-    };
+    const run_id = try @import("lifecycle_fixture").runPreparedTask(control, task_id, .{ .text = text.written() });
     const task = control.testTask(task_id).?;
     var asks: usize = 0;
     var previous: u64 = 0;
@@ -7406,14 +7392,7 @@ const ScheduledTasksLinkRun = struct {
     fn run(self: *ScheduledTasksLinkRun, control: *product_control.Runtime, wakes: *@import("lifecycle_fixture").ControlWakes, task_id: u64, text: []const u8) !u64 {
         const view = try std.testing.allocator.alloc(u8, 8 * 1024 * 1024);
         defer std.testing.allocator.free(view);
-        var start = wakes.begin();
-        const run_id = while (true) : (try start.next()) {
-            try control.drainAgentEvents();
-            break control.runTask(task_id, .{ .text = text }) catch |err| switch (err) {
-                error.CatalogLoading => continue,
-                else => return err,
-            };
-        };
+        const run_id = try @import("lifecycle_fixture").runPreparedTask(control, task_id, .{ .text = text });
         try self.follow(control, wakes, task_id, run_id, view);
         return run_id;
     }
@@ -8016,14 +7995,7 @@ const MemoryLink = struct {
 
     /// Runs one message to its end; ManageMemory never asks anyone.
     fn run(self: MemoryLink, task_id: u64, text: []const u8) !u64 {
-        var start = self.wakes.begin();
-        const run_id = while (true) : (try start.next()) {
-            try self.control.drainAgentEvents();
-            break self.control.runTask(task_id, .{ .text = text }) catch |err| switch (err) {
-                error.CatalogLoading => continue,
-                else => return err,
-            };
-        };
+        const run_id = try @import("lifecycle_fixture").runPreparedTask(self.control, task_id, .{ .text = text });
         const task = self.control.testTask(task_id).?;
         var wait = self.wakes.begin();
         while (true) : (try wait.next()) {

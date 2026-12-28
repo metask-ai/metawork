@@ -12456,7 +12456,7 @@ test "active input dispatch accepts FIFO without waiting for responses and scope
     var input = fixture.productControlTaskInput();
     input.approval_mode = .manual;
     const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
-    _ = try control.runTask(task_id, .{ .text = "initial" });
+    _ = try fixture.runPreparedTask(&control, task_id, .{ .text = "initial" });
     try fixture.waitProductControlSnapshot(&control, "\"currentRunPhase\":\"waiting_ui\"");
     var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
         .context = null,

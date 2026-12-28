@@ -51,8 +51,30 @@ pub fn fixtureIo() std.Io {
 // Only successful direct-admission fixtures wait and retry that public command;
 // sendInput tests below exercise one-shot reception and Host-owned preparation.
 pub fn runPreparedTask(control: *product_control.Runtime, task_id: u64, input: product_control.TaskRunInput) !u64 {
-    for (0..5000) |_| {
+    return runPreparedTaskOutcome(control, task_id, input);
+}
+
+/// Advance the same direct input through the asynchronous catalog preparation.
+/// The final result is still the public Run result, including its error.
+pub fn runPreparedTaskOutcome(control: *product_control.Runtime, task_id: u64, input: product_control.TaskRunInput) !u64 {
+    const deadline: std.Io.Clock.Timestamp = .fromNow(fixtureIo(), .{ .raw = .fromSeconds(30), .clock = .awake });
+    while (std.Io.Clock.Timestamp.now(fixtureIo(), .awake).compare(.lt, deadline)) {
         return control.runTask(task_id, input) catch |err| switch (err) {
+            error.CatalogLoading => {
+                try control.drainAgentEvents();
+                try std.Io.sleep(fixtureIo(), .fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+    }
+    return error.TestUnexpectedResult;
+}
+
+pub fn runPreparedTaskAtBinding(control: *product_control.Runtime, task_id: u64, binding_epoch: u64, input: product_control.TaskRunInput) !u64 {
+    const deadline: std.Io.Clock.Timestamp = .fromNow(fixtureIo(), .{ .raw = .fromSeconds(30), .clock = .awake });
+    while (std.Io.Clock.Timestamp.now(fixtureIo(), .awake).compare(.lt, deadline)) {
+        return control.runTaskAtBinding(task_id, binding_epoch, input) catch |err| switch (err) {
             error.CatalogLoading => {
                 try control.drainAgentEvents();
                 try std.Io.sleep(fixtureIo(), .fromMilliseconds(1), .awake);
@@ -4699,10 +4721,10 @@ pub const LifecycleWakeLoop = struct {
     }
 };
 
-/// Its change notifier is counted in `default_wakes`, like the Agent's
-/// event readiness in a default `createTestComposition`.
+/// Product's test-only default relays Reader completion to the configured
+/// change notifier. A test may replace that notifier after taking this value.
 pub fn productControlConfiguration() product_control.Configuration {
-    return .{ .change_notifier = default_change_notifier, .turn_start_wake = default_turn_start_wake };
+    return .{ .change_notifier = default_change_notifier };
 }
 
 /// For a configuration a test writes out in full.
