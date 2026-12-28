@@ -21,12 +21,106 @@ export type RunPresentation = {
   showTerminalNotice: boolean;
 };
 
+const alwaysCollapsedModelErrorCategories: ReadonlySet<
+  RunModelError["category"]
+> = new Set(["connection", "stream_interrupted"]);
+
+export type ModelErrorDetailFieldKey =
+  "message" | "code" | "httpStatus" | "requestId" | "attempts";
+
+export type ModelErrorDetailField = {
+  key: ModelErrorDetailFieldKey;
+  value: string;
+};
+
+export type ModelErrorCollapseSource = Pick<
+  RunModelError,
+  "category" | "httpStatus" | "code" | "type"
+>;
+
+export type ModelErrorDetailSource = Pick<
+  RunModelError,
+  "message" | "hostRedacted" | "code" | "httpStatus" | "requestId" | "attempts"
+>;
+
+export function modelErrorTextVisible(
+  value: string | null | undefined,
+  hostRedacted: boolean,
+): boolean {
+  const trimmed = value?.trim() ?? "";
+  if (trimmed === "") return false;
+  return !(hostRedacted && /^[*?\s]+$/.test(trimmed));
+}
+
 /** Host-cleaned model error text is shown unless it is empty or fully masked. */
-export function modelErrorMessageVisible(modelError: RunModelError): boolean {
-  return (
-    modelError.message !== "" &&
-    !(modelError.hostRedacted && /^[*?\s]+$/.test(modelError.message))
-  );
+export function modelErrorMessageVisible(
+  modelError: Pick<RunModelError, "message" | "hostRedacted">,
+): boolean {
+  return modelErrorTextVisible(modelError.message, modelError.hostRedacted);
+}
+
+/**
+ * Core-authored transport/network failures keep technical details behind a
+ * collapsed disclosure; business errors and provider-authored explanations
+ * (including HTTP 408/504 and in-stream provider timeout errors) stay directly
+ * visible.
+ */
+export function modelErrorDetailsCollapsed(
+  modelError: ModelErrorCollapseSource,
+  reason: string | null = null,
+): boolean {
+  if (reason !== null) return false;
+  if (alwaysCollapsedModelErrorCategories.has(modelError.category)) {
+    return true;
+  }
+  if (modelError.category !== "timeout") {
+    return false;
+  }
+  const hasProviderHttpError =
+    typeof modelError.httpStatus === "number" &&
+    Number.isFinite(modelError.httpStatus) &&
+    modelError.httpStatus >= 400;
+  const hasProviderCode =
+    typeof modelError.code === "string" && modelError.code.trim() !== "";
+  const hasProviderType =
+    typeof modelError.type === "string" && modelError.type.trim() !== "";
+  return !(hasProviderHttpError || hasProviderCode || hasProviderType);
+}
+
+export function modelErrorDetailFields(
+  modelError: ModelErrorDetailSource,
+): ModelErrorDetailField[] {
+  const fields: ModelErrorDetailField[] = [];
+  if (modelErrorMessageVisible(modelError)) {
+    fields.push({ key: "message", value: modelError.message });
+  }
+  if (modelErrorTextVisible(modelError.code, modelError.hostRedacted)) {
+    fields.push({ key: "code", value: modelError.code!.trim() });
+  }
+  if (
+    typeof modelError.httpStatus === "number" &&
+    Number.isFinite(modelError.httpStatus)
+  ) {
+    fields.push({ key: "httpStatus", value: String(modelError.httpStatus) });
+  }
+  if (modelErrorTextVisible(modelError.requestId, modelError.hostRedacted)) {
+    fields.push({ key: "requestId", value: modelError.requestId!.trim() });
+  }
+  if (fields.length === 0) return [];
+  const attempts = modelError.attempts?.trim() ?? "";
+  if (attempts !== "" && attempts !== "0") {
+    fields.push({ key: "attempts", value: attempts });
+  }
+  return fields;
+}
+
+export function formatModelErrorDetailsText(
+  fields: readonly ModelErrorDetailField[],
+  labels: Record<ModelErrorDetailFieldKey, string>,
+): string {
+  return fields
+    .map((field) => `${labels[field.key]}: ${field.value}`)
+    .join("\n");
 }
 
 /** A display estimate since a Host sample, never a liveness observation. */

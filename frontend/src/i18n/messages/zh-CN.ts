@@ -168,6 +168,15 @@ export const zhCN: Record<MessageId, string> = {
   "run.provider_failure.partial_title": "回复未能完整生成",
   "run.model_error.open_account": "打开账号设置",
   "run.model_error.open_models": "打开模型设置",
+  "run.model_error.connection_guidance":
+    "请检查网络连接。使用自定义模型时，也请核对请求地址。",
+  "run.model_error.details": "详细信息",
+  "run.model_error.copy_details": "复制详细信息",
+  "run.model_error.detail.message": "原始信息",
+  "run.model_error.detail.code": "错误码",
+  "run.model_error.detail.http_status": "HTTP 状态",
+  "run.model_error.detail.request_id": "请求 ID",
+  "run.model_error.detail.attempts": "尝试次数",
 
   "archive.success": "任务已归档，可在“设置 → 已归档任务”中查看。",
   "archive.undo": "撤销",

@@ -3,7 +3,11 @@ import test from "node:test";
 
 import {
   deriveRunPresentation,
+  formatModelErrorDetailsText,
   formatRunFinishedTime,
+  modelErrorDetailFields,
+  modelErrorDetailsCollapsed,
+  modelErrorMessageVisible,
   runElapsedSeconds,
 } from "../frontend/src/features/tasks/run-presentation.ts";
 import { withToolSummary } from "./test-support/run-tools-fixture.mjs";
@@ -276,4 +280,273 @@ test("failure, missing response, and partial response keep truthful terminal tre
   );
   assert.equal(partial.responseVisible, true);
   assert.equal(partial.showTerminalNotice, true);
+});
+
+test("modelErrorDetailsCollapsed collapses only core transport/network failures and keeps provider timeout explanations visible", () => {
+  const baseTransport = {
+    httpStatus: null,
+    code: null,
+    type: null,
+    hostRedacted: false,
+  };
+
+  for (const category of ["connection", "stream_interrupted"]) {
+    assert.equal(
+      modelErrorDetailsCollapsed({ ...baseTransport, category }),
+      true,
+      category,
+    );
+    assert.equal(
+      modelErrorDetailsCollapsed(
+        { ...baseTransport, category, httpStatus: 200 },
+        null,
+      ),
+      true,
+      `${category} after accepted HTTP 200 stream stays collapsed`,
+    );
+    assert.equal(
+      modelErrorDetailsCollapsed(
+        { ...baseTransport, category },
+        "metask_insufficient_balance",
+      ),
+      false,
+      `${category} with metask reason stays visible`,
+    );
+  }
+
+  // Core head stall (httpStatus null) and body stall (httpStatus 200) have no code/type.
+  assert.equal(
+    modelErrorDetailsCollapsed({ ...baseTransport, category: "timeout" }),
+    true,
+    "core head timeout collapses",
+  );
+  assert.equal(
+    modelErrorDetailsCollapsed({
+      ...baseTransport,
+      category: "timeout",
+      httpStatus: 200,
+    }),
+    true,
+    "core body stall timeout collapses",
+  );
+  // Core transport timeouts never set code/type, so any non-empty code or type
+  // marks a provider-authored timeout even when host redaction masks it.
+  assert.equal(
+    modelErrorDetailsCollapsed({
+      category: "timeout",
+      httpStatus: 200,
+      code: "***",
+      type: null,
+      hostRedacted: true,
+    }),
+    false,
+    "timeout with non-empty masked code stays directly visible",
+  );
+  assert.equal(
+    modelErrorDetailsCollapsed({
+      category: "timeout",
+      httpStatus: 200,
+      code: null,
+      type: "****",
+      hostRedacted: true,
+    }),
+    false,
+    "timeout with non-empty masked type stays directly visible",
+  );
+  assert.equal(
+    modelErrorDetailsCollapsed({
+      category: "timeout",
+      httpStatus: 200,
+      code: "   ",
+      type: "  ",
+      hostRedacted: false,
+    }),
+    true,
+    "timeout with whitespace-only code/type collapses",
+  );
+
+  // Provider-authored timeouts (HTTP 408/504 or in-stream timeout code/type) stay directly visible.
+  for (const providerTimeout of [
+    { ...baseTransport, category: "timeout", httpStatus: 504 },
+    { ...baseTransport, category: "timeout", httpStatus: 408 },
+    {
+      ...baseTransport,
+      category: "timeout",
+      httpStatus: 200,
+      code: "timeout_error",
+      type: "timeout_error",
+    },
+    {
+      ...baseTransport,
+      category: "timeout",
+      httpStatus: 200,
+      code: "request_timeout",
+    },
+    {
+      ...baseTransport,
+      category: "timeout",
+      httpStatus: 200,
+      code: "DEADLINE_EXCEEDED",
+    },
+    {
+      ...baseTransport,
+      category: "timeout",
+      httpStatus: 200,
+      code: "ModelTimeoutException",
+    },
+    {
+      ...baseTransport,
+      category: "timeout",
+      httpStatus: 200,
+      type: "timeout_error",
+    },
+  ]) {
+    assert.equal(
+      modelErrorDetailsCollapsed(providerTimeout),
+      false,
+      JSON.stringify(providerTimeout),
+    );
+  }
+
+  for (const category of [
+    "payment_required",
+    "not_found",
+    "invalid_request",
+    "context_window",
+    "output_limit",
+    "authentication",
+    "permission",
+    "rate_limited",
+    "overloaded",
+    "server_error",
+    "unknown",
+  ]) {
+    assert.equal(
+      modelErrorDetailsCollapsed({ ...baseTransport, category }),
+      false,
+      category,
+    );
+  }
+});
+
+test("modelErrorMessageVisible hides empty, whitespace-only, and fully masked messages", () => {
+  assert.equal(
+    modelErrorMessageVisible({ message: "", hostRedacted: false }),
+    false,
+  );
+  assert.equal(
+    modelErrorMessageVisible({ message: "   \n\t  ", hostRedacted: false }),
+    false,
+  );
+  assert.equal(
+    modelErrorMessageVisible({ message: "**** ***", hostRedacted: true }),
+    false,
+  );
+  assert.equal(
+    modelErrorMessageVisible({ message: "**** quota", hostRedacted: true }),
+    true,
+  );
+  assert.equal(
+    modelErrorMessageVisible({
+      message: "Could not reach the model endpoint: ConnectionRefused.",
+      hostRedacted: false,
+    }),
+    true,
+  );
+});
+
+test("modelErrorDetailFields keeps visible fields, drops masked code/requestId and attempts-only records, and formats copy text", () => {
+  const fields = modelErrorDetailFields({
+    message:
+      "No response head within 120023 ms (limit 120000 ms); the client closed the connection.",
+    hostRedacted: false,
+    code: null,
+    httpStatus: null,
+    requestId: "  ",
+    attempts: "3",
+  });
+  assert.deepEqual(fields, [
+    {
+      key: "message",
+      value:
+        "No response head within 120023 ms (limit 120000 ms); the client closed the connection.",
+    },
+    { key: "attempts", value: "3" },
+  ]);
+
+  const text = formatModelErrorDetailsText(fields, {
+    message: "原始信息",
+    code: "错误码",
+    httpStatus: "HTTP 状态",
+    requestId: "请求 ID",
+    attempts: "尝试次数",
+  });
+  assert.equal(
+    text,
+    [
+      "原始信息: No response head within 120023 ms (limit 120000 ms); the client closed the connection.",
+      "尝试次数: 3",
+    ].join("\n"),
+  );
+
+  // Only attempts left (even attempts === "1") yields no detail disclosure.
+  assert.deepEqual(
+    modelErrorDetailFields({
+      message: "   ",
+      hostRedacted: false,
+      code: null,
+      httpStatus: null,
+      requestId: null,
+      attempts: "1",
+    }),
+    [],
+  );
+  assert.deepEqual(
+    modelErrorDetailFields({
+      message: "***",
+      hostRedacted: true,
+      code: "***",
+      httpStatus: null,
+      requestId: "**** ???",
+      attempts: "1",
+    }),
+    [],
+  );
+
+  // Masked code and requestId are omitted alongside visible message/status.
+  assert.deepEqual(
+    modelErrorDetailFields({
+      message: "The connection dropped while the response was streaming.",
+      hostRedacted: true,
+      code: "***",
+      httpStatus: 200,
+      requestId: "**** ****",
+      attempts: "2",
+    }),
+    [
+      {
+        key: "message",
+        value: "The connection dropped while the response was streaming.",
+      },
+      { key: "httpStatus", value: "200" },
+      { key: "attempts", value: "2" },
+    ],
+  );
+
+  assert.deepEqual(
+    modelErrorDetailFields({
+      message: "**** ****",
+      hostRedacted: true,
+      code: "timeout_error",
+      httpStatus: 200,
+      requestId: "req-42",
+      attempts: "2",
+    }),
+    [
+      { key: "code", value: "timeout_error" },
+      { key: "httpStatus", value: "200" },
+      { key: "requestId", value: "req-42" },
+      { key: "attempts", value: "2" },
+    ],
+  );
 });

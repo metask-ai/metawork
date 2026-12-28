@@ -7098,31 +7098,87 @@ test("model error notices show service text literally and keep settings and retr
   assert.deepEqual(continued, [[value.id, "9", "Continue"]]);
 });
 
-test("both locales show the original service message below the localized reason", async () => {
+test("both locales show provider error messages directly and collapse core transport details", async () => {
   const detail = JSON.parse(
     await readFile(
       new URL("../src/product/control/model_error.fixture", import.meta.url),
       "utf8",
     ),
   );
-  const categories = [
-    "authentication",
-    "permission",
-    "payment_required",
-    "not_found",
-    "invalid_request",
-    "context_window",
-    "rate_limited",
-    "overloaded",
-    "server_error",
-    "timeout",
-    "connection",
-    "stream_interrupted",
-    "output_limit",
-    "unknown",
+  const directCases = [
+    ...[
+      "authentication",
+      "permission",
+      "payment_required",
+      "not_found",
+      "invalid_request",
+      "context_window",
+      "rate_limited",
+      "overloaded",
+      "server_error",
+      "output_limit",
+      "unknown",
+    ].map((category) => ({
+      category,
+      overrides: {},
+    })),
+    // Provider-authored timeouts (HTTP 504 or in-stream timeout_error) stay directly visible.
+    {
+      category: "timeout",
+      overrides: {
+        httpStatus: 504,
+        code: null,
+        type: null,
+        hostRedacted: false,
+      },
+    },
+    {
+      category: "timeout",
+      overrides: {
+        httpStatus: 200,
+        code: "timeout_error",
+        type: "timeout_error",
+        hostRedacted: false,
+      },
+    },
+  ];
+  const collapsedCases = [
+    {
+      category: "connection",
+      overrides: {
+        httpStatus: null,
+        code: null,
+        type: null,
+        requestId: null,
+        hostRedacted: false,
+      },
+      expectConnectionGuidance: true,
+    },
+    {
+      category: "timeout",
+      overrides: {
+        httpStatus: null,
+        code: null,
+        type: null,
+        requestId: null,
+        hostRedacted: false,
+      },
+      expectConnectionGuidance: false,
+    },
+    {
+      category: "stream_interrupted",
+      overrides: {
+        httpStatus: 200,
+        code: null,
+        type: null,
+        requestId: "req-stream",
+        hostRedacted: false,
+      },
+      expectConnectionGuidance: false,
+    },
   ];
   for (const locale of ["en-US", "zh-CN"]) {
-    for (const category of categories) {
+    for (const { category, overrides } of directCases) {
       const html = renderTaskContent(
         task({
           runs: [
@@ -7142,6 +7198,7 @@ test("both locales show the original service message below the localized reason"
                 modelError: {
                   ...detail,
                   category,
+                  ...overrides,
                   message: "Upstream said: quota <b>1</b>",
                 },
               },
@@ -7165,7 +7222,84 @@ test("both locales show the original service message below the localized reason"
         ).textContent,
         "Upstream said: quota <b>1</b>",
       );
-      assert.equal(notice.querySelector("b"), null);
+      assert.equal(
+        notice.querySelectorAll("details.run-error-details").length,
+        0,
+      );
+      assert.equal(notice.querySelectorAll("b").length, 0);
+    }
+
+    for (const {
+      category,
+      overrides,
+      expectConnectionGuidance,
+    } of collapsedCases) {
+      const user = userEvent.setup({ document: dom.window.document });
+      const view = render(
+        taskContentElement(
+          task({
+            runs: [
+              run({
+                phase: "failed",
+                output: {
+                  commentary: [],
+                  response: "",
+                  responseKind: null,
+                  provisional: "",
+                  redacted: false,
+                  provisionalRedacted: false,
+                },
+                terminal: {
+                  ...terminal("failed", "provider_failure"),
+                  environmentFault: null,
+                  modelError: {
+                    ...detail,
+                    category,
+                    ...overrides,
+                    message: "Upstream said: quota <b>1</b>",
+                  },
+                },
+              }),
+            ],
+          }),
+          "1",
+          {},
+          locale,
+        ),
+      );
+      const notice = view.container.querySelector(".run-terminal-activity");
+      assert.ok(
+        notice.textContent.includes(
+          translate(locale, `run.model_error.category.${category}`),
+        ),
+      );
+      assert.equal(notice.querySelectorAll(".ai-activity-copy > p").length, 1);
+      assert.equal(
+        notice.querySelector(".run-service-message")?.textContent ?? null,
+        null,
+      );
+      assert.equal(
+        notice.textContent.includes(
+          translate(locale, "run.model_error.connection_guidance"),
+        ),
+        expectConnectionGuidance,
+      );
+      const details = notice.querySelector("details.run-error-details");
+      assert.ok(details);
+      assert.equal(details.open, false);
+      const summary = details.querySelector("summary");
+      assert.equal(
+        summary.textContent,
+        translate(locale, "run.model_error.details"),
+      );
+      await user.click(summary);
+      assert.equal(details.open, true);
+      assert.equal(
+        notice.querySelector(".run-service-message")?.textContent,
+        "Upstream said: quota <b>1</b>",
+      );
+      assert.equal(notice.querySelectorAll("b").length, 0);
+      view.unmount();
     }
   }
 });

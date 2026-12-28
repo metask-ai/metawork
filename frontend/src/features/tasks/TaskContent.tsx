@@ -86,10 +86,12 @@ import {
 } from "../../components/connector-tool-name.ts";
 import { FileMenuScope } from "../../components/FileMenu.tsx";
 import { DraftQuoteCard, MessageQuotes } from "../../components/QuoteCard.tsx";
+import { CopyButton } from "../../components/ui/CopyButton.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Menu } from "../../components/ui/menu.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useAutosizeTextarea } from "../../components/ui/textarea.tsx";
+import { writePlainClipboard } from "../../platform/clipboard.ts";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
 import { isRunInFlight } from "../../stores/selectors.ts";
@@ -121,8 +123,13 @@ import {
 import { compactionLine, type CompactionLine } from "./compaction-line.ts";
 import {
   formatElapsedDuration,
+  formatModelErrorDetailsText,
   formatRunTimestamp,
+  modelErrorDetailFields,
+  modelErrorDetailsCollapsed,
   modelErrorMessageVisible,
+  type ModelErrorDetailField,
+  type ModelErrorDetailFieldKey,
 } from "./run-presentation.ts";
 import { DeniedStep, HandledSteps } from "./PermissionSteps.tsx";
 import { placeAmongRuns } from "./shared-task.ts";
@@ -385,6 +392,65 @@ function environmentFaultLabel(
 function openSentence(text: string): string {
   return text.replace(/[.。]$/u, "");
 }
+function ModelErrorTechnicalDetails({
+  fields,
+}: {
+  fields: readonly ModelErrorDetailField[];
+}) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const labels: Record<ModelErrorDetailFieldKey, string> = {
+    message: t("run.model_error.detail.message"),
+    code: t("run.model_error.detail.code"),
+    httpStatus: t("run.model_error.detail.http_status"),
+    requestId: t("run.model_error.detail.request_id"),
+    attempts: t("run.model_error.detail.attempts"),
+  };
+  const copyText = formatModelErrorDetailsText(fields, labels);
+
+  return (
+    <details
+      className="run-error-details"
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+    >
+      <summary className="focus-ring" tabIndex={0}>
+        <span className="run-error-details-chevron" aria-hidden="true">
+          <Icon name="chevron-right" />
+        </span>
+        <span>{t("run.model_error.details")}</span>
+      </summary>
+      {expanded && (
+        <div className="run-error-details-panel">
+          <dl className="run-error-details-list">
+            {fields.map((field) => (
+              <div key={field.key} className="run-error-details-row">
+                <dt>{labels[field.key]}</dt>
+                <dd>
+                  {field.key === "message" ? (
+                    <span className="run-service-message">{field.value}</span>
+                  ) : (
+                    <code>{field.value}</code>
+                  )}
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <div className="run-error-details-actions">
+            <CopyButton
+              size="lg"
+              className="run-error-details-copy"
+              copyLabel={t("run.model_error.copy_details")}
+              copiedLabel={t("copy.copied")}
+              failedLabel={t("copy.failed")}
+              onCopy={() => writePlainClipboard(copyText)}
+            />
+          </div>
+        </div>
+      )}
+    </details>
+  );
+}
+
 function terminalNoticeLabel(
   run: RunView,
   t: I18nValue["t"],
@@ -2504,6 +2570,8 @@ const RunExchange = memo(function RunExchange({
     terminal?.outcome === "cancelled" &&
     terminal.cause === "user_cancel" &&
     run.toolLog.count !== "0";
+  const modelError =
+    terminal?.cause === "provider_failure" ? terminal.modelError : null;
   const guidanceText = run.refusedInput
     ? t(
         run.refusedInput.replacedTurnGone &&
@@ -2526,10 +2594,46 @@ const RunExchange = memo(function RunExchange({
             guidance === "review_changes"
           ? t("run.guidance.tool_loop")
           : t(`run.guidance.${guidance}`)
-      : undefined;
+      : !terminal?.feedback.reason && modelError?.category === "connection"
+        ? t("run.model_error.connection_guidance")
+        : undefined;
   const summary = terminalNoticeLabel(run, t, connectorNames);
-  const modelError =
-    terminal?.cause === "provider_failure" ? terminal.modelError : null;
+  const collapsedModelError =
+    modelError !== null &&
+    modelErrorDetailsCollapsed(modelError, terminal?.feedback.reason ?? null)
+      ? modelError
+      : null;
+  const collapsedDetailFields = collapsedModelError
+    ? modelErrorDetailFields(collapsedModelError)
+    : [];
+  const terminalDetail = collapsedModelError ? (
+    guidanceText ||
+    collapsedDetailFields.length > 0 ||
+    run.refusedInput?.replacedTurnGone ? (
+      <>
+        {guidanceText && <span>{guidanceText}</span>}
+        {run.refusedInput?.replacedTurnGone && (
+          <span>{t("run.refused_input.replaced_turn_gone")}</span>
+        )}
+        {collapsedDetailFields.length > 0 && (
+          <ModelErrorTechnicalDetails
+            key={`${taskId}:${run.id}`}
+            fields={collapsedDetailFields}
+          />
+        )}
+      </>
+    ) : undefined
+  ) : modelError && modelErrorMessageVisible(modelError) ? (
+    <>
+      <span className="run-service-message">{modelError.message}</span>
+      {guidanceText && <span>{guidanceText}</span>}
+      {run.refusedInput?.replacedTurnGone && (
+        <span>{t("run.refused_input.replaced_turn_gone")}</span>
+      )}
+    </>
+  ) : (
+    guidanceText
+  );
   const reportError =
     onReport && terminal && (run.phase === "failed" || terminal.modelError)
       ? () => onReport(runErrorRequest(run, summary))
@@ -2793,21 +2897,7 @@ const RunExchange = memo(function RunExchange({
             }
             state={outcomeState(terminal.outcome)}
             label={summary}
-            detail={
-              modelError && modelErrorMessageVisible(modelError) ? (
-                <>
-                  <span className="run-service-message">
-                    {modelError.message}
-                  </span>
-                  {guidanceText && <span>{guidanceText}</span>}
-                  {run.refusedInput?.replacedTurnGone && (
-                    <span>{t("run.refused_input.replaced_turn_gone")}</span>
-                  )}
-                </>
-              ) : (
-                guidanceText
-              )
-            }
+            detail={terminalDetail}
             announce={announceTerminal}
             action={
               primarySettingsAction ||
