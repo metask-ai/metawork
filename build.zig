@@ -485,13 +485,36 @@ pub fn build(b: *std.Build) void {
     shared_renderer_options.addOption([]const u8, "app_path", b.pathFromRoot("tests/fixtures/renderer_app.mjs"));
     shared_renderer_options.addOption([]const u8, "commands_path", b.pathFromRoot("tests/fixtures/renderer_commands.mjs"));
     shared_session_cases.addOptions("shared_renderer_options", shared_renderer_options);
-    const shared_session_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-shared-session", .root_module = shared_session_cases }));
-    // What the interface is made of, and a server that is started, are no input
-    // of the build otherwise.
-    for ([_][]const u8{ "tests/fixtures/host_bridge.mjs", "tests/fixtures/renderer_app.mjs", "tests/fixtures/renderer_commands.mjs", "tests/fixtures/mcp_server.mjs", "frontend/src/contracts/decode-contracts.ts", "frontend/src/features/composer/hooks/submission.ts" }) |path|
-        shared_session_tests.addFileInput(b.path(path));
-    b.step("test-shared-session", "Run canonical Core, Product and a real history over Tasks kept in the shared sessions directory against a local provider").dependOn(&shared_session_tests.step);
-    artifacts.tests.step.dependOn(&shared_session_tests.step);
+    const shared_session_step = b.step("test-shared-session", "Run canonical Core, Product and a real history over Tasks kept in the shared sessions directory against a local provider");
+    switch (sharedSessionShards(b)) {
+        .failed => |message| {
+            const fail = b.addFail(message);
+            shared_session_step.dependOn(&fail.step);
+            artifacts.tests.step.dependOn(&fail.step);
+        },
+        .ok => |shared_session_shards| {
+            // What the interface is made of, and a server that is started, are no input
+            // of the build otherwise.
+            var previous_compile: ?*std.Build.Step = null;
+            for ([_]struct { name: []const u8, filters: []const []const u8 }{
+                .{ .name = "metawork-shared-session-a", .filters = shared_session_shards.first },
+                .{ .name = "metawork-shared-session-b", .filters = shared_session_shards.second },
+            }) |shard| {
+                const compile = b.addTest(.{
+                    .name = shard.name,
+                    .root_module = shared_session_cases,
+                    .filters = shard.filters,
+                });
+                if (previous_compile) |prev| compile.step.dependOn(prev);
+                previous_compile = &compile.step;
+                const shared_session_tests = b.addRunArtifact(compile);
+                for ([_][]const u8{ "tests/fixtures/host_bridge.mjs", "tests/fixtures/renderer_app.mjs", "tests/fixtures/renderer_commands.mjs", "tests/fixtures/mcp_server.mjs", "frontend/src/contracts/decode-contracts.ts", "frontend/src/features/composer/hooks/submission.ts" }) |path|
+                    shared_session_tests.addFileInput(b.path(path));
+                shared_session_step.dependOn(&shared_session_tests.step);
+                artifacts.tests.step.dependOn(&shared_session_tests.step);
+            }
+        },
+    }
     const storage_cleanup = b.createModule(.{
         .root_source_file = b.path("src/app/storage_cleanup.zig"),
         .target = test_modules.app.resolved_target,
@@ -4455,4 +4478,202 @@ fn selectedArtifact(b: *std.Build) ArtifactOption {
 fn existingImport(module: *std.Build.Module, name: []const u8) *std.Build.Module {
     return module.import_table.get(name) orelse
         std.debug.panic("Native SDK root module does not expose required import '{s}'", .{name});
+}
+
+// Keep tests that write near-limit shared copies here so their peak memory
+// does not overlap between binaries. Add future large-copy tests here too;
+// other new tests run automatically in the second binary.
+const shared_session_shard_a: []const []const u8 = &.{
+    "a conversation that gets too large to be shared goes on in MetaWork alone, and what was shared stays as it is",
+    "a shared copy too large for anybody to open is said to be so, and the Task goes on from what MetaWork saved",
+    "a turn that makes the shared copy larger than anybody can open is not the last one",
+    "of two that begin at the same moment one goes on, and the other is told",
+    "a title that found the conversation busy for a moment is written with no turn after it",
+    "what others did while MetaWork was to write its title is seen at once, and nothing is sent past them",
+    "whoever asks for the conversation has it before its last message is read, and what comes back late is taken only while it is true",
+    "a title that takes all the time quitting has is the last thing asked, and is written after the next start",
+    "a message sent again before MetaWork has looked who has the conversation comes back whole, and goes once it has",
+    "before both sides agree on a title the one that stays goes by who gave each",
+    "the first message of a new shared Task is sent and answered from the interface, in a folder of MetaWork's own",
+    "a message does not wait for a title that never gets written, and can be sent again once it is",
+    "a title that could not be written keeps no message back, and is written later",
+    "quitting while a conversation is being opened loses nothing, at whatever point",
+    "without the shared directory that was used a new Task works, unshared, until it is back",
+    "the conversation of an application that died is free, and nothing it saved is lost",
+    "a conversation too long for a checkpoint is handed over with every turn, and archived",
+    "a first message that failed before its session was made can be sent again on a new machine",
+    "who asks for a conversation that is confirmed and not recorded yet is told so at once",
+    "an edited message no checkpoint has leaves the history shown once, and later ones can be edited",
+    "a shared Task goes on from its checkpoints when AgentCore runs in a process of its own",
+    "a Task that was compacted keeps checkpoints of what it says after somebody else went on",
+    "a turn that ended is shown so before its checkpoint is made, and MetaWork keeps the conversation until then",
+    "a call that does not come back keeps nobody from quitting, and its answer is not taken",
+    "what is asked for while the Session is still being closed takes place after that, in a shared conversation",
+    "what MetaCodes writes while it has a conversation is shown as it comes, and only read",
+    "the first message of a new shared Task takes files along from the interface, in a folder the person chose",
+    "the first message of a new shared Task takes files along from the interface, in a folder of MetaWork's own",
+    "nothing of MetaWork's is taken for replaced where another application only goes on",
+    "the first message of a new shared Task is sent and answered from the interface, in a folder the person chose",
+    "a message sent again word for word stays on screen when the conversation comes back, also without a checkpoint",
+    "whoever asks for a conversation while MetaWork waits for its answer about it is told so, and has it next",
+    "an edit takes out nothing others were answered without asking, behind a turn whose end was not read before a crash",
+    "a request nobody answers is taken back after its time, and nobody lets go for it later",
+    "progress that is noted late counts from when it was made, whatever was noted before it",
+    "only a whole read that succeeded, and once, and a write that is there bring a turn further",
+    "a scan of the Skills gives its place back when it is refused, called off or made",
+    "messages one after the other have the last one read once or twice, and every turn is MetaWork's own",
+    "a turn nothing was read of yet is MetaWork's own after quitting, a crash, a new title, and a night's sleep",
+    "an edit begins no reading, waits a moment for one under way, and is not held up by one that does not end",
+    "a shared copy that is about to be left is not read",
+    "a shared Task whose checkpoint is gone goes on from the shared copy, and only one without a copy is said to be lost",
+    "a message that reads as the stopped one did is told from it, where a crash kept both from being counted",
+    "a Task whose Workspace is gone is deleted once an empty folder of that name is there",
+    "a shared directory nothing can be written to leaves a new Task in MetaWork alone, and working",
+    "a Task whose turn the shared copy could not take stays shared until that is there",
+    "a turn neither a checkpoint nor the shared copy has keeps the conversation here, and says so at once",
+    "a Task's conversation is kept where the application says, whatever METASK_HOME names for the execution process",
+};
+
+const SharedSessionShards = union(enum) {
+    ok: struct {
+        first: []const []const u8,
+        second: []const []const u8,
+    },
+    failed: []const u8,
+};
+
+fn sharedSessionShards(b: *std.Build) SharedSessionShards {
+    return collectSharedSessionShards(b) catch |err| switch (err) {
+        error.OutOfMemory => .{ .failed = "out of memory while splitting shared_session_test.zig" },
+    };
+}
+
+fn appendProblem(b: *std.Build, problems: *std.ArrayList([]const u8), message: []const u8) error{OutOfMemory}!void {
+    try problems.append(b.allocator, message);
+}
+
+fn collectSharedSessionShards(b: *std.Build) error{OutOfMemory}!SharedSessionShards {
+    const path = "tests/integration/lifecycle/shared_session_test.zig";
+    const source = b.build_root.handle.readFileAlloc(b.graph.io, path, b.allocator, .limited(16 * 1024 * 1024)) catch |err|
+        return .{ .failed = b.fmt("could not read {s}: {t}", .{ path, err }) };
+
+    var problems: std.ArrayList([]const u8) = .empty;
+    var all: std.ArrayList([]const u8) = .empty;
+    const terminated = try b.allocator.dupeZ(u8, source);
+    var tree = try std.zig.Ast.parse(b.allocator, terminated, .zig);
+    defer tree.deinit(b.allocator);
+    if (tree.errors.len != 0)
+        return .{ .failed = b.fmt("could not parse {s}: {d} syntax errors", .{ path, tree.errors.len }) };
+    for (0..tree.nodes.len) |node_number| {
+        const node: std.zig.Ast.Node.Index = @enumFromInt(@as(u32, @intCast(node_number)));
+        switch (tree.nodeTag(node)) {
+            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) continue;
+                var buffer: [2]std.zig.Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&buffer, node).?;
+                if (params.len != 1 or tree.nodeTag(params[0]) != .string_literal) {
+                    try appendProblem(b, &problems, b.fmt("@import in {s} must have one string literal argument", .{path}));
+                    continue;
+                }
+                const imported = std.zig.string_literal.parseAlloc(b.allocator, tree.tokenSlice(tree.nodeMainToken(params[0]))) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidLiteral => {
+                        try appendProblem(b, &problems, b.fmt("invalid @import argument in {s}", .{path}));
+                        continue;
+                    },
+                };
+                if (std.mem.endsWith(u8, imported, ".zig"))
+                    try appendProblem(b, &problems, b.fmt("file @import(\"{s}\") in {s} needs its tests included in the shared session split", .{ imported, path }));
+                continue;
+            },
+            else => {},
+        }
+        if (tree.nodeTag(node) != .test_decl) continue;
+        const token = tree.nodeData(node).opt_token_and_node[0].unwrap() orelse {
+            try appendProblem(b, &problems, b.fmt("unnamed test declaration in {s}", .{path}));
+            continue;
+        };
+        if (tree.tokenTag(token) != .string_literal) {
+            try appendProblem(b, &problems, b.fmt("test name is not a string literal in {s}: {s}", .{ path, tree.tokenSlice(token) }));
+            continue;
+        }
+        const name = std.zig.string_literal.parseAlloc(b.allocator, tree.tokenSlice(token)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLiteral => {
+                try appendProblem(b, &problems, b.fmt("invalid test name in {s}: {s}", .{ path, tree.tokenSlice(token) }));
+                continue;
+            },
+        };
+        var duplicate = false;
+        for (all.items) |existing| {
+            if (std.mem.eql(u8, existing, name)) {
+                try appendProblem(b, &problems, b.fmt("duplicate test name in {s}: \"{s}\"", .{ path, name }));
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) try all.append(b.allocator, name);
+    }
+
+    for (shared_session_shard_a, 0..) |name, i| {
+        for (shared_session_shard_a[i + 1 ..]) |other| {
+            if (std.mem.eql(u8, name, other))
+                try appendProblem(b, &problems, b.fmt("duplicate name in shared_session_shard_a: \"{s}\"", .{name}));
+        }
+        const found = for (all.items) |candidate| {
+            if (std.mem.eql(u8, candidate, name)) break true;
+        } else false;
+        if (!found)
+            try appendProblem(b, &problems, b.fmt("shared_session_shard_a names a test missing from {s}: \"{s}\"", .{ path, name }));
+    }
+
+    var first: std.ArrayList([]const u8) = .empty;
+    var second: std.ArrayList([]const u8) = .empty;
+    for (all.items) |name| {
+        const filter = uniqueTestFilter(b, name, all.items) orelse {
+            try appendProblem(b, &problems, b.fmt("could not build an apostrophe-free filter for \"{s}\" in {s}", .{ name, path }));
+            continue;
+        };
+        var hits: usize = 0;
+        const expected = b.fmt(".test.{s}", .{name});
+        for (all.items) |candidate| {
+            if (std.mem.indexOf(u8, b.fmt(".test.{s}", .{candidate}), filter) != null) hits += 1;
+        }
+        if (hits != 1 or std.mem.indexOf(u8, expected, filter) == null) {
+            try appendProblem(b, &problems, b.fmt("filter \"{s}\" for \"{s}\" matched {d} tests in {s}", .{ filter, name, hits, path }));
+            continue;
+        }
+        const in_first = for (shared_session_shard_a) |selected| {
+            if (std.mem.eql(u8, selected, name)) break true;
+        } else false;
+        if (in_first)
+            try first.append(b.allocator, filter)
+        else
+            try second.append(b.allocator, filter);
+    }
+
+    if (first.items.len != shared_session_shard_a.len or first.items.len + second.items.len != all.items.len)
+        try appendProblem(b, &problems, b.fmt("shared session shard counts ({d} + {d}) do not equal source total ({d}); A names {d} in {s}", .{ first.items.len, second.items.len, all.items.len, shared_session_shard_a.len, path }));
+
+    if (problems.items.len != 0)
+        return .{ .failed = try std.mem.join(b.allocator, "\n", problems.items) };
+
+    return .{ .ok = .{ .first = first.items, .second = second.items } };
+}
+
+fn uniqueTestFilter(b: *std.Build, name: []const u8, all: []const []const u8) ?[]const u8 {
+    if (std.mem.indexOfScalar(u8, name, '\'') == null)
+        return b.fmt(".test.{s}", .{name});
+    var best: ?[]const u8 = null;
+    var parts = std.mem.splitScalar(u8, name, '\'');
+    while (parts.next()) |part| {
+        if (part.len == 0) continue;
+        if (best != null and part.len <= best.?.len) continue;
+        var matches: usize = 0;
+        for (all) |candidate| {
+            if (std.mem.indexOf(u8, b.fmt(".test.{s}", .{candidate}), part) != null) matches += 1;
+        }
+        if (matches == 1) best = part;
+    }
+    return best;
 }
