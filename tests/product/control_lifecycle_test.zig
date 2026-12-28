@@ -21933,7 +21933,8 @@ test "a missing or replaced Workspace reference returns its staged message befor
         try std.testing.expect(task.input_submissions.items[0].retry_payload != null);
         try std.testing.expectEqualStrings("read the file", task.input_submissions.items[0].input.multimodal.text.?);
         try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items[0].input.multimodal.attachments.len);
-        try std.testing.expectEqual(capture.id, task.input_submissions.items[0].input.multimodal.attachments[0].resource_id);
+        try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items[0].retry_payload.?.attachments.len);
+        try std.testing.expectEqual(capture.id, task.input_submissions.items[0].retry_payload.?.attachments[0].resource_id);
         try std.testing.expectEqualStrings("note.txt", task.input_submissions.items[0].input.multimodal.attachments[0].display_name);
         if (mode == .file_became_directory)
             try files.tmp.dir.deleteDir(std.testing.io, "workspace/note.txt");
