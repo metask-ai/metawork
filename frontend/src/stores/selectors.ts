@@ -3,6 +3,7 @@ import type {
   TaskView,
   TaskSummary,
   AppSnapshot,
+  WaitingInputView,
   WorkspaceView,
 } from "../contracts/contracts.ts";
 import type { AppState } from "./store.ts";
@@ -38,6 +39,23 @@ export function taskHasWork(task: TaskView | null | undefined) {
     task?.activeOperation ||
     pendingInputContinuation(task ?? null) ||
     task?.inputSubmissions.some((record) => record.state === "waiting"),
+  );
+}
+
+/**
+ * The waiting message with nothing ahead of it, if any: its Run is what the
+ * Task does next. It reads in the conversation, where that Run will, and
+ * every other waiting message in the queue above the composer. Opening the
+ * conversation is done for it and is not ahead of it.
+ */
+export function startingInput(
+  task: TaskView | null | undefined,
+): WaitingInputView | null {
+  if (!task || pendingInputContinuation(task)) return null;
+  if (task.activeOperation && task.activeOperation.kind !== "restore")
+    return null;
+  return (
+    task.inputSubmissions.find((record) => record.state === "waiting") ?? null
   );
 }
 

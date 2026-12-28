@@ -1486,8 +1486,6 @@ export const enUS = {
     "Only text can be added during a run. Your draft is preserved.",
   "input.not_ready":
     "This run is not accepting input. Your draft is preserved.",
-  "input.submitting": "Submitting…",
-  "input.waiting": "Waiting",
   "input.waiting_for_history":
     "Checking whether the last change was saved. This is sent by itself after that.",
   "queue.label": "Queued messages",

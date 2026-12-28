@@ -39,7 +39,7 @@ import {
   TaskStopFeedbackController,
   type TaskStopFeedback,
 } from "../task-stop-feedback.ts";
-import { localSubmissionQueued } from "../message-queue.ts";
+import { placeLocalSubmissions } from "../message-queue.ts";
 import type { DraftAudience } from "./attachments.ts";
 import type { ComposerDrafts } from "./drafts.ts";
 import { newComposerOperationId } from "../drafts.ts";
@@ -1084,11 +1084,9 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
      * The shown draft's or Task's messages the Host does not show yet that
      * read in the conversation; `queued` are those that read in the queue.
      */
-    visible: visibleSubmissions.filter(
-      (entry) => !localSubmissionQueued(activeTask, entry),
-    ),
-    queued: visibleSubmissions.filter((entry) =>
-      localSubmissionQueued(activeTask, entry),
+    ...placeLocalSubmissions(
+      newTaskDraftActive ? null : activeTask,
+      visibleSubmissions,
     ),
     /** Whether `entry` may be sent again from its own record now. */
     canResend: (entry: LocalTaskSubmission) =>

@@ -3734,10 +3734,8 @@ test("late creation does not select a newly opened draft", async (ctx) => {
   await fixture.created();
   fixture.snapshot.tasks = [fixture.task];
   await fixture.publish();
-  assert.equal(
-    document.querySelector(".workbench-view").dataset.view,
-    "new-task",
-  );
+  // The sent message reads on, and the new draft stays in the composer.
+  assert.ok(screen.getByText("old submitted intent"));
   assert.equal(fixture.textarea.value, "new unsent draft");
   assert.equal(fixture.inputs.length, 1);
   await fixture.settle();
@@ -6210,4 +6208,326 @@ test("Ctrl+Enter with draft content submits the draft to current_run without ins
     assert.equal(fixture.deliveries[0], "current_run");
     assert.equal(inserts.length, 0);
   });
+});
+
+/** The Host's record of a message that waits for its Run. */
+const waitingRecord = (operationId, text, anchorRunId = null) => ({
+  submission: {
+    operationId,
+    receivedAtUnixMs: "1792390000000",
+    presentationOrder: null,
+    anchorRunId,
+    afterOutputCount: 0,
+  },
+  input: { kind: "text", text, redacted: false },
+  state: "waiting",
+  reason: null,
+  queue: { phase: "queued", insertBlocker: "no_run", insertNotice: null },
+});
+
+/** Every place `text` reads in from now on, each time it moves. */
+function followPlaces(ctx, text) {
+  const places = [];
+  const look = () => {
+    const place = [
+      ["queue", ".composer-queue"],
+      ["conversation", ".ai-conversation-content"],
+      ["new task", ".new-task-content"],
+    ]
+      .filter(([, where]) =>
+        [...document.querySelectorAll(where)].some((node) =>
+          node.textContent.includes(text),
+        ),
+      )
+      .map(([name]) => name)
+      .join(" and ");
+    if (place !== places.at(-1)) places.push(place);
+  };
+  const observer = new window.MutationObserver(look);
+  observer.observe(document.body, {
+    childList: true,
+    characterData: true,
+    subtree: true,
+  });
+  ctx.after(() => observer.disconnect());
+  return places;
+}
+
+/** The Run of `record`, under way. */
+async function runningRun(id, record) {
+  const { tasks } = JSON.parse(
+    await readFile(
+      "frontend/src/contracts/__fixtures__/app-snapshot.fixture",
+      "utf8",
+    ),
+  );
+  return Object.assign(structuredClone(tasks[0].runs[0]), {
+    id,
+    phase: "running",
+    terminal: null,
+    activity: { kind: "waiting_model" },
+    additionalInputs: [],
+    input: record.input,
+    submission: record.submission,
+  });
+}
+
+test("the first message of a new Task reads in the conversation from Send until its Run, in no other place, and says that it is starting", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const greeting = translate("en-US", "task.empty_title");
+  const starting = translate("en-US", "queue.starting");
+  assert.ok(screen.getByText(greeting));
+  fireEvent.change(fixture.textarea, { target: { value: "Plan the week" } });
+  const places = followPlaces(ctx, "Plan the week");
+  const reads = (what) => {
+    assert.deepEqual(places.at(-1), "conversation", what);
+    assert.equal(screen.queryByText(greeting), null, what);
+    assert.equal(
+      document.querySelector(".workbench-view").dataset.view,
+      "task",
+      what,
+    );
+    assert.equal(screen.getAllByText("Plan the week").length, 1, what);
+    assert.equal(
+      document.querySelector(".composer-bar textarea"),
+      fixture.textarea,
+      what,
+    );
+    assert.equal(document.activeElement, fixture.textarea, what);
+  };
+  fixture.textarea.focus();
+  fireEvent.keyDown(fixture.textarea, { key: "Enter", code: "Enter" });
+  await until(() => fixture.creations() === 1, "the Task is made");
+  reads("while the Task is made");
+  assert.ok(screen.getByText(starting));
+
+  await fixture.created();
+  await until(() => fixture.inputs.length === 1, "the message is sent");
+  const record = waitingRecord(fixture.operationIds[0], "Plan the week");
+  fixture.snapshot.tasks = [fixture.task];
+  await fixture.publish();
+  await until(
+    () => document.querySelector(".task-stage-title h1, .task-title"),
+    "the Task is open",
+  ).catch(() => undefined);
+  reads("before the Host has it");
+
+  // The Host has it, and opens the conversation for it.
+  await fixture.settle();
+  fixture.task.inputSubmissions = [record];
+  await fixture.publish();
+  await until(
+    () => document.querySelector(".local-input-submissions") === null,
+    "the Host shows it",
+  );
+  reads("while it waits");
+  assert.ok(screen.getByText(starting));
+  fixture.task.activeOperation = { kind: "restore", id: "1" };
+  record.queue.phase = "starting";
+  await fixture.publish();
+  reads("while its conversation opens");
+  fixture.task.activeOperation = null;
+  record.queue.phase = "queued";
+  await fixture.publish();
+  reads("while its Run is prepared");
+
+  const run = await runningRun("1", record);
+  Object.assign(fixture.task, {
+    inputSubmissions: [],
+    activeOperation: { kind: "run", id: "1" },
+    currentRunId: "1",
+    currentRunPhase: "running",
+    runs: [run],
+  });
+  await fixture.publish();
+  await until(() => screen.queryByText(starting) === null, "its Run began");
+  reads("once its Run began");
+  assert.deepEqual(
+    places,
+    ["", "conversation"].slice(places[0] === "" ? 0 : 1),
+  );
+});
+
+test("of two messages sent at once the first begins in the conversation and the second waits in the queue from the start", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const send = (text) => {
+    fireEvent.change(fixture.textarea, { target: { value: text } });
+    fireEvent.keyDown(fixture.textarea, { key: "Enter", code: "Enter" });
+  };
+  const first = followPlaces(ctx, "First of all");
+  const second = followPlaces(ctx, "And then this");
+  send("First of all");
+  await until(() => fixture.creations() === 1, "the Task is made");
+  send("And then this");
+  await until(() => second.at(-1) === "queue", "the second one is queued");
+  await fixture.created();
+  await until(() => fixture.inputs.length === 2, "both are sent");
+  fixture.snapshot.tasks = [fixture.task];
+  await fixture.publish();
+  await fixture.settle();
+  const [a, b] = ["First of all", "And then this"].map((text, index) =>
+    waitingRecord(fixture.operationIds[index], text),
+  );
+  fixture.task.inputSubmissions = [a, b];
+  await fixture.publish();
+  const run = await runningRun("1", a);
+  Object.assign(fixture.task, {
+    inputSubmissions: [b],
+    activeOperation: { kind: "run", id: "1" },
+    currentRunId: "1",
+    currentRunPhase: "running",
+    runs: [run],
+  });
+  await fixture.publish();
+  const moved = (places) => places.filter((place) => place !== "");
+  assert.deepEqual(moved(first), ["conversation"]);
+  assert.deepEqual(moved(second), ["queue"]);
+
+  // The first turn ends: nothing is ahead of the second one any more.
+  Object.assign(run, {
+    phase: "completed",
+    activity: null,
+    terminal: {
+      outcome: "completed",
+      cause: null,
+      diagnosticDisposition: "absent",
+      recordingIncomplete: false,
+      feedback: { guidance: "none", reason: null },
+      environmentFault: null,
+      modelError: null,
+      executionLoss: null,
+    },
+  });
+  Object.assign(fixture.task, { activeOperation: null, currentRunPhase: null });
+  await fixture.publish();
+  await until(() => second.at(-1) === "conversation", "the second one begins");
+  assert.deepEqual(moved(second), ["queue", "conversation"]);
+  assert.equal(document.querySelector(".composer-queue"), null);
+});
+
+test("a message that waits for the history says so, and can be taken back or deleted where it reads", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const record = waitingRecord("waiting-a", "Not sure yet");
+  fixture.task.inputSubmissions = [record];
+  fixture.snapshot.capabilities.taskHistoryPersistenceHealth =
+    "outcome_unknown";
+  await fixture.publish();
+  const text = await screen.findByText("Not sure yet");
+  const message = within(text.closest('[data-operation-id="waiting-a"]'));
+  assert.equal(document.querySelector(".composer-queue"), null);
+  assert.ok(message.getByText(translate("en-US", "input.waiting_for_history")));
+
+  const asked = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "withdrawInput",
+    async (taskId, operationId) => {
+      asked.push(["withdraw", taskId, operationId]);
+      return { taskId, operationId, withdrawn: true, reason: null };
+    },
+  );
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "stopInput",
+    async (taskId, operationId) => {
+      asked.push(["stop", taskId, operationId]);
+      fixture.task.inputSubmissions = [
+        { ...record, state: "cancelled", queue: null, retryAvailable: true },
+      ];
+      return { taskId, operationId, stopped: true, reason: null };
+    },
+  );
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "deleteInput",
+    async (taskId, operationId) => ({
+      taskId,
+      operationId,
+      deleted: true,
+      reason: null,
+    }),
+  );
+  await act(async () =>
+    fireEvent.click(message.getByRole("button", { name: "Delete" })),
+  );
+  assert.deepEqual(asked, [["withdraw", fixture.task.id, "waiting-a"]]);
+  // What is being written is not replaced.
+  fireEvent.change(fixture.textarea, { target: { value: "typing" } });
+  await until(
+    () => message.getByRole("button", { name: "Edit" }).disabled,
+    "nothing is taken back into a draft",
+  );
+  fireEvent.change(fixture.textarea, { target: { value: "" } });
+  await until(
+    () => !message.getByRole("button", { name: "Edit" }).disabled,
+    "it can be taken back",
+  );
+  await act(async () =>
+    fireEvent.click(message.getByRole("button", { name: "Edit" })),
+  );
+  assert.deepEqual(asked.at(-1), ["stop", fixture.task.id, "waiting-a"]);
+  await waitFor(() => assert.equal(fixture.textarea.value, "Not sure yet"));
+  assert.equal(document.activeElement, fixture.textarea);
+});
+
+test("a message that is starting has no buttons of its own, and Stop leaves it where it reads, to be sent again or deleted", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const record = waitingRecord("waiting-a", "Not sure yet");
+  fixture.task.inputSubmissions = [record];
+  await fixture.publish();
+  const places = followPlaces(ctx, "Not sure yet");
+  const message = () =>
+    within(document.querySelector('[data-operation-id="waiting-a"]'));
+  await until(
+    () => document.querySelector('[data-operation-id="waiting-a"]'),
+    "the message is there",
+  );
+  ctx.mock.method(TaskRequests.prototype, "stop", async (taskId) => {
+    fixture.task.activeOperation = null;
+    fixture.task.inputSubmissions = [
+      { ...record, state: "cancelled", queue: null, retryAvailable: true },
+    ];
+    return { taskId, stopRequested: true };
+  });
+  // Also while its conversation is opened.
+  for (const opening of [false, true]) {
+    fixture.task.activeOperation = opening
+      ? { kind: "restore", id: "1" }
+      : null;
+    record.queue.phase = opening ? "starting" : "queued";
+    await fixture.publish();
+    assert.ok(message().getByText(translate("en-US", "queue.starting")));
+    for (const name of ["Edit", "Delete"])
+      assert.equal(message().queryByRole("button", { name }), null, name);
+    assert.equal(
+      screen.getByRole("button", { name: "Stop task" }).disabled,
+      false,
+    );
+  }
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Stop task" })),
+  );
+  await fixture.publish();
+  await message().findByText(translate("en-US", "input.cancelled"));
+  for (const name of ["Resend", "Delete"])
+    assert.ok(message().getByRole("button", { name }), name);
+  assert.ok(places.every((place) => place === "conversation" || place === ""));
+  assert.equal(document.querySelector(".composer-queue"), null);
+});
+
+test("a refused first message stays where it was sent, with its reason", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  fireEvent.change(fixture.textarea, { target: { value: "Try this" } });
+  const places = followPlaces(ctx, "Try this");
+  fireEvent.keyDown(fixture.textarea, { key: "Enter", code: "Enter" });
+  await until(() => fixture.creations() === 1, "the Task is made");
+  await fixture.rejectCreation("catalog_unavailable");
+  await screen.findByText(translate("en-US", "input.unexecuted"));
+  assert.deepEqual(
+    places.filter((place) => place !== ""),
+    ["conversation"],
+  );
+  // Without it the page for a new Task is back.
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  assert.ok(await screen.findByText(translate("en-US", "task.empty_title")));
 });

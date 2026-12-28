@@ -5,7 +5,7 @@ import {
   firstInsertableQueuedMessage,
   insertUnavailable,
   interruptUnavailable,
-  localSubmissionQueued,
+  placeLocalSubmissions,
   queuedMessageEdit,
   queuedMessages,
   queuedMessageSummary,
@@ -13,6 +13,7 @@ import {
 } from "../frontend/src/features/composer/message-queue.ts";
 import { submitDelivery } from "../frontend/src/features/composer/useComposerKeyboard.ts";
 import { deriveTaskReadingPlan } from "../frontend/src/features/tasks/assistant-output.ts";
+import { startingInput } from "../frontend/src/stores/selectors.ts";
 import { withToolSummary } from "./test-support/run-tools-fixture.mjs";
 
 const queue = (overrides = {}) => ({
@@ -39,14 +40,42 @@ function record(operationId, input, overrides = {}) {
   };
 }
 
+/** A turn that ended with an answer. */
+const finishedRun = (id) =>
+  withToolSummary({
+    id,
+    submission: null,
+    phase: "completed",
+    terminal: { outcome: "completed" },
+    activity: null,
+    tools: [],
+    outputs: [],
+    additionalInputs: [],
+    input: text("root"),
+    output: {
+      commentary: [],
+      response: "done",
+      responseKind: "final",
+      provisional: "",
+      redacted: false,
+      provisionalRedacted: false,
+    },
+  });
+
 const text = (value, redacted = false) => ({
   kind: "text",
   text: value,
   redacted,
 });
 
+/** A Task in a turn: what waits, waits behind that. */
 function task(inputSubmissions, runs = []) {
-  return { id: "3", inputSubmissions, runs };
+  return {
+    id: "3",
+    inputSubmissions,
+    runs,
+    activeOperation: { kind: "run", id: "7" },
+  };
 }
 
 const draftOf = (message) =>
@@ -71,6 +100,87 @@ test("the queue is the Task's waiting messages that are still queued, in its ord
     ["a", "b"],
   );
   assert.deepEqual(queuedMessages(undefined), []);
+});
+
+test("a waiting message reads in the conversation when nothing is ahead of it, and in the queue otherwise, never in both or neither", () => {
+  const a = record("a", text("first"));
+  const b = record("b", text("second"));
+  const place = (value) => {
+    const conversation = JSON.stringify(deriveTaskReadingPlan(value));
+    const queued = queuedMessages(value).map(
+      (message) => message.submission.operationId,
+    );
+    return ["a", "b"].map((id) => {
+      const reads = conversation.includes(`"submission:${id}"`);
+      assert.equal(reads, !queued.includes(id), id);
+      return reads ? "conversation" : "queue";
+    });
+  };
+  const run = finishedRun("7");
+  const waiting = (activeOperation, runs = [], messages = [a, b]) => ({
+    ...task(messages, runs),
+    activeOperation,
+  });
+  // Nothing is ahead of the first one, on a new Task or between two turns.
+  // Opening the conversation for it is no turn of its own.
+  for (const runs of [[], [run]])
+    for (const operation of [null, { kind: "restore", id: "1" }]) {
+      const value = waiting(operation, runs);
+      assert.deepEqual(place(value), ["conversation", "queue"]);
+      assert.equal(startingInput(value), a);
+    }
+  // A turn, a compaction or the rest of a turn is.
+  const continuing = {
+    ...run,
+    additionalInputs: [
+      {
+        id: "1",
+        operationId: "more",
+        afterOutputCount: 0,
+        text: "more",
+        redacted: false,
+        state: "continuing",
+      },
+    ],
+  };
+  for (const value of [
+    waiting({ kind: "run", id: "7" }, [run]),
+    waiting({ kind: "compact", id: "2" }, [run]),
+    waiting(null, [continuing]),
+  ]) {
+    assert.deepEqual(place(value), ["queue", "queue"]);
+    assert.equal(startingInput(value), null);
+  }
+  // A message that is over is not ahead of anything.
+  const failed = record("failed", text("no"), { state: "failed", queue: null });
+  assert.equal(startingInput(waiting(null, [], [failed, a, b])), a);
+  assert.equal(startingInput(waiting(null, [], [])), null);
+  assert.equal(startingInput(null), null);
+});
+
+test("a queued message about to begin reads after the last turn, not where it was sent", () => {
+  // Sent while turn 7 answered; turn 8 was the message before it.
+  const plan = deriveTaskReadingPlan({
+    ...task([record("a", text("later"))], [finishedRun("7"), finishedRun("8")]),
+    activeOperation: null,
+  });
+  const submissions = plan.runs.map((item) =>
+    item.flow
+      .filter((entry) => entry.kind === "submission")
+      .map((entry) => entry.input.submission.operationId),
+  );
+  assert.deepEqual(submissions, [[], ["a"]]);
+  assert.equal(plan.runs[1].flow.at(-1).kind, "submission");
+});
+
+test("a retry about to begin says so after its turn, where nothing but that can be said of it", () => {
+  const retry = record("again", { kind: "retry" });
+  const value = { ...task([retry], [finishedRun("7")]), activeOperation: null };
+  assert.deepEqual(queuedMessages(value), []);
+  assert.equal(
+    deriveTaskReadingPlan(value).runs[0].flow.at(-1).identity,
+    "submission:again",
+  );
 });
 
 test("a queued message can go in place of the Run unless that Run is ending or gone", () => {
@@ -314,28 +424,10 @@ test("Enter queues and Ctrl+Enter (or Cmd+Enter on macOS) inserts", () => {
   assert.equal(submitDelivery(key({ key: "a" }), "windows"), null);
 });
 
-test("a queued message is not in the conversation; a failed one is", () => {
-  const run = withToolSummary({
-    id: "7",
-    submission: null,
-    phase: "completed",
-    terminal: { outcome: "completed" },
-    activity: null,
-    tools: [],
-    outputs: [],
-    additionalInputs: [],
-    input: text("root"),
-    output: {
-      commentary: [],
-      response: "done",
-      responseKind: "final",
-      provisional: "",
-      redacted: false,
-      provisionalRedacted: false,
-    },
-  });
+test("a message queued behind a turn is not in the conversation; a failed one is", () => {
   const plan = deriveTaskReadingPlan({
-    runs: [run],
+    activeOperation: { kind: "run", id: "7" },
+    runs: [finishedRun("7")],
     inputSubmissions: [
       record("queued", text("later")),
       record("failed", text("no"), {
@@ -417,26 +509,40 @@ test("a retry reads nowhere of its own, except why the last one did not start", 
   );
 });
 
-test("a message still being sent reads in the queue when the Task has work, and at the end of the conversation when it is idle", () => {
-  const sending = { taskId: "3", state: "submitting" };
+test("a message still being sent reads in the queue behind the Task's work or another message, and at the end of the conversation otherwise", () => {
+  const sending = (operationId, state = "submitting") => ({
+    operationId,
+    state,
+  });
+  const places = (value, ...entries) => {
+    const { visible, queued } = placeLocalSubmissions(value, entries);
+    assert.equal(visible.length + queued.length, entries.length);
+    return entries.map((entry) =>
+      queued.includes(entry) ? "queue" : "conversation",
+    );
+  };
   const idle = { ...task([]), activeOperation: null };
-  const running = { ...idle, activeOperation: { kind: "run", id: "7" } };
-  const queued = { ...idle, inputSubmissions: [record("a", text("first"))] };
-  assert.equal(localSubmissionQueued(idle, sending), false);
-  assert.equal(localSubmissionQueued(running, sending), true);
-  assert.equal(localSubmissionQueued(queued, sending), true);
-  assert.equal(
-    localSubmissionQueued(running, { ...sending, state: "accepted" }),
-    true,
-  );
-  // An answer other than acceptance keeps its reason in the conversation.
-  for (const state of ["unknown", "failed", "cancelled"])
-    assert.equal(localSubmissionQueued(running, { ...sending, state }), false);
-  assert.equal(
-    localSubmissionQueued(running, { ...sending, taskId: "4" }),
-    false,
-  );
-  assert.equal(localSubmissionQueued(null, sending), false);
+  const waiting = { ...idle, inputSubmissions: [record("a", text("first"))] };
+  // On a new Task's page there is no Task yet.
+  for (const value of [idle, null])
+    assert.deepEqual(
+      places(value, sending("one"), sending("two", "accepted")),
+      ["conversation", "queue"],
+    );
+  for (const value of [task([]), waiting])
+    assert.deepEqual(
+      places(value, sending("one"), sending("two", "accepted")),
+      ["queue", "queue"],
+    );
+  // An answer other than acceptance keeps its reason in the conversation, and
+  // nothing waits behind it.
+  for (const state of ["unknown", "failed", "cancelled"]) {
+    assert.deepEqual(places(task([]), sending("one", state)), ["conversation"]);
+    assert.deepEqual(places(idle, sending("one", state), sending("two")), [
+      "conversation",
+      "conversation",
+    ]);
+  }
   assert.deepEqual(
     sendingSummary({
       kind: "multimodal",
