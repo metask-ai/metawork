@@ -8536,11 +8536,16 @@ test "an offscreen handover seen free keeps its untaken notice until the viewer 
     const id = rig.binding(task_id).?.session_id;
     try rig.say(task_id, "Turn 01");
     try rig.untilNothingAsked();
+    const previous = std.Io.Timestamp.now(io, .awake);
+    while (if (rig.host.control.shared_watch.entries.getPtr(task_id)) |entry|
+        entry.looking or entry.settling_look or entry.look_again
+    else
+        false) try rig.passSince(previous, task_id, "the earlier observation to finish");
     rig.slow = true;
     var metacodes = try rig.startElsewhere();
     defer metacodes.deinit();
     defer rig.close_goes.set(io);
-    defer stuck.look_goes.set(io);
+    defer stuck.look_before_goes.set(io);
     var began = std.Io.Timestamp.now(io, .awake);
     while (true) {
         const asked = try metacodes.askFor(arena, &id);
@@ -8550,16 +8555,18 @@ test "an offscreen handover seen free keeps its untaken notice until the viewer 
     began = .now(io, .awake);
     while (rig.task(task_id).sharing != .writer or rig.task(task_id).sharing.writer != .yielding)
         try rig.passSince(began, task_id, "the handover to begin");
-    stuck.hold_look.store(true, .release);
+    stuck.hold_look_before.store(true, .release);
     rig.slow = false;
     rig.close_goes.set(io);
     began = .now(io, .awake);
     while (!std.mem.eql(u8, (try metacodes.look(arena, &id)).occupancy.?.state, "free"))
         try rig.passSince(began, task_id, "the shared copy to be free");
     began = .now(io, .awake);
-    while (!stuck.look_waiting.load(.acquire))
-        try rig.passSince(began, task_id, "the free observation to finish");
-    stuck.look_goes.set(io);
+    while (!stuck.look_before_waiting.load(.acquire))
+        try rig.passSince(began, task_id, "the free observation to begin");
+    try std.testing.expect(rig.task(task_id).sharing == .viewer);
+    try std.testing.expect(rig.task(task_id).sharing.viewer.expecting == .taken_over);
+    stuck.look_before_goes.set(io);
     began = .now(io, .awake);
     while (rig.task(task_id).sharing != .viewer or rig.task(task_id).sharing.viewer.notice != .not_taken_over)
         try rig.passSince(began, task_id, "the untaken handover notice");
@@ -8617,7 +8624,7 @@ test "an offscreen takeover refusal closes after the answer is delivered" {
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     try std.testing.expectEqual(null, try metacodes.poll(arena_state.allocator(), 0));
-    _ = try rig.watch(task_id, Rig.canTakeOver);
+    _ = try rig.watch(task_id, mayTakeOver);
     stuck.refuse_handoff = true;
     stuck.hold_answer = true;
     defer stuck.answer_goes.set(io);
@@ -8686,7 +8693,7 @@ test "an offscreen message reads again after an old view read returns" {
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     try std.testing.expectEqual(null, try metacodes.poll(arena_state.allocator(), 0));
-    _ = try rig.watch(task_id, Rig.canTakeOver);
+    _ = try rig.watch(task_id, mayTakeOver);
     // Force a harmless old-view read without adding unseen peer messages,
     // which would correctly return the offscreen input to its draft.
     rig.task(task_id).sharing.viewer.shown_hint = null;

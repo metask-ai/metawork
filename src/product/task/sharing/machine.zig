@@ -1764,7 +1764,7 @@ test "leaving the screen while writing closes after release, and a late look can
     try walk.expect(.closed);
     try walk.send(.viewed, &.{.look});
     try walk.expect(.unavailable);
-    try walk.send(.{ .observed = seen(other) }, &.{});
+    try walk.send(.{ .observed = seen(other) }, &.{.read});
     try walk.expect(.held_idle);
     try walk.send(.takeover_pressed, &.{.write_request});
     try testing.expect(walk.state.viewer.takeover == .asking);
