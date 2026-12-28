@@ -226,6 +226,35 @@ pub const MediaFetchPreparation = struct {
     }
 };
 
+/// A frozen Workspace root checked away from the main thread before asking
+/// the gateway about an ended Run's media. The owner may outlive shutdown if
+/// an OS call on a disconnected volume does not return.
+pub const MediaWorkspaceState = enum { ready, missing, unwritable, unknown };
+
+pub const MediaWorkspaceProbe = struct {
+    context: *anyopaque,
+    check_fn: *const fn (*anyopaque) MediaWorkspaceState,
+    release_fn: *const fn (*anyopaque) void,
+
+    pub fn check(self: MediaWorkspaceProbe) MediaWorkspaceState {
+        return self.check_fn(self.context);
+    }
+
+    pub fn deinit(self: *MediaWorkspaceProbe) void {
+        self.release_fn(self.context);
+        self.* = undefined;
+    }
+};
+
+pub const MediaWorkspaceProbePreparation = struct {
+    context: *anyopaque,
+    prepare_fn: *const fn (*anyopaque, workspace.TaskAuthority) ?MediaWorkspaceProbe,
+
+    pub fn prepare(self: MediaWorkspaceProbePreparation, authority: workspace.TaskAuthority) ?MediaWorkspaceProbe {
+        return self.prepare_fn(self.context, authority);
+    }
+};
+
 /// Main-thread preparation only; the result retains one frozen file effect.
 pub const FileDeliveryPreparation = struct {
     context: *anyopaque,

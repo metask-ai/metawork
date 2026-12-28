@@ -89,6 +89,7 @@ const control_fields = [_]Field{
     .{ .name = "skill_readers", .type_name = "[2]?runtime.Runtime__struct_#", .category = .publication },
     .{ .name = "skill_reader_versions", .type_name = "[2]u64", .category = .publication },
     .{ .name = "change_notifier", .type_name = "runtime.ChangeNotifier", .category = .component },
+    .{ .name = "media_probe_notifier", .type_name = "runtime.ChangeNotifier", .category = .component },
     .{ .name = "run_notifier", .type_name = "runtime.RunNotifier", .category = .component },
     .{ .name = "system_time_zone", .type_name = "runtime.SystemTimeZone", .category = .component },
     .{ .name = "shared_holder", .type_name = "shared_holder.Holder", .category = .component },
@@ -139,6 +140,7 @@ const control_fields = [_]Field{
     .{ .name = "video_run_preparation", .type_name = "?ports.MediaJobPreparation", .category = .component },
     .{ .name = "audio_run_preparation", .type_name = "?ports.MediaJobPreparation", .category = .component },
     .{ .name = "media_fetch_preparation", .type_name = "?ports.MediaFetchPreparation", .category = .component },
+    .{ .name = "media_workspace_probe_preparation", .type_name = "?ports.MediaWorkspaceProbePreparation", .category = .component },
     .{ .name = "account_authorization", .type_name = "?contract.AuthorizationQuery", .category = .component },
     .{ .name = "account_avatar", .type_name = "?contract.AvatarSource", .category = .component },
     .{ .name = "account_unauthorized", .type_name = "?contract.UnauthorizedReport", .category = .component },
@@ -184,6 +186,8 @@ pub const PortMethod = struct { name: []const u8, category: PortCategory };
 /// this list and fails on a call it does not name). A new call is added
 /// here, with its category, only after review.
 pub const task_port = [_]PortMethod{
+    // Shutdown asks Task whether its detached file scan still holds the Io backend.
+    .{ .name = "renameScanDetached", .category = .query },
     .{ .name = "admissionInFlight", .category = .protocol },
     .{ .name = "authorityQuery", .category = .protocol },
     .{ .name = "hasInputWork", .category = .protocol },
@@ -396,6 +400,13 @@ pub const task_port = [_]PortMethod{
     .{ .name = "takeSharedTitle", .category = .command },
     .{ .name = "syncMediaJobs", .category = .other },
     .{ .name = "nextMediaJob", .category = .other },
+    .{ .name = "markMediaJobLooked", .category = .other },
+    .{ .name = "beginMediaJobFetch", .category = .other },
+    .{ .name = "mediaInspectionFailed", .category = .other },
+    .{ .name = "resolveMediaInspectionFailure", .category = .other },
+    .{ .name = "mediaWorkspaceMissing", .category = .other },
+    .{ .name = "mediaTaskWaitsForWorkspace", .category = .query },
+    .{ .name = "retryMissingMediaWorkspace", .category = .other },
     .{ .name = "settleMediaJob", .category = .other },
     .{ .name = "mediaJobWanted", .category = .query },
     .{ .name = "archiveWaitsForSession", .category = .query },

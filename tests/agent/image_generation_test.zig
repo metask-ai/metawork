@@ -5,6 +5,7 @@ const options = @import("image_fixture_options");
 const sdk = @import("lifecycle_fixture").sdk;
 const workspace_output = @import("image_output");
 const media_job_output = @import("media_job_output");
+const control_ports = @import("metawork_product_control_ports");
 
 /// A Session belongs to a Task, and these tests do not model one. The values
 /// are therefore fixed and nonzero: zero is invalid by construction on the
@@ -4397,6 +4398,88 @@ test "GenerateAudio and GenerateVideo leave nothing behind and say so, whenever 
     try std.testing.expectEqual(@as(usize, 0), failed);
 }
 
+test "GenerateVideo output retries only when the Workspace root is absent" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });
+    defer std.testing.allocator.free(root);
+    var output = try mediaJobOutput(0, root, media_job_output.videos);
+    defer output.deinit();
+    const port = output.port();
+    var cancel: agent.CompletionCancellation = .{};
+    var missing_bytes = std.Io.Reader.fixed("\x00\x00\x00\x18ftypisom rest of the video");
+    const missing = port.commit_fn(port.context, &fixture_job, &missing_bytes, null, &cancel);
+    try std.testing.expectEqualDeep(agent.MediaJobOutcome{ .failed = .unavailable }, missing);
+    const file = try tmp.dir.createFile(std.testing.io, "workspace", .{});
+    file.close(std.testing.io);
+    var blocked_bytes = std.Io.Reader.fixed("\x00\x00\x00\x18ftypisom rest of the video");
+    const blocked = port.commit_fn(port.context, &fixture_job, &blocked_bytes, null, &cancel);
+    try std.testing.expectEqualDeep(agent.MediaJobOutcome{ .failed = .{ .output_failed = .filesystem } }, blocked);
+}
+
+const MissingTemporaryStatIo = struct {
+    var table: std.Io.VTable = undefined;
+    var missed: usize = 0;
+    var remove_temp: bool = false;
+
+    fn io(remove: bool) std.Io {
+        missed = 0;
+        remove_temp = remove;
+        table = std.testing.io.vtable.*;
+        table.dirStatFile = statFile;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    }
+
+    fn statFile(context: ?*anyopaque, dir: std.Io.Dir, path: []const u8, stat_options: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+        if (missed == 0 and std.mem.endsWith(u8, path, ".partial")) {
+            missed += 1;
+            if (remove_temp) dir.deleteFile(std.testing.io, path) catch unreachable;
+            return error.FileNotFound;
+        }
+        return std.testing.io.vtable.dirStatFile(context, dir, path, stat_options);
+    }
+};
+
+test "GenerateVideo does not retry a missing temporary-file stat when its Workspace root exists" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });
+    defer std.testing.allocator.free(root);
+    var output = try mediaJobOutput(0, root, media_job_output.videos);
+    defer output.deinit();
+    output.io = MissingTemporaryStatIo.io(false);
+    var bytes = std.Io.Reader.fixed("\x00\x00\x00\x18ftypisom rest of the video");
+    var cancel: agent.CompletionCancellation = .{};
+    const port = output.port();
+    const answer = port.commit_fn(port.context, &fixture_job, &bytes, null, &cancel);
+    try std.testing.expectEqual(@as(usize, 1), MissingTemporaryStatIo.missed);
+    try std.testing.expectEqualDeep(agent.MediaJobOutcome{ .failed = .{ .output_failed = .filesystem } }, answer);
+}
+
+test "GenerateVideo stops after a temporary file disappears while its Workspace root remains" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });
+    defer std.testing.allocator.free(root);
+    var output = try mediaJobOutput(0, root, media_job_output.videos);
+    defer output.deinit();
+    output.io = MissingTemporaryStatIo.io(true);
+    var bytes = std.Io.Reader.fixed("\x00\x00\x00\x18ftypisom rest of the video");
+    var cancel: agent.CompletionCancellation = .{};
+    const port = output.port();
+    const answer = port.commit_fn(port.context, &fixture_job, &bytes, null, &cancel);
+    try std.testing.expectEqual(@as(usize, 1), MissingTemporaryStatIo.missed);
+    try std.testing.expectEqualDeep(agent.MediaJobOutcome{ .failed = .cleanup_incomplete }, answer);
+}
+
 /// A clock that stands still: a second with as many files in it as wanted.
 const StoppedClock = struct {
     /// 2026-12-24 03:52:30 UTC.
@@ -4778,11 +4861,21 @@ const output_file = @import("app_output_file");
 
 const ProductDeliveryEffect = struct {
     reader: DeliveryReader,
-    released: usize = 0,
+    refs: std.atomic.Value(usize) = .init(0),
+    released: std.atomic.Value(usize) = .init(0),
     fn prepare(context: *anyopaque, authority: image_product.fixture_api.product_workspace.TaskAuthority) ?image_product.task_api.OwnedFileDelivery {
         const self: *@This() = @ptrCast(@alignCast(context));
         if (!std.mem.eql(u8, self.reader.root, authority.canonical_root)) return null;
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
+        _ = self.refs.fetchAdd(1, .acq_rel);
+        return .{
+            .input = .{ .context = self, .inspect_fn = inspect },
+            .release_fn = release,
+            .stamp_fn = stamp,
+            .rename_search = .{ .retain_fn = retain, .files_of_size_fn = filesOfSize, .inode_fn = inodeOf },
+        };
+    }
+    fn inodeOf(_: *anyopaque, _: []const u8, _: *const image_product.task_api.OwnedFileDelivery.Facts) ?std.Io.File.INode {
+        return null;
     }
     fn request(self: *const @This(), path: []const u8) output_file.Request {
         return .{ .workspace_root = self.reader.root, .relative_path = path, .main_thread_id = self.reader.main_thread_id };
@@ -4801,11 +4894,32 @@ const ProductDeliveryEffect = struct {
         const self: *@This() = @ptrCast(@alignCast(context));
         return DeliveryReader.inspect(&self.reader, path, cancelled);
     }
+    fn retain(context: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        _ = self.refs.fetchAdd(1, .acq_rel);
+    }
     fn release(context: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(context));
-        self.released += 1;
+        if (self.refs.fetchSub(1, .acq_rel) == 1) _ = self.released.fetchAdd(1, .acq_rel);
     }
 };
+
+test "an execution process file source stays owned until its rename scan releases it" {
+    var effect: ProductDeliveryEffect = .{ .reader = .{ .root = "workspace", .main_thread_id = std.Thread.getCurrentId() } };
+    var delivery = ProductDeliveryEffect.prepare(&effect, .{
+        .id = 1,
+        .epoch = 1,
+        .kind = .manual,
+        .canonical_root = "workspace",
+        .trust = .explicitly_trusted,
+    }).?;
+    const search = delivery.rename_search orelse return error.TestUnexpectedResult;
+    search.retain_fn(delivery.input.context);
+    delivery.deinit();
+    try std.testing.expectEqual(@as(usize, 0), effect.released.load(.acquire));
+    ProductDeliveryEffect.release(&effect);
+    try std.testing.expectEqual(@as(usize, 1), effect.released.load(.acquire));
+}
 
 test "GenerateVideo canonical Product prepares an ordinary Run and presents its MP4 through PresentFiles" {
     try expectProductMediaJob(.video, false);
@@ -5161,8 +5275,19 @@ const MediaProduct = struct {
 
     fn bindFetching(self: *MediaProduct) void {
         self.control.setMediaFetchPreparation(self.coordinator.mediaFetchPreparation());
+        self.control.setMediaWorkspaceProbePreparation(.{ .context = self, .prepare_fn = prepareWorkspaceProbe });
         self.control.setFileDeliveryPreparation(.{ .context = &self.delivery, .prepare_fn = ProductDeliveryEffect.prepare });
     }
+
+    fn prepareWorkspaceProbe(context: *anyopaque, _: image_product.fixture_api.product_workspace.TaskAuthority) ?control_ports.MediaWorkspaceProbe {
+        return .{ .context = context, .check_fn = workspaceReady, .release_fn = releaseWorkspaceProbe };
+    }
+
+    fn workspaceReady(_: *anyopaque) control_ports.MediaWorkspaceState {
+        return .ready;
+    }
+
+    fn releaseWorkspaceProbe(_: *anyopaque) void {}
 
     /// Quits, and starts again from what the history holds with the account
     /// still signed in.
@@ -5266,7 +5391,7 @@ fn expectProductMediaJob(comptime tool: enum { video, audio }, over_link: bool) 
     const terminal = image_product.task_api.testing.state_module.productTerminalFacts(run) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(image_product.task_api.RunOutcome.completed, terminal.outcome);
     try std.testing.expect(job.* == null and run.file_delivery == null);
-    try std.testing.expectEqual(@as(usize, 1), delivery.released);
+    try std.testing.expectEqual(@as(usize, 1), delivery.released.load(.acquire));
 
     const media_path = saved_path orelse return error.TestUnexpectedResult;
     // Saved by the tool and then presented: one record for the path, and
@@ -5520,7 +5645,7 @@ fn canonicalProductDelivery(content: []const u8, checked: ?CheckedXlsxReport, st
     }
     try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
     try std.testing.expect(run.file_delivery == null);
-    try std.testing.expectEqual(@as(usize, 1), delivery.released);
+    try std.testing.expectEqual(@as(usize, 1), delivery.released.load(.acquire));
     try std.testing.expect(task.durable.checkpoint != null);
     control.setFileDeliveryPreparation(null);
     control.stopCustomProviders();

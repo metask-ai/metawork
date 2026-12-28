@@ -1563,7 +1563,34 @@ const Starving = struct {
     }
 };
 
-/// An allowance short enough for a test to spend in real time.
+/// Advances shortage time only when its wait asks to sleep. The link's file
+/// and writer still use testing.io; only the allowance reads this clock.
+const ShortageTestClock = struct {
+    ms: i64 = 0,
+    jump_after_sleep_ms: i64 = 0,
+    vtable: std.Io.VTable = undefined,
+
+    fn io(self: *ShortageTestClock) std.Io {
+        self.vtable = testing.io.vtable.*;
+        self.vtable.now = now;
+        self.vtable.sleep = sleep;
+        return .{ .userdata = self, .vtable = &self.vtable };
+    }
+
+    fn now(context: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+        const self: *ShortageTestClock = @ptrCast(@alignCast(context.?));
+        return std.Io.Timestamp.zero.addDuration(.fromMilliseconds(self.ms));
+    }
+
+    fn sleep(context: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        const self: *ShortageTestClock = @ptrCast(@alignCast(context.?));
+        self.ms += timeout.duration.raw.toMilliseconds();
+        self.ms += self.jump_after_sleep_ms;
+        self.jump_after_sleep_ms = 0;
+    }
+};
+
+/// A small allowance whose retries are counted in simulated time.
 const test_policy: shortage.Policy = .{ .budget_ms = 200, .interval_ms = 10, .quiet_ms = 400 };
 
 test "the heartbeat and control cross both ways while every allocation is refused" {
@@ -1615,12 +1642,13 @@ test "the heartbeat and control cross both ways while every allocation is refuse
 
 test "a refused copy is waited out within the allowance, and stays refused once it is spent" {
     const io = testing.io;
+    var clock: ShortageTestClock = .{};
     var starving: Starving = .{ .child = testing.allocator };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "link", .{ .read = true, .truncate = true });
     defer file.close(io);
-    var allowance = shortage.Shortage.init(io, .{ .policy = test_policy });
+    var allowance = shortage.Shortage.init(clock.io(), .{ .policy = test_policy });
 
     var outbound: Outbound = undefined;
     try outbound.start(io, starving.allocator(), file, .{});
@@ -1640,8 +1668,30 @@ test "a refused copy is waited out within the allowance, and stays refused once 
     starving.all.store(false, .release);
 }
 
+test "a clock jump spends the copy allowance before three refusals clear" {
+    const io = testing.io;
+    var clock: ShortageTestClock = .{ .jump_after_sleep_ms = test_policy.budget_ms };
+    var starving: Starving = .{ .child = testing.allocator };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "link", .{ .read = true, .truncate = true });
+    defer file.close(io);
+    var allowance = shortage.Shortage.init(clock.io(), .{ .policy = test_policy });
+
+    var outbound: Outbound = undefined;
+    try outbound.start(io, starving.allocator(), file, .{});
+    defer outbound.stop();
+    outbound.shortage = &allowance;
+
+    starving.refusals.store(3, .release);
+    try testing.expectError(error.OutOfMemory, outbound.submitWaiting(.request, 1, "first"));
+    try testing.expectEqual(@as(usize, 2), starving.refused.load(.acquire));
+    try testing.expectEqual(@as(i64, 210), clock.ms);
+}
+
 test "the reader waits out room refused for a message, within the allowance" {
     const io = testing.io;
+    var clock: ShortageTestClock = .{};
     const allocator = testing.allocator;
     var starving: Starving = .{ .child = allocator };
     // A message larger than the starting buffer, so reading it needs room.
@@ -1655,7 +1705,7 @@ test "the reader waits out room refused for a message, within the allowance" {
     try appendFrame(&storage, allocator, .{ .kind = .request, .final = false, .correlation = 4, .payload_len = @intCast(fragment) }, large[0..fragment]);
     try appendFrame(&storage, allocator, .{ .kind = .request, .final = true, .correlation = 4, .payload_len = @intCast(fragment) }, large[0..fragment]);
 
-    var allowance = shortage.Shortage.init(io, .{ .policy = test_policy });
+    var allowance = shortage.Shortage.init(clock.io(), .{ .policy = test_policy });
     for ([_]struct { refusals: usize, all: bool, stopped: Stopped }{
         .{ .refusals = 2, .all = false, .stopped = .peer_closed },
         .{ .refusals = 0, .all = true, .stopped = .out_of_memory },

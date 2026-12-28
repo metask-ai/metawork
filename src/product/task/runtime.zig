@@ -1342,7 +1342,20 @@ pub fn findTaskConst(self: *const Runtime, task_id: u64) ?*const task_state.Task
     return self.findConst(task_id);
 }
 
+fn forgetSettledPresentAtRunStart(task: *task_state.Task, tracked: []const task_state.TrackedOutput) void {
+    for (tracked) |output| if (output.rename_settled and output.before != null) {
+        if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, output.id)) |index|
+            _ = task.settled_missing_output_ids.swapRemove(index);
+    };
+}
+
 pub const Runtime = struct {
+    /// Called after Run workers have joined; a remaining scan owns only its
+    /// retained file source and Io backend, not a Task or Runtime reference.
+    pub fn renameScanDetached(_: *const Runtime, io: std.Io) bool {
+        return task_execution.missing_outputs.hasDetachedScans(io);
+    }
+
     log_sink: ?log.Sink = null,
     log_clock: RunClock = .{},
     process_number_for_session: ?*const fn (u64) ?u32 = null,
@@ -4061,8 +4074,36 @@ pub const Runtime = struct {
         return media_jobs.sync(self, now_unix_ms);
     }
 
-    pub fn nextMediaJob(self: *Runtime, now_ms: u64, interval_ms: u64) ?media_jobs.Due {
-        return media_jobs.next(self, now_ms, interval_ms);
+    pub fn nextMediaJob(self: *Runtime, cursor: *media_jobs.Cursor, now_ms: u64, now_unix_ms: ?u64, interval_ms: u64, saved_missing_interval_ms: u64) ?media_jobs.Due {
+        return media_jobs.next(self, cursor, now_ms, now_unix_ms, interval_ms, saved_missing_interval_ms);
+    }
+
+    pub fn markMediaJobLooked(self: *Runtime, due: *const media_jobs.Due, now_ms: u64) void {
+        media_jobs.markLooked(self, due, now_ms);
+    }
+
+    pub fn beginMediaJobFetch(self: *Runtime, due: *const media_jobs.Due, now_ms: u64, now_unix_ms: ?u64) bool {
+        return media_jobs.beginFetch(self, due, now_ms, now_unix_ms);
+    }
+
+    pub fn mediaInspectionFailed(self: *Runtime, due: *const media_jobs.Due, receipt: agent.MediaJobReceipt, probe_serial: u64) void {
+        media_jobs.inspectionFailed(self, due, receipt, probe_serial);
+    }
+
+    pub fn resolveMediaInspectionFailure(self: *Runtime, due: *const media_jobs.Due, probe_serial: u64, root_present: bool) bool {
+        return media_jobs.resolveInspectionFailure(self, due, probe_serial, root_present);
+    }
+
+    pub fn mediaWorkspaceMissing(self: *Runtime, workspace_id: u64, workspace_epoch: u64, missing: bool) bool {
+        return media_jobs.workspaceMissing(self, workspace_id, workspace_epoch, missing);
+    }
+
+    pub fn mediaTaskWaitsForWorkspace(self: *const Runtime, task_id: u64, workspace_id: u64, workspace_epoch: u64) bool {
+        return media_jobs.taskWaitsForWorkspace(self, task_id, workspace_id, workspace_epoch);
+    }
+
+    pub fn retryMissingMediaWorkspace(self: *Runtime, workspace_id: u64, workspace_epoch: u64) void {
+        media_jobs.retryMissingWorkspace(self, workspace_id, workspace_epoch);
     }
 
     pub fn mediaJobWanted(self: *const Runtime, due: *const media_jobs.Due) bool {
@@ -4982,8 +5023,22 @@ pub const Runtime = struct {
         for (execution.terminal_receipts.shown.items) |*receipt| {
             if (try refreshOutput(run, receipt)) changed = true;
         }
+        // A file seen at the start may have disappeared again by the end.
+        // Even an interrupted or timed-out rename search must not preserve
+        // the old negative cache after that definite observation.
+        forgetSettledPresentAtRunStart(task, execution.tracked_outputs);
         // Last, those whose files were no longer where they were shown.
-        if (task_events.adoptMissingOutputs(&context, task, run, execution.missing_outputs.items)) changed = true;
+        if (run.pending_termination.load(.acquire) == .none) {
+            if (task_events.adoptMissingOutputs(&context, task, run, execution.missing_outputs.items)) changed = true;
+            for (execution.missing_outputs.recovered_ids) |id| {
+                if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id)) |index|
+                    _ = task.settled_missing_output_ids.swapRemove(index);
+            }
+            for (execution.missing_outputs.settled_ids) |id| {
+                if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id) == null)
+                    task.settled_missing_output_ids.append(self.allocator, id) catch {};
+            }
+        }
         execution.terminal_receipts.deinit(execution.allocator);
         return changed;
     }
@@ -8976,6 +9031,7 @@ pub fn deinitTask(
     }
     task.input_submissions.deinit(self.allocator);
     task.input_submissions = .empty;
+    task.settled_missing_output_ids.deinit(self.allocator);
     if (task.initial_personal_catalog) |catalog| self.allocator.free(catalog.revision);
     releaseAttachmentNoFail(self, task, effects, .cold_start);
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
@@ -12731,6 +12787,60 @@ test "checking an output compares the file with what its path last showed" {
     try std.testing.expectEqual(@as(u64, 11), runtime.outputFileReference(1, 1, @splat(1)).?.size_bytes.?);
 }
 
+test "a complete negative rename search skips the old output until restart" {
+    var task = testModelIntentTask();
+    defer task.settled_missing_output_ids.deinit(std.testing.allocator);
+    const base: task_state.RunRecord = .{ .id = 1, .generation = 1, .execution_generation = 1, .execution_protocol = .anthropic_messages, .execution_model = "m", .permission_profile = .approval_required, .permission_interaction = .interactive, .input = .{ .text = .{ .value = &.{} } }, .commentary_ends = &.{}, .tools = &.{}, .terminal_diagnostic = &.{} };
+    var output = [_]task_state.OutputRecord{.{ .id = @splat(1), .locator = @constCast("gone.txt"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 4, .sha256 = @splat(1) } }};
+    var runs = [_]?task_state.RunRecord{base};
+    runs[0].?.outputs = .fromOwnedSlice(&output);
+    task.durable.runs = &runs;
+    const first = try captureTrackedOutputs(std.testing.allocator, &task);
+    defer freeTrackedOutputs(std.testing.allocator, first);
+    try std.testing.expectEqual(@as(usize, 1), first.len);
+    try task.settled_missing_output_ids.append(std.testing.allocator, first[0].id);
+    const next = try captureTrackedOutputs(std.testing.allocator, &task);
+    defer freeTrackedOutputs(std.testing.allocator, next);
+    try std.testing.expectEqual(@as(usize, 1), next.len);
+    try std.testing.expect(next[0].rename_settled);
+    task.settled_missing_output_ids.deinit(std.testing.allocator);
+    task.settled_missing_output_ids = .empty;
+    const after_restart = try captureTrackedOutputs(std.testing.allocator, &task);
+    defer freeTrackedOutputs(std.testing.allocator, after_restart);
+    try std.testing.expectEqual(@as(usize, 1), after_restart.len);
+    try std.testing.expect(!after_restart[0].rename_settled);
+    try task.settled_missing_output_ids.append(std.testing.allocator, first[0].id);
+    var seen_at_run_start = [_]task_state.TrackedOutput{next[0]};
+    seen_at_run_start[0].before = .{ .size_bytes = 4, .sha256 = @splat(1), .kind = .file, .modified_ns = 1 };
+    forgetSettledPresentAtRunStart(&task, &seen_at_run_start);
+    try std.testing.expectEqual(@as(usize, 0), task.settled_missing_output_ids.items.len);
+}
+
+test "editing away a Run discards only its settled missing output ids" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    defer task.settled_missing_output_ids.deinit(std.testing.allocator);
+    var first = reviewHistoryTestRun(1, "first");
+    first.conversation_position = 1;
+    first.coverage = .covered;
+    var second = reviewHistoryTestRun(2, "second");
+    second.conversation_position = 0;
+    second.coverage = .covered;
+    var first_output = [_]task_state.OutputRecord{.{ .id = @splat(1), .locator = @constCast("first.txt"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 4, .sha256 = @splat(1) } }};
+    var second_output = [_]task_state.OutputRecord{.{ .id = @splat(2), .locator = @constCast("second.txt"), .kind = .file, .anchor = null, .digest = .{ .size_bytes = 4, .sha256 = @splat(2) } }};
+    first.outputs = .fromOwnedSlice(&first_output);
+    second.outputs = .fromOwnedSlice(&second_output);
+    var runs = [_]?task_state.RunRecord{ first, second };
+    task.durable.runs = &runs;
+    const first_id = std.fmt.bytesToHex(first_output[0].id, .lower);
+    const second_id = std.fmt.bytesToHex(second_output[0].id, .lower);
+    try task.settled_missing_output_ids.appendSlice(std.testing.allocator, &.{ first_id, second_id });
+    run_admission.supersedeFrom(&runtime, &task, 1, 1, 3, false);
+    try std.testing.expectEqual(@as(usize, 1), task.settled_missing_output_ids.items.len);
+    try std.testing.expectEqualSlices(u8, &second_id, &task.settled_missing_output_ids.items[0]);
+}
+
 test "an output takes its place in the Task's order and a path shown again moves to its latest place" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
@@ -15290,7 +15400,8 @@ test "a file fetched after the conversation went on elsewhere joins its own turn
         }
         const wanted = now == .shared or now == .only_here;
         try std.testing.expectEqual(wanted, runtime.syncMediaJobs(2).waiting);
-        const due = runtime.nextMediaJob(10, 30_000);
+        var cursor: media_jobs.Cursor = .{};
+        const due = runtime.nextMediaJob(&cursor, 10, 2, 30_000, 600_000);
         try std.testing.expectEqual(wanted, due != null);
         if (due) |*job| {
             try std.testing.expectEqual(@as(u64, 1), job.run_id);
@@ -16786,7 +16897,8 @@ test "a file fetched for an ended turn puts off no reading of the shared copy, n
         task.shared_tail = task_state.SharedTail.of(task.durable.shared.bindingConst().?, &reading, run.id).?;
         runtime.passSharedTails(0);
         try std.testing.expect(runtime.syncMediaJobs(2).waiting);
-        const job = runtime.nextMediaJob(0, 30_000) orelse return error.NothingToFetch;
+        var cursor: media_jobs.Cursor = .{};
+        const job = runtime.nextMediaJob(&cursor, 0, 2, 30_000, 600_000) orelse return error.NothingToFetch;
         try std.testing.expect(runtime.takeWantedSharedTail(false) == null);
 
         const receipt = try agent.OutputReceipt.init(@splat(1), "generated-videos/one.mp4", .{ .size_bytes = 28, .sha256 = @splat(2), .kind = .video, .modified_ns = 0 });

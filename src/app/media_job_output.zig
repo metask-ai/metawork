@@ -107,21 +107,26 @@ pub const Output = struct {
         const self: *Output = @ptrCast(@alignCast(context));
         const reader = file orelse return .{ .failed = .unavailable };
         if (std.Thread.getCurrentId() == self.main_thread_id) return .{ .failed = .unavailable };
-        const receipt = self.save(reader, cancellation) catch |err| return .{ .failed = switch (err) {
-            error.CleanupIncomplete => .cleanup_incomplete,
-            error.Cancelled, error.Canceled => .cancelled,
-            error.DownloadReadFailed => if (cancellation.isRequested()) .cancelled else .download_failed,
-            error.InvalidFileSize => .invalid_response,
-            error.OutOfMemory => .{ .output_failed = .resource },
-            else => .{ .output_failed = .filesystem },
-        } };
+        const receipt = self.save(reader, cancellation) catch |err| return .{
+            .failed = switch (err) {
+                error.CleanupIncomplete => .cleanup_incomplete,
+                // The root disappeared after the background availability check.
+                // The charged job remains pending and can be fetched later.
+                error.WorkspaceMissing => .unavailable,
+                error.Cancelled, error.Canceled => .cancelled,
+                error.DownloadReadFailed => if (cancellation.isRequested()) .cancelled else .download_failed,
+                error.InvalidFileSize => .invalid_response,
+                error.OutOfMemory => .{ .output_failed = .resource },
+                else => .{ .output_failed = .filesystem },
+            },
+        };
         return .{ .saved = receipt };
     }
 
     fn save(self: *Output, reader: *std.Io.Reader, cancellation: *const agent.CompletionCancellation) !agent.MediaJobReceipt {
         if (cancellation.isRequested()) return error.Cancelled;
         const directory_name = self.place.directory;
-        var root = try output_file.openRoot(self.io, self.root);
+        var root = output_file.openRoot(self.io, self.root) catch |err| return if (err == error.FileNotFound or err == error.NetworkNotFound) error.WorkspaceMissing else err;
         defer root.close(self.io);
         const root_identity = try root.stat(self.io);
         root.createDir(self.io, directory_name, if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700)) catch |err| {
@@ -162,10 +167,22 @@ pub const Output = struct {
                 // Publishing never replaces a file, so whoever has the name
                 // keeps it, and this one takes the next.
                 if (err == error.PathAlreadyExists and self.place.name == .saved_at and copy < max_same_second) continue;
-                return self.cleanup(directory, temp, created, err);
+                const failure = if (err == error.FileNotFound) self.classifyMissingPublish() else err;
+                return self.cleanup(directory, temp, created, failure);
             };
             return receipt;
         }
+    }
+
+    /// A missing temporary file is a failed write, not evidence that the
+    /// Workspace root vanished after the first check.
+    fn classifyMissingPublish(self: *Output) anyerror {
+        var root = output_file.openRoot(self.io, self.root) catch |err| return switch (err) {
+            error.FileNotFound, error.NetworkNotFound => error.WorkspaceMissing,
+            else => error.FileNotFound,
+        };
+        root.close(self.io);
+        return error.FileNotFound;
     }
 
     fn write(self: *Output, file: std.Io.File, reader: *std.Io.Reader, cancellation: *const agent.CompletionCancellation) !u64 {

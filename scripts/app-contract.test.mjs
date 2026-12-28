@@ -2971,7 +2971,13 @@ test("an ended Run says how many files still come and how many will not, and not
   assert.equal("mediaJobs" in decodeAppSnapshot(value).tasks[0].runs[0], false);
   // As the Host writes it (src/product/control/runtime.zig, "media fetch").
   const mediaJobs = JSON.parse(
-    '{"video":{"making":1,"lost":0},"audio":{"making":0,"lost":0}}',
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/media-jobs.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
   );
   run.mediaJobs = mediaJobs;
   assert.deepEqual(
@@ -2981,8 +2987,9 @@ test("an ended Run says how many files still come and how many will not, and not
   for (const invalid of [
     null,
     { video: mediaJobs.video },
-    { ...mediaJobs, audio: { making: -1, lost: 0 } },
-    { ...mediaJobs, audio: { making: 0, lost: 0, id: "vid_1" } },
+    { ...mediaJobs, audio: { ...mediaJobs.audio, making: -1 } },
+    { ...mediaJobs, audio: { ...mediaJobs.audio, id: "vid_1" } },
+    { ...mediaJobs, audio: { making: 0, lost: 0 } },
   ]) {
     run.mediaJobs = invalid;
     assert.throws(() => decodeAppSnapshot(value), /mediaJobs/);

@@ -482,62 +482,86 @@ const Studio = struct {
     }
 
     /// What reads the files of one Run, as the application has one for each.
-    const Delivery = struct {
-        workspace: []const u8,
-        readings: output_file.Readings = .init(allocator),
-
-        fn deinit(self: *Delivery) void {
-            self.readings.deinit();
-        }
-
-        fn at(self: *const Delivery, path: []const u8) output_file.Request {
-            return .{ .workspace_root = self.workspace, .relative_path = path, .main_thread_id = main_thread };
-        }
-    };
-
     fn delivery(context: *anyopaque, _: Authority) ?task_api.OwnedFileDelivery {
         const self: *const Studio = @ptrCast(@alignCast(context));
-        const owned = place(Delivery, .{ .workspace = self.workspace }) orelse return null;
-        return .{ .input = .{ .context = owned, .inspect_fn = inspect }, .release_fn = release(Delivery), .stamp_fn = stamp, .files_of_size_fn = filesOfSize, .inode_fn = inodeOf };
-    }
-
-    fn inodeOf(context: *anyopaque, path: []const u8, facts: *const task_api.OwnedFileDelivery.Facts) ?std.Io.File.INode {
-        const self: *Delivery = @ptrCast(@alignCast(context));
-        return self.readings.inodeOf(io, path, &.{ .size_bytes = facts.size_bytes, .modified_ns = facts.modified_ns, .sha256 = facts.sha256 });
-    }
-
-    fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) task_api.OwnedFileDelivery.OutputStamp {
-        const self: *const Delivery = @ptrCast(@alignCast(context));
-        const proof = output_file.locate(io, self.at(path), cancelled) catch |err|
-            return if (output_file.isGone(io, self.workspace, err)) .gone else .unknown;
-        return .{ .file = .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds } };
-    }
-
-    fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ?[]const []const u8 {
-        const self: *const Delivery = @ptrCast(@alignCast(context));
-        return output_file.filesOfSize(io, arena, self.at(folder), sizes, cancelled) catch null;
-    }
-
-    fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) f.lifecycle.FileDeliveryInspection {
-        const self: *Delivery = @ptrCast(@alignCast(context));
-        const found = output_file.inspect(io, self.at(path), cancelled) catch |err| return .{ .failed = switch (err) {
-            error.FileNotFound => .missing,
-            error.Cancelled => .cancelled,
-            else => .read_failed,
-        } };
-        self.readings.add(io, path, &found);
-        return .{ .verified = .{
-            .size_bytes = found.size_bytes,
-            .sha256 = found.sha256,
-            .kind = switch (@import("product_control_file_preview").outputKind(found.headerView(), found.size_bytes)) {
-                .image => .image,
-                .video => .video,
-                .audio => .audio,
-                .file => .file,
+        const source = std.heap.page_allocator.create(FileSource) catch return null;
+        const root = std.heap.page_allocator.dupe(u8, self.workspace) catch {
+            std.heap.page_allocator.destroy(source);
+            return null;
+        };
+        source.* = .{ .workspace = root };
+        return .{
+            .input = .{ .context = source, .inspect_fn = FileSource.inspect },
+            .release_fn = FileSource.release,
+            .stamp_fn = FileSource.stamp,
+            .rename_search = .{
+                .retain_fn = FileSource.retain,
+                .files_of_size_fn = FileSource.filesOfSize,
+                .inode_fn = FileSource.inodeOf,
             },
-            .modified_ns = found.modified.nanoseconds,
-        } };
+        };
     }
+
+    const FileSource = struct {
+        workspace: []u8,
+        readings: output_file.Readings = .init(std.heap.page_allocator),
+        refs: std.atomic.Value(usize) = .init(1),
+
+        fn retain(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            _ = self.refs.fetchAdd(1, .acq_rel);
+        }
+
+        fn release(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            self.readings.deinit();
+            std.heap.page_allocator.free(self.workspace);
+            std.heap.page_allocator.destroy(self);
+        }
+
+        fn at(self: *const @This(), path: []const u8) output_file.Request {
+            return .{ .workspace_root = self.workspace, .relative_path = path, .main_thread_id = main_thread };
+        }
+
+        fn inodeOf(context: *anyopaque, path: []const u8, facts: *const task_api.OwnedFileDelivery.Facts) ?std.Io.File.INode {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return self.readings.inodeOf(io, path, &.{ .size_bytes = facts.size_bytes, .modified_ns = facts.modified_ns, .sha256 = facts.sha256 });
+        }
+
+        fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) task_api.OwnedFileDelivery.OutputStamp {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            const proof = output_file.locate(io, self.at(path), cancelled) catch |err|
+                return if (output_file.isGone(io, self.workspace, err)) .gone else .unknown;
+            return .{ .file = .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds } };
+        }
+
+        fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ?[]const []const u8 {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            return output_file.filesOfSize(io, arena, self.at(folder), sizes, cancelled) catch null;
+        }
+
+        fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) f.lifecycle.FileDeliveryInspection {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const found = output_file.inspect(io, self.at(path), cancelled) catch |err| return .{ .failed = switch (err) {
+                error.FileNotFound => .missing,
+                error.Cancelled => .cancelled,
+                else => .read_failed,
+            } };
+            self.readings.add(io, path, &found);
+            return .{ .verified = .{
+                .size_bytes = found.size_bytes,
+                .sha256 = found.sha256,
+                .kind = switch (@import("product_control_file_preview").outputKind(found.headerView(), found.size_bytes)) {
+                    .image => .image,
+                    .video => .video,
+                    .audio => .audio,
+                    .file => .file,
+                },
+                .modified_ns = found.modified.nanoseconds,
+            } };
+        }
+    };
 
     /// Where the app runs, which is where a file is not read.
     var main_thread: std.Thread.Id = undefined;
@@ -3584,7 +3608,10 @@ const Rig = struct {
         while (try walker.next(io)) |entry| switch (entry.kind) {
             .directory => try target.createDirPath(io, entry.path),
             // The database makes its shared memory anew from its log.
-            .file => if (!std.mem.endsWith(u8, entry.path, "-shm")) try source.copyFile(entry.path, target, entry.path, io, .{}),
+            .file => if (!std.mem.endsWith(u8, entry.path, "-shm")) source.copyFile(entry.path, target, entry.path, io, .{}) catch |err| {
+                std.debug.print("copyStore failed: from={s} path={s} err={t}\n", .{ from, entry.path, err });
+                return err;
+            },
             else => {},
         };
     }
