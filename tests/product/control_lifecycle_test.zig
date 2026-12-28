@@ -21927,7 +21927,7 @@ test "a missing or replaced Workspace reference returns its staged message befor
         try std.testing.expectEqual(@as(usize, 0), fake_core.run_calls);
         var view_buf: [512 * 1024]u8 = undefined;
         const page = try control.writeViewFixture(&view_buf, .{ .task_id = task_id });
-        if (mode == .workspace_replaced) {
+        if (mode == .workspace_replaced and task.input_submissions.items[0].state != .cancelled) {
             try std.testing.expect(std.mem.indexOf(u8, page, "\"turnStart\":{\"state\":\"question\",\"operationId\":\"missing-reference\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, page, "\"referencesUnresolved\":true") != null);
         } else {
@@ -21972,8 +21972,13 @@ test "missing-reference notice clears on new message or delete, stays on refused
         defer files.deinit();
         try files.write(InstructionFiles.global_path, "Global rule.");
         try files.write("workspace/note.txt", "referenced note");
+        const store_root = try std.fs.path.join(std.testing.allocator, &.{ files.home, "attachments" });
+        defer std.testing.allocator.free(store_root);
+        var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
+        defer store.deinit();
         var configuration = productControlConfiguration();
         configuration.directories.canonical_user_home = files.home;
+        configuration.attachment_store = &store;
         var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 2,
