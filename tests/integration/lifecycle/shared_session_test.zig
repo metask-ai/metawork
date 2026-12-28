@@ -1515,6 +1515,8 @@ const Stuck = struct {
     hold_look_before: std.atomic.Value(bool) = .init(false),
     look_before_waiting: std.atomic.Value(bool) = .init(false),
     look_before_goes: std.Io.Event = .unset,
+    look_mutex: std.Io.Mutex = .init,
+    last_look: LastLook = .none,
     /// The shared page has been read, but its answer has not reached Control.
     hold_shared_read: std.atomic.Value(bool) = .init(false),
     shared_read_waiting: std.atomic.Value(bool) = .init(false),
@@ -1572,6 +1574,57 @@ const Stuck = struct {
     }
 
     const OpenError = @typeInfo(Return(RuntimePort, "restore_session_route")).error_union.error_set;
+    const Looked = @typeInfo(@typeInfo(@typeInfo(Return(RuntimePort, "look_at_shared")).error_union.payload).optional.child).pointer.child;
+    const LookPresent = @FieldType(Looked, "present");
+    const LookProduct = @FieldType(@typeInfo(@FieldType(LookPresent, "holder")).optional.child, "product");
+    const LastLook = union(enum) {
+        none,
+        null_answer,
+        failed: anyerror,
+        empty,
+        absent: struct { deleted: bool },
+        present: struct {
+            has_holder: bool,
+            holder_self: bool,
+            holder_product: ?LookProduct,
+            has_request: bool,
+            request_product: ?LookProduct,
+            request_mine: bool,
+            messages: u64,
+            bytes: u64,
+        },
+    };
+
+    fn recordLook(self: *Stuck, found: ?[]const Looked) void {
+        const value: LastLook = if (found) |looked| (if (looked.len == 0) .empty else switch (looked[0]) {
+            .absent => |absent| .{ .absent = .{ .deleted = absent.deleted } },
+            .present => |present| .{ .present = .{
+                .has_holder = present.holder != null,
+                .holder_self = if (present.holder) |holder| holder.self else false,
+                .holder_product = if (present.holder) |holder| holder.product else null,
+                .has_request = present.request != null,
+                .request_product = if (present.request) |request| request.product else null,
+                .request_mine = if (present.request) |request| request.mine else false,
+                .messages = present.messages,
+                .bytes = present.bytes,
+            } },
+        }) else .null_answer;
+        self.look_mutex.lockUncancelable(io);
+        defer self.look_mutex.unlock(io);
+        self.last_look = value;
+    }
+
+    fn recordLookError(self: *Stuck, err: anyerror) void {
+        self.look_mutex.lockUncancelable(io);
+        defer self.look_mutex.unlock(io);
+        self.last_look = .{ .failed = err };
+    }
+
+    fn lastLook(self: *Stuck) LastLook {
+        self.look_mutex.lockUncancelable(io);
+        defer self.look_mutex.unlock(io);
+        return self.last_look;
+    }
 
     fn around(self: *Stuck, port: RuntimePort) RuntimePort {
         self.* = .{ .what = self.what, .last_says = self.last_says, .port = port, .ports = port.vtable.* };
@@ -1735,9 +1788,19 @@ const Stuck = struct {
             stuck.look_before_goes.waitUncancelable(io);
         }
         const answer_instead = stuck.look_answer;
-        if (answer_instead == .failure) return error.CoreCallFailed;
-        if (answer_instead == .none) return null;
-        const found = try stuck.port.vtable.look_at_shared(context, arena, request);
+        if (answer_instead == .failure) {
+            stuck.recordLookError(error.CoreCallFailed);
+            return error.CoreCallFailed;
+        }
+        if (answer_instead == .none) {
+            stuck.recordLook(null);
+            return null;
+        }
+        const found = stuck.port.vtable.look_at_shared(context, arena, request) catch |err| {
+            stuck.recordLookError(err);
+            return err;
+        };
+        stuck.recordLook(found);
         if (answer_instead == .without_writer) if (found) |looked| {
             const told = try arena.dupe(@TypeOf(looked[0]), looked);
             for (told) |*one| if (one.* == .present) {
@@ -2890,7 +2953,7 @@ const Rig = struct {
         if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) {
             const current = self.task(task_id);
             const entry = self.host.control.shared_watch.entries.getPtr(task_id);
-            std.debug.print("still waiting for {s}: a look under way {any}, asked to change the copy {any}; the conversation: {any}\n", .{ what, if (entry) |value| value.looking else null, current.shared_progress.asking, current.sharing });
+            std.debug.print("still waiting for {s}: a look under way {any}, asked to change the copy {any}; last look: {any}; the conversation: {any}\n", .{ what, if (entry) |value| value.looking else null, current.shared_progress.asking, stuck.lastLook(), current.sharing });
             calls.tell(began);
             return error.WaitedTooLong;
         }
@@ -8523,13 +8586,14 @@ test "a queued message or edit returns whole before an offscreen handover closes
     }
 }
 
-test "an offscreen handover seen free keeps its untaken notice until the viewer is visited and left" {
+test "an offscreen handover observed as handing over closes without a false untaken notice" {
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
+    errdefer std.debug.print("last look: {any}\n", .{stuck.lastLook()});
     var timer: WatchTimerProbe = .{};
     rig.host.control.shared_watch.configuration.timer = .{ .context = &timer, .enabled = true, .arm_after = WatchTimerProbe.arm, .cancel = WatchTimerProbe.cancel };
     const task_id = try rig.create();
@@ -8563,15 +8627,21 @@ test "an offscreen handover seen free keeps its untaken notice until the viewer 
         try rig.passSince(began, task_id, "the shared copy to be free");
     began = .now(io, .awake);
     while (!stuck.look_before_waiting.load(.acquire))
-        try rig.passSince(began, task_id, "the free observation to begin");
+        try rig.passSince(began, task_id, "the handing-over observation to begin");
     try std.testing.expect(rig.task(task_id).sharing == .viewer);
     try std.testing.expect(rig.task(task_id).sharing.viewer.expecting == .taken_over);
     stuck.look_before_goes.set(io);
     began = .now(io, .awake);
-    while (rig.task(task_id).sharing != .viewer or rig.task(task_id).sharing.viewer.notice != .not_taken_over)
-        try rig.passSince(began, task_id, "the untaken handover notice");
-    try std.testing.expect(timer.armed and rig.host.control.shared_watch.armed);
+    while (rig.task(task_id).sharing != .closed)
+        try rig.passSince(began, task_id, "the handing-over observation to close the viewer");
+    const seen = stuck.lastLook();
+    try std.testing.expect(seen == .present);
+    try std.testing.expect(!seen.present.has_holder);
+    try std.testing.expect(seen.present.has_request and !seen.present.request_mine);
+    try std.testing.expect(!timer.armed and !rig.host.control.shared_watch.armed);
     try rig.host.control.watchShared(task_id, &.{});
+    try std.testing.expect(rig.task(task_id).sharing == .viewer);
+    try std.testing.expectEqual(machine.Notice.none, rig.task(task_id).sharing.viewer.notice);
     try rig.host.control.watchShared(null, &.{});
     try std.testing.expect(rig.task(task_id).sharing == .closed);
     try std.testing.expect(!timer.armed and !rig.host.control.shared_watch.armed);
