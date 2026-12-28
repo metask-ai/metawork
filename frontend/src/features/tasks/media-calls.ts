@@ -96,6 +96,15 @@ export type LeftMedia = {
 };
 export type MediaStatus = MediaCall | LeftMedia;
 
+export function isLeftMedia(call: MediaStatus): call is LeftMedia {
+  return (
+    call.state === "making" ||
+    call.state === "lost" ||
+    call.state === "waitingForWorkspace" ||
+    call.state === "savedWaitingForWorkspace"
+  );
+}
+
 export type MediaTile =
   { key: string; output: OutputView } | { key: string; call: MediaStatus };
 

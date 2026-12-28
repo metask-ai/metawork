@@ -1,5 +1,6 @@
 import { useI18n } from "../../i18n/context.ts";
 import {
+  isLeftMedia,
   mediaCallFailure,
   type MediaKind,
   type MediaStatus,
@@ -19,12 +20,7 @@ export function MediaStatusTile({
   call: MediaStatus;
 }) {
   const { t } = useI18n();
-  if (
-    call.state === "making" ||
-    call.state === "lost" ||
-    call.state === "waitingForWorkspace" ||
-    call.state === "savedWaitingForWorkspace"
-  )
+  if (isLeftMedia(call))
     return (
       <div className="reply-media-status" data-state={call.state}>
         {t(`media.${call.state}`)}
