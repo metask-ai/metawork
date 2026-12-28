@@ -1318,8 +1318,6 @@ export const zhCN: Record<MessageId, string> = {
   "input.skill_run": "技能运行不支持插话，草稿会保留。",
   "input.text_only": "运行中只能发送文本补充，草稿会保留。",
   "input.not_ready": "本轮尚未开放输入，草稿会保留。",
-  "input.submitting": "正在提交…",
-  "input.waiting": "等待处理",
   "input.waiting_for_history": "正在确认上一次保存，稍后自动发送。",
   "queue.label": "排队的消息",
   "queue.insert_now": "立即插入",

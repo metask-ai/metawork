@@ -286,7 +286,7 @@ pub fn writeSummary(writer: *std.Io.Writer, task: *const task_state.Task, text: 
     const active_compact = if (task.runtime.active_operation == .compact) task.runtime.active_operation.compact else null;
     var active_phase: ?task_state.CompactPhase = null;
     var last_phase: ?task_state.CompactPhase = null;
-    for (task.durable.compacts) |entry| if (entry) |*compact| {
+    for (task.durable.compacts) |*entry| if (entry.*) |*compact| {
         last_phase = task_state.compactProjectionFacts(compact).phase;
         if (active_compact == compact.id) active_phase = last_phase;
     };
@@ -2994,10 +2994,13 @@ fn writeUiHistory(
         task.durable.ui_history_next
     else
         0;
+    var count: usize = 0;
     for (0..task.durable.ui_history_count) |offset| {
-        if (offset != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-        const index = (start + offset) % history.len;
-        try writeUiRecord(writer, text, &(history[index] orelse unreachable));
+        const record = &(history[(start + offset) % history.len] orelse unreachable);
+        if (!task_policy.requestProjected(task, record)) continue;
+        if (count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        count += 1;
+        try writeUiRecord(writer, text, record);
     }
 }
 
@@ -3238,6 +3241,47 @@ test "a policy answer names its basis and no other answer does, as the Renderer 
     }
     try writer.writeByte(']');
     try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").permission_policy_records, "\r\n"), writer.buffered());
+}
+
+test "what a turn asked is not projected once an edited message replaced the turn" {
+    const allocator = std.testing.allocator;
+    var runs: [3]?task_state.RunRecord = @splat(null);
+    for (&runs, 1..) |*slot, id| {
+        slot.* = @as(task_state.RunRecord, undefined);
+        slot.*.?.id = id;
+        slot.*.?.coverage = .covered;
+        slot.*.?.superseded_by_run_id = null;
+        slot.*.?.shared_copy = .unknown;
+    }
+    var history: [4]?task_state.UiRecord = undefined;
+    for (&history, [_]u64{ 2, 3, 1, 2 }, 1..) |*slot, run_id, id|
+        slot.* = .{ .request_id = id, .run_id = run_id, .order = id, .kind = .permission, .state = .allowed_once, .answered_by = .user };
+    var task: task_state.Task = undefined;
+    task.durable.runs = &runs;
+    task.durable.shared = .none;
+    task.durable.ui_history = &history;
+    task.durable.ui_history_count = history.len;
+    // The oldest record is the third: the ring has gone round.
+    task.durable.ui_history_next = 2;
+    const expectRequests = struct {
+        fn check(of: *const task_state.Task, expected: []const u64) !void {
+            var storage: [4096]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&storage);
+            try writer.writeByte('[');
+            try writeUiHistory(&writer, FixtureText.projection, of);
+            try writer.writeByte(']');
+            const parsed = try std.json.parseFromSlice([]const struct { requestId: []const u8 }, allocator, writer.buffered(), .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            try std.testing.expectEqual(expected.len, parsed.value.len);
+            for (expected, parsed.value) |id, record| try std.testing.expectEqual(id, try std.fmt.parseInt(u64, record.requestId, 10));
+        }
+    }.check;
+    try expectRequests(&task, &.{ 3, 4, 1, 2 });
+    runs[1].?.superseded_by_run_id = 3;
+    try expectRequests(&task, &.{ 3, 2 });
+    // The edit came to nothing, and the turn is back with what it asked.
+    runs[2].?.coverage = .excluded;
+    try expectRequests(&task, &.{ 3, 4, 1, 2 });
 }
 
 test "a sensitive read MetaWork leaves to a person matches the independent Renderer fixture" {

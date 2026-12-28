@@ -1379,7 +1379,10 @@ pub const Runtime = struct {
     /// Replaces one idle Session's complete MCP authority view. Holding the
     /// Runtime mutex across the synchronous ABI call prevents a catalog
     /// refresh, shutdown, or Session release from changing the validated
-    /// Runtime generation while AgentCore copies the selection.
+    /// Runtime generation while AgentCore copies the selection. A refresh or
+    /// apply under way does not hold it back, as it does not hold back a
+    /// Session that is created or restored: the published catalog is good
+    /// until another is, and AgentCore answers for what it no longer has.
     pub fn updateSessionMcpSelection(
         self: *Runtime,
         session: *Session,
@@ -1389,7 +1392,6 @@ pub const Runtime = struct {
         defer self.sessions_mutex.unlock(self.io);
         if (self.shutting_down.load(.acquire))
             return error.RuntimeShuttingDown;
-        if (self.mcp_operation.busy()) return error.McpRefreshInProgress;
 
         var found = false;
         for (self.sessions) |entry| if (entry == session) {
@@ -1495,13 +1497,12 @@ pub const Runtime = struct {
     /// Lightweight recovery observation, not a reservation. A rebind may
     /// release its own still-owned route before restoring. Actual restore
     /// revalidates capacity under this mutex after that release.
-    pub const RestoreAdmission = enum { available, capacity_reached, mcp_busy, unavailable };
+    pub const RestoreAdmission = enum { available, capacity_reached, unavailable };
 
     pub fn restoreAdmission(self: *Runtime, releasing_route_id: ?u64) RestoreAdmission {
         self.sessions_mutex.lockUncancelable(self.io);
         defer self.sessions_mutex.unlock(self.io);
         if (self.shutting_down.load(.acquire) or self.runtime == null) return .unavailable;
-        if (self.mcp_operation.phase == .apply and self.mcp_operation.current_generation == null) return .mcp_busy;
         if (releasing_route_id) |route_id| {
             if (route_id == 0) return .unavailable;
             for (self.sessions) |entry| if (entry) |session|
@@ -1887,10 +1888,6 @@ pub const Runtime = struct {
             self.sessions_mutex.unlock(self.io);
             return error.RuntimeShuttingDown;
         };
-        if (self.mcp_operation.phase == .apply and self.mcp_operation.current_generation == null) {
-            self.sessions_mutex.unlock(self.io);
-            return error.McpRefreshInProgress;
-        }
         if (session_options.mcp_selection) |selection| {
             if (!mcp_catalog.belongsTo(selection, self.mcp_owner_id)) {
                 self.sessions_mutex.unlock(self.io);

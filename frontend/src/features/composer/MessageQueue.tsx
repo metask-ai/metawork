@@ -15,9 +15,58 @@ import { composerInsertsQueued, type ComposerDraft } from "./slash.ts";
 export type QueueAction = "insert" | "interrupt" | "edit" | "remove";
 
 /**
- * The Task's queue, right above the composer: the messages that wait for a
- * Run of their own, in the order they will run. The list is the state; it
- * has no heading of its own.
+ * Taking a message back before its Run begins: into the composer, or for
+ * good. A retry holds no message to edit.
+ */
+export function TakeBackActions({
+  message,
+  draft,
+  draftOf,
+  onAction,
+}: {
+  message: QueuedMessage;
+  /** The draft an edit would go into. */
+  draft: ComposerDraft;
+  draftOf: (message: QueuedMessage) => ComposerDraft | null;
+  onAction: (action: "edit" | "remove") => void;
+}) {
+  const { t } = useI18n();
+  const edit = queuedMessageEdit(message, draft, draftOf);
+  const editBlocked = "blocked" in edit ? edit.blocked : null;
+  return (
+    <>
+      {message.input.kind !== "retry" && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label={t("queue.edit")}
+          title={t(editBlocked ?? "queue.edit")}
+          disabled={editBlocked !== null}
+          onClick={() => onAction("edit")}
+        >
+          <Icon name="edit" />
+        </Button>
+      )}
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        aria-label={t("queue.remove")}
+        title={t("queue.remove")}
+        disabled={message.queue.phase === "starting"}
+        onClick={() => onAction("remove")}
+      >
+        <Icon name="trash" />
+      </Button>
+    </>
+  );
+}
+
+/**
+ * The Task's queue, right above the composer: the messages that wait behind
+ * something for a Run of their own, in the order they will run. The list is
+ * the state; it has no heading of its own.
  */
 export function MessageQueue({
   messages,
@@ -26,23 +75,19 @@ export function MessageQueue({
   draftOf,
   shortcutEnabled = false,
   historyUnconfirmed = false,
-  runInFlight = false,
   onAction,
 }: {
   messages: readonly QueuedMessage[];
   /** Messages this window is still sending to a Task that has work: they
    * join the queue when the Host answers, so they read here meanwhile. */
   sending?: readonly { operationId: string; draft: ComposerDraft }[];
-  /** The draft an edit would go into. */
   draft: ComposerDraft;
   draftOf: (message: QueuedMessage) => ComposerDraft | null;
   /** Whether empty-draft Ctrl+Enter / macOS Cmd+Enter can insert right now. */
   shortcutEnabled?: boolean;
   /** Nobody can tell yet whether the last change of the history was saved, and
-   * no message goes before that. The first of them says so where it is all they
-   * wait for. */
+   * no message goes before that, so no Run is stopped for one either. */
   historyUnconfirmed?: boolean;
-  runInFlight?: boolean;
   onAction: (message: QueuedMessage, action: QueueAction) => void;
 }) {
   const { t } = useI18n();
@@ -53,7 +98,7 @@ export function MessageQueue({
       : null;
   return (
     <ol className="composer-queue" aria-label={t("queue.label")}>
-      {messages.map((message, index) => {
+      {messages.map((message) => {
         const summary = queuedMessageSummary(message);
         const phase = message.queue.phase;
         const insertBlocked = insertUnavailable(message);
@@ -63,8 +108,6 @@ export function MessageQueue({
         );
         const isInsertShortcutTarget =
           message.submission.operationId === firstInsertableId;
-        const edit = queuedMessageEdit(message, draft, draftOf);
-        const editBlocked = "blocked" in edit ? edit.blocked : null;
         // A retry holds no message to insert or edit; it only waits here
         // until its Run starts, and can be removed meanwhile.
         const retry = message.input.kind === "retry";
@@ -104,14 +147,6 @@ export function MessageQueue({
                   {t(`queue.notice.${message.queue.insertNotice}`)}
                 </p>
               )}
-              {historyUnconfirmed &&
-                !runInFlight &&
-                index === 0 &&
-                phase === "queued" && (
-                  <p className="composer-queue-notice" role="status">
-                    {t("input.waiting_for_history")}
-                  </p>
-                )}
             </div>
             <div className="composer-queue-actions">
               {phase === "queued" ? (
@@ -151,37 +186,15 @@ export function MessageQueue({
                 )
               ) : (
                 <span className="composer-queue-status" role="status">
-                  {t(
-                    phase === "inserting"
-                      ? "queue.inserting"
-                      : "queue.starting",
-                  )}
+                  {t("queue.inserting")}
                 </span>
               )}
-              {!retry && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  aria-label={t("queue.edit")}
-                  title={t(editBlocked ?? "queue.edit")}
-                  disabled={editBlocked !== null}
-                  onClick={() => onAction(message, "edit")}
-                >
-                  <Icon name="edit" />
-                </Button>
-              )}
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label={t("queue.remove")}
-                title={t("queue.remove")}
-                disabled={phase === "starting"}
-                onClick={() => onAction(message, "remove")}
-              >
-                <Icon name="trash" />
-              </Button>
+              <TakeBackActions
+                message={message}
+                draft={draft}
+                draftOf={draftOf}
+                onAction={(action) => onAction(message, action)}
+              />
             </div>
           </li>
         );

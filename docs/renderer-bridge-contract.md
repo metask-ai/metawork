@@ -287,7 +287,7 @@ Task Snapshot 必填 `inputReady`、`inputAcceptance:{ available, reason }` 和 
 
 `submission` 精确为 `{ operationId, receivedAtUnixMs, anchorRunId, afterOutputCount, presentationOrder }`。时间和 anchor 为 nullable canonical u64 string，anchor 非零；afterOutputCount 为不超过输出槽位上限的非负整数。presentationOrder 为必填 nullable 非零 canonical u64 string，null 只表示旧历史；新消息接收时取 Task 范围展示序号，与可信图片接纳共用顺序，采纳及转入不改写。排着的消息在离开队列时重新取序号与 anchor：开新一轮的根输入 anchor 为 null、显示在该轮开头，插入的消息取插入那一刻的位置，失败或停止的取当时对话末尾；排着的消息不显示在对话里。它记录原接收时间和展示位置；尚无 Run 的后继等待消息在首个根输入正式准入时，将空 anchor 解析为该 Run 的首个输出前位置，保持点击顺序。每个 Run 根输入和 additional input 都有必填 nullable submission，旧历史允许 null。消息转入执行记录时保持同一 submission，并从等待投影移除；同一 operation 不能同时发布为等待记录和执行输入，不重复生成气泡。Task 级单槽 sendInputResult 不再发布。
 
-每个 Run 的 `additionalInputs` 最多 64 项，精确为 `{ id, afterOutputCount, operationId, submission, text, redacted, sequence, adoptedTurn, order, state, transferredToRunId, continuationReason }` 与可选 `quotes`、`retryAvailable`。id 为 Run 内递增 u64；afterOutputCount 表示投递时前方 canonical 输出槽位数，不从采纳事件补造。sequence 为 nullable 1–64 integer；state=`pending | adopted | unadopted | unknown | continuing | transferred`，adopted/unadopted/continuing/transferred 必有 sequence。adoptedTurn 与 order 同空或同非空，非空仅允许 adopted，分别为非零 u32 和 u64。transferredToRunId 非空当且仅当 transferred，须指向同 Task 更后的真实 Run；continuing/transferred 只属于正常 completed 来源。continuationReason 仅 unadopted 可非空，且只在内存展示。可选 `retryAvailable: true` 只在 state=unadopted 且 continuationReason 非空时出现，表示 Host 仍持有该批原文可供一次显式重发，重启或淘汰后省略；重发与放弃复用 `metawork.tasks.retryInput` 与 `metawork.tasks.discardInputRetry`。安全历史不能成为执行来源。
+每个 Run 的 `additionalInputs` 最多 64 项，精确为 `{ id, afterOutputCount, operationId, submission, text, redacted, sequence, adoptedTurn, order, state, transferredToRunId, continuationReason }` 与可选 `quotes`、`retryAvailable`。id 为 Run 内递增 u64；afterOutputCount 表示投递时前方 canonical 输出槽位数，不从采纳事件补造。sequence 为 nullable 1–64 integer；state=`pending | adopted | unadopted | unknown | continuing | transferred`，adopted/unadopted/continuing/transferred 必有 sequence。adoptedTurn 与 order 同空或同非空，非空仅允许 adopted，分别为非零 u32 和 u64。transferredToRunId 非空当且仅当 transferred，须指向同 Task 更后的真实 Run；该 Run 可能已被编辑重发取代而不在 manifest 中；continuing/transferred 只属于正常 completed 来源。continuationReason 仅 unadopted 可非空，且只在内存展示。可选 `retryAvailable: true` 只在 state=unadopted 且 continuationReason 非空时出现，表示 Host 仍持有该批原文可供一次显式重发，重启或淘汰后省略；重发与放弃复用 `metawork.tasks.retryInput` 与 `metawork.tasks.discardInputRetry`。安全历史不能成为执行来源。
 
 同一来源窗口和 connection generation 内，Bridge 按 Renderer 发起顺序进入 Host 主线程接收事务。Renderer 可在 A 响应前发起 B、C；响应完成顺序不影响 A、B、C 的接收顺序。该保证不扩大到跨窗口或跨连接；真实注册 Dispatcher 接收路径与桌面 transport 共同验证。Renderer 按 operationId 对账所有等待/Run 输入，receipt observed 只证明接收，不证明当前范围有可展示记录；只有安全 canonical 正文与展示位置接管后才能释放唯一消息展示项，范围不足由有界读取补齐。查不到记录不证明未接收；回执未知只刷新，不自动重发、转投或跨重连补发。每次点击立即将本次提交与当前草稿分离，旧响应不能清除较新草稿。首次创建期间有界保留明确点击的提交，共享一个 create 请求，取得身份后按点击顺序交付，不等上一发送回执。创建失败或未知不自动重建，旧 generation 不产生新效果。
 
@@ -355,7 +355,7 @@ Task detail 的 `permissionReviewExplanation` 精确为 `null | { cause, reason 
 
 Task detail 还精确发布 `permissionReviewStartedAtUnixMs`：正数 decimal string（Unix 毫秒）或 null。只有 `permissionReviewState=reviewing` 时可以非 null，表示当前审核开始的墙钟时刻；审核中没有时钟可读时也是 null。Renderer 不得据此推断审核结果或超时。
 
-`uiHistory` 的 `state` 另有 `unanswered`：定时任务触发记录开出的 Run 里，没人在 2 小时或计划下一次到期之前回答，Host 以无人应答结束了这一步。它的 `answeredBy` 必为 null，可以带 outcome 为 `needs_user` 的 `review`；对话里显示为「没人确认，这一步已跳过」，不按用户拒绝显示。待答请求 `pendingUi` 另带必填可空的 `unattendedDeadlineUnixMs`（canonical decimal u64 毫秒）：只有这类 Run 在等人时非空，值是这一步会被跳过的时间（2 小时和计划下一次到期中较早的一个），卡片据此写明截止时间；用户发起的 Run 为 null。
+`uiHistory` 只含 manifest 中 Run 的记录：被编辑重发取代的 Run 不再投影，它的记录也不再投影，仍保存在历史里。它的 `state` 另有 `unanswered`：定时任务触发记录开出的 Run 里，没人在 2 小时或计划下一次到期之前回答，Host 以无人应答结束了这一步。它的 `answeredBy` 必为 null，可以带 outcome 为 `needs_user` 的 `review`；对话里显示为「没人确认，这一步已跳过」，不按用户拒绝显示。待答请求 `pendingUi` 另带必填可空的 `unattendedDeadlineUnixMs`（canonical decimal u64 毫秒）：只有这类 Run 在等人时非空，值是这一步会被跳过的时间（2 小时和计划下一次到期中较早的一个），卡片据此写明截止时间；用户发起的 Run 为 null。
 
 `skipped_for_input`：Core 已收下用户插入的消息而模型还没看到，Host 取消了这个请求，步骤没有执行，Run 继续。它的 `answeredBy` 必为 null，`review` 规则与 `cancelled` 相同，任何 Run 都可以有；对话里显示为「你插入了新消息，本次 {工具} 未执行」。
 
@@ -853,11 +853,12 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 
 ## Renderer 运行错误
 
-`metawork.renderer.reportError` 由启动窗口在主线程调用，允许在 App 握手前发送。请求为 `{ kind, name, location, messageBytes, message }`，成功返回 `{}`。该命令只写本机日志。
+`metawork.renderer.reportError` 由启动窗口在主线程调用，允许在 App 握手前发送。请求为 `{ kind, name, location, messageBytes, message, taskId }`，成功返回 `{}`。该命令只写本机日志。
 
 - `kind` 为 `error | unhandledrejection | render | module`。错误名称使用封闭集合，其他名称归为 `Unknown`。
 - `location` 为 `null` 或 `{ file, line, column }`。文件标识取自同源的已知包内脚本，构建文件省略内容哈希。行、列为非负整数，未知坐标为零。
-- `messageBytes` 是原始消息的 UTF-8 字节数。仅经审查的 MetaWork 错误允许携带 `message`，最多 512 字节，保留完整字符。其他情况传 `null`。Bridge 合同错误可能包含 Host 返回的诊断原文，因此也传 `null`。
+- `messageBytes` 是原始消息的 UTF-8 字节数。仅经审查的 MetaWork 错误允许携带 `message`，最多 512 字节，保留完整字符。其他情况传 `null`。Bridge 合同错误可能包含 Host 返回的诊断原文，因此也传 `null`；其中 Task 内容被拒绝（`TaskDetailContractError`）只含解码器写定的字段路径与规则，可以携带。
+- `taskId` 是内容被拒绝的 Task，canonical decimal u64 string，其他错误为 `null`。
 - Renderer 在原生传输可用时交付缓冲的报告。传输尚未就绪时保留队首，Host 明确拒收时丢弃该条并继续交付。Host 立即记录每组首条报告。一分钟窗口结束或正常退出时，有重复的组各补记一条 `repeat_count`。超过 20 组后的额外报告合计为一条 `overflow_count`。隐私与日志格式见[日志合同 §10](logging.md#10-renderer-错误)。
 
 ## 用户反馈

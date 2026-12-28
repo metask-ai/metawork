@@ -318,6 +318,31 @@ export function RunStage({
 }
 
 /**
+ * What a message in the conversation still waits for, where its Run's own
+ * line will be and like it. `children` is what can be done about it.
+ */
+export function StartingLine({
+  message = "queue.starting",
+  children,
+}: {
+  message?: MessageId;
+  children?: ReactNode;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="run-line starting-line">
+      <LineIcon>
+        <span className="run-line-dot" />
+      </LineIcon>
+      <span className="run-line-text" data-live="true" role="status">
+        {t(message)}
+      </span>
+      {children && <span className="starting-line-actions">{children}</span>}
+    </div>
+  );
+}
+
+/**
  * What the Run is in, for a screen reader: the states a person may act on,
  * and otherwise only that it works. Steps come too fast to be read out.
  */
