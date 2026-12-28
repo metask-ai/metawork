@@ -11307,6 +11307,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-height: 0;
   flex: 1;
   overflow: hidden;
+  background: var(--ui-surface-content);
 }
 
 .task-panel-resource-view {
@@ -11315,7 +11316,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-width: 0;
   min-height: 0;
   flex-direction: column;
-  background: var(--ui-surface-canvas);
 }
 
 .task-panel-code {
@@ -11332,6 +11332,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .task-panel-preview-modes {
   padding: 0 12px;
+  background: var(--ui-surface-canvas);
 }
 
 .task-panel-preview-document,
@@ -11340,7 +11341,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-height: 0;
   flex: 1;
   overflow: auto;
-  background: var(--ui-surface-canvas);
 }
 
 .task-panel-preview-document {
@@ -11413,7 +11413,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   padding: 16px 8px;
   border-right: 1px solid var(--ui-border);
   color: var(--ui-content-muted);
-  background: var(--ui-surface-canvas);
+  background: var(--ui-surface-content);
   text-align: right;
   user-select: none;
 }
@@ -11532,7 +11532,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   flex: 1;
   overflow: auto;
   color: var(--ui-content-primary);
-  background: var(--ui-surface-canvas);
   font-size: var(--text-control);
   line-height: 1.75;
   tab-size: 4;
@@ -11544,7 +11543,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
-  background: var(--ui-surface-canvas);
 }
 
 .panel-scrim {
@@ -11680,7 +11678,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   height: 100%;
   min-width: 0;
   flex-direction: column;
-  background: var(--ui-surface-canvas);
 }
 .web-page-toolbar {
   display: flex;
@@ -11690,6 +11687,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   gap: 2px;
   padding: 6px 8px;
   border-bottom: 1px solid var(--ui-border);
+  background: var(--ui-surface-canvas);
 }
 /* Beside an open file tree the location can take a line of its own. */
 .web-page-address,
@@ -12578,9 +12576,8 @@ button.file-card:hover {
     var(--ui-content-muted) 75%,
     var(--ui-action-primary)
   );
-  --output-paper: light-dark(white, var(--ui-surface-panel));
+  --output-paper: var(--ui-surface-content);
   --output-hover: color-mix(in srgb, var(--output-ink) 7%, var(--output-paper));
-  background: var(--output-paper);
 }
 .task-panel-frame[data-list-search] .task-panel-header,
 .output-browser-body {
@@ -12767,12 +12764,11 @@ button.file-card:hover {
 /* Empty file panel: keep the tree control available above the launchers. */
 .task-panel-frame:has(.output-browser-empty)
   .task-panel-header:not(:has(.task-panel-tabs)) {
-  background: var(--ui-surface-panel);
+  background: var(--ui-surface-content);
   border-color: transparent;
 }
 
 .output-browser-empty {
-  --output-paper: var(--ui-surface-panel);
   --output-ink: var(--ui-content-muted);
   display: flex;
   flex-direction: column;

@@ -1027,11 +1027,14 @@ test("the colors of a comparison are tokens, and every text on them reads", asyn
         `ui-diff-${side}-surface`,
         "ui-surface-panel",
         "ui-surface-canvas",
+        "ui-surface-content",
       ])
         reads(`ui-diff-${side}-ink`, surface);
     }
-    for (const word of [...words, "ui-content-muted"])
+    for (const word of [...words, "ui-content-muted"]) {
       reads(word, "ui-surface-canvas");
+      reads(word, "ui-surface-content");
+    }
     reads("ui-content-muted", "ui-surface-panel");
   }
 });
