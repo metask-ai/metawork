@@ -29084,7 +29084,8 @@ test "renamed outputs stay one output each, in their turn, in later turns and af
         try std.testing.expectEqual(@as(u64, 42), run.outputs.items[0].digest.?.size_bytes);
 
         // A later turn renames one of them and the document, shows the picture
-        // under its new name, and finds another of them nowhere.
+        // under each of the two names it gives it, and finds another of them
+        // nowhere.
         task.runtime.active_run_id = 0;
         const slot = try control.reserveRunRecord(task, .{ .text = "rename them" });
         const earlier = &task.durable.runs[0].?;
@@ -29096,9 +29097,9 @@ test "renamed outputs stay one output each, in their turn, in later turns and af
         task.runtime.active_operation = .{ .run = later.id };
         var shown = try testEnvelope(3, later.id, "{\"tool_result\":{\"id\":\"again\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"\",\"is_error\":false}}");
         defer shown.deinit();
-        try attachTestReceipts(&shown, &.{try testOutputReceipt(10, "generated-images/final.png", 42, .image)});
+        try attachTestReceipts(&shown, &.{ try testOutputReceipt(11, "generated-images/draft.png", 42, .image), try testOutputReceipt(10, "generated-images/final.png", 42, .image) });
         try control.applyEvent(&shown);
-        try setTestMissingOutputs(later, &.{ .{ "generated-images/menu.png", "generated-images/final.png" }, .{ "report.docx", "年度报告.docx" } });
+        try setTestMissingOutputs(later, &.{ .{ "generated-images/draft.png", "generated-images/final.png" }, .{ "generated-images/menu.png", "generated-images/final.png" }, .{ "report.docx", "年度报告.docx" } });
         const version = earlier.projection_content_version;
         try finishTestRun(&control, 3, later.id);
         finalizeTestTerminalEvents(&control);

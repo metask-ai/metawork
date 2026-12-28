@@ -1591,6 +1591,12 @@ pub const OwnedFileDelivery = struct {
     /// root, that have one of these sizes. Null when the folder was not looked
     /// through to the end. Allocated in the caller's arena.
     files_of_size_fn: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u64, *const std.atomic.Value(bool)) ?[]const []const u8 = null,
+    /// The number the disk has for the file an inspection of this capability
+    /// found at a path, by the facts it gave. Null when none gave them there,
+    /// when two different files did, and on a disk without numbers.
+    inode_fn: ?*const fn (*anyopaque, []const u8, *const Facts) ?std.Io.File.INode = null,
+
+    pub const Facts = @FieldType(agent.FileDeliveryInspection, "verified");
 
     pub const OutputStamp = union(enum) {
         /// The check at the end of a Run reads a file again only when these
@@ -1700,8 +1706,8 @@ pub const MissingOutputs = struct {
     arena: ?std.heap.ArenaAllocator = null,
     items: []const Entry = &.{},
 
-    /// `now` is where the same content is; null for an output of that Run
-    /// whose content is nowhere.
+    /// `now` is where the same file is; null for an output of that Run whose
+    /// file is certainly nowhere it was looked for.
     pub const Entry = struct { path: []const u8, now: ?[]const u8 };
 
     pub fn deinit(self: *MissingOutputs) void {
@@ -1713,10 +1719,8 @@ pub const MissingOutputs = struct {
 pub const TrackedOutput = struct {
     id: [32]u8,
     locator: []u8,
-    /// What the last Run to touch the file left in it, as far as recorded.
-    recorded: ?OutputRecord.Digest = null,
     /// What the file was as the Run began.
-    before: ?@FieldType(agent.FileDeliveryInspection, "verified") = null,
+    before: ?OwnedFileDelivery.Facts = null,
     /// What the Run left in the file, once it changed it.
     after: ?OutputRecord.Digest = null,
 };
