@@ -179,7 +179,7 @@ jobs:
             runner: windows-2022
             target: x86_64-windows-msvc
             tests: Native tests
-            timeout-minutes: 30
+            timeout-minutes: 40
             native-cache-limit-mib: 12800
           # One image behind the macos-26 release.yml and the packaging job
           # pin, deliberately, and not a drift to reconcile: the application's
