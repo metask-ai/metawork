@@ -3528,7 +3528,6 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
     if (
       failed + unfinished > toolCount ||
       (!thinking && (thinkingElapsedMs !== "0" || !toolCount)) ||
-      toolCount > 20 ||
       (lastTool === null) !== (toolCount === 0) ||
       (lastTool &&
         (!belongs(lastTool) || (lastTool.state === "failed" && !failed)))
