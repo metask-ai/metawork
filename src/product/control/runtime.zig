@@ -33592,6 +33592,21 @@ const McpCooldownControlHarness = struct {
         empty_manifest_owned = false;
         self.agent.control = &self.control;
         self.control.agent_runtime.* = self.agent.port();
+        // initTestRuntimeWithLimits registers a synthetic "/tmp/metawork-test"
+        // workspace root; keep turn-start reads asynchronous while avoiding
+        // disk errors on that non-existent path.
+        const TurnStartStub = struct {
+            fn probe(_: ?*anyopaque, _: std.Io, _: []const u8) anyerror!void {}
+            fn discover(_: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, _: []const u8, _: ?[]const u8) anyerror!@import("metawork_product_skill").sources.Discovery {
+                return .{ .allocator = allocator, .default_user = .missing, .default_workspace = .missing };
+            }
+            fn project(_: ?*anyopaque, _: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?product_instructions.Observation, _: ?product_instructions.Fingerprint, _: bool) anyerror!product_instructions.SourceResult {
+                return .{ .observation = .absent, .outcome = .absent };
+            }
+        };
+        self.control.turn_start_reads.ops.probe_fn = TurnStartStub.probe;
+        self.control.turn_start_reads.ops.discover_fn = TurnStartStub.discover;
+        self.control.turn_start_reads.ops.project_fn = TurnStartStub.project;
 
         const mcp = if (self.control.mcp) |*value| value else return error.TestUnexpectedResult;
         self.previous_executor = mcp.ports.executor;
