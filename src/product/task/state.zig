@@ -1007,6 +1007,8 @@ pub const InputWaitReason = enum {
     models_catalog_loading,
     catalog_loading,
     metask_authorization_recovering,
+    /// Nobody knows yet whether the Task's directory is still there.
+    workspace_checking,
 };
 
 // Fixed message metadata is charged to the shared projection budget. Its
@@ -1289,6 +1291,16 @@ pub const CheckpointAnchor = enum {
     available,
     blob_missing,
     blob_mismatch,
+
+    /// What a failed read of the blob says of it: null when it says nothing,
+    /// because the blob could not be read just now.
+    pub fn ofFailure(err: anyerror) ?CheckpointAnchor {
+        return switch (err) {
+            error.BlobMissing => .blob_missing,
+            error.BlobMismatch => .blob_mismatch,
+            else => null,
+        };
+    }
 };
 
 pub const CheckpointAttempt = enum {

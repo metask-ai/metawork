@@ -28,6 +28,8 @@ pub fn advance(self: *Runtime) void {
     if (self.shutting_down) return;
     var last: u64 = 0;
     while (self.task_runtime.nextSharedTask(last)) |task_id| : (last = task_id) {
+        // Opened now, it would fail, and give back the message that waits.
+        if (self.workspace.checking(self.task_runtime.taskWorkspaceId(task_id) orelse continue, self.task_runtime.taskWorkspaceEpoch(task_id) orelse continue)) continue;
         // Each answer leads to at most a few more that are known at once.
         for (0..max_immediate) |_| switch (self.task_runtime.takeSharingDue(task_id, nowMs(self))) {
             .none => break,

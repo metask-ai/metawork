@@ -2851,6 +2851,12 @@ const Rig = struct {
     /// Sends one turn that cannot take place, and waits until it is given back:
     /// it must be, with a reason, and no Run may have begun.
     fn sayInVain(self: *Rig, task_id: u64, text: []const u8) !Shown {
+        try std.testing.expectEqual(.shared_conversation_unavailable, try self.sayRefused(task_id, text));
+        return self.task(task_id).shared_shown orelse error.NothingShown;
+    }
+
+    /// Sends a message that starts no Run and comes back. Why.
+    fn sayRefused(self: *Rig, task_id: u64, text: []const u8) !state.SendInputReason {
         const before = latestRun(self.task(task_id));
         var operation: [48]u8 = undefined;
         const operation_id = try std.fmt.bufPrint(&operation, "send-{d}-{x}", .{ task_id, std.hash.Wyhash.hash(0, text) });
@@ -2863,9 +2869,8 @@ const Rig = struct {
             const current = self.task(task_id);
             try std.testing.expectEqual(before, latestRun(current));
             for (current.input_submissions.items) |*submission| if (submission.state == .failed and std.mem.eql(u8, submission.submission.operationId(), operation_id)) {
-                try std.testing.expectEqual(.shared_conversation_unavailable, submission.reason.?);
                 try std.testing.expectEqualStrings(text, submission.input.text.value);
-                return current.shared_shown orelse error.NothingShown;
+                return submission.reason.?;
             };
             if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) {
                 std.debug.print("the message is still waiting: operation {any}; the conversation: {any}\n", .{ current.runtime.active_operation, current.sharing });
@@ -5095,11 +5100,16 @@ test "a shared Task whose checkpoint is gone goes on from the shared copy, and o
     const lost = std.mem.trim(u8, options.conversation_lost, "{}\r\n");
     const buffer = try allocator.alloc(u8, 1024 * 1024);
     defer allocator.free(buffer);
+    // The start reads neither: each finds it out when it goes on.
     for ([_]u64{ shared, alone }) |task_id| {
-        try std.testing.expectEqual(.blob_missing, rig.task(task_id).durable.checkpoint_anchor);
+        try std.testing.expectEqual(.available, rig.task(task_id).durable.checkpoint_anchor);
         const view = try rig.host.control.writeViewFixture(buffer, .{ .task_id = task_id });
-        try std.testing.expectEqual(task_id == alone, std.mem.indexOf(u8, view, lost) != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, lost) == null);
     }
+    try std.testing.expectEqual(.checkpoint_unavailable, try rig.sayRefused(alone, "Turn 03"));
+    try std.testing.expectEqual(.blob_missing, rig.task(alone).durable.checkpoint_anchor);
+    const view = try rig.host.control.writeViewFixture(buffer, .{ .task_id = alone });
+    try std.testing.expect(std.mem.indexOf(u8, view, lost) != null);
     try rig.say(shared, "Turn 03");
     try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03" });
 }

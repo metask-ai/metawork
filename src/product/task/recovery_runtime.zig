@@ -622,6 +622,7 @@ pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job
     // resolve it, or transfer the barrier to Control during shutdown;
     // Control declines all retirement while shutting down.
     std.debug.assert(job.binding_commit != .pending and job.binding_commit != .outcome_unknown);
+    markLostCheckpoint(task, job, settling);
     if (job.attempt.checkpoint) |record| retireUnusedRecoveryCheckpoint(self, task, record, settling);
     if (job.outcome == .baseline) retireUnusedRecoveryCheckpoint(self, task, job.outcome.baseline, settling);
     if (job.rebind) |*rebind| {
@@ -963,6 +964,23 @@ pub fn syncRebindPreparation(self: *Runtime, task: *task_state.Task, job: *recov
     }
 }
 
+/// Marks the Task whose restore ended because the checkpoint it still names is
+/// gone or damaged. Nothing else reads that file while MetaWork runs, so
+/// without the mark every message to the Task would fail for a reason that is
+/// not this.
+fn markLostCheckpoint(task: *task_state.Task, job: *const recovery_job.Job, settling: *Settling) void {
+    const anchor: task_state.CheckpointAnchor = switch (job.failure() orelse return) {
+        .checkpoint_missing => .blob_missing,
+        .checkpoint_mismatch => .blob_mismatch,
+        else => return,
+    };
+    const read = if (job.attempt.checkpoint) |*record| record else return;
+    const named = if (task.durable.checkpoint) |*record| record else return;
+    if (!checkpointIdentityEqual(named.blob, read.blob)) return;
+    task.durable.checkpoint_anchor = anchor;
+    settling.sync.durable_changed = true;
+}
+
 /// One transition of a restore whose job finished, against what the owners
 /// answered a moment ago (`settling.check`). The next step reacquires the
 /// job: finishing recovery destroys it, and enqueuing transfers its state to
@@ -1265,14 +1283,6 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
         } else if (job.failure()) |failure| {
             task.runtime.last_restore_failure = failure;
             switch (failure) {
-                .checkpoint_missing => {
-                    task.durable.checkpoint_anchor = .blob_missing;
-                    settling.sync.durable_changed = true;
-                },
-                .checkpoint_mismatch => {
-                    task.durable.checkpoint_anchor = .blob_mismatch;
-                    settling.sync.durable_changed = true;
-                },
                 .checkpoint_io => {
                     task.durable.checkpoint_attempt = .io_failed;
                     settling.sync.durable_changed = true;
