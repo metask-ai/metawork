@@ -1,49 +1,23 @@
 # AGENTS.md
 
-本文件适用于整个 MetaWork 仓库。它只定义执行入口、真源路由和仓库级不可绕过 Gate，不替代产品、架构、合同或验证规范，也不镜像当前实现状态。
+本文件适用于整个 MetaWork 仓库，只写开工方法和不可绕过的规则。
 
 ## 开始工作前
 
-先检查工作树并保留用户已有改动，再定位并读取与当前任务直接相关的真源章节。只有当变更影响整份文档的 owner、跨章节不变量或稳定格式时才需要阅读全文；只有规范性合同发生变化时才同步更新真源。涉及多个独立合同时才读取和修改多份真源。
+先检查工作树并保留用户已有改动。按[功能索引](docs/index.md)找到本次涉及的章节，只读这些，不通读整份文档。
 
-| 触及或修改的范围 | 真源 |
-| --- | --- |
-| release version、产品 identity 与 Bridge command allowlist | [`app.zon`](app.zon) |
-| 产品对象、能力是否存在、用户可观察行为与范围 | [产品需求](docs/requirements.md) |
-| 已开放能力的 UI、交互、视觉、响应式与呈现 gate | [UI 设计规范](docs/ui-design.md) |
-| 顶层 owner、依赖原则、进程、故障域与安全边界 | [高层架构](docs/architecture.md) |
-| 运行日志格式、隐私、保留与进程关联 | [日志合同](docs/logging.md) |
-| 本机保存数据的分类、位置、格式、恢复与删除规则 | [数据存储规范](docs/data-storage.md) |
-| Foundation `fs` 族的落盘、独占、清扫、不跟随链接、目录锁与名字规则 | [文件系统合同](docs/filesystem.md) |
-| Product 跨对象事务、并发、恢复及其与 Agent 的协作 | [Product 架构](docs/product-architecture.md) |
-| Account 状态、事务、Metask 合同、持久化、并发与恢复 | [Account 架构](docs/account-architecture.md) |
-| Renderer Bridge wire、command、event、Snapshot 与 transport 语义 | [Renderer Bridge 合同](docs/renderer-bridge-contract.md) |
-| module root、目录 owner 与代码依赖映射 | [工程结构与所有权](docs/project-structure.md) |
-| MetaWork 对 AgentCore Session、工具、Skill、Permission 与生命周期的产品消费 | [AgentCore 集成契约](docs/agentcore-integration.md) |
-| AgentCore binary ABI 与 bundle 接受语义 | [AgentCore ABI v1 合同](docs/agentcore-abi-v1.md) |
-| AgentCore target-specific exact artifact identity | `package-lock.json` |
-| Agent-owned Completion、Provider codec、Transport 与取消 | [Completion 架构](docs/completion-architecture.md) |
-| Storage SQL contract、backend、limits、migration 与 lifecycle | [Storage 架构](docs/storage-architecture.md) |
-| 跨平台发布顺序、正式产物交付与更新清单发布 | [发布流程](docs/release.md) |
-| macOS 构建、签名、公证与分发合同 | [macOS 分发](docs/macos-distribution.md) |
-| Windows 安装器、Authenticode 与分发合同 | [Windows 分发](docs/windows-distribution.md) |
-| 过渡兼容的规则、登记与删除条件 | [过渡兼容](docs/transition-compatibility.md) |
-| 测试归属、验证入口、长期证据与未闭合能力 | [验证规范](docs/validation.md) |
-
-`README.md` 只负责项目入口和快速开始，不是规范。
+版本、产品身份和 Bridge 命令白名单以 `app.zon` 为准，AgentCore 平台包以 `package-lock.json` 为准。
 
 ## 文档更新门槛
 
-文档只定义跨实现必须长期成立的合同、不变量、owner 边界和验证责任。以下变化必须更新对应真源：
+默认不改文档。只有下面这些长期约定新增、改变或失效时，才更新对应的一处：
 
-- 用户可观察的产品对象、能力、行为、范围、交互或呈现 gate 发生变化；
-- public API、wire contract、持久化格式、外部集成合同、ABI 接受政策或稳定 artifact 格式发生变化；
-- owner、依赖方向、进程或故障域、安全、并发、生命周期或恢复不变量发生变化；
-- 支持平台、分发承诺、验证责任、标准入口、长期证据结论或已登记能力缺口发生变化。
+- 用户承诺、产品范围和必须保持的交互行为。
+- 模块职责、依赖方向、安全、并发、生命周期和恢复规则。
+- 对外接口、跨模块协议、持久化格式、兼容、平台和分发承诺。
+- 验证责任、标准入口和未闭合的能力缺口。
 
-实现修复、同一 owner 内部重构、普通测试调整，以及不改变合同的 artifact rebuild、commit、checksum、lock 或 bundle refresh 不要求修改规范文档。当前路径、数量、hash、覆盖明细和实现进度等机器可判定事实由唯一代码、类型、manifest、lock、生成输入或测试拥有；具有外部语义的 identifier、wire name 和 version policy 仍由对应合同定义。阶段计划、迁移过程和一次性 probe 不进入规范，除非用户明确要求建立 decision record。用户明确建立的 decision record 以文档路径作为稳定身份；只有用户明确批准 supersede 时才能替换其语义，并须同步修正全部引用。普通计划、复盘和实施记录不因标记为“最终”或“待实施”自动成为 decision record。
-
-普通实现允许零文档修改；单一合同变化通常只修改一份真源。其他文档只链接唯一真源，不复制需要同步维护的摘要。发现既有非规范性实现镜像时不要继续机械同步；若清理不在当前任务范围，应向用户报告，只有文档治理或相关合同清理本身属于当前任务时才删除或改写。
+只写规则、必要的例外和看不出来的原因。代码、类型、配置或测试已经表达的内容不写，尺寸、文案、状态名和实施过程也不写。旧文档里复述代码的句子不必跟着改，已经不对的直接删掉。
 
 ## 工作方式
 
@@ -54,6 +28,13 @@
 - 机器 identifier、外部路径、symbol 和 wire name 保持精确；产品文字使用 MetaWork、Metask 和 Metask AgentCore。
 - 同一事实只在一份 source of truth 中定义。机器可判定事实优先由唯一机器真源拥有；散文只定义其外部语义、约束和理由。
 - feature、fix、refactor、test 或 artifact refresh 默认不修改本文件。只有仓库级执行政策、真源路由或不可绕过 Gate 本身变化时才修改；修改必须能说明它为何适用于未来无关任务，以及为何不能由机器 guard 或领域真源承担。
+
+## 提交与 PR
+
+- PR 默认用 squash 合并，标题和正文会成为 `main` 上的提交标题和说明，按提交说明来写。
+- 标题用 Conventional Commits，写清带来什么变化。
+- 正文只写问题、改动、验证，先说结论，控制在 20 行以内。详细的测试记录、取舍和给评审的说明写在 PR 评论里。
+- 叠在其他 PR 上的 PR，或每个提交都要单独保留的大改动，可以用普通合并，合并前说明原因。
 
 ## 不可绕过的 Gate
 
