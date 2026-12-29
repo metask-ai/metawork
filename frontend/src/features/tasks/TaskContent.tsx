@@ -16,8 +16,8 @@ import {
 } from "./reply-files.ts";
 import {
   ReplyMarkdown,
+  type ReplyFileLink,
   type ReplyLocalLinks,
-  type ReplyReference,
 } from "./ReplyMarkdown.tsx";
 import { useSelectionQuoteMenu } from "./SelectionQuoteMenu.tsx";
 import {
@@ -61,7 +61,7 @@ import {
 } from "./conversation-rail.ts";
 import type {
   WaitingInputView,
-  FileReferenceView,
+  RunFileLink,
   MediaTarget,
   MessageIdentity,
   PendingUi,
@@ -833,12 +833,6 @@ type TaskContentProps = {
     name: string,
     opener: HTMLButtonElement,
   ) => void;
-  onPreviewFile: (
-    taskId: string,
-    runId: string,
-    reference: FileReferenceView,
-    opener: HTMLButtonElement,
-  ) => void;
   /** Reads a Run's Tool records page by page for its execution details. */
   loadRunTools?: RunToolsLoader;
   /** The snapshot's security epoch; Tool pages from another one are dropped. */
@@ -903,7 +897,6 @@ export function TaskContent({
   onOpenConnectors: onOpenConnectorsProp,
   connectorNames = noConnectorNames,
   metaskPages,
-  onPreviewFile: onPreviewFileProp,
   loadRunTools,
   securityEpoch,
   runToolsCache,
@@ -935,7 +928,6 @@ export function TaskContent({
   const onOpenSettings = useEventCallback(onOpenSettingsProp);
   const onOpenConnectors = useEventCallback(onOpenConnectorsProp);
   const onShowOutputs = useEventCallback(onShowOutputsProp);
-  const onPreviewFile = useEventCallback(onPreviewFileProp);
   const onPreviewWorkspaceFile = useEventCallback(onPreviewWorkspaceFileProp);
   const onOpenSentAttachment = useEventCallback(onOpenSentAttachmentProp);
   const onReviewFileChanges = useEventCallback(onReviewFileChangesProp);
@@ -2231,7 +2223,6 @@ export function TaskContent({
                 onOpenSettings={onOpenSettings}
                 onOpenConnectors={onOpenConnectors}
                 connectorNames={connectorNames}
-                onPreviewFile={onPreviewFile}
                 onReviewFileChanges={onReviewFileChanges}
                 loadFilePreview={loadFilePreview}
                 loadFileThumbnail={loadFileThumbnail}
@@ -2314,7 +2305,6 @@ type RunExchangeProps = Pick<
   | "onOpenSettings"
   | "onOpenConnectors"
   | "connectorNames"
-  | "onPreviewFile"
   | "onReviewFileChanges"
   | "loadFilePreview"
   | "loadFileThumbnail"
@@ -2401,7 +2391,6 @@ const RunExchange = memo(function RunExchange({
   onOpenSettings,
   onOpenConnectors,
   connectorNames = noConnectorNames,
-  onPreviewFile,
   onReviewFileChanges,
   loadFilePreview,
   loadFileThumbnail,
@@ -2654,22 +2643,33 @@ const RunExchange = memo(function RunExchange({
       />
     );
   const runLinks = runFileReferenceLinks(run);
-  const referenceLink = (reference: FileReferenceView): ReplyReference => ({
-    label: t("file_preview.open", { path: reference.displayPath }),
-    onOpen: (opener: HTMLButtonElement) =>
-      onPreviewFile(taskId, run.id, reference, opener),
-    file: menuFile(
-      {
-        kind: "reference",
-        taskId,
-        runId: run.id,
-        fileReferenceId: reference.id,
-      },
-      reference.displayPath,
-    ),
-  });
+  /** Opens by its path; the menu acts on the Run's reference, if it has one. */
+  const fileLink = (path: string, reference?: RunFileLink): ReplyFileLink => {
+    if (!onPreviewWorkspaceFile || !workspaceIdentity)
+      return {
+        unavailable: t("file_preview.link_unavailable.workspace_unavailable"),
+      };
+    return {
+      label: t("file_preview.open", { path }),
+      onOpen: (opener) => onPreviewWorkspaceFile(taskId, path, opener),
+      file: menuFile(
+        reference
+          ? {
+              kind: "reference",
+              taskId,
+              runId: run.id,
+              fileReferenceId: reference.id,
+            }
+          : { kind: "workspace", taskId, ...workspaceIdentity, path },
+        path,
+      ),
+    };
+  };
   const references = new Map(
-    [...runLinks].map(([text, reference]) => [text, referenceLink(reference)]),
+    [...runLinks].map(([text, reference]) => [
+      text,
+      fileLink(reference.path, reference),
+    ]),
   );
   const localLinks: ReplyLocalLinks = (destination) => {
     const link = resolveWorkspaceFileLink(destination, workspaceRoot ?? null);
@@ -2677,26 +2677,11 @@ const RunExchange = memo(function RunExchange({
       return {
         unavailable: t(`file_preview.link_unavailable.${link.reason}`),
       };
-    // The Run reference remains the identity for its exact path.
     const reference = runLinks.get(link.path);
-    if (reference?.displayPath === link.path) return referenceLink(reference);
-    if (!onPreviewWorkspaceFile || !workspaceIdentity)
-      return {
-        unavailable: t("file_preview.link_unavailable.workspace_unavailable"),
-      };
-    return {
-      label: t("file_preview.open", { path: link.path }),
-      onOpen: (opener) => onPreviewWorkspaceFile(taskId, link.path, opener),
-      file: menuFile(
-        {
-          kind: "workspace",
-          taskId,
-          ...workspaceIdentity,
-          path: link.path,
-        },
-        link.path,
-      ),
-    };
+    return fileLink(
+      link.path,
+      reference?.path === link.path ? reference : undefined,
+    );
   };
   const disclosureKey = `${taskId}:${run.id}`;
   const expandedToolIds =

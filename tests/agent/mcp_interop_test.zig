@@ -5449,7 +5449,8 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         std.testing.io,
         std.testing.allocator,
         .{
-            .max_sessions = 3,
+            // This case creates two extra Tasks to probe both cooldown edges.
+            .max_sessions = if (race == .rate_limit) 5 else 3,
             .mcp_input = &runtime_build.input.?,
         },
     );
@@ -5945,18 +5946,62 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         defer std.testing.allocator.free(rejected);
         try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, rejected, "\"direction\":\"rate_limited\""));
         const lists_before = std.mem.count(u8, rejected, "\"method\":\"tools/list\"");
-        refresh_timer.now_ms += 60_000;
-        for (0..10) |_| {
-            restarted_control.onMcpRefreshTimer();
-            _ = restarted_control.mcp.?.selectionForNewTask();
-        }
+        const generation_before = state.refresh_request_generation;
+        refresh_timer.now_ms += 59_999;
+        for (0..10) |_| restarted_control.onMcpRefreshTimer();
+        for (0..10) |_| _ = restarted_control.mcp.?.selectionForNewTask();
         const unavailable_task = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_control), null, null, .{ .interactive = null });
         try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .unavailable), try restarted_control.taskMcpAuthority(unavailable_task));
         try std.testing.expect(state.refresh_paused);
         try std.testing.expect(!restarted_control.mcp.?.hasRefreshJob());
+        try std.testing.expectEqual(generation_before, state.refresh_request_generation);
         const paused = try tmp.dir.readFileAlloc(std.testing.io, "product-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
         defer std.testing.allocator.free(paused);
+        try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, paused, "\"direction\":\"rate_limited\""));
         try std.testing.expectEqual(lists_before, std.mem.count(u8, paused, "\"method\":\"tools/list\""));
+
+        refresh_timer.now_ms += 1;
+        for (0..10) |_| restarted_control.onMcpRefreshTimer();
+        for (0..10) |_| _ = restarted_control.mcp.?.selectionForNewTask();
+        try std.testing.expect(!restarted_control.mcp.?.hasRefreshJob());
+        try std.testing.expectEqual(generation_before, state.refresh_request_generation);
+        const due_before_task = try tmp.dir.readFileAlloc(std.testing.io, "product-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+        defer std.testing.allocator.free(due_before_task);
+        try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, due_before_task, "\"direction\":\"rate_limited\""));
+        try std.testing.expectEqual(lists_before, std.mem.count(u8, due_before_task, "\"method\":\"tools/list\""));
+        const due_task = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_control), null, null, .{ .interactive = null });
+        try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .unavailable), try restarted_control.taskMcpAuthority(due_task));
+        try std.testing.expect(restarted_control.mcp.?.hasRefreshJob());
+        try std.testing.expectEqual(generation_before + 1, state.refresh_request_generation);
+        for (0..2000) |_| {
+            try restarted_control.drainAgentEvents();
+            restarted_control.syncLifecycle();
+            if (!restarted_control.mcp.?.hasRefreshJob() and state.refresh_failures == 6) break;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        } else return error.TestUnexpectedResult;
+        const cooldown_retry_ended_ms = refresh_timer.now_ms;
+        try std.testing.expectEqual(@as(u8, 6), state.refresh_failures);
+        try std.testing.expect(state.refresh_paused);
+        try std.testing.expectEqual(@as(u8, 1), state.refresh_pause_cooldown_failures);
+        const after_retry = try tmp.dir.readFileAlloc(std.testing.io, "product-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+        defer std.testing.allocator.free(after_retry);
+        try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, after_retry, "\"direction\":\"rate_limited\""));
+        try std.testing.expectEqual(lists_before + 1, std.mem.count(u8, after_retry, "\"method\":\"tools/list\""));
+        for (0..10) |_| restarted_control.onMcpRefreshTimer();
+        try std.testing.expect(!restarted_control.mcp.?.hasRefreshJob());
+        try std.testing.expectEqual(generation_before + 1, state.refresh_request_generation);
+
+        refresh_timer.now_ms = cooldown_retry_ended_ms + 299_999;
+        const before_next_cooldown = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_control), null, null, .{ .interactive = null });
+        try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .unavailable), try restarted_control.taskMcpAuthority(before_next_cooldown));
+        try std.testing.expect(state.refresh_paused);
+        try std.testing.expectEqual(@as(u8, 1), state.refresh_pause_cooldown_failures);
+        try std.testing.expect(!restarted_control.mcp.?.hasRefreshJob());
+        try std.testing.expectEqual(generation_before + 1, state.refresh_request_generation);
+        const before_explicit = try tmp.dir.readFileAlloc(std.testing.io, "product-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+        defer std.testing.allocator.free(before_explicit);
+        try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, before_explicit, "\"direction\":\"rate_limited\""));
+        try std.testing.expectEqual(lists_before + 1, std.mem.count(u8, before_explicit, "\"method\":\"tools/list\""));
         try tmp.dir.deleteFile(std.testing.io, "publication.rate_limit");
         try restarted_control.refreshMcpCatalog();
         for (0..2000) |_| {
@@ -5967,6 +6012,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         } else return error.TestUnexpectedResult;
         try std.testing.expect(!state.refresh_paused);
         try std.testing.expectEqual(@as(u8, 0), state.refresh_failures);
+        try std.testing.expectEqual(@as(u8, 0), state.refresh_pause_cooldown_failures);
         try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .unavailable), try restarted_control.taskMcpAuthority(unavailable_task));
         const recovered_task = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, try product_control.TestSupport.fixtureModelSelection(&restarted_control), null, null, .{ .interactive = null });
         try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try restarted_control.taskMcpAuthority(recovered_task));

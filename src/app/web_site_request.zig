@@ -1,11 +1,11 @@
 //! The rules one request to a local web site is held to, and the response
-//! heads it gets (docs/architecture.md, HTML 成果). Pure: the bytes of a
-//! request head go in, a decision comes out; `web_site.zig` acts on it.
+//! heads it gets. Pure: the bytes of a request head go in, a decision comes
+//! out; `web_site.zig` acts on it.
 //!
 //! The site serves one folder, or one file, on `127.0.0.1` to the
 //! default browser and the Task panel's web pages, and guards it only
-//! against other web pages (docs/product-architecture.md,
-//! 工作区文件打开): the Host must be this listener, a request another site
+//! against other web pages (docs/product-architecture.md §4.3,
+//! 打开文件和网页): the Host must be this listener, a request another site
 //! starts is refused unless it is a top-level navigation, nothing answers
 //! with CORS, and only the listed static types are served.
 const std = @import("std");

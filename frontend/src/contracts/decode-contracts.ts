@@ -251,6 +251,7 @@ import {
   type TaskReasoningEffortResult,
   type ToolView,
   type FileReferenceView,
+  type RunFileLink,
   type FileDescriptionResult,
   type DocumentMediaType,
   type FilePreviewResponse,
@@ -2189,12 +2190,22 @@ function decodePresentationAnchor(value: unknown, path: string) {
     ),
   };
 }
+const fileReferenceFields = ["id", "title", "displayPath"];
 function decodeFileReference(value: unknown, path: string): FileReferenceView {
-  const item = object(value, path, ["id", "title", "displayPath"]);
+  return fileReference(object(value, path, fileReferenceFields), path);
+}
+function fileReference(item: JsonObject, path: string): FileReferenceView {
   return {
     id: stringValue(item.id, `${path}.id`),
     title: stringValue(item.title, `${path}.title`),
     displayPath: stringValue(item.displayPath, `${path}.displayPath`),
+  };
+}
+function decodeRunFileLink(value: unknown, path: string): RunFileLink {
+  const item = object(value, path, [...fileReferenceFields, "path"]);
+  return {
+    ...fileReference(item, path),
+    path: stringValue(item.path, `${path}.path`),
   };
 }
 export function decodeWorkspaceDirectory(
@@ -3650,7 +3661,7 @@ function decodeRunFileReferences(
   path: string,
 ): RunFileReferences {
   const item = object(value, path, ["links", "linksComplete"]);
-  const links = arrayValue(item.links, `${path}.links`, decodeFileReference);
+  const links = arrayValue(item.links, `${path}.links`, decodeRunFileLink);
   const paths = new Set<string>();
   for (const reference of links) {
     if (reference.displayPath === "")

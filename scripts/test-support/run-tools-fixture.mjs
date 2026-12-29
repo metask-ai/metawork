@@ -142,7 +142,7 @@ export function withToolSummary(run) {
   for (const { reference } of candidates) {
     if (seen.has(reference.displayPath)) continue;
     seen.add(reference.displayPath);
-    links.push(reference);
+    links.push({ ...reference, path: reference.path ?? reference.displayPath });
   }
   // Records listed by the fixture decide the summary; otherwise keep the
   // Host's. The listed records stay on the object for the page cache.

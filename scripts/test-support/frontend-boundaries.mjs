@@ -6,7 +6,7 @@
 // scripts/frontend-boundaries.test.mjs go through the same function.
 //
 // Layer names are the directory names, whose owners
-// docs/project-structure.md §2 defines. A rename that forgets this table
+// docs/architecture.md §8 defines. A rename that forgets this table
 // fails R1 on every file it moved, instead of the rules going quiet.
 // services/react/ is a layer of its own: the only part of services/ that may
 // use React. stores/react/ is the same for stores/: the React binding of the

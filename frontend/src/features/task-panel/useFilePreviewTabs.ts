@@ -38,17 +38,6 @@ const unreadable: FilePreview = {
   redacted: false,
 };
 
-function fileId(tab: TaskPanelFileTab): string {
-  switch (tab.kind) {
-    case "preview":
-      return tab.referenceId;
-    case "output":
-      return tab.outputId;
-    case "workspace":
-      return tab.path;
-  }
-}
-
 function release(resource: FilePreviewTabState | undefined) {
   if (!resource || resource.kind === "loading") return;
   resource.preview.release?.();
@@ -205,10 +194,8 @@ export function useFilePreviewTabs(
     }));
   }
   function open(tab: TaskPanelFileTab) {
-    const target = taskPanelFileTarget(tab);
-    if (!target) return;
-    void read(tab.tabId, target, {
-      id: fileId(tab),
+    void read(tab.tabId, taskPanelFileTarget(tab), {
+      id: tab.path,
       title: tab.title,
       displayPath: tab.displayPath,
     });

@@ -84,7 +84,7 @@ pub const ExecutionIdentity = struct {
     model: []const u8,
 };
 
-pub const FileLocatorKind = enum { workspace_path, absolute_path, uri };
+pub const FileLocatorKind = task_state.FileReferenceLocatorKind;
 pub const FilePosition = struct { line: u64, column: u64 };
 pub const FileRange = struct { start: FilePosition, end: FilePosition };
 pub const FileReference = struct {
@@ -1146,6 +1146,7 @@ pub const ProjectionEffects = struct {
     text: task_view.TextProjection,
     output_path_validator: ?*const fn ([]const u8) error{InvalidOutputPath}!void = null,
     file_open: ?task_view.FileOpen = null,
+    file_reference_paths: task_view.FileReferencePaths,
     catalog: task_view.CatalogProjection,
     max_pending_ui_json_bytes: usize,
     /// The Office component's facts, for the card of the Task's request.
@@ -3292,9 +3293,11 @@ pub const Runtime = struct {
         for (self.tasks) |entry| if (entry) |task| try out.append(allocator, task.durable.id);
     }
 
+    /// Whether the Task still reads the files of a Workspace. That its Session
+    /// closes changes nothing: an idle one is let go while its Task stays open.
     pub fn workspaceFileTaskMatches(self: *const Runtime, task_id: u64, workspace_id: u64) bool {
         const task = self.findConst(task_id) orelse return false;
-        return task.deletion == .idle and !task.runtime.close_requested and task.durable.workspace_id == workspace_id;
+        return task.deletion == .idle and task.durable.workspace_id == workspace_id;
     }
 
     pub fn runAdmissionFacts(self: *const Runtime, task_id: u64) error{ UnknownTask, TaskClosing }!struct {
@@ -3737,11 +3740,7 @@ pub const Runtime = struct {
                     .title = reference.title,
                     .display_path = reference.display_path,
                     .kind = reference.kind,
-                    .locator_kind = switch (reference.locator_kind) {
-                        .workspace_path => .workspace_path,
-                        .absolute_path => .absolute_path,
-                        .uri => .uri,
-                    },
+                    .locator_kind = reference.locator_kind,
                     .locator = reference.locator,
                     .range = if (reference.range) |range| .{
                         .start = .{ .line = range.start.line, .column = range.start.column },
@@ -6457,7 +6456,7 @@ pub const Runtime = struct {
                 if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
                 effects.fileOpen(external),
                 self.allocator,
-                self.allocator,
+                .{ .scratch = self.allocator, .paths = effects.file_reference_paths },
             );
         }
         writer.writeAll("]}") catch return error.SnapshotTooLarge;
@@ -6527,7 +6526,7 @@ pub const Runtime = struct {
             .pending_ui = .{ .context = &pending_ui_context, .write_fn = writePendingUiProjection },
             .run_start = start,
             .run_end = end,
-            .file_references = self.allocator,
+            .file_references = .{ .scratch = self.allocator, .paths = effects.file_reference_paths },
         });
         // The card of the Task's Office request, under the Run that raised
         // it. Continuing is a message: what would refuse one refuses it.
@@ -8776,7 +8775,7 @@ pub fn hasWaitingInputs(task: *const task_state.Task) bool {
 
 /// A message the user inserted into this Run that has not joined it yet:
 /// it may still change what the Run does. A message queued for the next Run
-/// does not (docs/product-architecture.md §2.2).
+/// does not (docs/product-architecture.md §3).
 pub fn hasInsertingInputs(task: *const task_state.Task, run_id: u64) bool {
     for (task.input_submissions.items) |record| if (record.state == .waiting and record.delivery.insertsInto(run_id)) return true;
     return false;

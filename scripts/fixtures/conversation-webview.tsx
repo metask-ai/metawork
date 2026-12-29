@@ -255,7 +255,6 @@ function render(stage: string) {
           fileChangesEnabled={false}
           outputsEnabled={false}
           webLink={{ open() {} } as never}
-          onPreviewFile={() => {}}
           loadFilePreview={loadFilePreview as never}
           onReviewFileChanges={() => {}}
           onRespond={() => {}}

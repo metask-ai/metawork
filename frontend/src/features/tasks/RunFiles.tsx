@@ -284,8 +284,7 @@ function OutputCard({
           available: result === undefined || ready,
         })}
         onOpen={
-          // A video plays under its output identity, never in a tab by path.
-          result?.state === "ready" && result.file.kind !== "video" && onOpen
+          ready && onOpen
             ? (opener) => onOpen(output.displayPath, opener)
             : undefined
         }

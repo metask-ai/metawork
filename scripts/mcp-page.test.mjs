@@ -3165,3 +3165,65 @@ test("MCP acceptance can submit connection test on a disabled saved server", asy
     { container: document.body },
   );
 });
+
+test("MCP page disables affected controls and shows reconnecting/refreshing during background auto-retry", () => {
+  render(
+    pageElement({
+      availability: "ready",
+      managementHealth: "ready",
+      operation: "refreshing",
+      authorizationOperation: { kind: "idle" },
+      desiredGeneration: "4",
+      runtimeAlignment: "current",
+      redacted: false,
+      servers: [
+        {
+          ...servers[0],
+          canAuthorize: false,
+          desiredEnabled: true,
+          runtimeStatus: "disconnected",
+          connectionRecovery: "reconnecting",
+          newTaskAccess: "unavailable",
+        },
+        {
+          ...servers[1],
+          canAuthorize: false,
+        },
+      ],
+    }),
+  );
+  const refreshButton = screen.getByRole("button", { name: "Refreshing…" });
+  assert.equal(refreshButton.disabled, true);
+  assert.equal(refreshButton.getAttribute("aria-busy"), "true");
+  assert.equal(
+    screen.getByRole("button", { name: "Add manually" }).disabled,
+    true,
+  );
+  assert.equal(
+    screen
+      .getByRole("switch", { name: /GitHub/ })
+      .getAttribute("aria-disabled"),
+    "true",
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
+  const dialog = within(screen.getByRole("dialog", { name: "GitHub" }));
+  dialog.getByText(/reconnecting automatically/i);
+  assert.equal(
+    dialog.getByRole("button", { name: "Reconnect now" }).disabled,
+    true,
+  );
+  assert.equal(
+    dialog.getByRole("button", { name: "Edit connection" }).disabled,
+    true,
+  );
+  assert.equal(
+    dialog.getByRole("button", { name: "Delete connector" }).disabled,
+    true,
+  );
+  fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+
+  fireEvent.click(screen.getByRole("button", { name: /Notion/ }));
+  const oauthDialog = within(screen.getByRole("dialog", { name: "Notion" }));
+  assert.equal(oauthDialog.queryByRole("button", { name: /Sign in/i }), null);
+});

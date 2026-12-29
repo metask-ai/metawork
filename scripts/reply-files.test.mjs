@@ -649,7 +649,14 @@ test("a file is referenced only while the interface still shows it", () => {
         id: "7",
         outputs: [output("a", "a.md"), output("h", "", { redacted: true })],
         fileReferences: {
-          links: [{ id: "file-3-1-1-1", title: "", displayPath: "a.md" }],
+          links: [
+            {
+              id: "file-3-1-1-1",
+              title: "",
+              displayPath: "a.md",
+              path: "a.md",
+            },
+          ],
           linksComplete: true,
         },
       },
@@ -1172,6 +1179,22 @@ test("a reply shows each output by its kind at once and asks only about cards an
   const old = screen.getByRole("button", { name: "Preview results/old.txt" });
   assert.ok(old.closest(".reply-media-tile"));
   assert.equal(old.getAttribute("style"), null);
+});
+
+test("a card whose file holds an MP4 by now opens it", async () => {
+  const { handler } = handlerFixture();
+  const opened = [];
+  render(
+    filesView(handler, {
+      outputs: [output("text", "results/notes.md")],
+      describe: async () => described.video,
+      onOpen: (path) => opened.push(path),
+    }),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: /^Preview notes\.md/ }),
+  );
+  assert.deepEqual(opened, ["results/notes.md"]);
 });
 
 // The Host's reduced image of a large original: its own pixels, and the
@@ -2052,13 +2075,10 @@ test("a file in the tree opens the same menu and a directory opens none", async 
 
 const panelTabs = [
   {
-    kind: "preview",
     tabId: "preview",
-    taskId: "3",
-    runId: "7",
-    referenceId: "file-3-1-1-1",
     title: "a.md",
     displayPath: "a.md",
+    ...workspaceTarget("a.md"),
   },
   {
     tabId: "workspace",
@@ -2069,10 +2089,10 @@ const panelTabs = [
   { kind: "review", tabId: "review", taskId: "3", runId: "7" },
   { kind: "outputs", tabId: "outputs", taskId: "3" },
 ];
-const panelFile = (tab) => {
-  const target = taskPanelFileTarget(tab);
-  return target && menuFile(target, tab.displayPath);
-};
+const panelFile = (tab) =>
+  tab.kind === "workspace"
+    ? menuFile(taskPanelFileTarget(tab), tab.displayPath)
+    : null;
 const panel = (props = {}, children = null) =>
   createElement(
     TaskPanel,
@@ -2111,7 +2131,7 @@ test("the tab of a file opens its menu and a tab of no one file opens none", asy
     await waitFor(() => assert.ok(!screen.queryByRole("menu")));
     targets.push(calls.at(-1).target);
   }
-  assert.deepEqual(targets, [reference, workspaceTarget("b.md")]);
+  assert.deepEqual(targets, [workspaceTarget("a.md"), workspaceTarget("b.md")]);
   for (const name of ["Review changes", "Delivered files"]) {
     fireEvent.contextMenu(tab(name));
     assert.ok(!screen.queryByRole("menu"));

@@ -46,9 +46,13 @@ export type FilePreviewViewState = {
 };
 function PreviewedVideo({
   video,
+  name,
+  file,
   onFailure,
 }: {
   video: FilePreviewPlayback;
+  name: string;
+  file: MenuFile | null;
   onFailure: () => void;
 }) {
   const { t } = useI18n();
@@ -64,7 +68,7 @@ function PreviewedVideo({
       className="task-panel-preview-video"
       src={video.src}
       ref={attach}
-      aria-label={t("video_preview.label")}
+      aria-label={name}
       controls
       playsInline
       preload="metadata"
@@ -75,6 +79,8 @@ function PreviewedVideo({
         onFailure();
       }}
     />
+  ) : file ? (
+    <UnshownFile file={file} reason="video_preview.failed" />
   ) : (
     <p role="status">{t("video_preview.failed")}</p>
   );
@@ -226,6 +232,8 @@ export function FilePreviewView({
     return parseDelimitedTable(state.selected.displayPath, preview.content);
   }, [ready, state.preview, state.selected.displayPath]);
   const rendered = markdown || rows !== null;
+  const name =
+    state.selected.displayPath.split("/").at(-1) || state.selected.displayPath;
   const shownInPlace =
     state.preview?.image ??
     state.preview?.video ??
@@ -308,16 +316,15 @@ export function FilePreviewView({
               <PreviewedVideo
                 key={state.preview.video.src}
                 video={state.preview.video}
+                name={name}
+                file={file}
                 onFailure={() => state.preview?.release?.()}
               />
             ) : state.preview.audio ? (
               <PreviewedAudio
                 key={state.preview.audio.src}
                 audio={state.preview.audio}
-                name={
-                  state.selected.displayPath.split("/").at(-1) ||
-                  state.selected.displayPath
-                }
+                name={name}
                 file={file}
                 onFailure={() => state.preview?.release?.()}
               />

@@ -1571,7 +1571,7 @@ test "Control permission reviewer scrubs decoded arguments for builtin MCP and H
     }
 }
 
-// S13 table (docs/product-architecture.md §2.2): a request
+// S13 table (docs/product-architecture.md §3): a request
 // whose arguments name a known credential where it cannot be redacted (a
 // key) is never sent to the reviewer, and goes to the person. Since PR 6
 // its review log tells it apart from an unavailable reviewer
