@@ -5702,6 +5702,13 @@ test("execution logging owners only emit classified failures, identifiers and me
       "attempts",
     ],
     "host_tool.image_saved": ["task_id", "run_id", "answered_with", "attempts"],
+    "run.background_commands_stopped": [
+      "task_id",
+      "run_id",
+      "stopped",
+      "not_stopped",
+      "elapsed_ms",
+    ],
   };
   const seen = new Set();
   for (const file of [
