@@ -2,7 +2,7 @@
 
 本文写 Product 内部的规则：每份数据归谁、跨模块的事怎么一起成功或失败、怎么并发、怎么关闭、怎么保存和恢复。只写从代码里看不出来的约束和原因。
 
-用户能看到什么见[产品需求](requirements.md)，界面见 [UI 设计规范](ui-design.md)，接口见 [Renderer Bridge 合同](renderer-bridge-contract.md)，账号见 [Account 架构](account-architecture.md)，AgentCore 见 [AgentCore 集成契约](agentcore-integration.md)，进程和安全边界见[高层架构](architecture.md)，目录见[工程结构与所有权](project-structure.md)。
+用户能看到什么见[产品需求](requirements.md)，界面见 [UI 设计规范](ui-design.md)，接口见 [Renderer Bridge 合同](renderer-bridge-contract.md)，账号见 [Account 架构](account-architecture.md)，AgentCore 见 [AgentCore 集成契约](agentcore-integration.md)，进程、安全边界和源码目录见[高层架构](architecture.md)。
 
 ## 1. Owner 与事务模型
 
