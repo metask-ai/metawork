@@ -1849,34 +1849,51 @@ test("relative execution times handle minutes, hours, days and overdue admission
   }
 });
 
-test("the display countdown updates without a snapshot and clears its timer on unmount", async (ctx) => {
-  let now = 1_800_000_000_000;
-  let tick;
+test("each countdown changes on its own minute without a snapshot, and the timer ends with the page", async (ctx) => {
+  // Ten seconds before a whole minute, which only the first plan falls on.
+  const opened = 1_800_000_000_000 - 10_000;
+  let now = opened;
+  let timer;
   let cleared = false;
   ctx.mock.method(Date, "now", () => now);
-  ctx.mock.method(window, "setInterval", (callback, delay) => {
-    assert.equal(delay, 60_000);
-    tick = callback;
+  ctx.mock.method(window, "setTimeout", (callback, delay) => {
+    timer = { callback, delay };
     return 123;
   });
-  ctx.mock.method(window, "clearInterval", (id) => {
+  ctx.mock.method(window, "clearTimeout", (id) => {
     cleared = id === 123;
   });
-  const view = renderDom(
-    scheduledElement(
-      scheduleSnapshot({ nextRunAtUnixSeconds: String(now / 1000 + 5 * 60) }),
-    ),
-  );
-  assert.match(
-    document.querySelector(".scheduled-row-next").textContent,
-    /in 5 minutes/,
-  );
-  now += 60_000;
-  await act(() => tick());
-  assert.match(
-    document.querySelector(".scheduled-row-next").textContent,
-    /in 4 minutes/,
-  );
+  const snapshot = scheduleSnapshot({
+    nextRunAtUnixSeconds: String(opened / 1000 + 130),
+  });
+  snapshot.scheduledTasks.push({
+    ...structuredClone(snapshot.scheduledTasks[0]),
+    id: "9",
+    nextRunAtUnixSeconds: String(opened / 1000 + 167),
+  });
+  const view = renderDom(scheduledElement(snapshot));
+  for (const [at, shown, next] of [
+    [0, ["Runs in 3 minutes", "Runs in 3 minutes"], 10],
+    [10, ["Runs in 2 minutes", "Runs in 3 minutes"], 37],
+    [47, ["Runs in 2 minutes", "Runs in 2 minutes"], 23],
+    // The computer slept past a change.
+    [100, ["Runs in 1 minute", "Runs in 2 minutes"], 7],
+    [107, ["Runs in 1 minute", "Runs in 1 minute"], 23],
+    [130, ["Waiting to run", "Runs in 1 minute"], 37],
+    [167, ["Waiting to run", "Waiting to run"], 60],
+  ]) {
+    if (at > 0) {
+      now = opened + at * 1000;
+      await act(() => timer.callback());
+    }
+    const rows = [...document.querySelectorAll(".scheduled-row-next")];
+    assert.deepEqual(
+      rows.map((row) => row.textContent.replace(/^Next run\s*/, "")),
+      shown,
+      `${at} s`,
+    );
+    assert.equal(timer.delay, next * 1000, `${at} s`);
+  }
   view.unmount();
   assert.equal(cleared, true);
 });
