@@ -3576,6 +3576,7 @@ test("MCP management is capability-gated and identity checked", () => {
     applyFailureCount: 0,
     runtimeUncertain: false,
     runtimeTimeoutLimitMs: 120000,
+    closeWarning: null,
     authorizationOperation: { kind: "idle" },
     desiredGeneration: "1",
     runtimeAlignment: "current",

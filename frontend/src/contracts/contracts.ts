@@ -2832,6 +2832,7 @@ export const mcpDiagnosticValues = [
   "process_spawn_failed",
   "host_resources_unavailable",
   "process_stdio_closed",
+  "process_close_timed_out",
   "refresh_not_scheduled",
   "refresh_paused",
   "catalog_expired",
@@ -2956,6 +2957,7 @@ export type McpManagementView = {
   applyFailureCount: number;
   runtimeUncertain: boolean;
   runtimeTimeoutLimitMs: number;
+  closeWarning: { serverId: string; serial: string } | null;
   servers: {
     id: string;
     displayName: string;

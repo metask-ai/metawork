@@ -14,7 +14,8 @@
     "retainedMemberCount": 0,
     "applyFailureCount": 0,
     "runtimeUncertain": false,
-    "runtimeTimeoutLimitMs": 120000
+    "runtimeTimeoutLimitMs": 120000,
+    "closeWarning": null
   },
   "missing_desired": {
     "availability": "unavailable",
@@ -31,6 +32,7 @@
     "retainedMemberCount": 0,
     "applyFailureCount": 0,
     "runtimeUncertain": false,
-    "runtimeTimeoutLimitMs": 120000
+    "runtimeTimeoutLimitMs": 120000,
+    "closeWarning": null
   }
 }

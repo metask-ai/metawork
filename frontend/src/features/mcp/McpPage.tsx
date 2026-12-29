@@ -131,6 +131,8 @@ function recoveringAuthorization(server: McpServer) {
 }
 
 function serverNeedsAttention(server: McpServer, applying: boolean) {
+  if (server.desiredEnabled && server.diagnostic === "process_close_timed_out")
+    return true;
   if (!server.desiredEnabled) return false;
   if (server.connection === null) return true;
   if (server.approvalStatus === "unapproved") return true;
@@ -146,6 +148,8 @@ function serverNeedsAttention(server: McpServer, applying: boolean) {
 }
 
 function serverStateKey(server: McpServer, applying: boolean) {
+  if (server.diagnostic === "process_close_timed_out")
+    return "mcp.diagnostic.process_close_timed_out" as const;
   if (server.connection === null)
     return "mcp.detail.connection_unavailable" as const;
   if (server.approvalStatus === "unapproved")
@@ -658,6 +662,19 @@ export function McpPage({
     tone: "quiet" | "attention";
     text: string;
   } | null>(null);
+  const seenCloseWarning = useRef<string | null>(null);
+  const closeWarningServer = useRef<string | null>(null);
+
+  useEffect(() => {
+    const warning = management.closeWarning;
+    if (warning === null || warning.serial === seenCloseWarning.current) return;
+    seenCloseWarning.current = warning.serial;
+    closeWarningServer.current = warning.serverId;
+    setNotice({
+      tone: "attention",
+      text: t("mcp.diagnostic.process_close_timed_out"),
+    });
+  }, [management.closeWarning, t]);
 
   const visibleServers = useMemo(
     () => filterMcpServers(management.servers, query),
@@ -3162,6 +3179,11 @@ export function McpPage({
                         (result?.outcome === "saved" ||
                           result?.outcome === "saved_recovery_required")
                       ) {
+                        if (closeWarningServer.current === target.id)
+                          setNotice({
+                            tone: "attention",
+                            text: t("mcp.diagnostic.process_close_timed_out"),
+                          });
                         if (selected?.id === target.id) closePane();
                         else
                           window.requestAnimationFrame(() =>

@@ -377,6 +377,7 @@ const App = struct {
     mcp_budget: ?*mcp_platform.CatalogBudget = null,
     mcp_oauth_refresh: ?mcp_oauth_coordinator.Coordinator = null,
     mcp_candidate_turn: bool = false,
+    test_stop_mcp_closes: if (builtin.is_test) ?*const fn (std.Io) anyerror!void else void = if (builtin.is_test) null else {},
     log_deadline: ?std.Io.Clock.Timestamp = null,
     exit_reason: enum { unknown, user_quit, startup_failed } = .unknown,
     last_auto_reload_ns: ?u64 = null,
@@ -608,6 +609,8 @@ const App = struct {
             mcp_host_environment,
         );
         self.mcp_management.?.log_sink = configuration.log_sink;
+        self.mcp_management.?.host_environment.log_sink = configuration.log_sink;
+        self.mcp_management.?.host_environment.main_thread_id = self.main_thread_id;
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).attachMcpManagementHost(
             mcp_bridge_adapter.host(&self.mcp_management.?),
         );
@@ -1083,6 +1086,9 @@ const App = struct {
 
     fn stop(context: *anyopaque, native_runtime: *native_sdk.Runtime) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context));
+        mcp_platform.beginShutdownClose(self.io);
+        defer mcp_platform.endShutdownClose();
+        if (builtin.is_test) if (self.test_stop_mcp_closes) |close_members| try close_members(self.io);
         self.recovery_dialog = null;
         self.recovery_pending = false;
         self.log_deadline = logging.deadline(self.io, execution_host.stop_grace_ms);
@@ -3288,6 +3294,30 @@ test "MCP Application composition imports the startup owner" {
     std.testing.refAllDecls(mcp_startup);
     std.testing.refAllDecls(mcp_oauth);
     std.testing.refAllDecls(mcp_management_coordinator);
+}
+
+test "MCP App stop shares its deadline across two stuck connector closes" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    const main_thread = std.Thread.getCurrentId();
+    var app: App = .{
+        .env_map = &environment,
+        .io = io,
+        .frontend_asset_root = "",
+        .main_thread_id = main_thread,
+        .automation = undefined,
+        .platform = app_platform.Adapter.init(io, main_thread),
+        .completion_transport = undefined,
+        .test_stop_mcp_closes = mcp_platform.testing.closeTwoSlow,
+    };
+    try App.stop(&app, &harness.runtime);
+    try std.testing.expect(app.exit_logged);
 }
 
 test {

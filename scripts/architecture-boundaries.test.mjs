@@ -4689,8 +4689,8 @@ test("Native SDK use needs no compatibility seam", () => {
   );
   assert.match(read("src/app.zig"), /native_runtime\.webEngine\(&buffer\)/);
   // The MCP process tree's Windows Job is part of Application's MCP
-  // platform, beside the POSIX process group: four Job calls, and spawn and
-  // pipes stay with std.
+  // platform, beside the POSIX process group. Job lifecycle and its fallback
+  // termination stay here; spawn and pipes stay with std.
   const mcpPlatform = read("src/app/mcp_platform.zig");
   const windowsJob = mcpPlatform.match(
     /\nconst WindowsJob = struct \{[\s\S]*?\n\};\n/,
@@ -4699,9 +4699,26 @@ test("Native SDK use needs no compatibility seam", () => {
   assert.deepEqual(externSymbols(windowsJob, ["kernel32"]), [
     "AssignProcessToJobObject",
     "CreateJobObjectW",
+    "QueryInformationJobObject",
     "ResumeThread",
     "SetInformationJobObject",
+    "TerminateJobObject",
+    "TerminateProcess",
   ]);
+  // The reaper owns process waits and their errors, plus its OS wakeup.
+  assert.deepEqual(
+    externSymbols(read("src/app/mcp_child_reaper.zig"), ["kernel32"]),
+    [
+      "AcquireSRWLockExclusive",
+      "CreateEventW",
+      "DuplicateHandle",
+      "GetTickCount64",
+      "ReleaseSRWLockExclusive",
+      "SetEvent",
+      "Sleep",
+      "WaitForSingleObject",
+    ],
+  );
   assert.doesNotMatch(
     mcpPlatform,
     /extern "kernel32" fn (?:CreateProcess|CreatePipe|ReadFile|WriteFile)/,

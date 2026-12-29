@@ -1227,6 +1227,7 @@ pub const ProcessFact = enum(u8) {
     spawn_failed,
     host_resource_unavailable,
     stdio_closed,
+    close_timed_out,
 };
 pub const ProcessObservation = struct {
     server_id: []const u8,

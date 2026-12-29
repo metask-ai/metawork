@@ -5087,23 +5087,131 @@ test "real Product narrows selected A on expiry and admits a Task with still-fre
     try expectMcpProductAdmissionCase("2026-07-28", .streamable_http, .selected_expiry);
 }
 
-const McpCreationRace = enum { expiry, core_withdrawal, stale_host, proactive, rate_limit, retain_disabled, retain_deleted, revoked_then_deleted, disabled_edit, unrelated_expiry, selected_expiry };
+const McpCreationRace = enum { expiry, core_withdrawal, stale_host, proactive, rate_limit, retain_disabled, retain_deleted, revoked_then_deleted, disabled_edit, enabled_edit, stop_run, unrelated_expiry, selected_expiry };
 
 fn expectMcpProductAdmission(protocol_version: []const u8, transport: agent.McpTransportKind) !void {
     try expectMcpProductAdmissionCase(protocol_version, transport, .expiry);
 }
 
 fn expectMcpProductAdmissionCase(protocol_version: []const u8, transport: agent.McpTransportKind, race: McpCreationRace) !void {
-    try expectMcpProductAdmissionWithAuth(protocol_version, transport, race, .none);
+    try expectMcpProductAdmissionWithAuth(protocol_version, transport, race, .none, false);
+}
+
+test "real Product disabling an active STDIO connector returns with its child still alive" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    try expectMcpProductAdmissionWithAuth("2026-07-28", .stdio, .retain_disabled, .none, true);
+}
+
+test "real Product editing an active STDIO connector closes its old child within the deadline" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    try expectMcpProductAdmissionWithAuth("2025-11-25", .stdio, .enabled_edit, .static, true);
+}
+
+test "real Product stopping a Run returns while its STDIO child keeps its pipes" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    try expectMcpProductAdmissionWithAuth("2025-11-25", .stdio, .stop_run, .static, true);
+}
+
+test "execution owner shutdown closes the STDIO connection its process opened" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const Wake = struct {
+        fn notify(_: ?*anyopaque) agent.EventReadyNotification {
+            return .already_pending;
+        }
+    };
+    var marker: u8 = 0;
+    var execution: @import("app_execution_client").Owner = undefined;
+    const child = [_][]const u8{ options.execution_fixture, "--with-runtime", "--hold-mcp-connection" };
+    try execution.init(std.testing.io, std.testing.allocator, .{
+        .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+        .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &child },
+        .wake = .{ .context = &marker, .notify_fn = Wake.notify },
+    });
+    defer execution.deinit();
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    var transport_owner = try mcp_platform.createStdioTransportOwner(
+        std.testing.io,
+        std.testing.allocator,
+        &.{ options.node_path, "-e", "setInterval(()=>{},1000)" },
+        .inherit,
+        &environment,
+    );
+    var transport_owned = true;
+    errdefer if (transport_owned) transport_owner.deinit();
+    mcp_platform.testing.makeCloseUncooperative(&transport_owner, 30);
+    const spawned_pid = mcp_platform.testing.spawnedPidProbe(&transport_owner);
+    var additions = try agent.McpRuntimeInput.init(std.testing.allocator, 1, &.{.{
+        .id = "shutdown-stdio",
+        .transport_owner = &transport_owner,
+        .transport = .stdio,
+        .namespace = "shutdown",
+        .client_name = "MetaWork",
+        .client_version = "test",
+        .timeout_ms = 1_000,
+        .configuration_fingerprint = @splat(1),
+        .allowed_tools = &.{"echo"},
+    }});
+    transport_owned = false;
+    defer additions.deinit();
+    var membership = try execution.runtimePort().prepareMcpMembership(1, &additions, &.{"shutdown-stdio"});
+    defer membership.deinit();
+    try std.testing.expectEqual(agent.McpConfigurationApplyOutcome.applied, try execution.runtimePort().applyMcpConfiguration(&membership));
+    try std.testing.expect(spawned_pid.load(.acquire) > 0);
+    try std.testing.expectEqual(@as(usize, 0), mcp_platform.testing.ignored_close_count.load(.acquire));
+    mcp_platform.testing.enableIgnoredClose(true);
+    defer {
+        mcp_platform.testing.releaseIgnoredClose();
+        mcp_platform.testing.enableIgnoredClose(false);
+    }
+    const Shutdown = struct {
+        owner: *@import("app_execution_client").Owner,
+        done: *std.Io.Event,
+        fn run(self: *@This()) void {
+            self.owner.shutdown();
+            self.done.set(std.testing.io);
+        }
+    };
+    var done: std.Io.Event = .unset;
+    var shutdown: Shutdown = .{ .owner = &execution, .done = &done };
+    const worker = try std.Thread.spawn(.{}, Shutdown.run, .{&shutdown});
+    const completed = blk: {
+        done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch break :blk false;
+        break :blk true;
+    };
+    if (!completed) {
+        mcp_platform.testing.releaseIgnoredClose();
+        done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch {
+            if (@import("builtin").os.tag == .macos) std.posix.kill(-spawned_pid.load(.acquire), .KILL) catch {};
+            std.process.exit(1);
+        };
+    }
+    worker.join();
+    if (!completed) {
+        if (@import("builtin").os.tag == .macos) std.posix.kill(-spawned_pid.load(.acquire), .KILL) catch {};
+        std.process.exit(1);
+    }
+    const deadline = std.Io.Clock.awake.now(std.testing.io).toMilliseconds() + 500;
+    while (mcp_platform.testing.ignored_close_count.load(.acquire) == 0 and std.Io.Clock.awake.now(std.testing.io).toMilliseconds() < deadline)
+        std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake) catch {};
+    if (mcp_platform.testing.ignored_close_count.load(.acquire) == 0) {
+        // A missing shutdown-to-close wire must fail as an ordinary test
+        // process exit; Owner.deinit would assert on its still-open handle.
+        if (@import("builtin").os.tag == .macos) std.posix.kill(-spawned_pid.load(.acquire), .KILL) catch {};
+        std.process.exit(1);
+    }
+    mcp_platform.testing.releaseIgnoredClose();
 }
 
 test "static HTTP header and STDIO env reach a new Product Task real MCP call" {
-    try expectMcpProductAdmissionWithAuth("2025-11-25", .streamable_http, .expiry, .static);
-    try expectMcpProductAdmissionWithAuth("2025-11-25", .stdio, .expiry, .static);
+    try expectMcpProductAdmissionWithAuth("2025-11-25", .streamable_http, .expiry, .static, false);
+    try expectMcpProductAdmissionWithAuth("2025-11-25", .stdio, .expiry, .static, false);
 }
 
 test "a saved whitespace-only static header reaches tools/call as a present empty field after restart" {
-    try expectMcpProductAdmissionWithAuth("2025-11-25", .streamable_http, .expiry, .legacy_empty_header);
+    try expectMcpProductAdmissionWithAuth("2025-11-25", .streamable_http, .expiry, .legacy_empty_header, false);
 }
 
 fn verifyProtectedHttpDraft(control: *product_control.Runtime, registry: *DurableRegistry, endpoint: []const u8, header: mcp_configuration.HttpDraftHeader) !mcp_configuration.CreateResult {
@@ -5139,7 +5247,45 @@ fn verifyProtectedHttpDraft(control: *product_control.Runtime, registry: *Durabl
 
 const AdmissionAuth = enum { none, static, legacy_empty_header };
 
-fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: agent.McpTransportKind, race: McpCreationRace, auth: AdmissionAuth) !void {
+fn closeTestPidExists(pid: i32) bool {
+    if (@import("builtin").os.tag == .macos) {
+        if (pid <= 0) return false;
+        std.posix.kill(pid, @enumFromInt(0)) catch return false;
+        return true;
+    } else return false;
+}
+
+fn expectStuckCloseWarning(control: *product_control.Runtime, build: *mcp_platform.RuntimeBuild, server_id: []const u8) !void {
+    const slot = build.processes.?.slots[0];
+    const pid = slot.test_pid.load(.acquire);
+    const pid_exists = closeTestPidExists(pid);
+    if (!pid_exists) std.debug.print("MCP close observation: pid={d} exists={} fact={s} attempt={d} reports_open={}\n", .{ pid, pid_exists, @tagName(slot.snapshot().fact), slot.snapshot().attempt, mcp_platform.testing.closeReportingOpen() });
+    try std.testing.expect(pid_exists);
+    // The caller checks its own close limit. This observation reaches Product
+    // asynchronously and may lag on a busy machine.
+    const deadline = std.Io.Clock.awake.now(std.testing.io).toMilliseconds() + 2_000;
+    while (slot.snapshot().fact != .close_timed_out and std.Io.Clock.awake.now(std.testing.io).toMilliseconds() < deadline)
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+    if (slot.snapshot().fact != .close_timed_out) std.debug.print("MCP close observation: pid={d} exists={} fact={s} attempt={d} reports_open={}\n", .{ pid, closeTestPidExists(pid), @tagName(slot.snapshot().fact), slot.snapshot().attempt, mcp_platform.testing.closeReportingOpen() });
+    try std.testing.expectEqual(mcp_configuration.ProcessFact.close_timed_out, slot.snapshot().fact);
+    try std.testing.expect(try control.observeMcpProcess(slot.snapshot()));
+    var output: [512 * 1024]u8 = undefined;
+    const snapshot = try control.writeAggregateFixture(&output);
+    const warning = try std.fmt.allocPrint(std.testing.allocator, "\"closeWarning\":{{\"serverId\":\"{s}\"", .{server_id});
+    defer std.testing.allocator.free(warning);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, warning) != null);
+}
+
+fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: agent.McpTransportKind, race: McpCreationRace, auth: AdmissionAuth, stuck_close: bool) !void {
+    const ProcessNotify = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var process_marker: u8 = 0;
+    if (stuck_close) mcp_platform.testing.enableIgnoredClose(false);
+    defer if (stuck_close) {
+        mcp_platform.testing.releaseIgnoredClose();
+        mcp_platform.testing.enableIgnoredClose(false);
+    };
     const static_auth = auth != .none;
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
@@ -5226,7 +5372,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
             .negotiation = "automatic",
             .timeout_ms = untimed_stdio_handshake_ms,
             .command = options.node_path,
-            .arguments = if (static_auth) &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path, "--require-env" } else &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path, "--ttl-ms", "2000" },
+            .arguments = if (static_auth and race == .stop_run) &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path, "--require-env", "--delay-ms", "3000", "--hold-pipes-after-eof" } else if (static_auth and stuck_close) &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path, "--require-env", "--hold-pipes-after-eof" } else if (static_auth) &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path, "--require-env" } else if (stuck_close) &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path, "--ttl-ms", "2000", "--hold-pipes-after-eof" } else &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path, "--ttl-ms", "2000" },
             .auth_mode = if (static_auth) .static else .none,
             .environment_names = if (static_auth) &.{"MCP_FIXTURE_TOKEN"} else &.{},
         })).outcome else if (static_auth) (try verifyProtectedHttpDraft(&initial_control, &durable_registry, fixture.endpoint, draft_header)).outcome else (try initial_control.createMcpHttpServer(0, .{
@@ -5282,6 +5428,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     var restarted_preparation_owned = true;
     errdefer if (restarted_preparation_owned) restarted_preparation.deinit();
     try std.testing.expectEqual(.eligible, restarted_preparation.server_states[0]);
+    var close_probe: mcp_platform.TestCloseProbe = .{};
     var runtime_build = try mcp_platform.buildRuntime(
         std.testing.io,
         std.testing.allocator,
@@ -5290,6 +5437,11 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
             .http_engine = &http_engine,
             .executable_search_path = std.fs.path.dirname(options.node_path),
             .windows_system_root = options.windows_system_root,
+            .test_close_signal = if (stuck_close and @import("builtin").os.tag == .macos) mcp_platform.testing.ignoreCloseSignal else null,
+            .test_close_wait_limit_ms = if (stuck_close) 30 else null,
+            .test_close_probe = if (stuck_close) &close_probe else null,
+            .process_attempt = if (stuck_close) 1 else 0,
+            .process_notifier = if (stuck_close) .{ .context = &process_marker, .notify_fn = ProcessNotify.notify } else null,
         },
     );
     defer runtime_build.deinit();
@@ -5389,7 +5541,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         @as(?product_control.TaskMcpAuthority, .ready_with_selection),
         try restarted_control.taskMcpAuthority(fresh_task_id),
     );
-    if (static_auth) {
+    if (static_auth and race != .stop_run) {
         const run_id = try @import("lifecycle_fixture").runPreparedTask(&restarted_control, fresh_task_id, .{ .text = "Call the selected echo tool." });
         const task = restarted_control.testTask(fresh_task_id).?;
         for (0..10000) |_| {
@@ -5411,6 +5563,200 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         if (auth == .legacy_empty_header)
             try std.testing.expect(std.mem.indexOf(u8, trace, "\"emptyMarkerOnToolResult\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, trace, "mcp-static-fixture-secret") == null);
+        if (race != .enabled_edit) return;
+    }
+    if (race == .stop_run) {
+        mcp_platform.testing.enableIgnoredClose(true);
+        const run_id = try @import("lifecycle_fixture").runPreparedTask(&restarted_control, fresh_task_id, .{ .text = "Call the selected echo tool." });
+        const started = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+        while (std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - started < 5_000) {
+            const trace = tmp.dir.readFileAlloc(std.testing.io, "product-trace.jsonl", std.testing.allocator, .limited(4 * 1024 * 1024)) catch null;
+            if (trace) |bytes| {
+                defer std.testing.allocator.free(bytes);
+                if (std.mem.indexOf(u8, bytes, "\"method\":\"tools/call\"") != null) break;
+            }
+            try restarted_control.drainAgentEvents();
+            restarted_control.syncLifecycle();
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+        } else return error.TestExpectedToolCall;
+        const Stop = struct {
+            control: *product_control.Runtime,
+            task_id: u64,
+            run_id: u64,
+            done: *std.Io.Event,
+            result: anyerror!void = error.NotStarted,
+            fn run(self: *@This()) void {
+                self.result = self.control.cancel(self.task_id, self.run_id);
+                self.done.set(std.testing.io);
+            }
+        };
+        var done: std.Io.Event = .unset;
+        var stop: Stop = .{ .control = &restarted_control, .task_id = fresh_task_id, .run_id = run_id, .done = &done };
+        const worker = try std.Thread.spawn(.{}, Stop.run, .{&stop});
+        const in_time = blk: {
+            done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch break :blk false;
+            break :blk true;
+        };
+        if (!in_time) {
+            mcp_platform.testing.releaseIgnoredClose();
+            done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
+        }
+        worker.join();
+        if (!in_time) return error.TestDeadlineExceeded;
+        try stop.result;
+        const close_deadline = std.Io.Clock.awake.now(std.testing.io).toMilliseconds() + 500;
+        while (mcp_platform.testing.ignored_close_count.load(.acquire) == 0 and std.Io.Clock.awake.now(std.testing.io).toMilliseconds() < close_deadline) {
+            try restarted_control.drainAgentEvents();
+            restarted_control.syncLifecycle();
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+        }
+        try std.testing.expect(mcp_platform.testing.ignored_close_count.load(.acquire) != 0);
+        try expectStuckCloseWarning(&restarted_control, &runtime_build, server_id);
+        const task = restarted_control.testTask(fresh_task_id).?;
+        const stop_limit_ms: i64 = 5_000;
+        const stop_wait_started = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+        var stopped_in_time = false;
+        while (std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - stop_wait_started < stop_limit_ms) {
+            try restarted_control.drainAgentEvents();
+            restarted_control.syncLifecycle();
+            if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) {
+                if (product_task.testing.state_module.findRun(task.durable.runs, run_id)) |run_record| {
+                    if (product_task.testing.state_module.productTerminalFacts(run_record)) |terminal| {
+                        try std.testing.expectEqual(.cancelled, terminal.outcome);
+                        stopped_in_time = true;
+                        break;
+                    }
+                }
+            }
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+        }
+        if (!stopped_in_time) {
+            mcp_platform.testing.releaseIgnoredClose();
+        }
+        try std.testing.expect(stopped_in_time);
+        const next_run_id = try @import("lifecycle_fixture").runPreparedTask(&restarted_control, fresh_task_id, .{ .text = "Follow-up after stop." });
+        try std.testing.expect(next_run_id > run_id);
+        mcp_platform.testing.releaseIgnoredClose();
+        return;
+    }
+    if (race == .enabled_edit) {
+        close_probe.started_ms.store(0, .release);
+        close_probe.returned_ms.store(0, .release);
+        mcp_platform.testing.enableIgnoredClose(true);
+        const edit_started_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+        const generation = restarted_control.inspectMcpDesiredConfiguration().?.desired_generation.?;
+        try std.testing.expectEqual(.saved, try restarted_control.updateMcpStdioConnection(generation, .{
+            .server_id = server_id,
+            .display_name = "Edited active STDIO",
+            .negotiation = "automatic",
+            .timeout_ms = untimed_stdio_handshake_ms - 1,
+            .command = options.node_path,
+            .arguments = &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path },
+            .auth_mode = .none,
+            .environment_names = &.{},
+        }));
+        const next_generation = restarted_control.inspectMcpDesiredConfiguration().?.desired_generation.?;
+        try std.testing.expect(next_generation > generation);
+        var replacement = (try restarted_control.prepareMcpConfigurationStep(next_generation, .automatic)) orelse return error.TestUnexpectedResult;
+        var replacement_owned = true;
+        defer if (replacement_owned) replacement.deinit();
+        try std.testing.expectEqual(.replace, replacement.target.kind);
+        var replacement_build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &replacement.preparation, .{
+            .http_engine = &http_engine,
+            .executable_search_path = std.fs.path.dirname(options.node_path),
+            .windows_system_root = options.windows_system_root,
+        });
+        defer replacement_build.deinit();
+        var input = try restarted_runtime.prepareMcpMembership(next_generation, &replacement_build.input.?, replacement.member_ids);
+        defer input.deinit();
+        const prepared_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+        const Apply = struct {
+            runtime: *agent.Runtime,
+            input: *agent.McpRuntimeInput,
+            done: *std.Io.Event,
+            result: anyerror!agent.McpConfigurationApplyOutcome = error.NotStarted,
+            fn run(self: *@This()) void {
+                self.result = self.runtime.applyMcpConfiguration(self.input);
+                self.done.set(std.testing.io);
+            }
+        };
+        var done: std.Io.Event = .unset;
+        var apply: Apply = .{ .runtime = restarted_runtime, .input = &input, .done = &done };
+        const apply_started_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+        const worker = try std.Thread.spawn(.{}, Apply.run, .{&apply});
+        // The configuration apply also publishes the replacement and may open
+        // its new process. The product's five-second promise starts when the
+        // old connection begins closing, not when the whole apply starts.
+        const old_close_limit_ms: i64 = 5_000;
+        while (close_probe.started_ms.load(.acquire) == 0 and std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - apply_started_ms < 5_000)
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+        const close_started_ms = close_probe.started_ms.load(.acquire);
+        if (close_started_ms != 0) {
+            while (close_probe.returned_ms.load(.acquire) == 0 and std.Io.Clock.awake.now(std.testing.io).toMilliseconds() - close_started_ms < old_close_limit_ms)
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+        }
+        const close_returned_ms = close_probe.returned_ms.load(.acquire);
+        const close_in_time = close_started_ms != 0 and close_returned_ms != 0 and close_returned_ms - close_started_ms < old_close_limit_ms;
+        if (!close_in_time) {
+            std.debug.print("MCP edit old close missed: edit_to_prepare={d}ms prepare_to_apply={d}ms apply_to_old_close={d}ms old_close={d}ms old_fact={s} signal_count={d}\n", .{
+                prepared_ms - edit_started_ms,
+                apply_started_ms - prepared_ms,
+                if (close_started_ms != 0) close_started_ms - apply_started_ms else -1,
+                if (close_returned_ms != 0) close_returned_ms - close_started_ms else -1,
+                @tagName(runtime_build.processes.?.slots[0].snapshot().fact),
+                mcp_platform.testing.ignored_close_count.load(.acquire),
+            });
+            mcp_platform.testing.releaseIgnoredClose();
+            done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
+        }
+        const apply_completed = blk: {
+            done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch break :blk false;
+            break :blk true;
+        };
+        if (!apply_completed) {
+            std.debug.print("MCP edit apply still pending: edit_to_prepare={d}ms prepare_to_apply={d}ms apply_to_old_close={d}ms old_close={d}ms apply_wait=5000ms old_fact={s}\n", .{
+                prepared_ms - edit_started_ms,
+                apply_started_ms - prepared_ms,
+                if (close_started_ms != 0) close_started_ms - apply_started_ms else -1,
+                if (close_returned_ms != 0) close_returned_ms - close_started_ms else -1,
+                @tagName(runtime_build.processes.?.slots[0].snapshot().fact),
+            });
+            mcp_platform.testing.releaseIgnoredClose();
+            done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
+        }
+        worker.join();
+        const finished_ms = std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+        std.debug.print("MCP edit timing: edit_to_prepare={d}ms prepare_to_apply={d}ms apply_to_old_close={d}ms old_close={d}ms apply_total={d}ms close_signal_count={d} old_fact={s} close_in_time={} apply_done={}\n", .{
+            prepared_ms - edit_started_ms,
+            apply_started_ms - prepared_ms,
+            if (close_started_ms != 0) close_started_ms - apply_started_ms else -1,
+            if (close_returned_ms != 0) close_returned_ms - close_started_ms else -1,
+            finished_ms - apply_started_ms,
+            mcp_platform.testing.ignored_close_count.load(.acquire),
+            @tagName(runtime_build.processes.?.slots[0].snapshot().fact),
+            close_in_time,
+            apply_completed,
+        });
+        if (!close_in_time or !apply_completed) return error.TestDeadlineExceeded;
+        try std.testing.expectEqual(.applied, try apply.result);
+        try std.testing.expect(mcp_platform.testing.ignored_close_count.load(.acquire) != 0);
+        try expectStuckCloseWarning(&restarted_control, &runtime_build, server_id);
+        mcp_platform.testing.releaseIgnoredClose();
+        var replaced_manifest = (try mcp_configuration.RuntimeManifest.candidate(std.testing.allocator, &replacement.preparation)).?;
+        var manifest_owned = true;
+        defer if (manifest_owned) replaced_manifest.deinit();
+        const activation = switch (try restarted_runtime.activateMcp()) {
+            .activated => |value| value,
+            else => return error.TestUnexpectedResult,
+        };
+        const selection = activation.takeSelection();
+        if (!restarted_control.completeMcpConfigurationApply(next_generation, &replacement.preparation, &replaced_manifest, activation, selection, false)) {
+            if (selection) |selected| selected.deinit();
+            activation.deinit();
+            return error.TestUnexpectedResult;
+        }
+        replacement_owned = false;
+        manifest_owned = false;
         return;
     }
     if (transport == .stdio and std.mem.eql(u8, protocol_version, "2026-07-28")) {
@@ -5425,6 +5771,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         try std.testing.expect(std.mem.indexOf(u8, ready, "did not complete the MCP handshake") == null);
     }
     if (race == .retain_disabled or race == .retain_deleted or race == .revoked_then_deleted or race == .disabled_edit) {
+        if (stuck_close) mcp_platform.testing.enableIgnoredClose(true);
         const mcp = &restarted_control.mcp.?;
         // An idle Task keeps no member: its next Run replaces its selection
         // before any tool can be called.
@@ -5447,7 +5794,10 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         }
         generation = restarted_control.inspectMcpDesiredConfiguration().?.desired_generation.?;
         if (race == .disabled_edit) {
-            try std.testing.expectEqual(.saved, try restarted_control.updateMcpHttpConnection(generation, .{ .server_id = server_id, .display_name = "Edited disabled", .negotiation = "modern_only", .timeout_ms = 2_000, .url = "https://disabled.example.test/mcp", .auth_mode = .none }));
+            if (transport == .stdio)
+                try std.testing.expectEqual(.saved, try restarted_control.updateMcpStdioConnection(generation, .{ .server_id = server_id, .display_name = "Edited disabled", .negotiation = "modern_only", .timeout_ms = 2_000, .command = options.node_path, .arguments = &.{ options.fixture_path, "--protocol", protocol_version, "--trace", trace_path }, .auth_mode = .none }))
+            else
+                try std.testing.expectEqual(.saved, try restarted_control.updateMcpHttpConnection(generation, .{ .server_id = server_id, .display_name = "Edited disabled", .negotiation = "modern_only", .timeout_ms = 2_000, .url = "https://disabled.example.test/mcp", .auth_mode = .none }));
             generation += 1;
         }
         // Nothing holds the member, so convergence removes it.
@@ -5457,7 +5807,40 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         try std.testing.expectEqual(.remove, removal.target.kind);
         var input = try restarted_runtime.prepareMcpMembership(generation, null, removal.member_ids);
         defer input.deinit();
-        try std.testing.expectEqual(.applied, try restarted_runtime.applyMcpConfiguration(&input));
+        if (stuck_close) {
+            const Apply = struct {
+                runtime: *agent.Runtime,
+                input: *agent.McpRuntimeInput,
+                done: *std.Io.Event,
+                result: anyerror!agent.McpConfigurationApplyOutcome = error.NotStarted,
+                fn run(self: *@This()) void {
+                    self.result = self.runtime.applyMcpConfiguration(self.input);
+                    self.done.set(std.testing.io);
+                }
+            };
+            var done: std.Io.Event = .unset;
+            var apply: Apply = .{ .runtime = restarted_runtime, .input = &input, .done = &done };
+            const worker = try std.Thread.spawn(.{}, Apply.run, .{&apply});
+            const in_time = blk: {
+                done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch break :blk false;
+                break :blk true;
+            };
+            if (!in_time) {
+                mcp_platform.testing.releaseIgnoredClose();
+                done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch std.process.exit(1);
+            }
+            worker.join();
+            try std.testing.expect(in_time);
+            try std.testing.expectEqual(.applied, try apply.result);
+        } else try std.testing.expectEqual(.applied, try restarted_runtime.applyMcpConfiguration(&input));
+        if (stuck_close) {
+            const deadline = std.Io.Clock.awake.now(std.testing.io).toMilliseconds() + 500;
+            while (mcp_platform.testing.ignored_close_count.load(.acquire) == 0 and std.Io.Clock.awake.now(std.testing.io).toMilliseconds() < deadline)
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+            try std.testing.expect(mcp_platform.testing.ignored_close_count.load(.acquire) != 0);
+            try expectStuckCloseWarning(&restarted_control, &runtime_build, server_id);
+            mcp_platform.testing.releaseIgnoredClose();
+        }
         var removed_manifest = (try mcp_configuration.RuntimeManifest.candidate(std.testing.allocator, &removal.preparation)).?;
         var removed_manifest_owned = true;
         defer if (removed_manifest_owned) removed_manifest.deinit();
