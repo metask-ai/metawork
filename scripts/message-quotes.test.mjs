@@ -310,16 +310,25 @@ test("Escape leaves the text selected, and the menu opens on it again", async (t
   assert.ok(menuOpen(), "the menu opens on the selection it gave back");
 });
 
-test("nothing is selected again after an add, a press outside, or a new render of the text", async (t) => {
+test("a press outside only closes the menu, and leaves the text selected", async (t) => {
+  clearSelectionOnFocus(t);
+  render(withI18n(createElement(Harness, { onAdd() {} })));
+  await rightClick(choose("selected words"));
+  assert.equal(selected(), "", "the open menu has the focus");
+  await act(async () => {
+    fireEvent.pointerDown(document.body);
+    fireEvent.mouseDown(document.body);
+    fireEvent.click(document.body);
+  });
+  await waitFor(() => assert.equal(selected(), "selected words"));
+  assert.ok(!menuOpen(), "the menu is still open");
+});
+
+test("nothing is selected again after an add or a new render of the text", async (t) => {
   clearSelectionOnFocus(t);
   const closings = {
     add: () =>
       fireEvent.click(screen.getByRole("menuitem", { name: "Add to chat" })),
-    outside: () => {
-      fireEvent.pointerDown(document.body);
-      fireEvent.mouseDown(document.body);
-      fireEvent.click(document.body);
-    },
     rendered: () => {
       textNode(document.body, "selected").replaceData(0, 8, "other");
       fireEvent.keyDown(document.activeElement, { key: "Escape" });

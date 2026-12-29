@@ -70,8 +70,6 @@ export function useSelectionQuoteMenu({
   const keyboardOpen = useRef(false);
   /** The Composer takes the focus from "add"; anything else gives it back. */
   const added = useRef(false);
-  /** A press beside the menu gives no selection back. */
-  const pressedOutside = useRef(false);
   const [open, setOpen] = useState(false);
   const [menu, setMenu] = useState<{
     anchor: ContextMenuAnchor;
@@ -163,7 +161,7 @@ export function useSelectionQuoteMenu({
   /** WebKit clears the selection as the menu takes the focus. */
   function restoreSelection() {
     const document = viewport.current?.ownerDocument;
-    if (!menu || !document || pressedOutside.current) return;
+    if (!menu || !document) return;
     // The focus goes back first: that can clear it too.
     window.requestAnimationFrame(() => {
       if (document.getSelection()?.rangeCount === 0)
@@ -174,10 +172,7 @@ export function useSelectionQuoteMenu({
   const element = (
     <Menu.Root
       open={open}
-      onOpenChange={(next, details) => {
-        pressedOutside.current = details.reason === "outside-press";
-        setOpen(next);
-      }}
+      onOpenChange={setOpen}
       onOpenChangeComplete={(opened) => {
         if (opened && keyboardOpen.current)
           // Let the menu register its items before focusing one.
