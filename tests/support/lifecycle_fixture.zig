@@ -3501,7 +3501,12 @@ pub fn sessionAbort(
 }
 
 pub fn bufferRelease(out: ?*wire.OwnedBytesV1) callconv(.c) void {
-    if (out) |value| value.* = .{ .ptr = null, .len = 0 };
+    if (out) |value| {
+        // Every Run reads this. Tests count the releases of what they provoke.
+        const listing = value.ptr == @constCast(no_jobs.ptr);
+        value.* = .{ .ptr = null, .len = 0 };
+        if (listing) return;
+    }
     fake_core.lock();
     fake_core.buffer_releases += 1;
     fake_core.unlock();
@@ -4022,10 +4027,19 @@ const fake_transcript_api = wire.TranscriptApiV1{
     .import_progress = unopenedJsonRequest,
 };
 
+/// No command of a fake Run goes to the background.
+const no_jobs = "{\"revision\":1,\"changed\":true,\"shell\":[],\"scheduled\":[],\"agent\":[]}";
+
+fn listNoJobs(_: ?*wire.SessionHandle, _: wire.BytesViewV1, out_result: ?*wire.OwnedBytesV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    out_result.?.* = .{ .ptr = @constCast(no_jobs.ptr), .len = no_jobs.len };
+    out_error.?.* = .{ .ptr = null, .len = 0 };
+    return wire.STATUS_OK;
+}
+
 const fake_jobs_api = wire.JobsApiV1{
     .struct_size = @sizeOf(wire.JobsApiV1),
     .reserved0 = 0,
-    .list = unopenedSessionJsonRequest,
+    .list = listNoJobs,
     .describe = unopenedSessionJsonRequest,
     .cancel = unopenedSessionJsonRequest,
     .take_due = unopenedSessionJsonRequest,
