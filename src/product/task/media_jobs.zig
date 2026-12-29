@@ -170,6 +170,17 @@ pub fn markLooked(self: *Runtime, due: *const Due, now_ms: u64) void {
     if (!job.lost and !job.fetching) job.looked_at_ms = now_ms;
 }
 
+/// Notes what a look failed on. False when the one recorded before it failed
+/// on the same: a gateway out of reach is not recorded every 30 seconds.
+pub fn noteTrouble(self: *Runtime, due: *const Due, trouble: agent.MediaJobEvidence) bool {
+    const task = runtime_module.findTask(self, due.task_id) orelse return false;
+    const run = task_state.findRun(task.durable.runs, due.run_id) orelse return false;
+    const job = &run.media_jobs.items[indexOf(run, &due.id) orelse return false];
+    if (job.trouble) |known| if (std.meta.eql(known, trouble)) return false;
+    job.trouble = trouble;
+    return true;
+}
+
 /// A probe is not a download. The deadline can settle it, while an already
 /// running fetch may finish and register its file.
 pub fn beginFetch(self: *Runtime, due: *const Due, now_ms: u64, now_unix_ms: ?u64) bool {

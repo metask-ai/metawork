@@ -1713,6 +1713,8 @@ pub const MediaJob = struct {
     inspect_failure_after: ?u64 = null,
     workspace_missing: bool = false,
     refused_generation: ?u64 = null,
+    /// Runtime-only: what the last look that failed got, as it was recorded.
+    trouble: ?agent.MediaJobEvidence = null,
 };
 
 pub const MediaJobNote = union(enum) {

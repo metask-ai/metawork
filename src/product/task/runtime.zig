@@ -4102,6 +4102,10 @@ pub const Runtime = struct {
         media_jobs.markLooked(self, due, now_ms);
     }
 
+    pub fn noteMediaJobTrouble(self: *Runtime, due: *const media_jobs.Due, trouble: agent.MediaJobEvidence) bool {
+        return media_jobs.noteTrouble(self, due, trouble);
+    }
+
     pub fn beginMediaJobFetch(self: *Runtime, due: *const media_jobs.Due, now_ms: u64, now_unix_ms: ?u64) bool {
         return media_jobs.beginFetch(self, due, now_ms, now_unix_ms);
     }

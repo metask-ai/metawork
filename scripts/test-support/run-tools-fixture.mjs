@@ -33,6 +33,13 @@ export const processToolsFixture = JSON.parse(
     "utf8",
   ),
 );
+/** What the record of a failed Host tool holds: the tool's answer in
+ * AgentCore's envelope, and beside it the answer as the Host unwraps it. */
+export function failedAnswer(detail) {
+  const envelope = JSON.parse(processToolsFixture.stoppedTool.content);
+  envelope.error.detail = detail;
+  return { content: JSON.stringify(envelope), errorDetail: detail };
+}
 const hostKinds = new Map(Object.entries(processToolsFixture.kinds));
 
 function fixtureKind(name = "") {

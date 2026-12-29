@@ -29976,7 +29976,7 @@ fn waitMediaTestEventDuringLifecycle(control: *Runtime, event: *const std.Io.Eve
 }
 
 const MediaFetchHarness = struct {
-    const Answer = enum { pending, done, unreachable_gateway, unknown_job, failed, refused_file, unwritable, temp_file_missing, held, held_query, held_file };
+    const Answer = enum { pending, done, unreachable_gateway, unknown_job, failed, refused_download, refused_file, unwritable, temp_file_missing, held, held_query, held_failure, held_file };
     const Workspace = enum(u8) { present, missing, blocked, replaced_by_file, held };
 
     main_thread_id: std.Thread.Id,
@@ -30144,6 +30144,8 @@ const MediaFetchHarness = struct {
                 .credential = .{ .context = self, .read_fn = readCredential },
                 .transport = self.transport(),
                 .output = .{ .context = self, .commit_fn = save },
+                // What a look waits before it downloads, on the real clock.
+                .poll_interval_ms = 1,
             },
             .credential_generation = self.generation,
             .context = self,
@@ -30215,6 +30217,7 @@ const MediaFetchHarness = struct {
             _ = self.queries.fetchAdd(1, .acq_rel);
             const id = request.url["https://video.example.test/v1/videos/".len..];
             self.last_job_mutex.lockUncancelable(std.testing.io);
+            self.last_job = @splat(0);
             @memcpy(self.last_job[0..id.len], id);
             self.last_job_mutex.unlock(std.testing.io);
             const answer: Answer = if (self.pending_id) |pending_id| if (std.mem.eql(u8, pending_id, id)) .pending else self.answer else self.answer;
@@ -30227,15 +30230,21 @@ const MediaFetchHarness = struct {
                     self.release.waitUncancelable(std.testing.io);
                     break :held "completed";
                 },
+                .held_failure => {
+                    self.entered.set(std.testing.io);
+                    self.release.waitUncancelable(std.testing.io);
+                    return error.ReadFailed;
+                },
                 .pending => "in_progress",
                 .failed => "failed",
-                .done, .refused_file, .unwritable, .temp_file_missing, .held_file => "completed",
+                .done, .refused_download, .refused_file, .unwritable, .temp_file_missing, .held_file => "completed",
             };
             const body = std.fmt.bufPrint(buffer, "{{\"id\":\"{s}\",\"status\":\"{s}\"}}", .{ id, status }) catch return error.ResponseTooLarge;
             return .{ .status = 200, .body = body };
         };
         std.debug.assert(std.mem.endsWith(u8, request.url, "/content"));
         _ = self.downloads.fetchAdd(1, .acq_rel);
+        if (self.answer == .refused_download) return .{ .status = 429, .body = "" };
         var reader: std.Io.Reader = .fixed(if (self.answer == .refused_file) "<html>not a video</html>" else "\x00\x00\x00\x18ftypisom rest of the video");
         stream.receive_fn(stream.context, "video/mp4", null, &reader);
         return .{ .status = 200, .body = "" };
@@ -30433,6 +30442,62 @@ test "media fetch: fifth ready video starts as soon as a download place opens" {
     try harness.settle(&control);
     try std.testing.expectEqual([3]usize{ 0, 5, 5 }, harness.requests());
     try std.testing.expectEqual(@as(usize, 5), control.testTask(3).?.durable.runs[0].?.outputs.items.len);
+}
+
+test "media fetch: four looks slower than the interval leave their places to the video behind them" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .held_failure };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    defer harness.release.set(std.testing.io);
+    try harness.start(&control);
+    for ([_][]const u8{ "video_one", "video_two", "video_three", "video_four", "video_five" }) |id| try harness.submitted(id);
+    try harness.finish(&control);
+    for (0..5_000) |_| {
+        control.syncLifecycle();
+        if (harness.queries.load(.acquire) == 4) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestTimeout;
+    harness.now_ms += 31_000;
+    harness.release.set(std.testing.io);
+    try harness.settle(&control);
+    // Only the fifth was asked about next.
+    try std.testing.expectEqual([3]usize{ 0, 5, 0 }, harness.requests());
+    try std.testing.expectEqualStrings("video_five", std.mem.sliceTo(&harness.last_job, 0));
+}
+
+test "media fetch: the log says once why a video did not come, and again when that changes" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .unreachable_gateway };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var records: TestRunLog = .{ .only = .@"host_tool.failed" };
+    var configuration = harness.configuration(&history, null);
+    configuration.log_sink = records.sink();
+    var control = try testRuntimeWith(configuration);
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    try harness.settle(&control);
+    for (0..3) |_| try harness.tick(&control, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 4, 0 }, harness.requests());
+    // Still being made is no failure.
+    harness.answer = .pending;
+    try harness.tick(&control, 30_000);
+    try std.testing.expectEqual(1, records.count);
+    harness.answer = .refused_download;
+    for (0..3) |_| try harness.tick(&control, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 8, 3 }, harness.requests());
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(0, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "download_failed", .origin = "unknown", .transport_error = "connect", .attempts = 0 });
+    try records.expect(1, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "download_failed", .origin = "external_service", .http_status = 429, .attempts = 1 });
+    harness.answer = .done;
+    try harness.tick(&control, 30_000);
+    try std.testing.expectEqual(@as(usize, 1), control.testTask(3).?.durable.runs[0].?.outputs.items.len);
+    try std.testing.expectEqual(2, records.count);
 }
 
 test "media fetch: missing Workspace still expires at 24 hours and a file in its place fails normally" {

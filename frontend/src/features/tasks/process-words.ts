@@ -226,6 +226,8 @@ export function groupSummary(
   t: Translate,
   /** The steps it stopped on read right below, each with its reason. */
   stoppedBelow = false,
+  /** Whether the last step failed or was stopped is told below alone. */
+  toldBelow = false,
 ): { kind: ProcessToolKind; parts: SummaryPart[] } | null {
   const { completed, changedFiles, lastTool } = segment;
   if (!lastTool) return null;
@@ -263,9 +265,9 @@ export function groupSummary(
     parts.push({ text: t("process.unfinished", { n: segment.unfinished }) });
   if (lastTool.state === "failed")
     parts.push({
-      text: t("process.stopped_on_failure", {
-        step: stepText(last),
-      }),
+      text: toldBelow
+        ? stepText(last)
+        : t("process.stopped_on_failure", { step: stepText(last) }),
     });
   else if (!parts.length && segment.failed)
     parts.push({ text: t("process.failed", { n: segment.failed }) });
