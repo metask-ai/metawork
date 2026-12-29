@@ -871,9 +871,17 @@ export function useComposer(input: ComposerInput) {
             sent,
           ))
             await returnFileRef.current(file);
+      const missingReferenceId =
+        turnStart?.state === "returned" ? turnStart.operationId : null;
       for (const operationId of next.operationIds)
         await client.tasks
-          .deleteInput(taskId, operationId)
+          .deleteInput(
+            taskId,
+            operationId,
+            operationId === missingReferenceId
+              ? { returnedToDraft: true }
+              : undefined,
+          )
           .catch(() => undefined);
       // Why the model stays is told by the choice itself. That nothing was
       // sent with it is told here, beside that and never in place of it. Sent

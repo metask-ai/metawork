@@ -5504,7 +5504,7 @@ pub const Dispatcher = struct {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
         try self.requireWindow(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.TaskInputRef, invocation.request.payload);
+        var parsed = try handlers.parsePayload(handlers.TaskDeleteInput, invocation.request.payload);
         defer parsed.deinit();
         const task_text = parsed.value.taskId.value;
         const operation_id = parsed.value.operationId.value;
@@ -5512,7 +5512,10 @@ pub const Dispatcher = struct {
         if (task_id == 0) return error.InvalidBridgePayload;
         try handlers.validateInputOperationId(operation_id);
         const control = try self.requireProductControl();
-        const outcome = control.deleteTaskInput(task_id, operation_id);
+        const outcome = if (parsed.value.returnedToDraft)
+            control.deleteReturnedTaskInput(task_id, operation_id)
+        else
+            control.deleteTaskInput(task_id, operation_id);
         self.notifyCommitted();
         return encodeQueuedInputResult(output, task_id, operation_id, "deleted", if (outcome == .deleted) null else @tagName(outcome));
     }
@@ -13963,4 +13966,147 @@ test "memory replies carry the switch and nothing else" {
     writer = std.Io.Writer.fixed(&buffer);
     try writeMemorySwitch(&writer, false);
     try std.testing.expectEqualStrings("{\"state\":\"ready\",\"enabled\":false}", writer.buffered());
+}
+
+test "deleteInput bridge preserves missing-reference notice only when returnedToDraft is true" {
+    const fixture = @import("lifecycle_fixture");
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn random(_: ?*anyopaque, out: []u8) bool {
+            @memset(out, 7);
+            return true;
+        }
+        fn dispatch(n: native_sdk.bridge.Dispatcher, source: native_sdk.bridge.Source, output: []u8, payload: []const u8) []const u8 {
+            var bytes: [2048]u8 = undefined;
+            const request = std.fmt.bufPrint(&bytes, "{{\"id\":\"del\",\"command\":\"{s}\",\"payload\":{s}}}", .{ commands.delete_input, payload }) catch unreachable;
+            return n.dispatch(request, source, output);
+        }
+        fn contains(haystack: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, haystack, needle) != null;
+        }
+    };
+    fixture.fake_core.reset();
+    const runtime = try fixture.createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        fixture.shutdownTestComposition(runtime) catch unreachable;
+        fixture.deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/note.txt", .data = "note" });
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    const workspace = try std.fs.path.join(std.testing.allocator, &.{ home, "workspace" });
+    defer std.testing.allocator.free(workspace);
+    const store_root = try std.fs.path.join(std.testing.allocator, &.{ home, "attachments" });
+    defer std.testing.allocator.free(store_root);
+    var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
+    defer store.deinit();
+    var config = fixture.productControlConfiguration();
+    config.directories.canonical_user_home = home;
+    config.attachment_store = &store;
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 2 }, config);
+    defer control.deinit();
+    try fixture.installProductControlExecution(&control);
+    const task_id = try control.createTask(.{ .workspace_root = workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    const workspace_id = control.testTask(task_id).?.durable.workspace_id;
+    const workspace_epoch = control.testTask(task_id).?.durable.workspace_epoch;
+    var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
+        .context = null,
+        .wake_fn = Host.wake,
+        .emit_fn = Host.emit,
+        .start_timer_fn = Host.timer,
+        .cancel_timer_fn = Host.cancel,
+        .random_fn = Host.random,
+        .now_fn = Host.now,
+        .on_main_thread_fn = Host.main,
+        .canonicalize_directory_fn = undefined,
+        .window_chrome_connect_fn = undefined,
+        .window_chrome_refresh_fn = undefined,
+        .window_chrome_control_fn = undefined,
+    }, .{}, 3);
+    defer dispatcher.deinit();
+    const native = dispatcher.register(@import("policy.zig").product(.release));
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+    var output: [4096]u8 = undefined;
+    _ = native.dispatch("{\"id\":\"c\",\"command\":\"" ++ commands.connect ++ "\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &output);
+
+    const stageAndReturn = struct {
+        fn call(ctrl: *product_control.Runtime, dir: std.Io.Dir, tid: u64, wid: u64, wepoch: u64, req_id: u64, op_id: []const u8) !void {
+            try dir.writeFile(std.testing.io, .{ .sub_path = "workspace/note.txt", .data = "note" });
+            const staged_id = try ctrl.prepareAttachmentAdd();
+            try ctrl.beginAttachmentReference(req_id, staged_id, .{ .file = .{ .workspace = .{
+                .task_id = tid,
+                .workspace_id = wid,
+                .workspace_epoch = wepoch,
+                .path = "note.txt",
+            } } });
+            const Capture = struct {
+                done: bool = false,
+                id: u64 = 0,
+                fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
+                    const self: *@This() = @ptrCast(@alignCast(context));
+                    self.done = true;
+                    if (result == .ready) self.id = result.ready[0].id;
+                }
+            };
+            var capture: Capture = .{};
+            var stage_wakes = fixture.beginControlWait(ctrl);
+            while (!capture.done) {
+                ctrl.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
+                if (!capture.done) try stage_wakes.next();
+            }
+            try std.testing.expect(capture.id != 0);
+            try dir.deleteFile(std.testing.io, "workspace/note.txt");
+            try std.testing.expectEqual(.accepted, (try ctrl.sendInput(op_id, tid, .{ .multimodal = .{ .text = "msg", .attachment_ids = &.{capture.id} } })).outcome);
+            const task = ctrl.testTask(tid).?;
+            var wakes = fixture.beginControlWait(ctrl);
+            while (true) {
+                try ctrl.drainAgentEvents();
+                ctrl.syncLifecycle();
+                var cancelled = false;
+                for (task.input_submissions.items) |sub| {
+                    if (std.mem.eql(u8, sub.submission.operation_id[0..sub.submission.operation_id_len], op_id) and sub.state == .cancelled) {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                if (cancelled) break;
+                try wakes.next();
+            }
+        }
+    }.call;
+
+    // 1. returnedToDraft=true deletes the record and keeps the returned notice.
+    try stageAndReturn(&control, tmp.dir, task_id, workspace_id, workspace_epoch, 10, "ref-a");
+    var buf: [256]u8 = undefined;
+    const returned_payload = try std.fmt.bufPrint(&buf, "{{\"taskId\":\"{d}\",\"operationId\":\"ref-a\",\"returnedToDraft\":true}}", .{task_id});
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, returned_payload), "\"deleted\":true"));
+    try std.testing.expectEqual(@as(usize, 0), control.testTask(task_id).?.input_submissions.items.len);
+    const kept = control.turnStartProjection(task_id).?;
+    try std.testing.expectEqual(.returned, kept.state);
+    try std.testing.expectEqualStrings("ref-a", kept.operation_id.?);
+
+    // 2. Omitted returnedToDraft deletes the record and clears the returned notice.
+    try stageAndReturn(&control, tmp.dir, task_id, workspace_id, workspace_epoch, 11, "ref-b");
+    const manual_payload = try std.fmt.bufPrint(&buf, "{{\"taskId\":\"{d}\",\"operationId\":\"ref-b\"}}", .{task_id});
+    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, manual_payload), "\"deleted\":true"));
+    try std.testing.expectEqual(@as(usize, 0), control.testTask(task_id).?.input_submissions.items.len);
+    try std.testing.expect(control.turnStartProjection(task_id) == null);
+
+    // 3. Invalid returnedToDraft values are rejected.
+    for ([_][]const u8{
+        "{\"taskId\":\"1\",\"operationId\":\"ref-a\",\"returnedToDraft\":\"true\"}",
+        "{\"taskId\":\"1\",\"operationId\":\"ref-a\",\"returnedToDraft\":null}",
+    }) |invalid| try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, invalid), "handler_failed"));
 }

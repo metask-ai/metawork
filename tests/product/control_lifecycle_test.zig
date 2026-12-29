@@ -22472,6 +22472,300 @@ test "missing-reference notice clears on accepted edit, stays on refused edit, a
     }
 }
 
+test "returned missing-reference delete keeps notice until accepted message while manual delete clears it" {
+    const Case = enum { returned_to_draft_keeps_notice, manual_delete_clears_notice, sequential_returns_do_not_shadow, queued_question_returns_after_returned_delete, queued_slow_read_beats_returned_notice };
+    for ([_]Case{ .returned_to_draft_keeps_notice, .manual_delete_clears_notice, .sequential_returns_do_not_shadow, .queued_question_returns_after_returned_delete, .queued_slow_read_beats_returned_notice }) |case| {
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var files = try InstructionFiles.init();
+        defer files.deinit();
+        try files.write(InstructionFiles.global_path, "Global rule.");
+        try files.write("workspace/note-a.txt", "referenced note a");
+        try files.write("workspace/note-b.txt", "referenced note b");
+        const store_root = try std.fs.path.join(std.testing.allocator, &.{ files.home, "attachments" });
+        defer std.testing.allocator.free(store_root);
+        var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
+        defer store.deinit();
+        const Clock = struct {
+            now_ms: std.atomic.Value(u64) = .init(10_000),
+            fn now(context: ?*anyopaque) ?u64 {
+                const self: *const @This() = @ptrCast(@alignCast(context.?));
+                return self.now_ms.load(.acquire);
+            }
+        };
+        var clock: Clock = .{};
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = files.home;
+        configuration.attachment_store = &store;
+        if (case == .queued_slow_read_beats_returned_notice) {
+            configuration.run_clock = .{ .context = &clock, .now_ms_fn = Clock.now };
+            configuration.turn_start_timer = .{ .enabled = true };
+        }
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 4,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        const workspace_id = control.testTask(task_id).?.durable.workspace_id;
+        const workspace_epoch = control.testTask(task_id).?.durable.workspace_epoch;
+
+        const stageRef = struct {
+            fn call(ctrl: *product_control.Runtime, tid: u64, wid: u64, wepoch: u64, req_id: u64, path: []const u8) !u64 {
+                const staged_id = try ctrl.prepareAttachmentAdd();
+                try ctrl.beginAttachmentReference(req_id, staged_id, .{ .file = .{ .workspace = .{
+                    .task_id = tid,
+                    .workspace_id = wid,
+                    .workspace_epoch = wepoch,
+                    .path = path,
+                } } });
+                const Capture = struct {
+                    done: bool = false,
+                    id: u64 = 0,
+                    fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
+                        const self: *@This() = @ptrCast(@alignCast(context));
+                        self.done = true;
+                        if (result == .ready) self.id = result.ready[0].id;
+                    }
+                };
+                var capture: Capture = .{};
+                var stage_wakes = beginControlWait(ctrl);
+                while (!capture.done) {
+                    ctrl.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
+                    if (!capture.done) try stage_wakes.next();
+                }
+                try std.testing.expect(capture.id != 0);
+                return capture.id;
+            }
+        }.call;
+
+        const id_a = try stageRef(&control, task_id, workspace_id, workspace_epoch, 42, "note-a.txt");
+        const id_b = if (case == .sequential_returns_do_not_shadow)
+            try stageRef(&control, task_id, workspace_id, workspace_epoch, 43, "note-b.txt")
+        else
+            0;
+        try files.tmp.dir.deleteFile(std.testing.io, "workspace/note-a.txt");
+        if (case == .sequential_returns_do_not_shadow) {
+            try files.tmp.dir.deleteFile(std.testing.io, "workspace/note-b.txt");
+        }
+
+        const task = control.testTask(task_id).?;
+        var buf: [512 * 1024]u8 = undefined;
+
+        if (case == .sequential_returns_do_not_shadow) {
+            const Hold = struct {
+                entered: std.Io.Event = .unset,
+                release: std.Io.Event = .unset,
+                count: std.atomic.Value(u32) = .init(0),
+                fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+                    const self: *@This() = @ptrCast(@alignCast(context.?));
+                    if (self.count.fetchAdd(1, .acq_rel) == 0) {
+                        self.entered.set(io);
+                        self.release.waitUncancelable(io);
+                    }
+                    return .{ .observation = .absent, .outcome = .absent };
+                }
+            };
+            var hold: Hold = .{};
+            const original_ctx = control.turn_start_reads.ops.context;
+            const original_project = control.turn_start_reads.ops.project_fn;
+            defer {
+                hold.release.set(std.testing.io);
+                control.turn_start_reads.ops.context = original_ctx;
+                control.turn_start_reads.ops.project_fn = original_project;
+            }
+            control.turn_start_reads.ops.context = &hold;
+            control.turn_start_reads.ops.project_fn = Hold.project;
+            try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{id_a} } })).outcome);
+            try hold.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+            try std.testing.expectEqual(.accepted, (try control.sendInput("ref-b", task_id, .{ .multimodal = .{ .text = "msg B", .attachment_ids = &.{id_b} } })).outcome);
+            hold.release.set(std.testing.io);
+            var wakes = beginControlWait(&control);
+            while (true) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                if (task.input_submissions.items.len == 2 and task.input_submissions.items[0].state == .cancelled and task.input_submissions.items[1].state == .cancelled) break;
+                try wakes.next();
+            }
+            // First unreturned missing-reference message is projected first.
+            const first_view = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, first_view, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+            try std.testing.expectEqual(.deleted, control.deleteReturnedTaskInput(task_id, "ref-a"));
+            // Second unreturned missing-reference message takes over instead of being shadowed by ref-a.
+            const second_view = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, second_view, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-b\"") != null);
+            try std.testing.expectEqual(.deleted, control.deleteReturnedTaskInput(task_id, "ref-b"));
+            try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
+            const retained_view = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, retained_view, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-b\"") != null);
+            try std.testing.expectEqual(.accepted, (try control.sendInput("fresh-msg", task_id, .{ .text = "fresh" })).outcome);
+            try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+            const cleared_view = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, cleared_view, "\"turnStart\":{\"state\":\"returned\"") == null);
+            continue;
+        }
+
+        if (case == .queued_question_returns_after_returned_delete) {
+            const Hold = struct {
+                entered: std.Io.Event = .unset,
+                release: std.Io.Event = .unset,
+                count: std.atomic.Value(u32) = .init(0),
+                fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+                    const self: *@This() = @ptrCast(@alignCast(context.?));
+                    if (self.count.fetchAdd(1, .acq_rel) == 0) {
+                        self.entered.set(io);
+                        self.release.waitUncancelable(io);
+                        return .{ .observation = .absent, .outcome = .absent };
+                    }
+                    return .{ .observation = .{ .failed = .io_error }, .outcome = .{ .unreadable = .io_error }, .transient = true };
+                }
+            };
+            var hold: Hold = .{};
+            const original_ctx = control.turn_start_reads.ops.context;
+            const original_project = control.turn_start_reads.ops.project_fn;
+            defer {
+                hold.release.set(std.testing.io);
+                control.turn_start_reads.ops.context = original_ctx;
+                control.turn_start_reads.ops.project_fn = original_project;
+            }
+            control.turn_start_reads.ops.context = &hold;
+            control.turn_start_reads.ops.project_fn = Hold.project;
+            try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{id_a} } })).outcome);
+            try hold.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+            try std.testing.expectEqual(.accepted, (try control.sendInput("msg-b", task_id, .{ .text = "msg B" })).outcome);
+            hold.release.set(std.testing.io);
+            var wakes = beginControlWait(&control);
+            while (true) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                if (control.turn_start_reads.currentWait(task_id)) |w| if (w.question) break;
+                try wakes.next();
+            }
+            // Deleting the returned message after restoring it to draft leaves msg-b's question active.
+            try std.testing.expectEqual(.deleted, control.deleteReturnedTaskInput(task_id, "ref-a"));
+            const q_page = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, q_page, "\"turnStart\":{\"state\":\"question\",\"operationId\":\"msg-b\"") != null);
+            const rev = control.turn_start_reads.currentWait(task_id).?.revision;
+            try std.testing.expect(control.answerTurnStart(task_id, "msg-b", rev, .continue_without));
+            var done_wakes = beginControlWait(&control);
+            while (fake_core.run_calls == 0) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                if (fake_core.run_calls == 0) try done_wakes.next();
+            }
+            // Once msg-b's question is answered, ref-a's retained returned notice reappears even though its record was deleted.
+            const after_b = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after_b, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+            continue;
+        }
+
+        if (case == .queued_slow_read_beats_returned_notice) {
+            const Hold = struct {
+                entered_a: std.Io.Event = .unset,
+                release_a: std.Io.Event = .unset,
+                entered_b: std.Io.Event = .unset,
+                release_b: std.Io.Event = .unset,
+                count: std.atomic.Value(u32) = .init(0),
+                fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+                    const self: *@This() = @ptrCast(@alignCast(context.?));
+                    if (self.count.fetchAdd(1, .acq_rel) == 0) {
+                        self.entered_a.set(io);
+                        self.release_a.waitUncancelable(io);
+                    } else {
+                        self.entered_b.set(io);
+                        self.release_b.waitUncancelable(io);
+                    }
+                    return .{ .observation = .absent, .outcome = .absent };
+                }
+            };
+            var hold: Hold = .{};
+            const original_ctx = control.turn_start_reads.ops.context;
+            const original_project = control.turn_start_reads.ops.project_fn;
+            defer {
+                hold.release_a.set(std.testing.io);
+                hold.release_b.set(std.testing.io);
+                control.turn_start_reads.ops.context = original_ctx;
+                control.turn_start_reads.ops.project_fn = original_project;
+            }
+            control.turn_start_reads.ops.context = &hold;
+            control.turn_start_reads.ops.project_fn = Hold.project;
+            try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{id_a} } })).outcome);
+            try hold.entered_a.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+            try std.testing.expectEqual(.accepted, (try control.sendInput("msg-b", task_id, .{ .text = "msg B" })).outcome);
+            hold.release_a.set(std.testing.io);
+            var wakes = beginControlWait(&control);
+            while (true) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                var a_cancelled = false;
+                for (task.input_submissions.items) |sub| {
+                    if (std.mem.eql(u8, sub.submission.operation_id[0..sub.submission.operation_id_len], "ref-a") and sub.state == .cancelled) {
+                        a_cancelled = true;
+                        break;
+                    }
+                }
+                if (a_cancelled and control.turn_start_reads.currentWait(task_id) != null) break;
+                try wakes.next();
+            }
+            try hold.entered_b.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+            try std.testing.expectEqual(.deleted, control.deleteReturnedTaskInput(task_id, "ref-a"));
+            // Advance clock past the 1s reading notice threshold while msg-b is still reading.
+            clock.now_ms.store(11_500, .release);
+            control.onTurnStartTimer();
+            const reading_view = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, reading_view, "\"turnStart\":{\"state\":\"reading\",\"operationId\":\"msg-b\"") != null);
+            hold.release_b.set(std.testing.io);
+            var run_wakes = beginControlWait(&control);
+            while (fake_core.run_calls == 0) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                if (fake_core.run_calls == 0) try run_wakes.next();
+            }
+            const after_b_started = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after_b_started, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+            try std.testing.expectEqual(.accepted, (try control.sendInput("fresh-msg", task_id, .{ .text = "fresh" })).outcome);
+            try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+            const cleared_view = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, cleared_view, "\"turnStart\":{\"state\":\"returned\"") == null);
+            continue;
+        }
+
+        try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{id_a} } })).outcome);
+        var wakes = beginControlWait(&control);
+        while (true) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (task.input_submissions.items.len != 0 and task.input_submissions.items[0].state == .cancelled) break;
+            try wakes.next();
+        }
+        const before = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+        try std.testing.expect(std.mem.indexOf(u8, before, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+
+        if (case == .returned_to_draft_keeps_notice) {
+            try std.testing.expectEqual(.deleted, control.deleteReturnedTaskInput(task_id, "ref-a"));
+            try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
+            const after_delete = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after_delete, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+            try std.testing.expectEqual(.accepted, (try control.sendInput("new-msg", task_id, .{ .text = "fresh" })).outcome);
+            try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+            const after_send = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after_send, "\"turnStart\":{\"state\":\"returned\"") == null);
+        } else {
+            try std.testing.expectEqual(.deleted, control.deleteTaskInput(task_id, "ref-a"));
+            try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
+            const after_manual = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after_manual, "\"turnStart\":{\"state\":\"returned\"") == null);
+        }
+    }
+}
+
 test "a Run carries the user's instruction files, and a later Run replaces them only when a file changed" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });

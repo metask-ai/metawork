@@ -395,6 +395,7 @@ pub const Manager = struct {
         global_unreadable: bool = false,
         unresolved_references: bool = false,
         missing_reference: bool = false,
+        returned_to_draft: bool = false,
         send_anyway: bool = false,
         skill_skipped: bool = false,
         memory_key_set: bool = false,
@@ -501,6 +502,38 @@ pub const Manager = struct {
             if (!std.mem.eql(u8, queued.bytes[0..queued.len], operation_id)) continue;
             self.cancelIdentity(task_id, wait.identity);
             return;
+        }
+    }
+
+    /// Keeps a missing-reference return notice once the Renderer has restored
+    /// its stopped message into the draft, dropping any older already-restored
+    /// notice for the same task so later returns are never shadowed.
+    pub fn markReturnedToDraft(self: *Manager, task_id: u64, operation_id: []const u8) void {
+        var matched: ?usize = null;
+        for (self.waits.items, 0..) |*wait, index| {
+            if (wait.task_id != task_id or wait.identity != .queued) continue;
+            const queued = wait.identity.queued;
+            if (!std.mem.eql(u8, queued.bytes[0..queued.len], operation_id)) continue;
+            if (wait.missing_reference and !wait.active) {
+                wait.returned_to_draft = true;
+                matched = index;
+                break;
+            }
+            const identity = wait.identity;
+            self.cancelIdentity(task_id, identity);
+            return;
+        }
+        const kept = matched orelse return;
+        const kept_identity = self.waits.items[kept].identity;
+        var index: usize = 0;
+        while (index < self.waits.items.len) {
+            const wait = &self.waits.items[index];
+            if (wait.task_id == task_id and wait.missing_reference and wait.returned_to_draft and !identityEql(wait.identity, kept_identity)) {
+                wait.deinit();
+                _ = self.waits.swapRemove(index);
+                continue;
+            }
+            index += 1;
         }
     }
 

@@ -472,9 +472,17 @@ export class TaskRequests {
     );
   }
   /** Deletes a message the user stopped before it started (#701). */
-  async deleteInput(taskId: string, operationId: string) {
+  async deleteInput(
+    taskId: string,
+    operationId: string,
+    options?: { returnedToDraft?: boolean },
+  ) {
     return decodeDeleteInputResult(
-      await this.#invoke(commands.deleteInput, { taskId, operationId }),
+      await this.#invoke(commands.deleteInput, {
+        taskId,
+        operationId,
+        ...(options?.returnedToDraft ? { returnedToDraft: true } : {}),
+      }),
       taskId,
       operationId,
     );

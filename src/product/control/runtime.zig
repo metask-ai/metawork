@@ -5769,10 +5769,26 @@ pub const Runtime = struct {
     /// The user deletes a message they stopped before it started (#701 §3).
     // guard: reentry-root
     pub fn deleteTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8) DeleteOutcome {
+        return self.deleteTaskInputInner(task_id, operation_id, false);
+    }
+
+    /// Removes the stopped record after the Renderer has restored a returned
+    /// message into the draft, keeping its missing-reference turn-start notice.
+    // guard: reentry-root
+    pub fn deleteReturnedTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8) DeleteOutcome {
+        return self.deleteTaskInputInner(task_id, operation_id, true);
+    }
+
+    fn deleteTaskInputInner(self: *Runtime, task_id: u64, operation_id: []const u8, returned_to_draft: bool) DeleteOutcome {
         _ = self.syncLifecycleFacts();
         const outcome = self.task_runtime.deleteStoppedInput(task_id, operation_id, self.taskRuntimeReleaseEffects());
         if (outcome != .deleted) return outcome;
-        if (!self.turn_start_closed) self.turn_start_reads.cancelInput(task_id, operation_id);
+        if (!self.turn_start_closed) {
+            if (returned_to_draft)
+                self.turn_start_reads.markReturnedToDraft(task_id, operation_id)
+            else
+                self.turn_start_reads.cancelInput(task_id, operation_id);
+        }
         self.reapTaskInputResources();
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -8737,17 +8753,36 @@ pub const Runtime = struct {
     pub fn turnStartProjection(self: *Runtime, task_id: u64) ?task_runtime.ProjectionEffects.TurnStart {
         if (self.turn_start_closed) return null;
         // Priority for a single task slot: an active question needing the
-        // user's answer comes first, then a retained missing-reference return
-        // notice (cleared only when retried, deleted/stopped/withdrawn, or a
-        // new message is accepted), and finally the latest reading or notice.
-        // While a later message's question takes the slot, the returned
-        // message stays in the task's retryable records so its notice returns
-        // once the question is answered.
+        // user's answer comes first, then an unreturned missing-reference
+        // message waiting for the Renderer to restore it to the draft, then an
+        // active slow read (so its cancel action is never hidden behind an
+        // older restored notice), then a retained missing-reference return
+        // notice already restored to the draft, and finally the latest skip
+        // notice.
         var selected: ?*const turn_start.Manager.Wait = null;
         for (self.turn_start_reads.waits.items) |*wait| {
             if (wait.task_id == task_id and wait.active and wait.question) {
                 selected = wait;
                 break;
+            }
+        }
+        if (selected == null) {
+            for (self.turn_start_reads.waits.items) |*wait| {
+                if (wait.task_id == task_id and wait.missing_reference and !wait.returned_to_draft) {
+                    selected = wait;
+                    break;
+                }
+            }
+        }
+        if (selected == null) {
+            var index = self.turn_start_reads.waits.items.len;
+            while (index > 0) {
+                index -= 1;
+                const wait = &self.turn_start_reads.waits.items[index];
+                if (wait.task_id == task_id and wait.active and wait.notice_shown) {
+                    selected = wait;
+                    break;
+                }
             }
         }
         if (selected == null) {

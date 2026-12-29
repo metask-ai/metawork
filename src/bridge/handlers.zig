@@ -645,8 +645,16 @@ pub const TaskSendInput = struct { operationId: []const u8, taskId: []const u8, 
 pub const TaskQueuedInput = struct { taskId: []const u8, operationId: []const u8 };
 /// A queued message to go next in place of `runId`, the Run the user saw.
 pub const TaskInterruptInput = struct { taskId: []const u8, runId: []const u8, operationId: []const u8 };
-/// A stopped or queued message `stopInput` and `deleteInput` name (#701).
+/// A stopped or queued message `stopInput` names (#701).
 pub const TaskInputRef = struct { taskId: WireText, operationId: WireText };
+/// A stopped message `deleteInput` names (#701). `returnedToDraft` is true
+/// only when the Renderer already restored a missing-reference message to the
+/// draft and wants the Host to keep its returned notice.
+pub const TaskDeleteInput = struct {
+    taskId: WireText,
+    operationId: WireText,
+    returnedToDraft: bool = false,
+};
 pub const TaskTurnStartAnswer = struct { taskId: []const u8, operationId: []const u8, revision: []const u8, answer: []const u8 };
 pub const TaskRetryInput = struct { operationId: []const u8, originalOperationId: []const u8, taskId: []const u8 };
 /// `runId` is the Run whose own input is being replaced. Product reads the
@@ -2060,7 +2068,30 @@ test "queued message payloads name a delivery, an identity or a place for the qu
         \\{"taskId":3,"operationId":"op-1"},
         \\{"taskId":"3"},
         \\{"taskId":"3","operationId":"op-1","runId":"4"},
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":true},
     }) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskInputRef, payload));
+    // `deleteInput` optionally carries `returnedToDraft` as a boolean.
+    var del_default = try parsePayload(TaskDeleteInput,
+        \\{"taskId":"3","operationId":"op-1"}
+    );
+    defer del_default.deinit();
+    try std.testing.expectEqual(false, del_default.value.returnedToDraft);
+    var del_returned = try parsePayload(TaskDeleteInput,
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":true}
+    );
+    defer del_returned.deinit();
+    try std.testing.expectEqual(true, del_returned.value.returnedToDraft);
+    var del_explicit_false = try parsePayload(TaskDeleteInput,
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":false}
+    );
+    defer del_explicit_false.deinit();
+    try std.testing.expectEqual(false, del_explicit_false.value.returnedToDraft);
+    for ([_][]const u8{
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":1},
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":"true"},
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":null},
+        \\{"taskId":"3","operationId":"op-1","returnedToDraft":true,"runId":"4"},
+    }) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskDeleteInput, payload));
 }
 
 test "a recovery names the turn, the action offered and the sentence the user sees, exactly" {
