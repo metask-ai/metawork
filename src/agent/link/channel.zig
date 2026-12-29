@@ -335,7 +335,9 @@ pub const Outbound = struct {
     /// Whether the last frame has been written, waiting for it until `until`
     /// at most. A writer that has stopped ends the wait at once.
     pub fn awaitFinal(self: *Outbound, until: std.Io.Clock.Timestamp) bool {
-        self.final_settled.waitTimeout(self.io, .{ .deadline = until }) catch {};
+        // One wait can end before its time (`execution_host.setWithin`).
+        while (!self.final_settled.isSet() and std.Io.Clock.Timestamp.now(self.io, until.clock).compare(.lt, until))
+            self.final_settled.waitTimeout(self.io, .{ .deadline = until }) catch {};
         return self.final_written.load(.acquire);
     }
 
