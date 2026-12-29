@@ -237,10 +237,11 @@ pub const large_message_limits: agent_link.MessageLimits = .{
 /// Has the writer send an answer nobody asked for, more than a pipe holds, and
 /// returns once it is at it: until the window reads, it writes nothing else.
 fn occupyWriter(outbound: *agent_link.channel.Outbound, io: std.Io) void {
-    const bytes = std.heap.c_allocator.alloc(u8, 512 * 1024) catch return;
+    const bytes = std.heap.c_allocator.alloc(u8, 512 * 1024) catch @panic("no room to occupy the writer");
     defer std.heap.c_allocator.free(bytes);
     @memset(bytes, 0);
-    _ = outbound.trySubmit(.response, std.math.maxInt(u64), bytes) catch return;
+    const submitted = outbound.trySubmit(.response, std.math.maxInt(u64), bytes) catch @panic("no room to occupy the writer");
+    if (submitted != .queued) @panic("the link did not take what occupies the writer");
     while (true) {
         outbound.mutex.lockUncancelable(io);
         const queued = outbound.data.queued;

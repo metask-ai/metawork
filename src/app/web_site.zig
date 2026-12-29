@@ -1052,6 +1052,7 @@ fn connect(port: u16) !net.Stream {
 /// Nothing listens on `port`. Zig 0.16 reports a refused connect on
 /// Windows as `Unexpected` (STATUS_CONNECTION_REFUSED).
 fn expectNotListening(port: u16) !void {
+    if (builtin.os.tag == .macos) return expectNotListeningMacos(port);
     const stream = connect(port) catch |err| switch (err) {
         error.ConnectionRefused => return,
         error.Unexpected => if (builtin.os.tag == .windows) return else return err,
@@ -1059,6 +1060,31 @@ fn expectNotListening(port: u16) !void {
     };
     stream.close(testing.io);
     return error.StillListening;
+}
+
+/// As `expectNotListening`, reading the errno that std reports as `Unexpected`.
+/// The system may give the asking socket the very port it asks for, which nobody
+/// else can have then: macOS refuses to connect a socket to itself with EINVAL.
+fn expectNotListeningMacos(port: u16) !void {
+    const c = std.c;
+    const socket = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (socket < 0) return error.SocketFailed;
+    defer _ = c.close(socket);
+    const loopback = std.mem.nativeToBig(u32, 0x7f000001);
+    var own: c.sockaddr.in = .{ .port = 0, .addr = loopback };
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    if (c.bind(socket, @ptrCast(&own), len) != 0) return error.BindFailed;
+    if (c.getsockname(socket, @ptrCast(&own), &len) != 0) return error.BindFailed;
+    const asked: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = loopback };
+    const failure = c.errno(c.connect(socket, @ptrCast(&asked), @sizeOf(c.sockaddr.in)));
+    switch (failure) {
+        .SUCCESS => return error.StillListening,
+        .CONNREFUSED => return,
+        .INVAL => if (own.port == asked.port) return,
+        else => {},
+    }
+    std.debug.print("connect to {d} from {d}: {t}\n", .{ port, std.mem.bigToNative(u16, own.port), failure });
+    return error.ConnectFailed;
 }
 
 fn send(stream: net.Stream, bytes: []const u8) !void {
