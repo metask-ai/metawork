@@ -82,7 +82,7 @@ Host 只有一种系统剪贴板写入：用户从文件菜单显式选择复制
 
 Bridge 是 Renderer 与 Host 之间的唯一产品通信边界。产品命令面只严格解码、校验 source/window authority、dispatch typed command 并运输 Snapshot/Event；受限平台 capability 面只接受已登记的封闭 intent 并交给 Application。两面可以复用 transport 和 origin policy，但不共享产品状态或系统执行 authority。
 
-Bridge 不决定 Task admission、Workspace authority、Agent cancellation、credential replacement、持久化或恢复，不持有 AgentCore handle、Product 内部指针或系统 handle。除 Custom Provider create/replace 与 MCP captureSecret command 的调用期手动凭据外，Bridge 不接收 raw secret；这些命令只做严格解码、边界校验和同步转交，不记录、缓存、投影或返回 secret。连接、command catalog、wire、snapshot identity、retry 和 fail-closed 规则只由[Renderer Bridge 合同](renderer-bridge-contract.md)定义。
+Bridge 不决定 Task admission、Workspace authority、Agent cancellation、credential replacement、持久化或恢复，不持有 AgentCore handle、Product 内部指针或系统 handle。除 Custom Provider create/replace，以及 MCP 的三个专用入口（补交凭据、带请求头验证后新增、标为敏感的服务地址）在调用期提交的手动凭据外，Bridge 不接收 raw secret；这些命令只做严格解码、边界校验和同步转交，不记录、缓存、投影或返回 secret。连接、snapshot identity、retry 和 fail-closed 规则由 [Renderer Bridge 合同](renderer-bridge-contract.md)定义；命令、字段和取值以 `src/bridge/` 与 `frontend/src/contracts/` 的代码为准。
 
 ProductDelivery 调用的 Product 查询和版本通知接口不得推进业务；读取、刷新、分块、重试或连接状态不能接纳 Run、安排评审、触发恢复、提交历史或完成删除。业务推进由明确的 command、Agent event、worker completion 和 lifecycle wake 驱动。展示数据构建必须有界，不能让界面读取占据任务调度和 Agent event 消费所需的主线程；具体并发和资源责任由 [Product 架构](product-architecture.md#31-产品视图与执行推进)定义。
 
@@ -222,7 +222,7 @@ MetaWork 自有的出站 HTTP 由 Foundation 的 HTTP 服务执行，Application
 
 ## 4. 跨模块合同
 
-- Renderer → Bridge 只提交产品语义命令或已登记的封闭平台 intent；不得携带平台实现名、任意 action、系统 handle 或任意执行配置。用户通过已开放 Native SDK UI/input surface 明确选择的物理路径，只能进入对应领域明确登记、容量有界的 typed command；路径值本身不建立 Workspace trust、文件读取成功或其他 Product authority，Host 必须按该领域合同重新校验。secret-bearing 产品命令只允许用户显式触发的 Custom Provider create/replace 与 MCP captureSecret，其手动凭据只能作为有界字段一次性转交对应 Host owner 的 credential mutation；
+- Renderer → Bridge 只提交产品语义命令或已登记的封闭平台 intent；不得携带平台实现名、任意 action、系统 handle 或任意执行配置。用户通过已开放 Native SDK UI/input surface 明确选择的物理路径，只能进入对应领域明确登记、容量有界的 typed command；路径值本身不建立 Workspace trust、文件读取成功或其他 Product authority，Host 必须按该领域合同重新校验。secret-bearing 产品命令只允许用户显式触发的 Custom Provider create/replace 与上文列出的 MCP 专用入口，其手动凭据只能作为有界字段一次性转交对应 Host owner 的 credential mutation；
 - Bridge → Product 只提交严格解码后的 typed command；业务拒绝由 Product 返回 typed result，malformed payload、伪造 ownership 与 authority failure 由 Bridge fail closed；
 - Product → Bridge 只发布 canonical、无 secret projection；Bridge 只拥有编码后的 transport bytes、connection/snapshot identity 与 delivery 状态；
 - Product Control → Agent 只经 Agent 公共执行表面，Agent → AgentCore 是唯一 typed SDK/ABI 路径；Application 只管理 Agent composition、lifecycle 和 event-ready wake；
