@@ -2373,6 +2373,37 @@ test "a request that finds a process gone lets it be read why it went, and does 
     }
 }
 
+test "a process slow to write its last frame does not go before the window has why it will not run" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    // Its writer is held inside another message until the window reads, and the
+    // window reads once the process has gone, or has had time to go.
+    const Late = struct {
+        fn read(_: ?*anyopaque, lost: *const std.atomic.Value(bool)) void {
+            execution_client.TestSupport.untilUnwritable(lost, 300) catch {};
+        }
+    };
+    var wake: Wake = .{};
+    var answer: SharedAnswer = .{};
+    var refusals: EventRecorder = .{ .event = .@"execution.start_refused" };
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--sessions-closed=/another/**", "--slow-last-frame" }, fixture_message_limits, null);
+    owner.options.shared_sessions = .{ .context = &answer, .settle_fn = SharedAnswer.settle };
+    owner.options.log_sink = log.testing.sink(&refusals, EventRecorder.collect);
+    owner.options.before_reading = .{ .context = null, .call_fn = Late.read };
+    defer owner.deinit();
+    if (owner.runtimePort().createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {}
+    try waitForRefusal(&refusals, 1);
+    const status = owner.status();
+    try std.testing.expectEqual(@as(@TypeOf(status.refusal), .shared_sessions_arguments), status.refusal);
+    try std.testing.expectEqual(.paused, status.availability);
+    try std.testing.expectEqual(@as(u32, 1), owner.started);
+}
+
 const late_sessions: execution_host.SharedSessions = .{
     .given = "/home/u/.metask/sessions",
     .closed = &.{"/home/u/.metask/sessions/**"},
@@ -3300,8 +3331,8 @@ test "a process the execution process starts does not hold the link once that pr
 test "a process stuck before it agrees on identity is ended within the deadline, and the ask answered" {
     // The start holds the spawn lock: without a bound on the exchange, every
     // later ask, and the Owner's shutdown at exit, would wait with it. The
-    // fixture's own hang ends after eight seconds, so a missing bound shows
-    // as a slow answer rather than a test that never returns.
+    // fixture's own hang ends after eight seconds, so without a bound it
+    // agrees after all and serves the ask.
     const fixture = try fixturePath();
     defer allocator.free(fixture);
     var tmp = std.testing.tmpDir(.{});
@@ -3321,10 +3352,7 @@ test "a process stuck before it agrees on identity is ended within the deadline,
     defer owner.deinit();
     const port = owner.runtimePort();
 
-    const asked = std.Io.Timestamp.now(io, .awake);
     if (port.createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {}
-    const answered_ms = asked.durationTo(.now(io, .awake)).toMilliseconds();
-    try std.testing.expect(answered_ms < 4_000);
     try std.testing.expectEqual(@as(u32, 1), owner.started);
     try std.testing.expect(owner.current == null);
     // The process was ended and reaped by the failed start, not left behind.

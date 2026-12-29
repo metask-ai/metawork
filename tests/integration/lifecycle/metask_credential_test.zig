@@ -1340,7 +1340,9 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
             if (continuation_failure) {
                 for (0..5000) |_| {
                     try wake_loop.drain(&control);
-                    if (old.runtime.active_operation == .none and !old.runtime.worker_leases.hasLive() and old.runtime.close_thread == null) break;
+                    // The pass that ends the continuation comes after the worker has gone.
+                    if (old.runtime.active_operation == .none and !old.runtime.worker_leases.hasLive() and old.runtime.close_thread == null and
+                        old.durable.runs[1].?.input_continuation_failure != null) break;
                     try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
                 } else return error.RestoreDidNotSettle;
                 const source = old.durable.runs[1].?;
@@ -1746,8 +1748,12 @@ fn lastSubmission(task: anytype) @TypeOf(task.input_submissions.items[0]) {
     return task.input_submissions.items[task.input_submissions.items.len - 1];
 }
 
+/// The message that waited for Account runs. The app follows whatever Account
+/// commits with a pass of Control in the same wake; no wake of Control's own
+/// comes of the commit.
 fn expectWaitingInputRuns(wake_loop: *fixture.LifecycleWakeLoop, control: *control_api.Runtime, task_id: u64, operation: []const u8) !void {
     const task = control.testTask(task_id).?;
+    try control.drainAgentEvents();
     for (0..5000) |_| {
         try wake_loop.drain(control);
         if (runCalls() == 2 and task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
