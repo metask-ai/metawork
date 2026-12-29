@@ -51,17 +51,37 @@ pub fn fixtureIo() std.Io {
 // Only successful direct-admission fixtures wait and retry that public command;
 // sendInput tests below exercise one-shot reception and Host-owned preparation.
 pub fn runPreparedTask(control: *product_control.Runtime, task_id: u64, input: product_control.TaskRunInput) !u64 {
-    for (0..5000) |_| {
+    return runPreparedTaskOutcome(control, task_id, input);
+}
+
+/// Advance the same direct input through the asynchronous catalog preparation.
+/// The final result is still the public Run result, including its error.
+pub fn runPreparedTaskOutcome(control: *product_control.Runtime, task_id: u64, input: product_control.TaskRunInput) !u64 {
+    var wakes = beginControlWait(control);
+    while (true) {
         return control.runTask(task_id, input) catch |err| switch (err) {
             error.CatalogLoading => {
                 try control.drainAgentEvents();
-                try std.Io.sleep(fixtureIo(), .fromMilliseconds(1), .awake);
+                try wakes.next();
                 continue;
             },
             else => return err,
         };
     }
-    return error.TestUnexpectedResult;
+}
+
+pub fn runPreparedTaskAtBinding(control: *product_control.Runtime, task_id: u64, binding_epoch: u64, input: product_control.TaskRunInput) !u64 {
+    var wakes = beginControlWait(control);
+    while (true) {
+        return control.runTaskAtBinding(task_id, binding_epoch, input) catch |err| switch (err) {
+            error.CatalogLoading => {
+                try control.drainAgentEvents();
+                try wakes.next();
+                continue;
+            },
+            else => return err,
+        };
+    }
 }
 
 /// The catalog follows every Account commit, as the Application wires it.
@@ -4744,14 +4764,16 @@ pub const LifecycleWakeLoop = struct {
     }
 };
 
-/// Its change notifier is counted in `default_wakes`, like the Agent's
-/// event readiness in a default `createTestComposition`.
+/// Product's test-only default relays Reader completion to the configured
+/// change notifier. A test may replace that notifier after taking this value.
 pub fn productControlConfiguration() product_control.Configuration {
     return .{ .change_notifier = default_change_notifier };
 }
 
 /// For a configuration a test writes out in full.
 pub const default_change_notifier: product_control.ChangeNotifier = .{ .context = &default_wakes, .wake = ControlWakes.changed };
+/// A test relay with the same nonblocking contract as the app's Adapter.
+pub const default_turn_start_wake: @FieldType(product_control.Configuration, "turn_start_wake") = .{ .context = &default_wakes, .notify_fn = ControlWakes.changed };
 
 /// For a composition a test writes out in full: the Agent's event
 /// readiness counted with `default_change_notifier`.

@@ -47,6 +47,49 @@ test("only messages the conversation went on without come back, edits with nothi
   assert.deepEqual(returnedMessages(null), []);
 });
 
+test("only the stopped message named by a missing reference returns before an existing draft", () => {
+  const stopped = record("file-1", text("open the file"), {
+    state: "cancelled",
+    reason: null,
+  });
+  const other = record("file-2", text("keep queued"), {
+    state: "cancelled",
+    reason: null,
+  });
+  const task = { inputSubmissions: [stopped, other], runs: [] };
+  const turnStart = { state: "returned", operationId: "file-1" };
+  const selected = returnedMessages(task, turnStart);
+  assert.deepEqual(selected, [stopped]);
+  assert.deepEqual(draftWithReturned(selected, draft("new thought")), {
+    draft: draft("open the file\n\nnew thought"),
+    operationIds: ["file-1"],
+  });
+});
+
+test("a stopped file reference returns its text and asks for files again, while an unrelated failed file stays put", () => {
+  const input = {
+    kind: "multimodal",
+    text: "read this",
+    redacted: false,
+    skill: null,
+    attachments: [{ displayName: "note.txt" }],
+  };
+  const stopped = record("missing", input, {
+    state: "cancelled",
+    reason: null,
+  });
+  const failed = record("model", input, { reason: "model_not_changed" });
+  const selected = returnedMessages(
+    { inputSubmissions: [stopped, failed], runs: [] },
+    { state: "returned", operationId: "missing" },
+  );
+  assert.equal(selected.length, 2);
+  assert.deepEqual(draftWithReturned(selected, draft("")), {
+    draft: { ...draft("read this"), attachmentsReloadRequired: true },
+    operationIds: ["missing"],
+  });
+});
+
 test("messages come back in order, before what was typed since, whole", () => {
   const returned = [record("a", text(" one\n")), record("b", text("two"))];
   assert.deepEqual(draftWithReturned(returned, draft("")), {

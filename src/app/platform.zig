@@ -20,6 +20,7 @@ pub const unattended_wait_timer_id: u64 = 0x4d57_5541_5741_4954;
 pub const mcp_oauth_timer_id: u64 = 0x4d57_4d43_504f_4155;
 pub const mcp_catalog_timer_id: u64 = 0x4d57_4d43_5043_4154;
 pub const history_readback_timer_id: u64 = 0x4d57_4853_5452_4442;
+pub const turn_start_timer_id: u64 = 0x4d57_5452_4e53_5441;
 pub const shared_watch_timer_id: u64 = 0x4d57_5348_5754_4348;
 pub const media_fetch_timer_id: u64 = 0x4d57_4d45_4449_4146;
 pub const workspace_check_timer_id: u64 = 0x4d57_5753_4348_4b54;
@@ -680,6 +681,19 @@ pub const Adapter = struct {
         const self: *Adapter = @ptrCast(@alignCast(context orelse return));
         if (self.native_runtime) |runtime|
             runtime.cancelTimer(history_readback_timer_id) catch {};
+    }
+
+    /// One shot at the next visible turn-start milestone; idle arms nothing.
+    pub fn armTurnStartTimer(context: ?*anyopaque, delay_ms: u64) bool {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return false));
+        const delay_ns = std.math.mul(u64, @max(delay_ms, 1), std.time.ns_per_ms) catch return false;
+        (self.native_runtime orelse return false).startTimer(turn_start_timer_id, delay_ns, false) catch return false;
+        return true;
+    }
+
+    pub fn cancelTurnStartTimer(context: ?*anyopaque) void {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return));
+        if (self.native_runtime) |runtime| runtime.cancelTimer(turn_start_timer_id) catch {};
     }
 
     pub fn openMcpAuthorizationUrl(self: *Adapter, url: []const u8) bool {

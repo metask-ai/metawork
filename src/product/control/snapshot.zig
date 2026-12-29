@@ -103,10 +103,18 @@ pub fn writeViewBlock(self: *Runtime, writer: *std.Io.Writer, request: ViewReque
             writer.writeByte(']') catch return error.SnapshotTooLarge;
         },
         .taskPage => {
-            if (request.task_id) |id| try self.task_runtime.writeProjectionPage(writer, self.taskRuntimeProjectionEffects(text), id, null, request.run_limit) else writer.writeAll("null") catch return error.SnapshotTooLarge;
+            if (request.task_id) |id| {
+                var effects = self.taskRuntimeProjectionEffects(text);
+                effects.turn_start = self.turnStartProjection(id);
+                try self.task_runtime.writeProjectionPage(writer, effects, id, null, request.run_limit);
+            } else writer.writeAll("null") catch return error.SnapshotTooLarge;
         },
         .historyPage => {
-            if (request.before_run_id) |cursor| try self.task_runtime.writeHistoryPage(writer, self.taskRuntimeProjectionEffects(text), request.task_id.?, cursor, request.run_limit) else writer.writeAll("null") catch return error.SnapshotTooLarge;
+            if (request.before_run_id) |cursor| {
+                var effects = self.taskRuntimeProjectionEffects(text);
+                effects.turn_start = self.turnStartProjection(request.task_id.?);
+                try self.task_runtime.writeHistoryPage(writer, effects, request.task_id.?, cursor, request.run_limit);
+            } else writer.writeAll("null") catch return error.SnapshotTooLarge;
         },
         .management => {
             writer.print("{{\"kind\":\"{s}\",\"value\":", .{@tagName(request.management)}) catch return error.SnapshotTooLarge;

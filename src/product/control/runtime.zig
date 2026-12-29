@@ -13,6 +13,7 @@ const inbox = @import("metawork_product_inbox");
 const handoff = @import("handoff.zig");
 const history_writer = @import("history_writer.zig");
 const task_driver = @import("task_driver.zig");
+const turn_start = @import("turn_start.zig");
 const task_rejection = @import("task_rejection.zig");
 const lifecycle_sync = @import("lifecycle.zig");
 const snapshot_view = @import("snapshot.zig");
@@ -1034,6 +1035,10 @@ pub const Configuration = struct {
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// The history writer's readback backoff (history_writer.zig).
     history_readback_timer: history_writer.ReadbackTimer = .{},
+    turn_start_timer: turn_start.Timer = .{},
+    /// Nonblocking relay: the detached reader never calls a Host wake while
+    /// holding its revocation lock.
+    turn_start_wake: ?turn_start.Wake = null,
     /// Runs while an ended Run has a file to fetch (media_fetch.zig).
     media_fetch_timer: media_fetch.Timer = .{},
     /// How the directories chosen in earlier launches are looked for.
@@ -2152,6 +2157,11 @@ pub const Runtime = struct {
     checkpoint_store_health: std.atomic.Value(checkpoint_store.Health),
     schedule: product_schedule.Runtime,
     skill: skill_runtime.Runtime,
+    turn_start_reads: turn_start.Manager,
+    turn_start_timer: turn_start.Timer = .{},
+    turn_start_armed_at: ?u64 = null,
+    turn_start_closed: bool = false,
+    turn_start_detached: bool = false,
     skill_readers: [2]?struct { scope: SkillReadScope, security_epoch: u64, readable: bool = true, fingerprint: u64 = 0 } = @splat(null),
     skill_reader_versions: [2]u64 = @splat(0),
     change_notifier: ChangeNotifier,
@@ -2473,6 +2483,11 @@ pub const Runtime = struct {
         );
         var skill_owned = true;
         errdefer if (skill_owned) skill.deinit();
+        var turn_start_reads = try turn_start.Manager.init(io, .{});
+        var turn_start_owned = true;
+        errdefer if (turn_start_owned) {
+            _ = turn_start_reads.deinitAfterLink();
+        };
         var mcp_startup = try mcp_runtime.Startup.prepare(allocator, configuration.mcp);
         errdefer if (mcp_startup) |*startup| startup.deinit();
         // A Run holds its worker while a synchronous permission callback
@@ -2498,6 +2513,8 @@ pub const Runtime = struct {
             .checkpoint_store_health = .init(checkpoint_store_health),
             .schedule = schedule,
             .skill = skill,
+            .turn_start_reads = turn_start_reads,
+            .turn_start_timer = configuration.turn_start_timer,
             .change_notifier = configuration.change_notifier,
             .media_probe_notifier = configuration.media_probe_notifier,
             .scheduled_task_requests = .{ .allocator = allocator, .notifier = configuration.change_notifier },
@@ -2531,9 +2548,21 @@ pub const Runtime = struct {
             .completion_factory = configuration.completion_factory,
         };
         io.random(&control.office_cursor_secret);
+        if (configuration.turn_start_wake) |wake| {
+            control.turn_start_reads.setWake(wake);
+        } else if (builtin.is_test) {
+            // Direct Product fixtures already count their change notifier.
+            // In tests alone, use that counter for reader completion too.
+            const notifier = if (configuration.change_notifier.wake == &noChangeNotification)
+                test_control_wakes.notifier()
+            else
+                configuration.change_notifier;
+            control.turn_start_reads.setWake(.{ .context = notifier.context, .notify_fn = notifier.wake });
+        }
         control.inbox.log_sink = configuration.log_sink;
         control.shared_watch.configuration = configuration.shared_watch;
         skill_owned = false;
+        turn_start_owned = false;
         executor_owned = false;
         approval_executor_owned = false;
         attachment_executor_owned = false;
@@ -2634,7 +2663,6 @@ pub const Runtime = struct {
     pub const beginAttachmentStaging = control_files.beginAttachmentStaging;
     pub const beginPreparedAttachmentStaging = control_files.beginPreparedAttachmentStaging;
     pub const beginAttachmentReference = control_files.beginAttachmentReference;
-    const referencedFilePresent = control_files.referencedFilePresent;
     const openReferenceSource = control_files.openReferenceSource;
     pub const beginPreparedAttachmentBytes = control_files.beginPreparedAttachmentBytes;
     pub const appendAttachmentBytes = control_files.appendAttachmentBytes;
@@ -3507,6 +3535,9 @@ pub const Runtime = struct {
         for (self.skill_readers) |reader| if (reader) |active| {
             if (active.scope.eql(scope)) return;
         };
+        // A direct Run has not reached Task's Skill preparation yet while its
+        // local Reader is running. Keep the Workspace catalog it will use.
+        if (scope == .project and self.turn_start_reads.hasActiveWorkspaceWait(scope.project.workspace_id, self.turnStartNow())) return;
         if (self.task_runtime.needsCurrentSkillCatalog(if (scope == .project) scope.project.workspace_id else null)) return;
         self.skill.releaseIdleCatalog(scope, self.skillProjectionBudget());
     }
@@ -3923,6 +3954,443 @@ pub const Runtime = struct {
         return product_instructions.prepare(self.io, self.allocator, paths, installed, unattended);
     }
 
+    fn turnStartNow(self: *const Runtime) u64 {
+        return self.run_clock.now() orelse @intCast(@max(0, std.Io.Timestamp.now(self.io, .awake).toMilliseconds()));
+    }
+
+    pub fn rearmTurnStartTimerNoFail(self: *Runtime) void {
+        if (!self.turn_start_timer.enabled or self.turn_start_closed) return;
+        const now = self.turnStartNow();
+        var due: ?u64 = null;
+        var changed = false;
+        for (self.turn_start_reads.waits.items) |*wait| {
+            if (!wait.active or wait.question) continue;
+            const notice_at = wait.started_ms +| turn_start.notice_after_ms;
+            const deadline_at = wait.started_ms +| turn_start.deadline_ms;
+            if (!wait.notice_shown) {
+                if (now >= notice_at) {
+                    wait.notice_shown = true;
+                    changed = true;
+                } else due = @min(due orelse notice_at, notice_at);
+            }
+            if (now < deadline_at) due = @min(due orelse deadline_at, deadline_at);
+        }
+        if (changed) self.bumpRevision();
+        if (due == self.turn_start_armed_at) return;
+        if (self.turn_start_armed_at != null) self.turn_start_timer.cancel(self.turn_start_timer.context);
+        self.turn_start_armed_at = null;
+        if (due) |at| {
+            if (self.turn_start_timer.arm_after(self.turn_start_timer.context, @max(1, at -| now)))
+                self.turn_start_armed_at = at;
+        }
+    }
+
+    /// The Task queue is authoritative after a driver pass. Retire a reader
+    /// whose message failed or was moved while its disk call was in flight.
+    pub fn pruneTurnStartWaits(self: *Runtime) void {
+        if (self.turn_start_closed) return;
+        var index: usize = 0;
+        var changed = false;
+        while (index < self.turn_start_reads.waits.items.len) {
+            const wait = self.turn_start_reads.waits.items[index];
+            if (!wait.active) {
+                index += 1;
+                continue;
+            }
+            if (wait.identity == .continuation) {
+                if (self.task_runtime.hasInputContinuation(wait.task_id)) {
+                    index += 1;
+                } else {
+                    self.turn_start_reads.cancelIdentity(wait.task_id, wait.identity);
+                    changed = true;
+                }
+                continue;
+            }
+            if (wait.identity != .queued) {
+                index += 1;
+                continue;
+            }
+            const queued = wait.identity.queued;
+            if (self.task_runtime.turnStartInputPending(wait.task_id, queued.bytes[0..queued.len])) {
+                index += 1;
+                continue;
+            }
+            self.turn_start_reads.cancelInput(wait.task_id, queued.bytes[0..queued.len]);
+            changed = true;
+        }
+        if (changed) self.bumpRevision();
+    }
+
+    pub fn onTurnStartTimer(self: *Runtime) void {
+        if (self.shutting_down) return;
+        self.turn_start_armed_at = null;
+        self.syncLifecycle();
+        self.rearmTurnStartTimerNoFail();
+    }
+
+    /// App calls this while the platform wake relay is still alive. A disk
+    /// reader that returns later may finish its own job but cannot touch it.
+    pub fn revokeTurnStartWake(self: *Runtime) void {
+        if (!self.turn_start_closed) self.turn_start_reads.revokeWake();
+    }
+
+    /// The execution link is closed before this call. Query-only workers
+    /// return on that close; disk-stuck readers retain their C-owned state
+    /// until the process uses the existing detached-exit path.
+    pub fn finishTurnStartAfterLink(self: *Runtime) bool {
+        if (self.turn_start_closed) return self.turn_start_detached;
+        if (self.turn_start_armed_at != null) self.turn_start_timer.cancel(self.turn_start_timer.context);
+        self.turn_start_armed_at = null;
+        self.turn_start_detached = self.turn_start_reads.deinitAfterLink();
+        self.turn_start_closed = true;
+        _ = self.skill.sync(self.skillProjectionBudget(), catalogSnapshotLimits(self.limits), null);
+        return self.turn_start_detached;
+    }
+
+    /// Task has identified the exact queue head before any local read starts.
+    /// A pending result leaves that head waiting for the reader wake or its
+    /// single deadline timer; no I/O here touches the working directory.
+    pub fn prepareTurnStart(self: *Runtime, task_id: u64, request: product_task.protocol.TurnStartRequest) product_task.protocol.TurnStartResult {
+        if (self.shutting_down) return .{ .refused = error.ExecutorShuttingDown };
+        const workspace = self.workspace.taskRunAuthority(request.workspace_id, request.workspace_epoch) catch |err| return .{ .refused = err };
+        const now = self.turnStartNow();
+        const manager = &self.turn_start_reads;
+        manager.reap();
+        manager.noteDeadline(now);
+        var wait = manager.waitFor(task_id, request.identity, now) catch return .{ .refused = error.OutOfMemory };
+        if (wait.workspace_epoch != 0 and (wait.workspace_epoch != request.workspace_epoch or wait.binding_epoch != request.binding_epoch)) {
+            if (manager.find(task_id, request.identity)) |old| manager.retire(old);
+            manager.dropWait(task_id, request.identity);
+            wait = manager.waitFor(task_id, request.identity, now) catch return .{ .refused = error.OutOfMemory };
+        }
+        wait.workspace_epoch = request.workspace_epoch;
+        wait.workspace_id = workspace.id;
+        wait.binding_epoch = request.binding_epoch;
+        defer self.rearmTurnStartTimerNoFail();
+        if (wait.send_anyway) return .ready;
+        if (wait.question) return .pending;
+        if (!wait.memory_key_set) {
+            var prepared_memory = self.prepareRunMemory(task_id) catch return .{ .refused = error.OutOfMemory };
+            defer prepared_memory.deinit();
+            wait.memory_key = switch (prepared_memory.value) {
+                .ready => |ready| ready.key,
+                .off, .unavailable => null,
+            };
+            wait.memory_key_set = true;
+        }
+
+        const project_expected = workspace.kind == .manual and workspace.trust == .explicitly_trusted;
+        var locations: [lifecycle.multimodal_input_limits.max_parts]file_target.Location = undefined;
+        var location_count: usize = 0;
+        for (request.references[0..request.reference_count]) |id| switch (control_files.workspaceReference(self, id, task_id)) {
+            .missing => {
+                wait.missing_reference = true;
+                wait.active = false;
+                return .missing_reference;
+            },
+            .message_attachment => {},
+            .workspace => |location| {
+                locations[location_count] = location;
+                location_count += 1;
+            },
+        };
+        const needs_global = self.canonical_user_home != null and wait.global_result == null and !wait.global_unreadable;
+        const non_queued_will_refuse = request.identity != .queued and
+            (((project_expected and wait.project_result == null) or wait.unreadable_project) and !manager.hasBypass(task_id) or location_count != 0);
+        var job = manager.find(task_id, request.identity);
+        if (job == null and !(wait.previous_unreturned and !needs_global)) {
+            const source = self.skill.turnSource();
+            const config: turn_start.Config = .{
+                .home = self.canonical_user_home,
+                .root = workspace.canonical_root,
+                .task_id = task_id,
+                .workspace_id = workspace.id,
+                .workspace_epoch = workspace.epoch,
+                .binding_epoch = request.binding_epoch,
+                .identity = request.identity,
+                .manual = workspace.kind == .manual,
+                .unattended = request.unattended,
+                .trusted = workspace.trust == .explicitly_trusted,
+                .references = locations[0..location_count],
+                .builtin_root = source.builtin_root,
+                .builtin_lifetime = source.builtin_lifetime,
+                .discover_fn = source.discover_fn,
+                .discover_context = source.discover_context,
+                .installed = if (std.meta.eql(wait.memory_key, self.task_runtime.installedMemoryKey(task_id)))
+                    if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null
+                else
+                    null,
+                .now_ms = now,
+            };
+            job = manager.start(config) catch |err| switch (err) {
+                error.Full => full: {
+                    wait.capacity_waiting = true;
+                    break :full null;
+                },
+                error.Blocked => blocked: {
+                    wait.previous_unreturned = true;
+                    if (non_queued_will_refuse) {
+                        wait.active = false;
+                        return .{ .refused = error.WorkspaceUnavailable };
+                    }
+                    if (!needs_global) break :blocked null;
+                    const global_job = manager.startGlobalOnly(config) catch |global_err| switch (global_err) {
+                        error.Full => {
+                            wait.capacity_waiting = true;
+                            break :blocked null;
+                        },
+                        else => return .{ .refused = global_err },
+                    };
+                    if (global_job == null) {
+                        wait.global_unreadable = true;
+                        wait.capacity_waiting = false;
+                    }
+                    break :blocked global_job;
+                },
+                else => return .{ .refused = err },
+            };
+        }
+        var reader_stage: ?turn_start.Stage = null;
+        if (job) |reader| {
+            wait.capacity_waiting = false;
+            if (!reader.global_only) wait.previous_unreturned = false;
+            if (reader.global_only) {
+                const polled = manager.pollGlobalOnly(reader);
+                if (polled.global) |value| {
+                    if (wait.global_result) |*old| old.deinit(std.heap.c_allocator);
+                    wait.global_result = value;
+                    wait.global_unreadable = false;
+                }
+                if (polled.done) job = null;
+            } else {
+                const result = reader.takeSources();
+                const stage = result.stage;
+                reader_stage = stage;
+                if (result.global) |value| {
+                    if (wait.global_result) |*old| old.deinit(std.heap.c_allocator);
+                    wait.global_result = value;
+                    wait.global_unreadable = false;
+                }
+                if (result.project) |value| {
+                    if (wait.project_result) |*old| old.deinit(std.heap.c_allocator);
+                    wait.project_result = value;
+                }
+                if (reader.skip_global and wait.global_result == null) wait.global_unreadable = true;
+                if (@intFromEnum(stage) >= @intFromEnum(turn_start.Stage.discovery) and reader.reference_result == .missing) {
+                    wait.missing_reference = true;
+                    wait.active = false;
+                    manager.retire(reader);
+                    return .missing_reference;
+                }
+                if (@intFromEnum(stage) >= @intFromEnum(turn_start.Stage.discovery) and reader.reference_result == .unresolved) wait.unresolved_references = true;
+                if (wait.project_result) |source| {
+                    if (source.transient)
+                        wait.unreadable_project = true;
+                    if (source.observation == .absent or source.outcome == .document or source.outcome == .empty)
+                        manager.clearBypass(task_id);
+                }
+                if (@intFromEnum(stage) >= @intFromEnum(turn_start.Stage.query_wait) and reader.discovery_failure != null and !wait.skill_skipped) {
+                    const failure = reader.discovery_failure.?;
+                    self.skill.recordTurnSourceFailure(workspace.id, workspace.epoch, switch (failure.stage) {
+                        .discover => .discover,
+                        .builtin => .builtin,
+                        .sources => .sources,
+                    }, failure.err);
+                    wait.skill_skipped = true;
+                    reader.skipQuery();
+                }
+                if (@intFromEnum(stage) >= @intFromEnum(turn_start.Stage.query_wait) and
+                    (reader.discovery_ok or wait.skill_skipped or self.canonical_user_home == null) and
+                    !wait.unreadable_project and !wait.unresolved_references)
+                {
+                    if (!reader.discovery_ok) wait.skill_skipped = true;
+                    return .ready;
+                }
+            }
+        }
+        const global_pending = wait.previous_unreturned and self.canonical_user_home != null and wait.global_result == null and !wait.global_unreadable;
+        if ((wait.previous_unreturned and !global_pending) or wait.deadlineReached(now) or wait.unreadable_project or wait.unresolved_references) {
+            if (self.canonical_user_home != null and wait.global_result == null) wait.global_unreadable = true;
+            if (wait.capacity_waiting and !wait.capacity_logged and wait.deadlineReached(now)) {
+                wait.capacity_logged = true;
+                if (self.log_sink) |sink| sink.record(.warn, .@"workspace.operation_failed", .{
+                    .operation = WorkspaceOperation.turn_start_reader_capacity,
+                    .@"error" = error.ReaderCapacity,
+                    .origin = product_log.Origin.internal,
+                    .workspace_id = workspace.id,
+                });
+            }
+            if (project_expected and wait.project_result == null) wait.unreadable_project = true;
+            if (location_count != 0 and (reader_stage == null or @intFromEnum(reader_stage.?) < @intFromEnum(turn_start.Stage.discovery))) wait.unresolved_references = true;
+            if (wait.unreadable_project and !manager.hasBypass(task_id) or wait.unresolved_references) {
+                if (request.identity != .queued) {
+                    wait.active = false;
+                    if (job) |reader| manager.retire(reader);
+                    return .{ .refused = error.WorkspaceUnavailable };
+                }
+                wait.question = true;
+                if (job) |reader| reader.skipQuery();
+                self.bumpRevision();
+                return .pending;
+            }
+            wait.skill_skipped = true;
+            if (job) |reader| {
+                if (reader.global_only) {
+                    const taken = manager.retireTakingSources(reader);
+                    if (taken.global) |value| {
+                        if (wait.global_result) |*old| old.deinit(std.heap.c_allocator);
+                        wait.global_result = value;
+                        wait.global_unreadable = false;
+                    }
+                } else reader.skipQuery();
+            }
+            return .ready;
+        }
+        return .pending;
+    }
+
+    pub fn prepareTurnSkillStart(self: *Runtime, task_id: u64, scope: product_task.protocol.CatalogScope, restart: bool) product_task.protocol.SkillStepResult {
+        if (self.turn_start_closed or self.shutting_down) return .unavailable;
+        const wait = self.turn_start_reads.currentWait(task_id) orelse {
+            const generation = self.skill.prepareWorkspaceCatalog(scope.workspace_id, scope.workspace_epoch) catch |err| return .{ .refused = err };
+            return if (restart) .{ .restarted = generation } else .{ .started = generation };
+        };
+        if (wait.skill_skipped) return .unavailable;
+        const now = self.turnStartNow();
+        self.turn_start_reads.reap();
+        self.turn_start_reads.noteDeadline(now);
+        if (self.turn_start_reads.query_blocked) {
+            wait.skill_skipped = true;
+            if (self.turn_start_reads.find(task_id, wait.identity)) |reader| reader.skipQuery();
+            return .unavailable;
+        }
+        const reader = self.turn_start_reads.find(task_id, wait.identity) orelse {
+            wait.skill_skipped = true;
+            return .unavailable;
+        };
+        // A completed query may have signalled the main loop just before
+        // the reader returned to query_wait. Its next wake will retry this
+        // start without losing the turn's original local observation.
+        if (reader.stage.load(.acquire) == .query) return .pending;
+        var discovered = (reader.cloneDiscovery() catch {
+            reader.skipQuery();
+            wait.skill_skipped = true;
+            return .{ .refused = error.OutOfMemory };
+        }) orelse {
+            wait.skill_skipped = true;
+            reader.skipQuery();
+            return .unavailable;
+        };
+        const prepared = self.skill.prepareWorkspaceCatalogDetached(scope.workspace_id, scope.workspace_epoch, &discovered, reader.builtin_lifetime, self.turn_start_reads.queryNotifier()) catch |err| {
+            discovered.deinit();
+            reader.skipQuery();
+            wait.skill_skipped = true;
+            return switch (err) {
+                error.CatalogUnavailable => .unavailable,
+                else => .{ .refused = err },
+            };
+        };
+        if (prepared.job) |query| {
+            if (!reader.assignQuery(query, now)) {
+                query.cancel_fn(query.context);
+                wait.skill_skipped = true;
+                return .unavailable;
+            }
+        } else {
+            discovered.deinit();
+            // Another query owns this generation. Keep the discovery until
+            // Task either accepts it or asks for a fresh generation.
+        }
+        return if (restart) .{ .restarted = prepared.generation } else .{ .started = prepared.generation };
+    }
+
+    pub fn pollTurnSkill(self: *Runtime, task_id: u64, scope: product_task.protocol.CatalogScope, generation: u64) product_task.protocol.SkillStepResult {
+        if (self.turn_start_closed or self.shutting_down) return .unavailable;
+        defer self.rearmTurnStartTimerNoFail();
+        const wait = self.turn_start_reads.currentWait(task_id);
+        if (wait) |turn| {
+            const now = self.turnStartNow();
+            self.turn_start_reads.noteDeadline(now);
+            if (turn.skill_skipped or turn.deadlineReached(now)) {
+                turn.skill_skipped = true;
+                return .unavailable;
+            }
+        }
+        const prepared = self.skill.workspacePreparation(scope.workspace_id, scope.workspace_epoch, generation) catch |err| return .{ .refused = err };
+        const result: product_task.protocol.SkillStepResult = switch (prepared) {
+            .pending => .pending,
+            .stale => .stale,
+            .ready => .ready,
+            .unavailable => .unavailable,
+        };
+        if (result == .unavailable) {
+            if (wait) |turn| turn.skill_skipped = true;
+        }
+        return result;
+    }
+
+    pub const TurnStartAnswer = enum { retry, continue_without };
+
+    /// The question names the queue head and its visible revision. A model
+    /// or Workspace change makes that answer stale before any Run starts.
+    pub fn answerTurnStart(self: *Runtime, task_id: u64, operation_id: []const u8, revision: u64, answer: TurnStartAnswer) bool {
+        if (self.shutting_down or self.turn_start_closed) return false;
+        for (self.turn_start_reads.waits.items) |*wait| {
+            if (wait.task_id != task_id or wait.identity != .queued or !wait.question or wait.revision != revision) continue;
+            const queued = wait.identity.queued;
+            if (!std.mem.eql(u8, queued.bytes[0..queued.len], operation_id)) continue;
+            if (self.task_runtime.taskWorkspaceEpoch(task_id) != wait.workspace_epoch or
+                self.task_runtime.taskBindingEpoch(task_id) != wait.binding_epoch) return false;
+            if (answer == .continue_without and wait.unreadable_project)
+                self.turn_start_reads.markBypass(task_id) catch return false;
+            if (self.turn_start_reads.find(task_id, wait.identity)) |job| {
+                if (answer == .continue_without) {
+                    const finished = self.turn_start_reads.retireTakingSources(job);
+                    if (finished.global) |value| {
+                        if (wait.global_result) |*old| old.deinit(std.heap.c_allocator);
+                        wait.global_result = value;
+                        wait.global_unreadable = false;
+                    }
+                    if (finished.project) |value| {
+                        if (wait.project_result) |*old| old.deinit(std.heap.c_allocator);
+                        wait.project_result = value;
+                    }
+                } else {
+                    self.turn_start_reads.retire(job);
+                }
+            }
+            wait.question = false;
+            switch (answer) {
+                .retry => {
+                    wait.started_ms = self.turnStartNow();
+                    wait.notice_shown = false;
+                    wait.previous_unreturned = false;
+                    wait.unreadable_project = false;
+                    wait.global_unreadable = false;
+                    wait.unresolved_references = false;
+                    wait.skill_skipped = false;
+                    wait.memory_key_set = false;
+                    wait.memory_key = null;
+                    if (wait.global_result) |*value| value.deinit(std.heap.c_allocator);
+                    if (wait.project_result) |*value| value.deinit(std.heap.c_allocator);
+                    wait.global_result = null;
+                    wait.project_result = null;
+                },
+                .continue_without => {
+                    wait.send_anyway = true;
+                    wait.skill_skipped = true;
+                },
+            }
+            wait.revision += 1;
+            self.rearmTurnStartTimerNoFail();
+            self.advanceTaskInputs();
+            self.history_writer.commitProjection();
+            self.bumpRevision();
+            return true;
+        }
+        return false;
+    }
+
     /// The global instructions file for the Settings editor. `path` is null
     /// when there is no trusted home, which leaves nothing to edit.
     pub const GlobalInstructions = struct {
@@ -4011,7 +4479,7 @@ pub const Runtime = struct {
         });
     }
 
-    const WorkspaceOperation = enum { open_automatic_root, validate_automatic_root };
+    const WorkspaceOperation = enum { open_automatic_root, validate_automatic_root, turn_start_reader_capacity };
 
     fn instructionCredentialCheck(self: *Runtime) instructions_file.CredentialCheck {
         return .{ .context = self, .contains_fn = containsKnownCredentialText };
@@ -5027,9 +5495,15 @@ pub const Runtime = struct {
         self.syncLifecycle();
         const binding_epoch = self.task_runtime.taskBindingEpoch(task_id) orelse
             return error.UnknownTask;
-        const result = try task_driver.driveCommand(self, task_id, binding_epoch, &input);
+        const result = task_driver.driveCommand(self, task_id, binding_epoch, &input) catch |err| {
+            if (err != error.CatalogLoading) self.turn_start_reads.cancelIdentity(task_id, .command);
+            return err;
+        };
         self.syncAutomaticTitleJobs();
-        const run_id = try commandRunId(result);
+        const run_id = commandRunId(result) catch |err| {
+            if (err != error.CatalogLoading) self.turn_start_reads.cancelIdentity(task_id, .command);
+            return err;
+        };
         self.retryExhaustedMcpConnectionsNoFail();
         return run_id;
     }
@@ -5059,6 +5533,7 @@ pub const Runtime = struct {
             return result;
         };
         result.outcome = .accepted;
+        if (!self.turn_start_closed) self.turn_start_reads.clearMissingReference(task_id, null);
         self.deferMcpExhaustedRetryAfterTaskAdmission(task_id);
         self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
@@ -5109,6 +5584,8 @@ pub const Runtime = struct {
         _ = self.syncLifecycleFacts();
         const outcome = self.task_runtime.stopQueuedInput(task_id, operation_id);
         if (outcome != .stopped) return outcome;
+        if (!self.turn_start_closed) self.turn_start_reads.cancelInput(task_id, operation_id);
+        self.rearmTurnStartTimerNoFail();
         self.reapTaskInputResources();
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -5123,6 +5600,8 @@ pub const Runtime = struct {
         _ = self.syncLifecycleFacts();
         const outcome = self.task_runtime.withdrawInput(task_id, operation_id, self.taskRuntimeReleaseEffects());
         if (outcome != .withdrawn) return outcome;
+        if (!self.turn_start_closed) self.turn_start_reads.cancelInput(task_id, operation_id);
+        self.rearmTurnStartTimerNoFail();
         self.reapTaskInputResources();
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -5151,6 +5630,7 @@ pub const Runtime = struct {
             return result;
         };
         result.outcome = .accepted;
+        if (!self.turn_start_closed) self.turn_start_reads.clearMissingReference(task_id, null);
         self.deferMcpExhaustedRetryAfterTaskAdmission(task_id);
         self.reapTaskInputResources();
         self.history_writer.retryFailedWrite();
@@ -5215,6 +5695,7 @@ pub const Runtime = struct {
             return result;
         };
         result.outcome = .accepted;
+        if (!self.turn_start_closed) self.turn_start_reads.clearMissingReference(task_id, original);
         self.deferMcpExhaustedRetryAfterTaskAdmission(task_id);
         self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
@@ -5353,9 +5834,26 @@ pub const Runtime = struct {
     /// The user deletes a message they stopped before it started (#701 §3).
     // guard: reentry-root
     pub fn deleteTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8) DeleteOutcome {
+        return self.deleteTaskInputInner(task_id, operation_id, false);
+    }
+
+    /// Removes the stopped record after the Renderer has restored a returned
+    /// message into the draft, keeping its missing-reference turn-start notice.
+    // guard: reentry-root
+    pub fn deleteReturnedTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8) DeleteOutcome {
+        return self.deleteTaskInputInner(task_id, operation_id, true);
+    }
+
+    fn deleteTaskInputInner(self: *Runtime, task_id: u64, operation_id: []const u8, returned_to_draft: bool) DeleteOutcome {
         _ = self.syncLifecycleFacts();
         const outcome = self.task_runtime.deleteStoppedInput(task_id, operation_id, self.taskRuntimeReleaseEffects());
         if (outcome != .deleted) return outcome;
+        if (!self.turn_start_closed) {
+            if (returned_to_draft)
+                self.turn_start_reads.markReturnedToDraft(task_id, operation_id)
+            else
+                self.turn_start_reads.cancelInput(task_id, operation_id);
+        }
         self.reapTaskInputResources();
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -5461,6 +5959,8 @@ pub const Runtime = struct {
         try self.task_runtime.checkStopInputs(task_id);
         defer self.reconcileMcpInstallation(null);
         _ = self.task_runtime.stopInputs(task_id);
+        if (!self.turn_start_closed) self.turn_start_reads.cancelTask(task_id);
+        self.rearmTurnStartTimerNoFail();
         try self.task_runtime.stopOperation(task_id, self.taskRuntimeOperationEffects());
         self.reapTaskInputResources();
         self.history_writer.commitProjection();
@@ -6348,6 +6848,11 @@ pub const Runtime = struct {
         // then the Task.
         if (self.task_runtime.archiveWaitsForSession(task_id)) _ = shared_tasks.send(self, task_id, .{ .let_go = .archive });
         if (self.syncSharedChanges()) self.bumpRevision();
+        if (archived) {
+            if (!self.turn_start_closed) self.turn_start_reads.cancelTask(task_id);
+            self.pruneTurnStartWaits();
+            self.rearmTurnStartTimerNoFail();
+        }
     }
 
     pub fn markTaskCompletionSeen(
@@ -6380,6 +6885,9 @@ pub const Runtime = struct {
                 return err;
             },
         };
+        if (requested and !self.turn_start_closed) self.turn_start_reads.cancelTask(task_id);
+        self.pruneTurnStartWaits();
+        self.rearmTurnStartTimerNoFail();
         self.reapTaskInputResources();
         if (self.task_runtime.taskWorkspaceId(task_id)) |id| {
             if (self.workspace.facts(id)) |workspace|
@@ -7864,6 +8372,7 @@ pub const Runtime = struct {
         const agent_cell = self.agent_runtime;
         defer allocator.destroy(agent_cell);
         self.shutdownExecutor();
+        if (!self.turn_start_closed) _ = self.finishTurnStartAfterLink();
         self.cancelSnapshot();
         self.encoded_views.clear(self.allocator);
         self.successor_due_tasks.deinit(self.allocator);
@@ -7960,6 +8469,8 @@ pub const Runtime = struct {
         });
         if (self.executor_shutdown) return;
         self.shutting_down = true;
+        if (self.turn_start_armed_at != null) self.turn_start_timer.cancel(self.turn_start_timer.context);
+        self.turn_start_armed_at = null;
         self.attachments.cancelActiveReceive();
         if (self.mcp) |*runtime| runtime.beginShutdown();
         self.schedule.cancelTimer();
@@ -8302,6 +8813,88 @@ pub const Runtime = struct {
             .max_pending_ui_json_bytes = self.limits.max_pending_ui_json_bytes,
             .office = office_requests.facts(self),
         };
+    }
+
+    pub fn turnStartProjection(self: *Runtime, task_id: u64) ?task_runtime.ProjectionEffects.TurnStart {
+        if (self.turn_start_closed) return null;
+        // Priority for a single task slot: an active question needing the
+        // user's answer comes first, then an unreturned missing-reference
+        // message waiting for the Renderer to restore it to the draft, then an
+        // active slow read (so its cancel action is never hidden behind an
+        // older restored notice), then a retained missing-reference return
+        // notice already restored to the draft, and finally the latest skip
+        // notice.
+        var selected: ?*const turn_start.Manager.Wait = null;
+        for (self.turn_start_reads.waits.items) |*wait| {
+            if (wait.task_id == task_id and wait.active and wait.question) {
+                selected = wait;
+                break;
+            }
+        }
+        if (selected == null) {
+            for (self.turn_start_reads.waits.items) |*wait| {
+                if (wait.task_id == task_id and wait.missing_reference and !wait.returned_to_draft) {
+                    selected = wait;
+                    break;
+                }
+            }
+        }
+        if (selected == null) {
+            var index = self.turn_start_reads.waits.items.len;
+            while (index > 0) {
+                index -= 1;
+                const wait = &self.turn_start_reads.waits.items[index];
+                if (wait.task_id == task_id and wait.active and wait.notice_shown) {
+                    selected = wait;
+                    break;
+                }
+            }
+        }
+        if (selected == null) {
+            for (self.turn_start_reads.waits.items) |*wait| {
+                if (wait.task_id == task_id and wait.missing_reference) {
+                    selected = wait;
+                    break;
+                }
+            }
+        }
+        if (selected == null) {
+            var index = self.turn_start_reads.waits.items.len;
+            while (index > 0) {
+                index -= 1;
+                const wait = &self.turn_start_reads.waits.items[index];
+                if (wait.task_id == task_id) {
+                    selected = wait;
+                    break;
+                }
+            }
+        }
+        if (selected) |wait| {
+            const global_reason: ?product_instructions.Unreadable = if (wait.global_result) |source| if (source.observation == .failed) source.observation.failed else null else if (wait.global_unreadable) .io_error else null;
+            const project_reason: ?product_instructions.Unreadable = if (wait.project_result) |source| if (source.observation == .failed) source.observation.failed else null else if (wait.unreadable_project) .io_error else null;
+            const state: task_runtime.ProjectionEffects.TurnStart = .{
+                .state = if (wait.question)
+                    .question
+                else if (wait.active and wait.notice_shown)
+                    .reading
+                else if (wait.missing_reference)
+                    .returned
+                else if (!wait.active and (wait.skill_skipped or project_reason != null or global_reason != null))
+                    .notice
+                else
+                    return null,
+                .operation_id = if (wait.identity == .queued) wait.identity.queued.bytes[0..wait.identity.queued.len] else null,
+                .revision = wait.revision,
+                .project_unreadable = wait.unreadable_project,
+                .references_unresolved = wait.unresolved_references,
+                .previous_unreturned = wait.previous_unreturned,
+                .project_reason = project_reason,
+                .global_reason = global_reason,
+                .skill_skipped = wait.skill_skipped,
+            };
+            return state;
+        }
+        return null;
     }
 
     fn skillImportBlocker(context: *const anyopaque, scope: skill_runtime.ManagementScope) ?skill_runtime.ImportReason {
@@ -8871,6 +9464,26 @@ pub const Runtime = struct {
         return .{ .context = self, .manual = false, .recent_order = 0, .apply_fn = ignoreTaskWorkspaceOrder, .rollback_fn = ignoreTaskWorkspaceOrder };
     }
 
+    /// Keep the queued message pending while a fresh worker reads the full
+    /// instruction profile for a memory identity that changed mid-turn.
+    fn restartTurnSourceRead(self: *Runtime, task_id: u64, turn: *turn_start.Manager.Wait, memory_key: ?[32]u8) void {
+        if (self.turn_start_reads.find(task_id, turn.identity)) |reader| self.turn_start_reads.retire(reader);
+        if (turn.global_result) |*value| value.deinit(std.heap.c_allocator);
+        if (turn.project_result) |*value| value.deinit(std.heap.c_allocator);
+        turn.global_result = null;
+        turn.project_result = null;
+        // The queue head keeps its original ten-second budget. A changed
+        // memory identity asks for fresh bytes, not a new turn deadline.
+        turn.memory_key = memory_key;
+        turn.memory_key_set = true;
+        turn.previous_unreturned = false;
+        turn.skill_skipped = false;
+        turn.unreadable_project = false;
+        turn.global_unreadable = false;
+        turn.unresolved_references = false;
+        self.rearmTurnStartTimerNoFail();
+    }
+
     /// What a Run borrows from other owners, held in the driver's slot for
     /// the pass: Control's half of a Run's admission.
     pub fn gatherTaskRunResources(self: *Runtime, task_id: u64, request: product_task.protocol.RunResourceRequest, command_input: ?*const TaskRunInput, slot: *task_driver.RunSlot) Error!product_task.protocol.RunResources {
@@ -8882,7 +9495,7 @@ pub const Runtime = struct {
         var command: ?task_runtime.RunInput = null;
         if (command_input) |input| {
             const value = try self.borrowTaskInput(task_id, input.*, &slot.staged, false);
-            if (value == .multimodal) for (slot.staged.items[0..value.multimodal.attachments.len]) |*item| {
+            if (input.* == .multimodal) for (slot.staged.items[0..input.multimodal.attachment_ids.len]) |*item| {
                 item.resource_id = 0;
             };
             command = value;
@@ -8916,7 +9529,59 @@ pub const Runtime = struct {
             .ready => |ready| ready.key,
             .off, .unavailable => null,
         };
-        slot.instructions = try self.prepareRunInstructionsFor(task_id, workspace, false, !std.meta.eql(memory_key, self.task_runtime.installedMemoryKey(task_id)));
+        if (self.turn_start_reads.currentWait(task_id)) |turn| {
+            if (self.turn_start_reads.find(task_id, turn.identity)) |reader| {
+                const finished = reader.takeSources();
+                if (finished.global) |value| {
+                    if (turn.global_result) |*old| old.deinit(std.heap.c_allocator);
+                    turn.global_result = value;
+                    turn.global_unreadable = false;
+                }
+                if (finished.project) |value| {
+                    if (turn.project_result) |*old| old.deinit(std.heap.c_allocator);
+                    turn.project_result = value;
+                }
+            }
+            if (turn.project_result != null and turn.project_result.?.body_skipped and !std.meta.eql(memory_key, turn.memory_key)) {
+                // Memory changed after the source fingerprint was checked.
+                // The project body was deliberately not read, so retry on a
+                // fresh background reader rather than rebuilding a partial
+                // system profile on the main thread.
+                self.restartTurnSourceRead(task_id, turn, memory_key);
+                return error.TaskBusy;
+            }
+            var paths = try product_instructions.resolveTaskPaths(self.allocator, self.canonical_user_home, .{
+                .root = workspace.canonical_root,
+                .manual = workspace.kind == .manual,
+                .explicitly_trusted = workspace.trust == .explicitly_trusted,
+            });
+            defer paths.deinit(self.allocator);
+            var missing_global = product_instructions.SourceResult.unavailable();
+            var missing_project = product_instructions.SourceResult.unavailable();
+            const installed = if (!std.meta.eql(memory_key, self.task_runtime.installedMemoryKey(task_id))) null else if (self.task_runtime.installedInstructions(task_id)) |value| value.fingerprint else null;
+            slot.instructions = product_instructions.prepareFromSources(
+                self.allocator,
+                if (paths.project) |entry| entry.path else null,
+                if (paths.global != null) (if (turn.global_result) |*value| value else &missing_global) else null,
+                if (paths.project != null) (if (turn.project_result) |*value| value else &missing_project) else null,
+                std.heap.c_allocator,
+                installed,
+                false,
+            ) catch |err| switch (err) {
+                error.IncompleteSource => {
+                    self.restartTurnSourceRead(task_id, turn, memory_key);
+                    return error.TaskBusy;
+                },
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            slot.instructions.?.must_omit_project = turn.unreadable_project and
+                (turn.send_anyway or self.turn_start_reads.hasBypass(task_id));
+            turn.active = false;
+            if (self.canonical_user_home != null and turn.global_result == null) turn.global_unreadable = true;
+            if (self.turn_start_reads.find(task_id, turn.identity)) |reader| self.turn_start_reads.retire(reader);
+        } else {
+            slot.instructions = try self.prepareRunInstructionsFor(task_id, workspace, false, !std.meta.eql(memory_key, self.task_runtime.installedMemoryKey(task_id)));
+        }
         if (slot.staged.borrow != null) {
             slot.acceptance = .{
                 .borrow = &slot.staged.borrow.?,
@@ -25303,7 +25968,7 @@ test "retryTaskInput reuses the model bytes of every image attachment" {
     try std.testing.expectEqualSlices(u8, converted, resent[1].bytes);
 }
 
-test "a resent Workspace attachment reference is refused by the Host once its file is gone" {
+test "a resent Workspace attachment keeps its identity for the background file check" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -25329,10 +25994,13 @@ test "a resent Workspace attachment reference is refused by the Host once its fi
     resent.borrow.?.rollback();
     try tmp.dir.deleteFile(std.testing.io, "notes.txt");
     var gone: Runtime.StagedTaskInput = .{};
-    try std.testing.expectError(error.UnknownAttachment, control.borrowTaskInput(3, command, &gone, true));
-    // A directory where the file was is not the file either.
+    _ = try control.borrowTaskInput(3, command, &gone, true);
+    gone.borrow.?.rollback();
+    // The identity is still borrowed; the Reader will reject this path.
     try tmp.dir.createDir(std.testing.io, "notes.txt", .default_dir);
-    try std.testing.expectError(error.UnknownAttachment, control.borrowTaskInput(3, command, &gone, true));
+    gone = .{};
+    _ = try control.borrowTaskInput(3, command, &gone, true);
+    gone.borrow.?.rollback();
 }
 
 test "a sent image attachment serves both media tiers from the identity its message persisted" {
@@ -33424,6 +34092,21 @@ const McpCooldownControlHarness = struct {
         empty_manifest_owned = false;
         self.agent.control = &self.control;
         self.control.agent_runtime.* = self.agent.port();
+        // initTestRuntimeWithLimits registers a synthetic "/tmp/metawork-test"
+        // workspace root; keep turn-start reads asynchronous while avoiding
+        // disk errors on that non-existent path.
+        const TurnStartStub = struct {
+            fn probe(_: ?*anyopaque, _: std.Io, _: []const u8) anyerror!void {}
+            fn discover(_: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, _: []const u8, _: ?[]const u8) anyerror!@import("metawork_product_skill").sources.Discovery {
+                return .{ .allocator = allocator, .default_user = .missing, .default_workspace = .missing };
+            }
+            fn project(_: ?*anyopaque, _: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?product_instructions.Observation, _: ?product_instructions.Fingerprint, _: bool) anyerror!product_instructions.SourceResult {
+                return .{ .observation = .absent, .outcome = .absent };
+            }
+        };
+        self.control.turn_start_reads.ops.probe_fn = TurnStartStub.probe;
+        self.control.turn_start_reads.ops.discover_fn = TurnStartStub.discover;
+        self.control.turn_start_reads.ops.project_fn = TurnStartStub.project;
 
         const mcp = if (self.control.mcp) |*value| value else return error.TestUnexpectedResult;
         self.previous_executor = mcp.ports.executor;
@@ -33560,6 +34243,54 @@ const McpCooldownControlHarness = struct {
             if (!self.control.task_runtime.taskRunInProgress(task_id) and !task.runtime.worker_leases.hasLive()) return;
         }
     }
+
+    fn runPrepared(self: *@This(), task_id: u64, input: TaskRunInput, expected_enqueues: ?usize) !u64 {
+        var wait = beginTestControlWait(&self.control);
+        while (true) {
+            return self.control.runTask(task_id, input) catch |err| switch (err) {
+                error.CatalogLoading => {
+                    if (expected_enqueues) |count| try std.testing.expectEqual(count, self.capture.enqueues);
+                    try self.control.drainAgentEvents();
+                    try wait.next();
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
+
+    fn runPreparedAtBinding(self: *@This(), task_id: u64, binding_epoch: u64, input: TaskRunInput, expected_enqueues: ?usize) !u64 {
+        var wait = beginTestControlWait(&self.control);
+        while (true) {
+            return self.control.runTaskAtBinding(task_id, binding_epoch, input) catch |err| switch (err) {
+                error.CatalogLoading => {
+                    if (expected_enqueues) |count| try std.testing.expectEqual(count, self.capture.enqueues);
+                    try self.control.drainAgentEvents();
+                    try wait.next();
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
+
+    fn waitForRunsPrepared(self: *@This(), expected: usize) !void {
+        var wait = beginTestControlWait(&self.control);
+        while (self.agent.runs_prepared < expected) {
+            try self.control.drainAgentEvents();
+            if (self.agent.runs_prepared >= expected) break;
+            try wait.next();
+        }
+    }
+
+    fn waitForFailNextPrepareCleared(self: *@This()) !void {
+        var wait = beginTestControlWait(&self.control);
+        while (self.agent.fail_next_prepare_run) {
+            try self.control.drainAgentEvents();
+            if (!self.agent.fail_next_prepare_run) break;
+            try wait.next();
+        }
+    }
 };
 
 test "MCP all-servers-down consecutive_failures pause retries on foreground return with 1m/5m/15m cooldown and resets on recovery" {
@@ -33652,7 +34383,7 @@ test "MCP sendInput on unrecovered old Task admits and starts Run before trigger
 
     const selection = try TestSupport.fixtureModelSelection(&h.control);
     const task_id = try h.control.createTaskInWorkspace(1, 1, selection, null, null, .{ .interactive = null });
-    const prior_run_id = try h.control.runTask(task_id, .{ .text = "before restart" });
+    const prior_run_id = try h.runPrepared(task_id, .{ .text = "before restart" }, null);
     try h.waitUntilTaskIdle(task_id);
     const runs_before = h.agent.runs_prepared;
 
@@ -33753,7 +34484,7 @@ test "MCP cooldown retry covers createTask, runTask, sendInput, retryTaskInput, 
 
     // 3. runTask triggers after 5m cooldown, and admits/starts the Run first.
     h.refresh_timer.now_ms += 300_000;
-    const run1_id = try h.control.runTask(task_id, .{ .text = "run task entry" });
+    const run1_id = try h.runPrepared(task_id, .{ .text = "run task entry" }, expected_enqueues);
     try std.testing.expect(run1_id != 0);
     try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
     expected_enqueues += 1;
@@ -33764,7 +34495,7 @@ test "MCP cooldown retry covers createTask, runTask, sendInput, retryTaskInput, 
 
     // 4. runTaskAtBinding triggers after 15m cooldown, and admits/starts the Run first.
     h.refresh_timer.now_ms += 900_000;
-    const run2_id = try h.control.runTaskAtBinding(task_id, 1, .{ .text = "run at binding" });
+    const run2_id = try h.runPreparedAtBinding(task_id, 1, .{ .text = "run at binding" }, expected_enqueues);
     try std.testing.expect(run2_id != 0);
     try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
     expected_enqueues += 1;
@@ -33778,6 +34509,7 @@ test "MCP cooldown retry covers createTask, runTask, sendInput, retryTaskInput, 
     const runs_before_send = h.agent.runs_prepared;
     const sent = try h.control.sendInput("send-attached", task_id, .{ .text = "send input entry" });
     try std.testing.expectEqual(.accepted, sent.outcome);
+    try h.waitForRunsPrepared(runs_before_send + 1);
     try std.testing.expectEqual(runs_before_send + 1, h.agent.runs_prepared);
     try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
     expected_enqueues += 1;
@@ -33794,6 +34526,7 @@ test "MCP cooldown retry covers createTask, runTask, sendInput, retryTaskInput, 
     const runs_before_edit = h.agent.runs_prepared;
     const edited = try h.control.editTaskInput("edit-entry", task_id, edited_run_id, .{ .text = "edited message" });
     try std.testing.expectEqual(.accepted, edited.outcome);
+    try h.waitForRunsPrepared(runs_before_edit + 1);
     try std.testing.expectEqual(runs_before_edit + 1, h.agent.runs_prepared);
     try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
     expected_enqueues += 1;
@@ -33806,11 +34539,13 @@ test "MCP cooldown retry covers createTask, runTask, sendInput, retryTaskInput, 
     h.agent.fail_next_prepare_run = true;
     const queued_for_fail = try h.control.sendInput("failed-op", task2_id, .{ .text = "retry me" });
     try std.testing.expectEqual(.accepted, queued_for_fail.outcome);
+    try h.waitForFailNextPrepareCleared();
     try std.testing.expect(!h.agent.fail_next_prepare_run);
     h.refresh_timer.now_ms += 900_000;
     const runs_before_retry = h.agent.runs_prepared;
     const retried = try h.control.retryTaskInput(task2_id, "failed-op", "retry-entry");
     try std.testing.expectEqual(.accepted, retried.outcome);
+    try h.waitForRunsPrepared(runs_before_retry + 1);
     try std.testing.expectEqual(runs_before_retry + 1, h.agent.runs_prepared);
     try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
     expected_enqueues += 1;

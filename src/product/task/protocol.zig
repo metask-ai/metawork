@@ -55,6 +55,7 @@ pub const Step = union(enum) {
 pub const Need = struct { ticket: Ticket, work: Work };
 
 pub const Work = union(enum) {
+    prepare_turn_start: TurnStartRequest,
     prepare_skills: SkillStep,
     prepare_mcp_reference: McpMembership,
     resolve_binding: BindingRequest,
@@ -80,6 +81,7 @@ pub const Work = union(enum) {
 };
 
 pub const Outcome = union(enum) {
+    turn_start: TurnStartResult,
     skills: SkillStepResult,
     mcp: McpReferenceResult,
     binding: BindingResult,
@@ -279,6 +281,26 @@ pub const BindingFacts = struct {
 };
 
 // ---------------------------------------------------------------- work
+
+pub const TurnStartIdentity = union(enum) {
+    queued: struct { bytes: [64]u8, len: u8 },
+    continuation: u64,
+    command,
+};
+
+/// A by-value request. The Task lends neither its input record nor an
+/// attachment slice to the asynchronous reader.
+pub const TurnStartRequest = struct {
+    workspace_id: u64,
+    workspace_epoch: u64,
+    binding_epoch: u64,
+    unattended: bool,
+    identity: TurnStartIdentity,
+    references: [agent.multimodal_input_limits.max_parts]u64 = @splat(0),
+    reference_count: u8 = 0,
+};
+
+pub const TurnStartResult = union(enum) { ready, pending, missing_reference, refused: anyerror };
 
 pub const CatalogScope = struct { workspace_id: u64, workspace_epoch: u64 };
 

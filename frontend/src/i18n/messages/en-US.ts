@@ -3516,5 +3516,42 @@ export const enUS = {
   "shared.messages.image": "[Image]",
   "shared.messages.unknown": "[This part cannot be shown]",
   "shared.messages.truncated": "Long content, cut short",
+  "turn_start.reading": "Reading the working folder…",
+  "turn_start.question_title": "The working folder is temporarily unavailable",
+  "turn_start.body_project":
+    "This message has not been sent. The project instructions in AGENTS.md cannot be read right now. The disk or network may be disconnected.",
+  "turn_start.body_reference":
+    "This message has not been sent. A referenced file cannot be read right now. The disk or network may be disconnected.",
+  "turn_start.body_both":
+    "This message has not been sent. The project instructions in AGENTS.md and a referenced file cannot be read right now. The disk or network may be disconnected.",
+  "turn_start.previous_unreturned":
+    "The previous read has not returned yet. Please try again later.",
+  "turn_start.continue_project":
+    "This turn will not include the project instructions.",
+  "turn_start.continue_reference":
+    "The referenced file could not be checked. Its path will be included as written.",
+  "turn_start.retry": "Try again",
+  "turn_start.continue": "Send anyway",
+  "turn_start.cancel": "Cancel",
+  "turn_start.project_skipped":
+    "Project instructions were not included in this turn: {reason}.",
+  "turn_start.global_skipped":
+    "Global instructions were not included in this turn: {reason}.",
+  "turn_start.skill_skipped":
+    "Skills were not read in time, so no skills were included in this turn.",
+  "turn_start.file_missing":
+    "The referenced file is missing. This message was not sent.",
+  "turn_start.return_kept":
+    "The message was kept for later retrieval; the current draft was not replaced.",
+  "turn_start.stale":
+    "This question has changed. Please try the current option again.",
+  "turn_start.reason.access_denied": "permission was denied",
+  "turn_start.reason.not_regular_file": "the path is not a regular file",
+  "turn_start.reason.outside_workspace":
+    "the link points outside the working folder",
+  "turn_start.reason.not_utf8": "the file is not UTF-8 text",
+  "turn_start.reason.invalid_path": "the file path is unsupported",
+  "turn_start.reason.io_error": "the read failed",
+  "turn_start.reason.unavailable_now": "the file is temporarily unavailable",
 } as const;
 export type MessageId = keyof typeof enUS;
