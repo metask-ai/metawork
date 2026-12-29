@@ -501,6 +501,13 @@ pub const Runtime = struct {
     persistence_health: PersistenceHealth,
     notifier: Notifier,
     background_available: bool = false,
+    /// The alarm that is set; null when none is.
+    alarm: ?struct {
+        /// The time it was asked for.
+        due: u64,
+        /// The same, or a second after it was set for a time already past.
+        rings_at: u64,
+    } = null,
     changed: bool = false,
     /// Result of this reconciliation pass, including failures before persistence.
     completion_confirmation_failed_task: ?u64 = null,
@@ -547,7 +554,7 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Runtime) void {
-        self.timer.cancelCurrent();
+        self.cancelTimer();
         if (self.pending_launch) |*pending| pending.claim.deinit();
         self.store.deinit();
         self.* = undefined;
@@ -694,12 +701,21 @@ pub const Runtime = struct {
         self.changed = true;
         if (available) {
             _ = self.rearmNoFail(binding, redaction);
-        } else self.timer.cancelCurrent();
+        } else self.cancelTimer();
         return true;
     }
 
+    /// No alarm is set from here on, as also once the one that was has rung.
     pub fn cancelTimer(self: *Runtime) void {
         self.timer.cancelCurrent();
+        self.alarm = null;
+    }
+
+    /// Whether the alarm that is set should have rung by now: the computer
+    /// may have slept, and the alarm with it.
+    pub fn alarmOverdue(self: *const Runtime) bool {
+        const alarm = self.alarm orelse return false;
+        return (self.timer.now() orelse return false) >= alarm.rings_at;
     }
 
     pub fn create(
@@ -847,7 +863,7 @@ pub const Runtime = struct {
         if (self.persistence_health != .ready or
             (!rejected and item.preflight_retry_at_unix_seconds == null))
         {
-            self.timer.cancelCurrent();
+            self.cancelTimer();
             return false;
         }
         return true;
@@ -1120,7 +1136,7 @@ pub const Runtime = struct {
         redaction: Redaction,
     ) ?Trigger {
         if (!self.background_available or self.persistence_health != .ready or !binding.available) {
-            self.timer.cancelCurrent();
+            self.cancelTimer();
             return null;
         }
         const current = self.timer.now() orelse return null;
@@ -1207,7 +1223,7 @@ pub const Runtime = struct {
     }
 
     fn stopForOccurrenceCapacity(self: *Runtime, id: u64, redaction: Redaction) void {
-        self.timer.cancelCurrent();
+        self.cancelTimer();
         var candidate = self.store.clone(self.allocator) catch {
             self.setPersistenceHealth(.write_failed, .internal);
             self.changed = true;
@@ -1242,7 +1258,7 @@ pub const Runtime = struct {
                 self.setPersistenceHealth(.write_failed, .internal);
                 self.changed = true;
             }
-            self.timer.cancelCurrent();
+            self.cancelTimer();
         };
         self.replace(candidate);
         return committed;
@@ -1754,16 +1770,26 @@ pub const Runtime = struct {
         return earliest;
     }
 
+    /// Sets the alarm for the earliest time something is due. One already set
+    /// for that time stays as it is: every lifecycle pass comes here, and
+    /// setting it again would put it off for as long as passes keep coming.
     pub fn rearmNoFail(
         self: *Runtime,
         binding: ExecutionBinding,
         redaction: Redaction,
     ) bool {
-        self.timer.cancelCurrent();
-        if (!self.background_available or self.persistence_health != .ready or
-            !binding.available) return false;
-        const item = self.earliestReady(binding) orelse return false;
-        if (self.timer.armAt(timerDueAt(item))) return false;
+        const can_run = self.background_available and self.persistence_health == .ready and binding.available;
+        const item = (if (can_run) self.earliestReady(binding) else null) orelse {
+            self.cancelTimer();
+            return false;
+        };
+        const due = timerDueAt(item);
+        if (self.alarm) |alarm| if (alarm.due == due) return false;
+        self.cancelTimer();
+        if (self.timer.armAt(due)) {
+            self.alarm = .{ .due = due, .rings_at = @max(due, (self.timer.now() orelse 0) +| 1) };
+            return false;
+        }
         var candidate = self.store.clone(self.allocator) catch return false;
         var owned = true;
         defer if (owned) candidate.deinit();
@@ -1864,7 +1890,7 @@ pub const Runtime = struct {
         if (redaction.contains(bytes)) {
             self.setPersistenceHealth(.write_failed, .internal);
             self.changed = true;
-            self.timer.cancelCurrent();
+            self.cancelTimer();
             return error.ScheduledTaskPersistenceFailed;
         }
         const outcome = self.persistence.commit(bytes);
@@ -1873,13 +1899,13 @@ pub const Runtime = struct {
             .failed, .environment_failed => {
                 self.setPersistenceHealth(.write_failed, if (outcome == .environment_failed) .environment else .unknown);
                 self.changed = true;
-                self.timer.cancelCurrent();
+                self.cancelTimer();
                 return error.ScheduledTaskPersistenceFailed;
             },
             .outcome_unknown => {
                 self.setPersistenceHealth(.outcome_unknown, .unknown);
                 self.changed = true;
-                self.timer.cancelCurrent();
+                self.cancelTimer();
                 return error.ScheduledTaskPersistenceOutcomeUnknown;
             },
         }
@@ -1926,6 +1952,7 @@ pub const testing = if (builtin.is_test) struct {
         persistence_health: PersistenceHealth,
     ) void {
         runtime.timer = timer;
+        runtime.alarm = null;
         runtime.persistence = persistence_capability;
         runtime.persistence_health = persistence_health;
     }
@@ -2929,7 +2956,14 @@ test "preflight policy follows the preflight's closed categories" {
         switch (result) {
             .wait => try std.testing.expect(runtime.hasTaskHistoryWaits()),
             .retry => try std.testing.expectEqual(@as(?u64, 260), effects.armed_at),
-            .out_of_memory => try std.testing.expectEqual(@as(?u64, null), effects.armed_at),
+            .out_of_memory => {
+                try std.testing.expectEqual(@as(?u64, null), effects.armed_at);
+                // Tried again a second after the next pass, not on every one.
+                _ = runtime.rearmNoFail(testBinding(), redaction);
+                try std.testing.expect(!runtime.alarmOverdue());
+                effects.now = 201;
+                try std.testing.expect(runtime.alarmOverdue());
+            },
             .ready => unreachable,
         }
     }
