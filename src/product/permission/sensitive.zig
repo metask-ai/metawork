@@ -190,14 +190,29 @@ pub fn commandWords(comptime platform: Platform) []const []const u8 {
     return &words;
 }
 
+/// Whether only a person decides a command that names this place, and the
+/// reviewer never does: the system's credential stores and MetaWork's own
+/// data. A command names the others in ordinary use, as `ssh -i` does.
+pub fn personOnly(id: Id) bool {
+    return switch (id) {
+        .os_credentials, .metawork_data => true,
+        .ssh, .gnupg, .aws, .azure, .gcloud, .kube, .docker, .gh, .git_credentials, .netrc, .package_tokens, .ai_tools, .browser_profiles => false,
+    };
+}
+
 /// The place a command names, if its text contains one of the platform's
 /// words. AgentCore asked because of the same words, matched the same way.
+/// Of several, one only a person decides comes first: naming another as well
+/// does not take the command to the reviewer.
 pub fn commandPlace(platform: Platform, command: []const u8) ?Id {
+    var first: ?Id = null;
     for (command_words) |word| {
         if (!commandWordOn(word, platform)) continue;
-        if (std.mem.indexOf(u8, command, word.word) != null) return word.id;
+        if (std.mem.indexOf(u8, command, word.word) == null) continue;
+        if (personOnly(word.id)) return word.id;
+        if (first == null) first = word.id;
     }
-    return null;
+    return first;
 }
 
 /// One resolved place: a comparison key (see `decision.pathKey`) of the
@@ -319,6 +334,10 @@ test "commands name a place only by the literal words of their platform" {
     try testing.expect(commandPlace(.windows, "cat ~/.SSH/id_rsa") == null);
     try testing.expectEqual(Id.browser_profiles, commandPlace(.macos, "ls ~/Library/Safari").?);
     try testing.expect(commandPlace(.macos, "ls 'User Data'") == null);
+    // Of several places, the one only a person decides.
+    try testing.expectEqual(Id.metawork_data, commandPlace(.windows, "cat ~/.ssh/config workbench-history.sqlite").?);
+    try testing.expectEqual(Id.os_credentials, commandPlace(.windows, "ls ~/.ssh ~/AppData/Local/Microsoft/Credentials").?);
+    try testing.expectEqual(Id.ssh, commandPlace(.windows, "cp ~/.npmrc ~/.ssh/").?);
     const windows = commandWords(.windows);
     try testing.expectEqualStrings(".ssh", windows[0]);
     for (windows) |word| try testing.expect(std.mem.indexOfAny(u8, word, "()*") == null);

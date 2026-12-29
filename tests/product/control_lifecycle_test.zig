@@ -3454,6 +3454,54 @@ test "automatic review hands a sensitive read straight to a person without askin
     try std.testing.expect((try scenario.control.task_runtime.preparePermissionReview(scenario.task_id, scenario.text())) == null);
 }
 
+test "automatic review sends a command naming a key to the reviewer, keeps the others with a person, and every card names the place" {
+    const uses_key = "{\"command\":\"ssh -i ~/.ssh/id_ed25519 ops@192.0.2.10 uptime\"}";
+    const Case = struct {
+        mode: product_control.ApprovalMode = .auto_review,
+        arguments: []const u8 = uses_key,
+        /// What the reviewer answers; null when it must not be asked.
+        verdict: ?enum { allow_once, deny, unavailable } = null,
+        place: []const u8 = "ssh",
+    };
+    for ([_]Case{
+        .{ .verdict = .allow_once },
+        .{ .verdict = .deny },
+        .{ .verdict = .unavailable },
+        .{ .arguments = "{\"command\":\"cat ~/.ssh/config workbench-history.sqlite\"}", .place = "metawork_data" },
+        .{ .arguments = "{\"command\":\"ls ~/.ssh && security find-generic-password -s probe -w\"}" },
+        .{ .mode = .manual },
+    }) |case| {
+        errdefer std.debug.print("{t} {s} {?t}\n", .{ case.mode, case.arguments, case.verdict });
+        var transport: ReviewerTransport = .{
+            .released = .init(true),
+            .status = if (case.verdict == .unavailable) 503 else 200,
+            .result = if (case.verdict == .deny) "{\"decision\":\"deny\",\"reason\":\"Reads the key\"}" else "{\"decision\":\"allow_once\",\"reason\":\"Logs in with the key\"}",
+        };
+        // An allow counts only once it is saved.
+        var persistence: TaskPersistenceProbe = .{};
+        var configuration = configurationWithPlaces();
+        configuration.task_persistence = persistence.capability();
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, case.mode, "\"currentRunPhase\"", .{ .arguments_json = case.arguments });
+        defer scenario.deinit();
+        const control = &scenario.control;
+        const task = control.testTask(scenario.task_id).?;
+        if (case.verdict == .allow_once) {
+            try waitControlSnapshot(control, "\"answeredBy\":\"reviewer\"");
+            try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+        } else {
+            var needle: [128]u8 = undefined;
+            try waitControlSnapshot(control, try std.fmt.bufPrint(&needle, "\"reason\":{{\"kind\":\"sensitive_command\",\"place\":\"{s}\"}}", .{case.place}));
+            if (case.mode == .auto_review) try waitControlSnapshot(control, if (case.verdict) |verdict| switch (verdict) {
+                .deny => "\"cause\":\"reviewer_concern\",\"reason\":\"Reads the key\"",
+                else => "\"cause\":\"call_failed\"",
+            } else "\"cause\":\"sensitive_location\"");
+            try std.testing.expect(task.runtime.pending_ui_request_id != 0);
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.verdict != null)), transport.calls.load(.acquire));
+    }
+}
+
 test "a sensitive read adopted before the Task became reviewable is never sent to the reviewer" {
     const read = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/metawork-test-home/.ssh/id_rsa" else "/metawork-test-home/.ssh/id_rsa") ++ "\"}";
     // Adopted under manual approval: nothing settles it for the reviewer then.

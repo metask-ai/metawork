@@ -14505,6 +14505,23 @@ test "the shared sessions directory is read by the rule of MetaWork's data, by i
     var keys: PolicyKeys = .{};
     const beside = keys.read(.search, .{ .target = .{ .path = .{ .opened = other, .final = other, .state = .directory } } });
     try std.testing.expect(beside.resolved);
+    // Naming another place as well does not take a command to the reviewer.
+    keys = .{ .shared_sessions = &.{named} };
+    const both = try keys.request(allocator, drive ++ "/workspace", .{
+        .type = "permission",
+        .request_id = "r",
+        .session_id = "s",
+        .run_id = 1,
+        .tool_call_id = "t",
+        .hard_to_undo = false,
+        .tool = .{ .namespace = .builtin, .name = "Bash", .binding = "" },
+        .canonical_arguments_digest = "d",
+        .policy_generation = 1,
+        .arguments_json = "{\"command\":\"ls ~/.ssh ~/.metask/sessions\"}",
+        .responses = &.{ .deny_once, .allow_once },
+        .candidate = null,
+    }, .{});
+    try std.testing.expectEqual(.metawork_data, both.command_place.?);
 }
 
 test "Bash PolicyKeys fails closed on unreadable arguments and flags credential-store commands in full_access" {
