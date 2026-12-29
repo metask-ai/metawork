@@ -251,7 +251,8 @@ export function ComposerFooter({
     id: string;
     label: string;
     triggerLabel?: string;
-    authorization: "available" | "removing" | "reauthorization_required";
+    authorization:
+      "available" | "removing" | "reauthorization_required" | "checking";
     disabled?: boolean;
   }[];
   selectedWorkspaceOptionId: string;

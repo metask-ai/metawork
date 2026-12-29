@@ -44,6 +44,7 @@ const shared_page = @import("shared_page.zig");
 const title_job = @import("title_job.zig");
 const shared_change_job = @import("shared_change_job.zig");
 const media_fetch = @import("media_fetch.zig");
+const workspace_checks = @import("workspace_checks.zig");
 const permission_review = @import("product_permission_review");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const attachment_staging = @import("product_attachment_staging");
@@ -1035,6 +1036,8 @@ pub const Configuration = struct {
     history_readback_timer: history_writer.ReadbackTimer = .{},
     /// Runs while an ended Run has a file to fetch (media_fetch.zig).
     media_fetch_timer: media_fetch.Timer = .{},
+    /// How the directories chosen in earlier launches are looked for.
+    workspace_checks: workspace_checks.Configuration = .{},
     /// Once a second while a Task has a shared Session (shared_holder.zig).
     shared_session_timer: shared_holder.Timer = .{},
     /// For quitting while a call about a shared conversation does not end.
@@ -2232,6 +2235,7 @@ pub const Runtime = struct {
     automatic_title_jobs: title_job.Jobs = .{},
     shared_change_jobs: shared_change_job.Jobs = .{},
     media_fetch: media_fetch.Lane = .{},
+    workspace_checks: workspace_checks.Lane = .{},
     mcp: ?mcp_runtime.Runtime = null,
 
     pub fn init(
@@ -2504,6 +2508,7 @@ pub const Runtime = struct {
             .history_writer = .{ .timer = configuration.history_readback_timer, .health = task_persistence_health },
             .shared_holder = .{ .timer = configuration.shared_session_timer, .end_execution = configuration.end_execution },
             .media_fetch = .{ .timer = configuration.media_fetch_timer },
+            .workspace_checks = .{ .configuration = configuration.workspace_checks },
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
             .inbox = .init(allocator),
@@ -2555,6 +2560,7 @@ pub const Runtime = struct {
                 }
             }
         }
+        workspace_checks.begin(&control);
         control.workspace.validateRestoredAutomaticRoot();
         control.recordAutomaticRootFailure();
         control.task_persistence.restore_fn = null;
@@ -2668,7 +2674,7 @@ pub const Runtime = struct {
     pub const ReferenceTarget = control_files.ReferenceTarget;
     const PreviewProjection = control_files.PreviewProjection;
 
-    fn workspaceStorage(self: *Runtime) product_workspace.Storage {
+    pub fn workspaceStorage(self: *Runtime) product_workspace.Storage {
         return .{
             .context = self,
             .copy_fn = copyWorkspaceStorage,
@@ -2841,7 +2847,7 @@ pub const Runtime = struct {
         return self.skill.exportPackage(install_id, absolute_destination);
     }
     pub fn automaticWorkspacesAvailable(self: *const Runtime) bool {
-        return self.workspace.automaticRootAvailable() and
+        return self.workspace.automaticRootAvailable() and !self.workspace.automaticRootChecking() and
             self.skill.identitySourceTrusted();
     }
 
@@ -3424,7 +3430,7 @@ pub const Runtime = struct {
         }, self.skillProjectionBudget());
     }
 
-    fn updateBoundSkillWorkspace(self: *Runtime, workspace: product_workspace.Facts) void {
+    pub fn updateBoundSkillWorkspace(self: *Runtime, workspace: product_workspace.Facts) void {
         self.skill.updateWorkspaceAuthority(workspace.id, workspace.epoch, workspaceSkillCatalogAuthorized(workspace), self.skillProjectionBudget());
     }
 
@@ -3985,7 +3991,7 @@ pub const Runtime = struct {
     /// at start or when a Task first needed a directory in it: Settings shows
     /// it as unavailable, and this is the record of why.
     /// New Tasks still run in the Workspaces the user picks.
-    fn recordAutomaticRootFailure(self: *Runtime) void {
+    pub fn recordAutomaticRootFailure(self: *Runtime) void {
         const failure = self.workspace.takeRootFailure() orelse return;
         const sink = self.log_sink orelse return;
         const root = self.workspace.automaticRootView(false).canonical_root;
@@ -4193,6 +4199,7 @@ pub const Runtime = struct {
         defer self.reapTaskInputResources();
         if (!self.task_runtime.releaseWorkspaceSessions(workspace_id, self.taskRuntimeOperationEffects())) {
             self.workspace.failRemovalStart(workspace_id);
+            workspace_checks.begin(self);
             const restored = self.workspace.facts(workspace_id) orelse unreachable;
             self.updateBoundSkillWorkspace(restored);
             self.history_writer.commitProjection();
@@ -5170,7 +5177,7 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
         const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
-        _ = try self.workspace.taskRunAuthority(workspace_id, workspace_epoch);
+        try self.workspace.taskInputAuthority(workspace_id, workspace_epoch);
         var staged: StagedTaskInput = .{};
         defer if (staged.borrow) |*borrow| borrow.rollback();
         const task_input = try self.borrowTaskInput(task_id, input, &staged, false);
@@ -5303,7 +5310,7 @@ pub const Runtime = struct {
             return false;
         };
         const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
-        _ = self.workspace.taskRunAuthority(workspace_id, workspace_epoch) catch |err| {
+        self.workspace.taskInputAuthority(workspace_id, workspace_epoch) catch |err| {
             self.task_runtime.noteInputRejected(task_id, .office_continue, err);
             return false;
         };
@@ -5393,7 +5400,7 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
         const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
-        _ = try self.workspace.taskRunAuthority(workspace_id, workspace_epoch);
+        try self.workspace.taskInputAuthority(workspace_id, workspace_epoch);
         var effects = self.inputOperationEffects(task_id);
         effects.limits.rejected_size = rejected_size;
         effects.input_catalog = try self.workspaceCatalog(workspace_id);
@@ -5412,7 +5419,7 @@ pub const Runtime = struct {
     fn receiveHistoryInput(self: *Runtime, task_id: u64, operation_id: []const u8, input: task_runtime.RunInput, original: []const u8, rejected_size: ?*@FieldType(SendInputResult, "size_limit")) Error!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
-        _ = try self.workspace.taskRunAuthority(workspace_id, self.task_runtime.taskWorkspaceEpoch(task_id).?);
+        try self.workspace.taskInputAuthority(workspace_id, self.task_runtime.taskWorkspaceEpoch(task_id).?);
         var effects = self.inputOperationEffects(task_id);
         effects.limits.rejected_size = rejected_size;
         effects.input_catalog = try self.workspaceCatalog(workspace_id);
@@ -5424,7 +5431,7 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
         const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
-        _ = try self.workspace.taskRunAuthority(workspace_id, workspace_epoch);
+        try self.workspace.taskInputAuthority(workspace_id, workspace_epoch);
         var staged: StagedTaskInput = .{};
         defer if (staged.borrow) |*borrow| borrow.rollback();
         const task_input = try self.borrowTaskInput(task_id, input, &staged, original != null);
@@ -6188,6 +6195,8 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         if (self.history_writer.untaken()) return error.TaskPersistenceUnavailable;
+        // Claimed now, it would be a run that failed.
+        if (self.workspace.automaticRootChecking()) return error.WorkspaceUnavailable;
         const authority = self.scheduleAuthority();
         self.schedule.runNow(
             id,
@@ -6276,6 +6285,11 @@ pub const Runtime = struct {
     /// The timer behind fetching what ended Runs were not given fired.
     pub fn onMediaFetchTimer(self: *Runtime) void {
         media_fetch.onTimer(self);
+    }
+
+    /// The wait for the directories chosen in earlier launches is over.
+    pub fn onWorkspaceCheckTimer(self: *Runtime) void {
+        workspace_checks.onTimer(self);
     }
 
     /// The history writer's readback timer fired.
@@ -7928,6 +7942,7 @@ pub const Runtime = struct {
         self.shutdownPermissionReviews();
         self.shutdownAutomaticTitleJobs();
         media_fetch.shutdown(self);
+        workspace_checks.shutdown(self);
         self.shutdownAttachmentStagingExecutor();
         self.shutdownFilePreviewExecutor();
         self.shutdownFileChangeExecutor();
@@ -8068,6 +8083,9 @@ pub const Runtime = struct {
     ) task_runtime.ProjectionAuthority {
         const self: *Runtime = @ptrCast(@alignCast(context));
         var authority = self.observeTaskRecoveryAuthority(query);
+        // What is sent while the directory is looked for waits for the answer,
+        // so the Task takes it.
+        if (self.workspace.checking(query.workspace_id, query.workspace_epoch)) authority.workspace_identity_exact = true;
         authority.reasoning_effort = self.taskReasoningEffort(query.task_id);
         return authority;
     }
@@ -9194,6 +9212,7 @@ pub const Runtime = struct {
                 .ready => .ready,
             };
             if (self.workspace.applyRemovalState(id, state)) {
+                if (state == .close_failed) workspace_checks.begin(self);
                 const updated = self.workspace.facts(id) orelse unreachable;
                 self.updateBoundSkillWorkspace(updated);
                 changed = true;
@@ -16697,6 +16716,38 @@ test "Scheduled Task holds while another account's catalog is current and runs o
     try std.testing.expectEqual(@as(?u64, 2_000), fixture.clock.armed_at);
     fixture.control.onScheduledTaskTimer();
     try std.testing.expectEqual(@as(u64, 2_000), fixture.stored(id).last_occurrence.?.planned_at_unix_seconds);
+}
+
+test "a plan that is due waits for the automatic root to be found, and only an answer stops it" {
+    for ([_]?anyerror{ null, error.FileNotFound }) |failure| {
+        errdefer std.debug.print("{?}\n", .{failure});
+        var fixture: MetaskScheduleFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        try fixture.loadCatalog("token-a");
+        const id = try fixture.schedule();
+        const subject = product_workspace.testing.askAboutAutomaticRoot(&fixture.control.workspace);
+        const commits = fixture.persistence.commits;
+        fixture.clock.now = 2_100;
+        for (0..2) |_| {
+            fixture.control.onScheduledTaskTimer();
+            try std.testing.expectError(error.WorkspaceUnavailable, fixture.control.runScheduledTaskNow(id, fixture.stored(id).epoch));
+            try std.testing.expect(!fixture.control.automaticWorkspacesAvailable());
+            try std.testing.expect(fixture.stored(id).enabled and fixture.stored(id).health == .ready);
+            try std.testing.expect(fixture.stored(id).last_occurrence == null);
+            // The wait is over: Settings says so, and nothing else changes.
+            fixture.control.onWorkspaceCheckTimer();
+            try std.testing.expectEqual(.path_unavailable, fixture.control.automaticWorkspaceRootConfiguration().health);
+        }
+        try std.testing.expectEqual(commits, fixture.persistence.commits);
+        try std.testing.expect(fixture.control.workspace.settleCheck(subject, failure, fixture.control.workspaceStorage()));
+        fixture.control.syncLifecycle();
+        if (failure == null) {
+            try std.testing.expectEqual(@as(?u64, 2_000), fixture.clock.armed_at);
+            fixture.control.onScheduledTaskTimer();
+            try std.testing.expectEqual(@as(u64, 2_000), fixture.stored(id).last_occurrence.?.planned_at_unix_seconds);
+        } else try std.testing.expectEqual(product_schedule.Health.needs_attention, fixture.stored(id).health);
+    }
 }
 
 test "a Metask catalog that drops the bound model disables nothing until a plan is due" {

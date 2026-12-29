@@ -12,7 +12,8 @@ type WorkspaceOption = {
   label: string;
   triggerLabel?: string;
   path?: string;
-  authorization: "available" | "removing" | "reauthorization_required";
+  authorization:
+    "available" | "removing" | "reauthorization_required" | "checking";
   disabled?: boolean;
 };
 
@@ -102,7 +103,9 @@ export function WorkspaceContextSelector({
             {t(
               item.authorization === "removing"
                 ? "workspace.removing_short"
-                : "workspace.access_required_short",
+                : item.authorization === "checking"
+                  ? "common.loading"
+                  : "workspace.access_required_short",
             )}
           </span>
         )}

@@ -1007,6 +1007,8 @@ pub const InputWaitReason = enum {
     models_catalog_loading,
     catalog_loading,
     metask_authorization_recovering,
+    /// Nobody knows yet whether the Task's directory is still there.
+    workspace_checking,
 };
 
 // Fixed message metadata is charged to the shared projection budget. Its

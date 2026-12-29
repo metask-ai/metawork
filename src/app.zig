@@ -1533,6 +1533,14 @@ const App = struct {
                     }
                     return;
                 }
+                if (timer.id == app_platform.workspace_check_timer_id) {
+                    if (self.control) |control| {
+                        control.onWorkspaceCheckTimer();
+                        if (self.dispatcher) |dispatcher|
+                            try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
                 if (timer.id == app_platform.history_readback_timer_id) {
                     if (self.control) |control| {
                         control.onHistoryReadbackTimer();
@@ -2305,6 +2313,15 @@ pub fn run(init: std.process.Init) !void {
             .enabled = true,
             .arm_after = app_platform.Adapter.armMediaFetchTimer,
             .cancel = app_platform.Adapter.cancelMediaFetchTimer,
+        },
+        .workspace_checks = .{
+            .background = true,
+            .timer = .{
+                .context = &app.platform,
+                .enabled = true,
+                .arm_after = app_platform.Adapter.armWorkspaceCheckTimer,
+                .cancel = app_platform.Adapter.cancelWorkspaceCheckTimer,
+            },
         },
         .end_execution = .{ .context = &app, .end_fn = App.endExecution },
         .shared_session_timer = .{

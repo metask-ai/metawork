@@ -6814,6 +6814,169 @@ test "a checkpoint that cannot be used leaves the other Tasks their conversation
     try saved.stop();
 }
 
+/// A disk that answers only once it is let to.
+const HeldDisk = struct {
+    var answers: std.atomic.Value(bool) = .init(true);
+    var asked: std.atomic.Value(usize) = .init(0);
+    var answered: std.atomic.Value(usize) = .init(0);
+    var waited_ms: std.atomic.Value(u64) = .init(0);
+
+    fn hold() void {
+        answers.store(false, .release);
+        asked.store(0, .release);
+        answered.store(0, .release);
+        waited_ms.store(0, .release);
+    }
+
+    fn find(io: std.Io, path: []const u8) anyerror!void {
+        _ = asked.fetchAdd(1, .acq_rel);
+        while (!answers.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        defer _ = answered.fetchAdd(1, .acq_rel);
+        return fixture.product_workspace.findChosenDirectory(io, path);
+    }
+
+    fn arm(_: ?*anyopaque, delay_ms: u64) bool {
+        waited_ms.store(delay_ms, .release);
+        return true;
+    }
+
+    fn cancel(_: ?*anyopaque) void {}
+};
+
+test "a start waits for no disk, and what is sent meanwhile waits for the directory" {
+    try expectStartBeforeDirectory(.in_time);
+    try expectStartBeforeDirectory(.too_slow);
+    try expectStartBeforeDirectory(.shared);
+}
+
+test "quitting waits for no disk that a start has asked" {
+    try expectStartBeforeDirectory(.never);
+}
+
+fn expectStartBeforeDirectory(answer: enum { in_time, too_slow, shared, never }) !void {
+    errdefer std.debug.print("{t}\n", .{answer});
+    fake_core.reset();
+    fake_core.setCheckpointGeneration(1);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var persistence = TaskPersistenceProbe{ .storage = storage };
+    var store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+    defer store.deinit();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 4, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1, .max_runs_per_task = 4 };
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = home;
+    configuration.checkpoint_store = .{ .file_store = &store };
+    configuration.task_persistence = persistence.capability();
+    const Seen = struct {
+        fn projects(control: *product_control.Runtime) ![]u8 {
+            var state = try control.buildTaskStateWire();
+            defer state.deinit();
+            return std.json.Stringify.valueAlloc(std.testing.allocator, state.state.workspaces, .{});
+        }
+
+        fn sent(control: *product_control.Runtime, id: u64) *const task_state.InputSubmission {
+            const items = control.testTaskConst(id).?.input_submissions.items;
+            return &items[items.len - 1];
+        }
+    };
+    // What the history keeps of the project, while it was available.
+    var kept: ?[]u8 = null;
+    defer if (kept) |bytes| std.testing.allocator.free(bytes);
+    const task_id = written: {
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        var input = productControlTaskInput();
+        input.workspace_root = home;
+        input.trust = .explicitly_trusted;
+        input.approval_mode = .manual;
+        const id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+        _ = try runPreparedTask(&control, id, .{ .text = "remember this" });
+        try waitCheckpointRecord(&control, &persistence);
+        fake_core.setRestoredLogicalId(control.testTaskConst(id).?.durable.checkpoint.?.session.logical_session_id);
+        kept = try Seen.projects(&control);
+        break :written id;
+    };
+    const history = try std.testing.allocator.dupe(u8, storage[0..persistence.len]);
+    defer std.testing.allocator.free(history);
+    configuration.media_probe_notifier = configuration.change_notifier;
+    configuration.workspace_checks = .{ .background = true, .find_fn = HeldDisk.find, .timer = .{ .enabled = true, .arm_after = HeldDisk.arm, .cancel = HeldDisk.cancel } };
+    // The thread that asks may outlive a test that failed.
+    defer HeldDisk.answers.store(true, .release);
+    fake_core.lock();
+    fake_core.restore_last_run_id = 1;
+    fake_core.unlock();
+    started: {
+        configuration.task_persistence = persistence.capabilityRestored(history);
+        HeldDisk.hold();
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task = control.testTaskConst(task_id).?;
+        const workspace_id = task.durable.workspace_id;
+        try std.testing.expectEqual(10_000, HeldDisk.waited_ms.load(.acquire));
+        try std.testing.expectEqual(.checking, control.workspace.facts(workspace_id).?.authorization);
+        try std.testing.expect(!control.workspace.filePreviewAuthorized(workspace_id, task.durable.workspace_epoch, home));
+        // A history written meanwhile keeps it as it was.
+        const meanwhile = try Seen.projects(&control);
+        defer std.testing.allocator.free(meanwhile);
+        try std.testing.expectEqualStrings(kept.?, meanwhile);
+        if (answer == .never) break :started;
+
+        // A shared conversation is opened for its message before the queue is.
+        if (answer == .shared) {
+            control.testTask(task_id).?.durable.shared = .{ .shared = try .init(std.testing.allocator, "0123456789abcdef01234567".*, .metawork, home) };
+            control.testTask(task_id).?.durable.shared.binding().?.published = true;
+        }
+        _ = try control.sendInput("meanwhile", task_id, .{ .text = "go on" });
+        for (0..5) |_| {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+        }
+        try std.testing.expectEqual(.waiting, Seen.sent(&control, task_id).state);
+        if (answer == .shared) break :started;
+        if (answer == .too_slow) {
+            control.onWorkspaceCheckTimer();
+            try std.testing.expectEqual(.failed, Seen.sent(&control, task_id).state);
+            try std.testing.expectEqual(.workspace_unavailable, Seen.sent(&control, task_id).reason.?);
+            try std.testing.expectEqual(.reauthorization_required, control.workspace.facts(workspace_id).?.authorization);
+        }
+        HeldDisk.answers.store(true, .release);
+        var wait = beginControlWait(&control);
+        while (true) : (try wait.next()) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (control.workspace.facts(workspace_id).?.authorization == .available) break;
+        }
+        // The answer counts although it is late.
+        if (answer == .too_slow) _ = try control.sendInput("again", task_id, .{ .text = "go on" });
+        wait = beginControlWait(&control);
+        while (true) : (try wait.next()) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (task_state.findRun(task.durable.runs, 2) != null and task.runtime.active_operation == .none and
+                !task.runtime.worker_leases.hasLive()) break;
+        }
+        try std.testing.expectEqual(.explicitly_trusted, std.meta.activeTag(control.workspace.facts(workspace_id).?.trust));
+    }
+    // The one who asked goes, and whoever asks for it finishes alone.
+    if (answer == .never or answer == .shared) {
+        while (HeldDisk.asked.load(.acquire) == 0) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+        try std.testing.expectEqual(0, HeldDisk.answered.load(.acquire));
+        HeldDisk.answers.store(true, .release);
+        while (HeldDisk.answered.load(.acquire) == 0) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
 test "restart recovery revalidates live authority and continues the same Conversation" {
     fake_core.reset();
     fake_core.setCheckpointGeneration(1);

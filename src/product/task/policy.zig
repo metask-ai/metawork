@@ -761,6 +761,9 @@ pub const Wake = enum {
     models_catalog,
     /// Account's tick in the same wake.
     account,
+    /// A Workspace check notifies when a disk answers, and its timer when the
+    /// wait is over.
+    workspace_check,
 };
 
 /// Every input wait names who ends it. Exhaustive: a new reason has no
@@ -778,6 +781,7 @@ pub fn wakeOf(reason: InputWaitReason) []const Wake {
         .catalog_loading => &.{.skill_catalog_job},
         .models_catalog_loading => &.{.models_catalog},
         .metask_authorization_recovering => &.{.account},
+        .workspace_checking => &.{.workspace_check},
     };
 }
 

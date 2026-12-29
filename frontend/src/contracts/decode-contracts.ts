@@ -507,6 +507,7 @@ const workspaceAuthorizations = [
   "available",
   "removing",
   "reauthorization_required",
+  "checking",
 ] as const;
 const workspaceKinds = ["manual", "automatic"] as const;
 const bindingAvailabilities = ["available", "unavailable"] as const;

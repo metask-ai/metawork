@@ -52,6 +52,8 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     var changed = self.syncSkillCatalogsNoFail();
     changed = self.commitMcpRefreshJobNoFail() or changed;
     changed = self.syncMcpHealthNoFail() or changed;
+    // Before what waits for a directory: a message, a plan that is due.
+    changed = @import("workspace_checks.zig").sync(self) or changed;
     // What the watching thread saw of shared conversations.
     changed = @import("shared_watch.zig").serve(self) or changed;
     // Office requests Runs raised on their tool callbacks' threads.
