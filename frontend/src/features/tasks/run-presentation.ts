@@ -21,12 +21,69 @@ export type RunPresentation = {
   showTerminalNotice: boolean;
 };
 
+export type ModelErrorDetailFieldKey =
+  "message" | "code" | "httpStatus" | "requestId" | "attempts";
+
+export type ModelErrorDetailField = {
+  key: ModelErrorDetailFieldKey;
+  value: string;
+};
+
+export type ModelErrorDetailSource = Pick<
+  RunModelError,
+  "message" | "hostRedacted" | "code" | "httpStatus" | "requestId" | "attempts"
+>;
+
+export function modelErrorTextVisible(
+  value: string | null | undefined,
+  hostRedacted: boolean,
+): boolean {
+  const trimmed = value?.trim() ?? "";
+  if (trimmed === "") return false;
+  return !(hostRedacted && /^[*?\s]+$/.test(trimmed));
+}
+
 /** Host-cleaned model error text is shown unless it is empty or fully masked. */
-export function modelErrorMessageVisible(modelError: RunModelError): boolean {
-  return (
-    modelError.message !== "" &&
-    !(modelError.hostRedacted && /^[*?\s]+$/.test(modelError.message))
-  );
+export function modelErrorMessageVisible(
+  modelError: Pick<RunModelError, "message" | "hostRedacted">,
+): boolean {
+  return modelErrorTextVisible(modelError.message, modelError.hostRedacted);
+}
+
+export function modelErrorDetailFields(
+  modelError: ModelErrorDetailSource,
+): ModelErrorDetailField[] {
+  const fields: ModelErrorDetailField[] = [];
+  if (modelErrorMessageVisible(modelError)) {
+    fields.push({ key: "message", value: modelError.message });
+  }
+  if (modelErrorTextVisible(modelError.code, modelError.hostRedacted)) {
+    fields.push({ key: "code", value: modelError.code!.trim() });
+  }
+  if (
+    typeof modelError.httpStatus === "number" &&
+    Number.isFinite(modelError.httpStatus)
+  ) {
+    fields.push({ key: "httpStatus", value: String(modelError.httpStatus) });
+  }
+  if (modelErrorTextVisible(modelError.requestId, modelError.hostRedacted)) {
+    fields.push({ key: "requestId", value: modelError.requestId!.trim() });
+  }
+  if (fields.length === 0) return [];
+  const attempts = modelError.attempts?.trim() ?? "";
+  if (attempts !== "" && attempts !== "0") {
+    fields.push({ key: "attempts", value: attempts });
+  }
+  return fields;
+}
+
+export function formatModelErrorDetailsText(
+  fields: readonly ModelErrorDetailField[],
+  labels: Record<ModelErrorDetailFieldKey, string>,
+): string {
+  return fields
+    .map((field) => `${labels[field.key]}: ${field.value}`)
+    .join("\n");
 }
 
 /** A display estimate since a Host sample, never a liveness observation. */

@@ -93,10 +93,12 @@ import {
 } from "../../components/connector-tool-name.ts";
 import { FileMenuScope } from "../../components/FileMenu.tsx";
 import { DraftQuoteCard, MessageQuotes } from "../../components/QuoteCard.tsx";
+import { CopyButton } from "../../components/ui/CopyButton.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Menu } from "../../components/ui/menu.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useAutosizeTextarea } from "../../components/ui/textarea.tsx";
+import { writePlainClipboard } from "../../platform/clipboard.ts";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
 import { isRunInFlight, startingInput } from "../../stores/selectors.ts";
@@ -129,8 +131,12 @@ import {
 import { compactionLine, type CompactionLine } from "./compaction-line.ts";
 import {
   formatElapsedDuration,
+  formatModelErrorDetailsText,
   formatRunTimestamp,
+  modelErrorDetailFields,
   modelErrorMessageVisible,
+  type ModelErrorDetailField,
+  type ModelErrorDetailFieldKey,
 } from "./run-presentation.ts";
 import { DeniedStep, HandledSteps } from "./PermissionSteps.tsx";
 import { placeAmongRuns } from "./shared-task.ts";
@@ -393,6 +399,69 @@ function environmentFaultLabel(
 function openSentence(text: string): string {
   return text.replace(/[.。]$/u, "");
 }
+function ModelErrorTechnicalDetails({
+  fields,
+}: {
+  fields: readonly ModelErrorDetailField[];
+}) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const labels: Record<ModelErrorDetailFieldKey, string> = {
+    message: t("run.model_error.detail.message"),
+    code: t("run.model_error.detail.code"),
+    httpStatus: t("run.model_error.detail.http_status"),
+    requestId: t("run.model_error.detail.request_id"),
+    attempts: t("run.model_error.detail.attempts"),
+  };
+  const copyText = formatModelErrorDetailsText(fields, labels);
+
+  return (
+    <details
+      className="run-error-details mt-1.5 min-w-0"
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+    >
+      <summary className="focus-ring inline-flex min-h-11 cursor-pointer select-none items-center gap-1.5 rounded-md py-2.5 pr-2 font-medium text-(--ui-content-muted) hover:text-(--ui-content-primary)">
+        <span
+          className="run-error-details-chevron inline-flex size-3.5 items-center justify-center"
+          aria-hidden="true"
+        >
+          <Icon name="chevron-right" />
+        </span>
+        <span>{t("run.model_error.details")}</span>
+      </summary>
+      {expanded && (
+        <div className="run-error-details-panel mt-1.5 grid min-w-0 gap-2 rounded-lg border border-(--ui-border) bg-(--ui-surface-panel-2) px-3 py-2.5">
+          <dl className="m-0 grid min-w-0 gap-1.5">
+            {fields.map((field) => (
+              <div key={field.key} className="grid min-w-0 gap-0.5">
+                <dt className="text-[length:var(--text-micro)] font-medium text-(--ui-content-muted)">
+                  {labels[field.key]}
+                </dt>
+                <dd className="m-0 min-w-0 select-text font-mono text-(--ui-content-primary) [overflow-wrap:anywhere]">
+                  {field.key === "message" ? (
+                    <span className="run-service-message">{field.value}</span>
+                  ) : (
+                    <code className="whitespace-pre-wrap">{field.value}</code>
+                  )}
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <CopyButton
+            variant="secondary"
+            size="lg"
+            className="run-error-details-copy justify-self-start px-3 text-[length:var(--text-label)]"
+            copyLabel={t("run.model_error.copy_details")}
+            copiedLabel={t("copy.copied")}
+            failedLabel={t("copy.failed")}
+            onCopy={() => writePlainClipboard(copyText)}
+          />
+        </div>
+      )}
+    </details>
+  );
+}
+
 function terminalNoticeLabel(
   run: RunView,
   t: I18nValue["t"],
@@ -2553,6 +2622,8 @@ const RunExchange = memo(function RunExchange({
     terminal?.outcome === "cancelled" &&
     terminal.cause === "user_cancel" &&
     run.toolLog.count !== "0";
+  const modelError =
+    terminal?.cause === "provider_failure" ? terminal.modelError : null;
   const guidanceText = run.refusedInput
     ? t(
         run.refusedInput.replacedTurnGone &&
@@ -2577,8 +2648,37 @@ const RunExchange = memo(function RunExchange({
           : t(`run.guidance.${guidance}`)
       : undefined;
   const summary = terminalNoticeLabel(run, t, connectorNames);
-  const modelError =
-    terminal?.cause === "provider_failure" ? terminal.modelError : null;
+  const collapsedModelError =
+    modelError !== null && terminal?.feedback.collapseDetails === true
+      ? modelError
+      : null;
+  const collapsedDetailFields = collapsedModelError
+    ? modelErrorDetailFields(collapsedModelError)
+    : [];
+  const terminalDetail = collapsedModelError ? (
+    guidanceText || run.refusedInput?.replacedTurnGone ? (
+      <>
+        {guidanceText && <span>{guidanceText}</span>}
+        {run.refusedInput?.replacedTurnGone && (
+          <span>{t("run.refused_input.replaced_turn_gone")}</span>
+        )}
+      </>
+    ) : undefined
+  ) : modelError && modelErrorMessageVisible(modelError) ? (
+    <>
+      <span className="run-service-message">{modelError.message}</span>
+      {guidanceText && <span>{guidanceText}</span>}
+      {run.refusedInput?.replacedTurnGone && (
+        <span>{t("run.refused_input.replaced_turn_gone")}</span>
+      )}
+    </>
+  ) : (
+    guidanceText
+  );
+  const terminalDetails =
+    collapsedModelError && collapsedDetailFields.length > 0 ? (
+      <ModelErrorTechnicalDetails fields={collapsedDetailFields} />
+    ) : undefined;
   const reportError =
     onReport && terminal && (run.phase === "failed" || terminal.modelError)
       ? () => onReport(runErrorRequest(run, summary))
@@ -2833,21 +2933,8 @@ const RunExchange = memo(function RunExchange({
             }
             state={outcomeState(terminal.outcome)}
             label={summary}
-            detail={
-              modelError && modelErrorMessageVisible(modelError) ? (
-                <>
-                  <span className="run-service-message">
-                    {modelError.message}
-                  </span>
-                  {guidanceText && <span>{guidanceText}</span>}
-                  {run.refusedInput?.replacedTurnGone && (
-                    <span>{t("run.refused_input.replaced_turn_gone")}</span>
-                  )}
-                </>
-              ) : (
-                guidanceText
-              )
-            }
+            detail={terminalDetail}
+            details={terminalDetails}
             announce={announceTerminal}
             action={
               primarySettingsAction ||

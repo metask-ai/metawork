@@ -6511,7 +6511,7 @@ test("restored terminal notices stay silent and only observed active-to-terminal
   });
   const view = render(taskContentElement(failed));
   assert.equal(
-    view.container.querySelector(".ai-activity").getAttribute("aria-live"),
+    view.container.querySelector(".ai-activity-copy").getAttribute("aria-live"),
     null,
   );
   const active = task({
@@ -6526,12 +6526,12 @@ test("restored terminal notices stay silent and only observed active-to-terminal
   view.rerender(taskContentElement(active, "2"));
   view.rerender(taskContentElement(failed, "3"));
   assert.equal(
-    view.container.querySelector(".ai-activity").getAttribute("aria-live"),
+    view.container.querySelector(".ai-activity-copy").getAttribute("aria-live"),
     "polite",
   );
   view.rerender(taskContentElement(structuredClone(failed), "4"));
   assert.equal(
-    view.container.querySelector(".ai-activity").getAttribute("aria-live"),
+    view.container.querySelector(".ai-activity-copy").getAttribute("aria-live"),
     null,
   );
 });
@@ -7196,14 +7196,34 @@ test("model error notices show service text literally and keep settings and retr
   assert.deepEqual(continued, [[value.id, "9", "Continue"]]);
 });
 
-test("both locales show the original service message below the localized reason", async () => {
+async function withClipboard(value, fn) {
+  const original = Object.getOwnPropertyDescriptor(
+    dom.window.navigator,
+    "clipboard",
+  );
+  Object.defineProperty(dom.window.navigator, "clipboard", {
+    configurable: true,
+    value,
+  });
+  try {
+    return await fn();
+  } finally {
+    if (original) {
+      Object.defineProperty(dom.window.navigator, "clipboard", original);
+    } else {
+      delete dom.window.navigator.clipboard;
+    }
+  }
+}
+
+test("both locales show provider error messages directly and follow Host collapseDetails and guidance", async () => {
   const detail = JSON.parse(
     await readFile(
       new URL("../src/product/control/model_error.fixture", import.meta.url),
       "utf8",
     ),
   );
-  const categories = [
+  const directCategories = [
     "authentication",
     "permission",
     "payment_required",
@@ -7219,8 +7239,84 @@ test("both locales show the original service message below the localized reason"
     "output_limit",
     "unknown",
   ];
+  const collapsedCases = [
+    {
+      label: "metask connection",
+      category: "connection",
+      overrides: {
+        source: "metask",
+        httpStatus: null,
+        code: null,
+        type: null,
+        requestId: null,
+        hostRedacted: false,
+      },
+      feedback: {
+        guidance: "check_network",
+        reason: null,
+        collapseDetails: true,
+      },
+      expectedGuidanceKey: "run.guidance.check_network",
+    },
+    {
+      label: "custom provider connection",
+      category: "connection",
+      overrides: {
+        source: "custom_provider",
+        httpStatus: null,
+        code: null,
+        type: null,
+        requestId: null,
+        hostRedacted: false,
+      },
+      feedback: {
+        guidance: "check_network_and_endpoint",
+        reason: null,
+        collapseDetails: true,
+      },
+      expectedGuidanceKey: "run.guidance.check_network_and_endpoint",
+    },
+    {
+      label: "transport timeout",
+      category: "timeout",
+      overrides: {
+        httpStatus: null,
+        code: null,
+        type: null,
+        requestId: null,
+        hostRedacted: false,
+      },
+      feedback: {
+        guidance: "none",
+        reason: null,
+        collapseDetails: true,
+      },
+      expectedGuidanceKey: null,
+    },
+    {
+      label: "stream_interrupted",
+      category: "stream_interrupted",
+      overrides: {
+        httpStatus: 200,
+        code: "***",
+        type: null,
+        requestId: "**** ****",
+        hostRedacted: true,
+        attempts: "3",
+      },
+      feedback: {
+        guidance: "none",
+        reason: null,
+        collapseDetails: true,
+      },
+      expectedGuidanceKey: null,
+    },
+  ];
   for (const locale of ["en-US", "zh-CN"]) {
-    for (const category of categories) {
+    // When Host omits collapseDetails, every category — including connection,
+    // timeout, and stream_interrupted — renders inline without collapsing or
+    // inventing network guidance.
+    for (const category of directCategories) {
       const html = renderTaskContent(
         task({
           runs: [
@@ -7240,6 +7336,10 @@ test("both locales show the original service message below the localized reason"
                 modelError: {
                   ...detail,
                   category,
+                  httpStatus: null,
+                  code: null,
+                  type: null,
+                  hostRedacted: false,
                   message: "Upstream said: quota <b>1</b>",
                 },
               },
@@ -7257,14 +7357,431 @@ test("both locales show the original service message below the localized reason"
         ),
       );
       assert.equal(notice.querySelectorAll(".ai-activity-copy > p").length, 1);
+      const detailNode = notice.querySelector(".ai-activity-detail");
+      assert.equal(detailNode?.tagName, "DIV");
       assert.equal(
-        notice.querySelector(
-          ".ai-activity-copy > p + span .run-service-message",
-        ).textContent,
+        detailNode.querySelector(".run-service-message").textContent,
         "Upstream said: quota <b>1</b>",
       );
-      assert.equal(notice.querySelector("b"), null);
+      assert.equal(
+        notice.querySelectorAll("details.run-error-details").length,
+        0,
+      );
+      assert.equal(notice.querySelectorAll("b").length, 0);
+      assert.equal(
+        notice.textContent.includes(
+          translate(locale, "run.guidance.check_network"),
+        ),
+        false,
+      );
+      assert.equal(
+        notice.textContent.includes(
+          translate(locale, "run.guidance.check_network_and_endpoint"),
+        ),
+        false,
+      );
     }
+
+    for (const {
+      label,
+      category,
+      overrides,
+      feedback,
+      expectedGuidanceKey,
+    } of collapsedCases) {
+      const user = userEvent.setup({ document: dom.window.document });
+      const view = render(
+        taskContentElement(
+          task({
+            runs: [
+              run({
+                phase: "failed",
+                output: {
+                  commentary: [],
+                  response: "",
+                  responseKind: null,
+                  provisional: "",
+                  redacted: false,
+                  provisionalRedacted: false,
+                },
+                terminal: {
+                  ...terminal("failed", "provider_failure"),
+                  environmentFault: null,
+                  feedback,
+                  modelError: {
+                    ...detail,
+                    category,
+                    ...overrides,
+                    message: "Upstream said: quota <b>1</b>",
+                  },
+                },
+              }),
+            ],
+          }),
+          "1",
+          {},
+          locale,
+        ),
+      );
+      const notice = view.container.querySelector(".run-terminal-activity");
+      assert.ok(
+        notice.textContent.includes(
+          translate(locale, `run.model_error.category.${category}`),
+        ),
+      );
+      assert.equal(notice.querySelectorAll(".ai-activity-copy > p").length, 1);
+      assert.equal(
+        notice.querySelector(".run-service-message")?.textContent ?? null,
+        null,
+      );
+      for (const guidanceKey of [
+        "run.guidance.check_network",
+        "run.guidance.check_network_and_endpoint",
+      ]) {
+        assert.equal(
+          notice.textContent.includes(translate(locale, guidanceKey)),
+          expectedGuidanceKey === guidanceKey,
+          `${locale} ${label} ${guidanceKey}`,
+        );
+      }
+      const details = notice.querySelector("details.run-error-details");
+      assert.ok(details);
+      assert.equal(details.open, false);
+      const summary = details.querySelector("summary");
+      assert.equal(
+        summary.textContent,
+        translate(locale, "run.model_error.details"),
+      );
+      assert.equal(summary.hasAttribute("tabindex"), false);
+      const chevron = summary.querySelector(".run-error-details-chevron");
+      assert.ok(chevron?.querySelector("svg"));
+      assert.equal(chevron.getAttribute("aria-hidden"), "true");
+
+      await user.click(summary);
+      assert.equal(details.open, true);
+      assert.equal(
+        notice.querySelector(".run-service-message")?.textContent,
+        "Upstream said: quota <b>1</b>",
+      );
+      assert.equal(notice.querySelectorAll("b").length, 0);
+      // Fully masked code/requestId are omitted from DOM and copied text.
+      assert.equal(details.textContent.includes("***"), false);
+
+      const copied = [];
+      await withClipboard(
+        {
+          async writeText(text) {
+            copied.push(text);
+          },
+        },
+        async () => {
+          const copyButton = within(details).getByRole("button", {
+            name: translate(locale, "run.model_error.copy_details"),
+          });
+          await user.click(copyButton);
+          assert.equal(copied.length, 1);
+          assert.ok(copied[0].includes("Upstream said: quota <b>1</b>"));
+          assert.equal(copied[0].includes("***"), false);
+          assert.equal(copyButton.dataset.copyState, "copied");
+        },
+      );
+
+      await user.click(summary);
+      assert.equal(details.open, false);
+      assert.equal(
+        notice.querySelector(".run-service-message")?.textContent ?? null,
+        null,
+      );
+      view.unmount();
+    }
+  }
+
+  // Unavailable clipboard degrades safely to failed state when copying details.
+  {
+    const user = userEvent.setup({ document: dom.window.document });
+    const view = render(
+      taskContentElement(
+        task({
+          runs: [
+            run({
+              phase: "failed",
+              output: {
+                commentary: [],
+                response: "",
+                responseKind: null,
+                provisional: "",
+                redacted: false,
+                provisionalRedacted: false,
+              },
+              terminal: {
+                ...terminal("failed", "provider_failure"),
+                environmentFault: null,
+                feedback: {
+                  guidance: "check_network",
+                  reason: null,
+                  collapseDetails: true,
+                },
+                modelError: {
+                  ...detail,
+                  category: "connection",
+                  source: "metask",
+                  httpStatus: null,
+                  code: null,
+                  type: null,
+                  requestId: null,
+                  hostRedacted: false,
+                  attempts: "2",
+                  message: "ConnectionRefused",
+                },
+              },
+            }),
+          ],
+        }),
+        "1",
+        {},
+        "zh-CN",
+      ),
+    );
+    const details = view.container.querySelector("details.run-error-details");
+    await user.click(details.querySelector("summary"));
+    assert.equal(details.open, true);
+    const copyButton = within(details).getByRole("button", {
+      name: translate("zh-CN", "run.model_error.copy_details"),
+    });
+    await withClipboard(undefined, async () => {
+      await user.click(copyButton);
+      assert.equal(copyButton.dataset.copyState, "failed");
+      assert.equal(copyButton.textContent, translate("zh-CN", "copy.failed"));
+    });
+    view.unmount();
+  }
+
+  // Collapsed errors with only attempts or fully masked fields render no
+  // empty disclosure while still showing Host guidance.
+  {
+    const view = render(
+      taskContentElement(
+        task({
+          runs: [
+            run({
+              phase: "failed",
+              output: {
+                commentary: [],
+                response: "",
+                responseKind: null,
+                provisional: "",
+                redacted: false,
+                provisionalRedacted: false,
+              },
+              terminal: {
+                ...terminal("failed", "provider_failure"),
+                environmentFault: null,
+                feedback: {
+                  guidance: "check_network_and_endpoint",
+                  reason: null,
+                  collapseDetails: true,
+                },
+                modelError: {
+                  ...detail,
+                  category: "connection",
+                  source: "custom_provider",
+                  message: "***",
+                  hostRedacted: true,
+                  code: "***",
+                  httpStatus: null,
+                  requestId: "****",
+                  attempts: "3",
+                },
+              },
+            }),
+          ],
+        }),
+        "1",
+        {},
+        "zh-CN",
+      ),
+    );
+    const notice = view.container.querySelector(".run-terminal-activity");
+    assert.equal(
+      notice.querySelectorAll("details.run-error-details").length,
+      0,
+    );
+    assert.ok(
+      notice.textContent.includes(
+        translate("zh-CN", "run.guidance.check_network_and_endpoint"),
+      ),
+    );
+    view.unmount();
+  }
+});
+
+test("collapsed error details stay isolated across tasks, compose with partial replies, and stay outside aria-live on live failures", async () => {
+  const detail = JSON.parse(
+    await readFile(
+      new URL("../src/product/control/model_error.fixture", import.meta.url),
+      "utf8",
+    ),
+  );
+  const collapsedTerminal = (category, guidance) => ({
+    ...terminal("failed", "provider_failure"),
+    environmentFault: null,
+    feedback: { guidance, reason: null, collapseDetails: true },
+    modelError: {
+      ...detail,
+      category,
+      source: "metask",
+      httpStatus: null,
+      code: null,
+      type: null,
+      requestId: null,
+      hostRedacted: false,
+      attempts: "2",
+      message: "ConnectionRefused",
+    },
+  });
+
+  // 1. Expanding details in Task A must not leak into Task B (even with the
+  // same Run id).
+  {
+    const user = userEvent.setup({ document: dom.window.document });
+    const taskA = task({
+      id: "3",
+      runs: [
+        run({
+          id: "9",
+          phase: "failed",
+          terminal: collapsedTerminal("connection", "check_network"),
+        }),
+      ],
+    });
+    const taskB = task({
+      id: "4",
+      runs: [
+        run({
+          id: "9",
+          phase: "failed",
+          terminal: collapsedTerminal("connection", "check_network"),
+        }),
+      ],
+    });
+    const view = render(taskContentElement(taskA, "1", {}, "zh-CN"));
+    const detailsA = view.container.querySelector("details.run-error-details");
+    await user.click(detailsA.querySelector("summary"));
+    assert.equal(detailsA.open, true);
+
+    view.rerender(taskContentElement(taskB, "2", {}, "zh-CN"));
+    const detailsB = view.container.querySelector("details.run-error-details");
+    assert.equal(detailsB.open, false);
+    view.unmount();
+  }
+
+  // 2. Partial reply with collapsed stream_interrupted keeps reply text,
+  // incomplete headline, collapsible details, and Continue button together.
+  {
+    const user = userEvent.setup({ document: dom.window.document });
+    const continued = [];
+    const partialTask = task({
+      runs: [
+        run({
+          id: "9",
+          phase: "failed",
+          output: {
+            commentary: [],
+            response: "Halfway answer before disconnect",
+            responseKind: "partial",
+            provisional: "",
+            redacted: false,
+            provisionalRedacted: false,
+          },
+          terminal: collapsedTerminal("stream_interrupted", "none"),
+          recovery: { action: "continue", blocker: null },
+        }),
+      ],
+    });
+    const view = render(
+      taskContentElement(
+        partialTask,
+        "1",
+        {
+          synchronized: true,
+          onContinueRun: (...args) => continued.push(args),
+        },
+        "zh-CN",
+      ),
+    );
+    assert.ok(screen.getByText("Halfway answer before disconnect"));
+    const notice = view.container.querySelector(".run-terminal-activity");
+    const headline = notice.querySelector(".ai-activity-copy > p").textContent;
+    assert.ok(headline.includes("回复未完整生成"));
+    assert.ok(headline.includes("传输中断"));
+    const details = notice.querySelector("details.run-error-details");
+    assert.equal(details.open, false);
+    await user.click(details.querySelector("summary"));
+    assert.equal(details.open, true);
+    assert.ok(details.textContent.includes("ConnectionRefused"));
+    await user.click(
+      screen.getByRole("button", { name: translate("zh-CN", "run.continue") }),
+    );
+    assert.equal(continued.length, 1);
+    view.unmount();
+  }
+
+  // 3. Live active-to-terminal failure announces headline and brief guidance
+  // while keeping <details> and its expanded panel outside aria-live.
+  {
+    const user = userEvent.setup({ document: dom.window.document });
+    const active = task({
+      runs: [
+        run({
+          id: "9",
+          phase: "running",
+          terminal: null,
+          activity: { kind: "waiting_model" },
+        }),
+      ],
+    });
+    const failed = task({
+      runs: [
+        run({
+          id: "9",
+          phase: "failed",
+          terminal: collapsedTerminal("connection", "check_network"),
+        }),
+      ],
+    });
+    const view = render(taskContentElement(active, "1", {}, "zh-CN"));
+    view.rerender(taskContentElement(failed, "2", {}, "zh-CN"));
+
+    const notice = view.container.querySelector(".run-terminal-activity");
+    const liveCopy = notice.querySelector(".ai-activity-copy");
+    assert.equal(liveCopy.getAttribute("role"), "status");
+    assert.equal(liveCopy.getAttribute("aria-live"), "polite");
+    assert.ok(
+      liveCopy.textContent.includes(
+        translate("zh-CN", "run.model_error.category.connection"),
+      ),
+    );
+    assert.ok(
+      liveCopy.textContent.includes(
+        translate("zh-CN", "run.guidance.check_network"),
+      ),
+    );
+    assert.equal(liveCopy.querySelector(".ai-activity-detail")?.tagName, "DIV");
+
+    const details = notice.querySelector("details.run-error-details");
+    assert.equal(details.closest("[aria-live]") === null, true);
+    assert.equal(details.closest('[role="status"]') === null, true);
+    assert.equal(liveCopy.contains(details), false);
+
+    await user.click(details.querySelector("summary"));
+    const panel = details.querySelector(".run-error-details-panel");
+    assert.ok(panel);
+    assert.equal(panel.closest("[aria-live]") === null, true);
+    const copyButton = within(details).getByRole("button", {
+      name: translate("zh-CN", "run.model_error.copy_details"),
+    });
+    assert.equal(copyButton.closest("[aria-live]") === null, true);
+    view.unmount();
   }
 });
 

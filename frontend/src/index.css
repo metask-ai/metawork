@@ -3656,7 +3656,7 @@ summary::-webkit-details-marker {
 }
 
 .ai-activity-copy p,
-.ai-activity-copy span {
+.ai-activity-detail {
   margin: 0;
 }
 
@@ -3665,7 +3665,8 @@ summary::-webkit-details-marker {
   font-weight: 500;
 }
 
-.ai-activity-copy span {
+.ai-activity-detail,
+.ai-activity-detail > span {
   display: block;
   margin-top: 2px;
 }
@@ -3687,6 +3688,11 @@ summary::-webkit-details-marker {
 
 .run-terminal-activity {
   grid-template-columns: 10px minmax(0, 1fr);
+  align-items: start;
+}
+
+.run-terminal-activity > .ai-activity-mark {
+  margin-top: 7px;
 }
 
 .run-service-message {
@@ -3695,6 +3701,33 @@ summary::-webkit-details-marker {
   user-select: text;
 }
 
+.run-error-details > summary {
+  list-style: none;
+}
+
+.run-error-details-chevron {
+  transition: transform 150ms ease;
+}
+
+.run-error-details[open] > summary .run-error-details-chevron {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .run-error-details-chevron {
+    transition: none;
+  }
+}
+
+.run-error-details-copy[data-copy-state="copied"] {
+  color: var(--ui-content-success);
+}
+
+.run-error-details-copy[data-copy-state="failed"] {
+  color: var(--ui-content-error);
+}
+
+.run-terminal-activity > .run-error-details,
 .run-terminal-activity .ai-activity-action {
   min-width: 0;
   grid-column: 2;

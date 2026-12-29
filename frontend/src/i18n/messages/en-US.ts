@@ -190,6 +190,9 @@ export const enUS = {
     "Check {name} on the Connectors page, then send again.",
   "run.guidance.review_workspace":
     "Make sure the project folder hasn't been moved or deleted, then send again.",
+  "run.guidance.check_network": "Check your network connection.",
+  "run.guidance.check_network_and_endpoint":
+    "Check your network connection, and make sure the model service is running and its request URL is correct.",
   "run.environment_fault.connector": "Connector {name} is unavailable",
   "run.environment_fault.working_directory":
     "The working folder is missing or cannot be opened",
@@ -200,6 +203,13 @@ export const enUS = {
   "run.provider_failure.partial_title": "The response is incomplete",
   "run.model_error.open_account": "Open account settings",
   "run.model_error.open_models": "Open model settings",
+  "run.model_error.details": "Technical details",
+  "run.model_error.copy_details": "Copy details",
+  "run.model_error.detail.message": "Message",
+  "run.model_error.detail.code": "Error code",
+  "run.model_error.detail.http_status": "HTTP status",
+  "run.model_error.detail.request_id": "Request ID",
+  "run.model_error.detail.attempts": "Attempts",
   "archive.success": "Task archived. Find it in Settings → Archived tasks.",
   "archive.undo": "Undo",
 

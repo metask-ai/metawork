@@ -3,7 +3,10 @@ import test from "node:test";
 
 import {
   deriveRunPresentation,
+  formatModelErrorDetailsText,
   formatRunFinishedTime,
+  modelErrorDetailFields,
+  modelErrorMessageVisible,
   runElapsedSeconds,
 } from "../frontend/src/features/tasks/run-presentation.ts";
 import { withToolSummary } from "./test-support/run-tools-fixture.mjs";
@@ -276,4 +279,126 @@ test("failure, missing response, and partial response keep truthful terminal tre
   );
   assert.equal(partial.responseVisible, true);
   assert.equal(partial.showTerminalNotice, true);
+});
+
+test("modelErrorMessageVisible hides empty, whitespace-only, and fully masked messages", () => {
+  assert.equal(
+    modelErrorMessageVisible({ message: "", hostRedacted: false }),
+    false,
+  );
+  assert.equal(
+    modelErrorMessageVisible({ message: "   \n\t  ", hostRedacted: false }),
+    false,
+  );
+  assert.equal(
+    modelErrorMessageVisible({ message: "**** ***", hostRedacted: true }),
+    false,
+  );
+  assert.equal(
+    modelErrorMessageVisible({ message: "**** quota", hostRedacted: true }),
+    true,
+  );
+  assert.equal(
+    modelErrorMessageVisible({
+      message: "Could not reach the model endpoint: ConnectionRefused.",
+      hostRedacted: false,
+    }),
+    true,
+  );
+});
+
+test("modelErrorDetailFields keeps visible fields, drops masked code/requestId and attempts-only records, and formats copy text", () => {
+  const fields = modelErrorDetailFields({
+    message:
+      "No response head within 120023 ms (limit 120000 ms); the client closed the connection.",
+    hostRedacted: false,
+    code: null,
+    httpStatus: null,
+    requestId: "  ",
+    attempts: "3",
+  });
+  assert.deepEqual(fields, [
+    {
+      key: "message",
+      value:
+        "No response head within 120023 ms (limit 120000 ms); the client closed the connection.",
+    },
+    { key: "attempts", value: "3" },
+  ]);
+
+  const text = formatModelErrorDetailsText(fields, {
+    message: "原始信息",
+    code: "错误码",
+    httpStatus: "HTTP 状态",
+    requestId: "请求 ID",
+    attempts: "尝试次数",
+  });
+  assert.equal(
+    text,
+    [
+      "原始信息: No response head within 120023 ms (limit 120000 ms); the client closed the connection.",
+      "尝试次数: 3",
+    ].join("\n"),
+  );
+
+  // Only attempts left (even attempts === "1") yields no detail disclosure.
+  assert.deepEqual(
+    modelErrorDetailFields({
+      message: "   ",
+      hostRedacted: false,
+      code: null,
+      httpStatus: null,
+      requestId: null,
+      attempts: "1",
+    }),
+    [],
+  );
+  assert.deepEqual(
+    modelErrorDetailFields({
+      message: "***",
+      hostRedacted: true,
+      code: "***",
+      httpStatus: null,
+      requestId: "**** ???",
+      attempts: "1",
+    }),
+    [],
+  );
+
+  // Masked code and requestId are omitted alongside visible message/status.
+  assert.deepEqual(
+    modelErrorDetailFields({
+      message: "The connection dropped while the response was streaming.",
+      hostRedacted: true,
+      code: "***",
+      httpStatus: 200,
+      requestId: "**** ****",
+      attempts: "2",
+    }),
+    [
+      {
+        key: "message",
+        value: "The connection dropped while the response was streaming.",
+      },
+      { key: "httpStatus", value: "200" },
+      { key: "attempts", value: "2" },
+    ],
+  );
+
+  assert.deepEqual(
+    modelErrorDetailFields({
+      message: "**** ****",
+      hostRedacted: true,
+      code: "timeout_error",
+      httpStatus: 200,
+      requestId: "req-42",
+      attempts: "2",
+    }),
+    [
+      { key: "code", value: "timeout_error" },
+      { key: "httpStatus", value: "200" },
+      { key: "requestId", value: "req-42" },
+      { key: "attempts", value: "2" },
+    ],
+  );
 });

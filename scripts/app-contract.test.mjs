@@ -1448,6 +1448,146 @@ test("settings guidance names only the page that can fix the model error's sourc
     );
 });
 
+test("network guidance and collapseDetails stay permissive across model error categories and require structural preconditions", () => {
+  const detail = JSON.parse(
+    readFileSync(
+      new URL("../src/product/control/model_error.fixture", import.meta.url),
+      "utf8",
+    ),
+  );
+  const value = clone(fixture);
+  const task = value.tasks[0];
+  task.activeOperation = null;
+  task.currentRunId = "0";
+  task.currentRunPhase = null;
+  const run = task.runs[0];
+  run.phase = "failed";
+  run.activity = null;
+
+  const decodeWith = (modelError, feedback, cause = "provider_failure") => {
+    run.terminal = {
+      ...terminal("failed", cause),
+      environmentFault: null,
+      modelError,
+      feedback,
+    };
+    return decodeAppSnapshot(value).tasks[0].runs[0].terminal.feedback;
+  };
+
+  // Host-decided network guidance + collapseDetails pass for connection and
+  // also for other categories/sources if Product expands them in the future.
+  for (const source of ["metask", "custom_provider", null]) {
+    for (const category of [
+      "connection",
+      "timeout",
+      "stream_interrupted",
+      "server_error",
+    ]) {
+      for (const guidance of ["check_network", "check_network_and_endpoint"]) {
+        assert.deepEqual(
+          decodeWith(
+            { ...detail, source, category },
+            { guidance, reason: null, collapseDetails: true },
+          ),
+          { guidance, reason: null, collapseDetails: true },
+        );
+      }
+    }
+  }
+  // Host may omit collapseDetails even on connection (renderer never guesses).
+  assert.deepEqual(
+    decodeWith(
+      { ...detail, source: "metask", category: "connection" },
+      { guidance: "none", reason: null },
+    ),
+    { guidance: "none", reason: null },
+  );
+
+  // collapseDetails must be literal true and requires a model error to display;
+  // it does not enforce Product's policy around first-party reasons.
+  assert.deepEqual(
+    decodeWith(
+      { ...detail, source: "metask", category: "payment_required" },
+      {
+        guidance: "recharge",
+        reason: "metask_insufficient_balance",
+        collapseDetails: true,
+      },
+    ),
+    {
+      guidance: "recharge",
+      reason: "metask_insufficient_balance",
+      collapseDetails: true,
+    },
+  );
+  for (const bad of [false, "true", 1, null]) {
+    assert.throws(
+      () =>
+        decodeWith(
+          { ...detail, source: "metask", category: "connection" },
+          { guidance: "none", reason: null, collapseDetails: bad },
+        ),
+      /collapseDetails/,
+    );
+  }
+  assert.throws(
+    () =>
+      decodeWith(null, {
+        guidance: "none",
+        reason: null,
+        collapseDetails: true,
+      }),
+    /collapseDetails/,
+  );
+  assert.throws(
+    () =>
+      decodeWith(
+        { ...detail, source: "metask", category: "connection" },
+        { guidance: "none", reason: null, collapseDetails: true },
+        "agent_failure",
+      ),
+    /collapseDetails/,
+  );
+
+  // Scoped snapshot decodes collapseDetails identically in body, history page, and manifest.
+  const collapsed = {
+    ...terminal("failed", "provider_failure"),
+    environmentFault: null,
+    modelError: {
+      ...detail,
+      source: "custom_provider",
+      category: "connection",
+    },
+    feedback: {
+      guidance: "check_network_and_endpoint",
+      reason: null,
+      collapseDetails: true,
+    },
+  };
+  const scoped = endedFixture("failed", collapsed);
+  scoped.tasks[0].runs.unshift({
+    ...clone(scoped.tasks[0].runs[0]),
+    id: "6",
+    terminal: collapsed,
+  });
+  const decoded = decodeScopedSnapshot(
+    productViewFixture(scoped, {
+      ...initialViewScope,
+      taskId: scoped.tasks[0].id,
+      runLimit: 1,
+      beforeRunId: scoped.tasks[0].runs[1].id,
+    }),
+  );
+  assert.deepEqual(
+    [
+      ...decoded.historyPage.runs,
+      ...decoded.taskPage.task.runs,
+      ...decoded.taskPage.runManifest,
+    ].map((entry) => entry.terminal.feedback),
+    Array.from({ length: 4 }, () => collapsed.feedback),
+  );
+});
+
 test("Metask balance reason accepts the Host fixture and stays bound to a primary Metask model error", () => {
   const sample = JSON.parse(
     readFileSync(

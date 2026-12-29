@@ -459,6 +459,8 @@ pub const RunGuidance = enum {
     compact_conversation,
     review_connector,
     review_workspace,
+    check_network,
+    check_network_and_endpoint,
 };
 
 /// First-party provider failure reason recognized from an exact gateway code.
@@ -486,6 +488,7 @@ pub const RunProviderReason = enum {
 pub const RunFeedback = struct {
     guidance: RunGuidance,
     reason: ?RunProviderReason,
+    collapse_details: bool = false,
 };
 
 /// Metask gateway error codes with first-party account meaning. Codes are
@@ -539,7 +542,15 @@ pub fn runFeedback(
             else => .none,
         } else .none,
     };
-    return .{ .guidance = guidance, .reason = provider_reason };
+    const collapse_details = provider_reason == null and
+        outcome == .failed and
+        cause == .provider_failure and
+        if (detail) |observed| collapseProviderErrorDetails(observed) else false;
+    return .{
+        .guidance = guidance,
+        .reason = provider_reason,
+        .collapse_details = collapse_details,
+    };
 }
 
 fn providerGuidance(detail: *const task_state.RunModelError) RunGuidance {
@@ -560,10 +571,42 @@ fn providerGuidance(detail: *const task_state.RunModelError) RunGuidance {
         .context_window => .review_context,
         .output_limit => .revise_instruction,
         .rate_limited, .overloaded => .wait,
+        // Connection failures have no server explanation; a Custom Provider
+        // may also have a wrong request URL.
+        .connection => if (detail.source == .custom_provider) .check_network_and_endpoint else .check_network,
         // Nothing to fix on MetaWork's side: whether the turn may be
         // continued is the recovery decision's. Unknown means this failure
         // could not be classified at all, so it names no page either.
-        .server_error, .timeout, .connection, .stream_interrupted, .unknown => .none,
+        .server_error, .timeout, .stream_interrupted, .unknown => .none,
+    };
+}
+
+fn hasNonBlankText(value: ?[]const u8) bool {
+    const text = value orelse return false;
+    return std.mem.trim(u8, text, " \t\r\n").len != 0;
+}
+
+/// Core-authored transport failures keep low-level diagnostics behind the
+/// collapsed details disclosure; server-authored explanations stay inline.
+fn collapseProviderErrorDetails(detail: *const task_state.RunModelError) bool {
+    const view = detail.detail.view();
+    return switch (view.category) {
+        .connection, .stream_interrupted, .timeout => blk: {
+            const has_server_http_error = if (view.http_status) |status| status >= 400 else false;
+            break :blk !(has_server_http_error or hasNonBlankText(view.code) or hasNonBlankText(view.type));
+        },
+        .authentication,
+        .permission,
+        .payment_required,
+        .not_found,
+        .invalid_request,
+        .context_window,
+        .rate_limited,
+        .overloaded,
+        .server_error,
+        .output_limit,
+        .unknown,
+        => false,
     };
 }
 
@@ -979,7 +1022,7 @@ test "model recovery advice respects the primary cause without granting replay a
         .{ .category = .overloaded, .guidance = .wait },
         .{ .category = .server_error, .guidance = .none },
         .{ .category = .timeout, .guidance = .none },
-        .{ .category = .connection, .guidance = .none },
+        .{ .category = .connection, .guidance = .check_network },
         .{ .category = .stream_interrupted, .guidance = .none },
         .{ .category = .unknown, .guidance = .none },
     }) |case| {
@@ -988,6 +1031,137 @@ test "model recovery advice respects the primary cause without granting replay a
         try std.testing.expectEqual(case.guidance, feedback.guidance);
         try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
     }
+}
+
+test "provider feedback table covers source, category, first-party reason, and server explanation" {
+    const Explanation = enum {
+        none,
+        http_200,
+        http_400,
+        http_408,
+        http_504,
+        code_present,
+        code_masked,
+        code_whitespace,
+        type_present,
+        type_masked,
+        type_whitespace,
+    };
+    const all_sources = [_]?task_state.RunModelError.Source{ .metask, .custom_provider, null };
+    const all_categories = std.enums.values(agent.ModelError.Category);
+    const all_explanations = std.enums.values(Explanation);
+
+    // Without a first-party reason: guidance and collapse_details follow the
+    // full source x category x server-explanation matrix.
+    for (all_sources) |source| {
+        for (all_categories) |category| {
+            for (all_explanations) |explanation| {
+                const http_status: ?u16 = switch (explanation) {
+                    .none => null,
+                    .http_200, .code_present, .code_masked, .code_whitespace, .type_present, .type_masked, .type_whitespace => 200,
+                    .http_400 => 400,
+                    .http_408 => 408,
+                    .http_504 => 504,
+                };
+                const code: ?[]const u8 = switch (explanation) {
+                    .code_present => "timeout_error",
+                    .code_masked => "***",
+                    .code_whitespace => "   \t ",
+                    else => null,
+                };
+                const error_type: ?[]const u8 = switch (explanation) {
+                    .type_present => "timeout_error",
+                    .type_masked => "****",
+                    .type_whitespace => "  \n ",
+                    else => null,
+                };
+                const detail: task_state.RunModelError = .{
+                    .source = source,
+                    .host_redacted = explanation == .code_masked or explanation == .type_masked,
+                    .detail = try agent.ModelError.init(.{
+                        .run_id = 1,
+                        .category = category,
+                        .code = code,
+                        .type = error_type,
+                        .message = "provider error message",
+                        .http_status = http_status,
+                        .retry = .retryable,
+                        .attempts = 1,
+                    }),
+                };
+                const feedback = runFeedback(.failed, .provider_failure, &detail, null);
+                try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
+
+                const expected_guidance: RunGuidance = switch (category) {
+                    .authentication => if (source) |known| switch (known) {
+                        .metask => .account_settings,
+                        .custom_provider => .model_settings,
+                    } else .none,
+                    .payment_required => if (source == .metask) .account_settings else .none,
+                    .context_window => .review_context,
+                    .output_limit => .revise_instruction,
+                    .rate_limited, .overloaded => .wait,
+                    .connection => if (source == .custom_provider) .check_network_and_endpoint else .check_network,
+                    .permission, .not_found, .invalid_request, .server_error, .timeout, .stream_interrupted, .unknown => .none,
+                };
+                const has_server_explanation = switch (explanation) {
+                    .http_400, .http_408, .http_504, .code_present, .code_masked, .type_present, .type_masked => true,
+                    .none, .http_200, .code_whitespace, .type_whitespace => false,
+                };
+                const expected_collapse = switch (category) {
+                    .connection, .stream_interrupted, .timeout => !has_server_explanation,
+                    else => false,
+                };
+                try std.testing.expectEqual(expected_guidance, feedback.guidance);
+                try std.testing.expectEqual(expected_collapse, feedback.collapse_details);
+            }
+        }
+    }
+
+    // With a Metask first-party reason, details are never collapsed and the
+    // first-party guidance wins even on connection/timeout/stream_interrupted.
+    const ReasonCase = struct { code: []const u8, reason: RunProviderReason, guidance: RunGuidance };
+    for ([_]ReasonCase{
+        .{ .code = "insufficient_balance", .reason = .metask_insufficient_balance, .guidance = .recharge },
+        .{ .code = "account_suspended", .reason = .metask_account_suspended, .guidance = .none },
+        .{ .code = "vip_level_required", .reason = .metask_vip_level_required, .guidance = .membership },
+        .{ .code = "concurrency_limited", .reason = .metask_concurrency_limited, .guidance = .none },
+    }) |reason_case| {
+        for ([_]agent.ModelError.Category{ .connection, .stream_interrupted, .timeout, .payment_required }) |category| {
+            const detail: task_state.RunModelError = .{
+                .source = .metask,
+                .detail = try agent.ModelError.init(.{
+                    .run_id = 1,
+                    .category = category,
+                    .code = reason_case.code,
+                    .message = "gateway explanation",
+                    .retry = .not_retryable,
+                    .attempts = 1,
+                }),
+            };
+            const feedback = runFeedback(.failed, .provider_failure, &detail, null);
+            try std.testing.expectEqual(@as(?RunProviderReason, reason_case.reason), feedback.reason);
+            try std.testing.expectEqual(reason_case.guidance, feedback.guidance);
+            try std.testing.expectEqual(false, feedback.collapse_details);
+        }
+    }
+
+    // Non-provider failures with a supplemental model error neither emit
+    // provider guidance nor collapse details.
+    const supplemental: task_state.RunModelError = .{
+        .source = .custom_provider,
+        .detail = try agent.ModelError.init(.{
+            .run_id = 1,
+            .category = .connection,
+            .message = "ConnectionRefused",
+            .retry = .retryable,
+            .attempts = 1,
+        }),
+    };
+    const non_provider = runFeedback(.failed, .event_pipeline_failure, &supplemental, null);
+    try std.testing.expectEqual(RunGuidance.none, non_provider.guidance);
+    try std.testing.expectEqual(@as(?RunProviderReason, null), non_provider.reason);
+    try std.testing.expectEqual(false, non_provider.collapse_details);
 }
 
 test "an unclassified provider failure names no settings page" {
