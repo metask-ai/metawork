@@ -2826,16 +2826,21 @@ test "MCP platform closes stdio after a normal child exit" {
 
 test "MCP HTTP rejects rotated credential echoes before returning JSON or SSE to Core" {
     const TestServer = struct {
+        /// Bounds a hung request only; this case does not measure latency.
+        const request_timeout_ms = 30_000;
+        const settle_s = 10;
         listener: *std.Io.net.Server,
         authorizations: *HttpAuthorizations,
         echoed: []const u8,
         sse: bool,
+        done: std.Io.Event = .unset,
         requests: usize = 0,
         failure: ?anyerror = null,
 
         fn run(self: *@This()) void {
+            defer self.done.set(std.testing.io);
             self.serve() catch |err| {
-                self.failure = err;
+                if (err != error.Canceled) self.failure = err;
             };
         }
 
@@ -2911,17 +2916,15 @@ test "MCP HTTP rejects rotated credential echoes before returning JSON or SSE to
                     }
                 }
             }
-            const connection = switch (transport.open_fn(transport.context, .actual, .modern_2026_07_28, 5000)) {
+            const connection = switch (transport.open_fn(transport.context, .actual, .modern_2026_07_28, TestServer.request_timeout_ms)) {
                 .connection => |value| value,
                 else => return error.TestUnexpectedResult,
             };
             defer transport.close_fn(connection);
             var server: TestServer = .{ .listener = &listener, .authorizations = &authorizations, .echoed = echoed, .sse = sse };
-            const thread = try std.Thread.spawn(.{}, TestServer.run, .{&server});
-            const outcome = transport.request_fn(connection, allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}", 5000, .{});
-            thread.join();
-            try std.testing.expectEqual(@as(?anyerror, null), server.failure);
-            try std.testing.expectEqual(@as(usize, 1), server.requests);
+            var serving = try io.concurrent(TestServer.run, .{&server});
+            defer serving.cancel(io);
+            const outcome = transport.request_fn(connection, allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}", TestServer.request_timeout_ms, .{});
             if (outcome == .response) {
                 defer allocator.free(outcome.response.body);
                 try std.testing.expectEqualStrings("ordinary", echoed);
@@ -2929,6 +2932,10 @@ test "MCP HTTP rejects rotated credential echoes before returning JSON or SSE to
                 try std.testing.expect(!std.mem.eql(u8, echoed, "ordinary"));
                 try std.testing.expectEqual(@as(agent.McpTransportFailure, .fatal), outcome.failure);
             }
+            server.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(TestServer.settle_s), .clock = .awake } }) catch return error.PeerNotDone;
+            serving.await(io);
+            try std.testing.expectEqual(@as(?anyerror, null), server.failure);
+            try std.testing.expectEqual(@as(usize, 1), server.requests);
         }
     }
 }
@@ -2937,14 +2944,19 @@ test "MCP platform returns a loopback SSE response before the stream closes" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const TestServer = struct {
+        /// Bounds a hung request only; this case checks early SSE completion.
+        const request_timeout_ms = 30_000;
+        const settle_s = 10;
         io: std.Io,
         listener: *std.Io.net.Server,
+        done: std.Io.Event = .unset,
         failure: ?anyerror = null,
         authorization_seen: bool = false,
 
         fn run(self: *@This()) void {
+            defer self.done.set(self.io);
             self.serve() catch |err| {
-                self.failure = err;
+                if (err != error.Canceled) self.failure = err;
             };
         }
 
@@ -2984,7 +2996,9 @@ test "MCP platform returns a loopback SSE response before the stream closes" {
             try response.flush();
             // Keep the event stream open until the client has accepted the
             // complete event and closed its non-reusable response connection.
-            _ = stream_reader.interface.discardRemaining() catch {};
+            _ = stream_reader.interface.discardRemaining() catch {
+                if (stream_reader.err) |err| if (err == error.Canceled) return error.Canceled;
+            };
         }
     };
 
@@ -3030,7 +3044,7 @@ test "MCP platform returns a loopback SSE response before the stream closes" {
         .backend = undefined,
     };
     context.backend = try agent.McpHttpBackend.init(.{
-        .io = std.testing.io,
+        .io = threaded.io(),
         .allocator = std.testing.allocator,
         .endpoint = context.endpoint(),
     });
@@ -3040,30 +3054,35 @@ test "MCP platform returns a loopback SSE response before the stream closes" {
         transport.context,
         .actual,
         .modern_2026_07_28,
-        1000,
+        TestServer.request_timeout_ms,
     )) {
         .connection => |value| value,
         .failure => return error.TestUnexpectedResult,
     };
     defer transport.close_fn(connection);
-    const thread = try std.Thread.spawn(.{}, TestServer.run, .{&server});
+    var serving = try std.testing.io.concurrent(TestServer.run, .{&server});
+    defer serving.cancel(std.testing.io);
     const result = transport.request_fn(
         connection,
         std.testing.allocator,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
-        1000,
+        TestServer.request_timeout_ms,
         .{},
     );
-    thread.join();
-    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
-    try std.testing.expect(server.authorization_seen);
     const response = switch (result) {
         .response => |value| value,
-        .failure => return error.TestUnexpectedResult,
+        .failure => |failure| {
+            std.debug.print("loopback SSE request failed: {t}\n", .{failure});
+            return error.TestUnexpectedResult;
+        },
     };
     defer std.testing.allocator.free(response.body);
     try std.testing.expectEqual(@as(u32, 200), response.http_status);
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1}", response.body);
+    server.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(TestServer.settle_s), .clock = .awake } }) catch return error.PeerNotDone;
+    serving.await(std.testing.io);
+    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
+    try std.testing.expect(server.authorization_seen);
 }
 
 test "MCP HTTP ping keeps the original stream lease session deadline and cancellation" {
@@ -4431,13 +4450,18 @@ test "MCP HTTP cancellation deadline and partial startup failure close the reque
 
 test "MCP platform distinguishes trusted Bearer challenges from bare HTTP auth rejection" {
     const TestServer = struct {
+        /// Bounds a hung request only; this case checks auth challenge classification.
+        const request_timeout_ms = 30_000;
+        const settle_s = 10;
         io: std.Io,
         listener: *std.Io.net.Server,
+        done: std.Io.Event = .unset,
         failure: ?anyerror = null,
 
         fn run(self: *@This()) void {
+            defer self.done.set(self.io);
             self.serve() catch |err| {
-                self.failure = err;
+                if (err != error.Canceled) self.failure = err;
             };
         }
 
@@ -4522,30 +4546,34 @@ test "MCP platform distinguishes trusted Bearer challenges from bare HTTP auth r
     });
     defer context.backend.deinit() catch unreachable;
     const transport = context.backend.transport();
-    const thread = try std.Thread.spawn(.{}, TestServer.run, .{&server});
-    const first = switch (transport.open_fn(
-        transport.context,
-        .actual,
-        .modern_2026_07_28,
-        1000,
-    )) {
-        .connection => |value| value,
-        .failure => return error.TestUnexpectedResult,
-    };
-    switch (transport.request_fn(
-        first,
-        std.testing.allocator,
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
-        1000,
-        .{},
-    )) {
-        .failure => return error.TestUnexpectedResult,
-        .response => |response| {
-            try std.testing.expectEqual(@as(u32, 401), response.http_status);
-            try std.testing.expectEqual(@as(usize, 0), response.body.len);
-        },
+    var serving = try std.testing.io.concurrent(TestServer.run, .{&server});
+    defer serving.cancel(std.testing.io);
+    {
+        const first = switch (transport.open_fn(
+            transport.context,
+            .actual,
+            .modern_2026_07_28,
+            TestServer.request_timeout_ms,
+        )) {
+            .connection => |value| value,
+            .failure => return error.TestUnexpectedResult,
+        };
+        defer transport.close_fn(first);
+        switch (transport.request_fn(
+            first,
+            std.testing.allocator,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
+            TestServer.request_timeout_ms,
+            .{},
+        )) {
+            .failure => return error.TestUnexpectedResult,
+            .response => |response| {
+                defer std.testing.allocator.free(response.body);
+                try std.testing.expectEqual(@as(u32, 401), response.http_status);
+                try std.testing.expectEqual(@as(usize, 0), response.body.len);
+            },
+        }
     }
-    transport.close_fn(first);
     {
         var failure = (try authorization.snapshotRuntimeAuthFailure(true)).?;
         defer failure.deinit();
@@ -4556,36 +4584,79 @@ test "MCP platform distinguishes trusted Bearer challenges from bare HTTP auth r
         try std.testing.expectEqualStrings("files.write", failure.challenge_scopes[1]);
         try std.testing.expect(authorization.acknowledgeRuntimeAuthFailure(&failure));
     }
-    const second = switch (transport.open_fn(
-        transport.context,
-        .actual,
-        .modern_2026_07_28,
-        1000,
-    )) {
-        .connection => |value| value,
-        .failure => return error.TestUnexpectedResult,
-    };
-    try std.testing.expectEqual(
-        @as(?agent.McpTransportFailure, .auth),
-        transport.notify_fn(
-            second,
-            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
-            1000,
+    {
+        const second = switch (transport.open_fn(
+            transport.context,
+            .actual,
+            .modern_2026_07_28,
+            TestServer.request_timeout_ms,
+        )) {
+            .connection => |value| value,
+            .failure => return error.TestUnexpectedResult,
+        };
+        defer transport.close_fn(second);
+        try std.testing.expectEqual(
+            @as(?agent.McpTransportFailure, .auth),
+            transport.notify_fn(
+                second,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+                TestServer.request_timeout_ms,
+                .{},
+            ),
+        );
+    }
+    {
+        const third = switch (transport.open_fn(
+            transport.context,
+            .actual,
+            .modern_2026_07_28,
+            TestServer.request_timeout_ms,
+        )) {
+            .connection => |value| value,
+            .failure => return error.TestUnexpectedResult,
+        };
+        defer transport.close_fn(third);
+        const bare_response = switch (transport.request_fn(
+            third,
+            std.testing.allocator,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}",
+            TestServer.request_timeout_ms,
             .{},
-        ),
-    );
-    transport.close_fn(second);
-    const third = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 1000).connection;
-    const bare_response = transport.request_fn(third, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}", 1000, .{}).response;
-    try std.testing.expectEqual(@as(u32, 401), bare_response.http_status);
-    transport.close_fn(third);
-    const fourth = transport.open_fn(transport.context, .actual, .modern_2026_07_28, 1000).connection;
-    const rejected = transport.request_fn(fourth, std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\"}", 1000, .{});
-    transport.close_fn(fourth);
-    thread.join();
-    if (rejected == .response) std.testing.allocator.free(rejected.response.body);
+        )) {
+            .response => |value| value,
+            .failure => return error.TestUnexpectedResult,
+        };
+        defer std.testing.allocator.free(bare_response.body);
+        try std.testing.expectEqual(@as(u32, 401), bare_response.http_status);
+    }
+    {
+        const fourth = switch (transport.open_fn(
+            transport.context,
+            .actual,
+            .modern_2026_07_28,
+            TestServer.request_timeout_ms,
+        )) {
+            .connection => |value| value,
+            .failure => return error.TestUnexpectedResult,
+        };
+        defer transport.close_fn(fourth);
+        const rejected = switch (transport.request_fn(
+            fourth,
+            std.testing.allocator,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\"}",
+            TestServer.request_timeout_ms,
+            .{},
+        )) {
+            .response => |value| value,
+            .failure => return error.TestUnexpectedResult,
+        };
+        defer std.testing.allocator.free(rejected.body);
+        try std.testing.expectEqual(@as(u32, 400), rejected.http_status);
+    }
     try std.testing.expectEqual(400, observation.response_status.load(.monotonic));
     try std.testing.expectEqual(0, observation.challenge_len);
+    server.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(TestServer.settle_s), .clock = .awake } }) catch return error.PeerNotDone;
+    serving.await(std.testing.io);
     try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expect((try authorization.snapshotRuntimeAuthFailure(true)) == null);
     var bare_failure = (try authorization.snapshotRuntimeAuthFailure(false)).?;
