@@ -330,25 +330,34 @@ pub fn refreshOutput(run: *task_state.RunRecord, receipt: *const agent.OutputRec
 /// ended. Every record of such a path, in whichever Run, names the place its
 /// file is at now; an output of the Run that ended whose file is nowhere is
 /// taken out of it. A new path there is no room for, or that holds a
-/// credential, leaves its record as it was.
+/// credential, leaves its record as it was. An earlier Run's record keeps the
+/// first name it is taken from, for the text of the replies before this one.
 pub fn adoptMissingOutputs(context: *EventContext, task: *task_state.Task, run: *task_state.RunRecord, missing: []const task_state.MissingOutputs.Entry) bool {
     var changed = false;
     for (missing) |*entry| {
-        if (dropMissingOutput(context, run, entry)) changed = true;
+        if (entry.of != .earlier_runs and dropMissingOutput(context, run, entry)) changed = true;
         const now = entry.now orelse continue;
         for (task.durable.runs) |*slot| if (slot.*) |*owner| for (owner.outputs.items) |*output| {
+            if (entry.of != .every_run and (owner == run) != (entry.of == .ended_run)) continue;
             if (output.redacted or !std.mem.eql(u8, output.locator, entry.path)) continue;
             const path = context.effects.text.project(now, agent.OutputReceipt.max_path_bytes, run.redactionSecrets(), 0) catch continue;
             if (path.redacted or path.truncated) {
                 context.effects.text.discardCandidate(path.value);
                 continue;
             }
-            context.effects.text.discardCandidate(output.locator);
+            if (owner != run and output.renamed == null)
+                output.renamed = .{ .from = output.locator, .run_id = run.id }
+            else
+                context.effects.text.discardCandidate(output.locator);
             output.locator = path.value;
             owner.noteProjectionChange();
             changed = true;
         };
     }
+    // A Run that only updated an earlier output shows it as well.
+    if (changed) for (task.durable.runs) |*slot| if (slot.*) |*owner| {
+        if (owner.updated_outputs.len != 0) owner.noteProjectionChange();
+    };
     return changed;
 }
 

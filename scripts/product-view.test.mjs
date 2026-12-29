@@ -544,6 +544,34 @@ const runOutput = JSON.parse(
   ),
 );
 
+test("an output keeps the name its reply knows it by, as the Host writes it after later turns renamed it", () => {
+  const renamed = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/renamed-outputs.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const decode = (outputs) => {
+    const value = structuredClone(fixture);
+    value.taskPage.task.runs[0].outputs = outputs;
+    return decodeAppSnapshot(value).taskPage.task.runs[0].outputs;
+  };
+  for (const outputs of Object.values(renamed))
+    assert.deepEqual(decode(outputs), outputs);
+  const [output] = renamed["7"];
+  for (const change of [
+    { replyPath: "../report.md" },
+    { replyPath: "" },
+    { replyPath: null },
+    { replyPath: output.displayPath },
+    { displayPath: "", redacted: true, contentVersion: null },
+  ])
+    assert.throws(() => decode([{ ...output, ...change }]));
+});
+
 test("Output wire consumes only bounded trusted metadata and rejects path authority", () => {
   const value = structuredClone(fixture);
   value.taskPage.task.runs[0].outputs = [structuredClone(runOutput)];

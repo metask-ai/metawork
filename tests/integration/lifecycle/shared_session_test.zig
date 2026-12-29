@@ -6123,19 +6123,36 @@ test "a picture a turn makes, renames and shows again is one output, and is foll
         const anchor = run.outputs.items[0].anchor.?;
         try std.testing.expect(anchor.presentation_order < tools[1].order);
 
-        // A later turn renames it with a copy before it and one after it, by name.
-        try rig.provider.call("Bash", "{\"command\":\"cp generated-images/menu.png generated-images/a.png; cp generated-images/menu.png generated-images/z.png; mv generated-images/menu.png generated-images/last.png\"}");
+        // A later turn renames it, gives its name to another file and shows
+        // both: each is the output of the turn that showed it first.
+        try rig.provider.call("Bash", "{\"command\":\"mv generated-images/menu.png generated-images/first.png; echo another > generated-images/menu.png\"}");
+        try rig.provider.then("PresentFiles", "{\"paths\":[\"generated-images/menu.png\",\"generated-images/first.png\"]}");
         try rig.say(task_id, "Turn 02");
+        try expectMade(&rig, task_id, made, id, "generated-images/first.png");
+        const both = rig.runOf(task_id, Rig.latestRun(rig.task(task_id)));
+        try std.testing.expectEqual(2, both.outputs.items.len);
+        try std.testing.expectEqual(0, both.updated_outputs.len);
+        for ([_][]const u8{ "generated-images/menu.png", "generated-images/first.png" }, both.outputs.items) |path, *output| {
+            try std.testing.expectEqualStrings(path, output.locator);
+            try std.testing.expect(output.renamed == null);
+        }
+
+        // The next renames it with a copy before it and one after it, by name.
+        try rig.provider.call("Bash", "{\"command\":\"cp generated-images/first.png generated-images/a.png; cp generated-images/first.png generated-images/z.png; mv generated-images/first.png generated-images/last.png\"}");
+        try rig.say(task_id, "Turn 03");
         try expectMade(&rig, task_id, made, id, "generated-images/last.png");
         // The next deletes it, and the copies stay.
         try rig.provider.call("Bash", "{\"command\":\"rm generated-images/last.png\"}");
-        try rig.goesOnAfterRestart(task_id, &.{ "Turn 01", "Turn 02" }, "Turn 03");
+        try rig.goesOnAfterRestart(task_id, &.{ "Turn 01", "Turn 02", "Turn 03" }, "Turn 04");
         try std.testing.expectError(error.FileNotFound, studio.read("generated-images/last.png"));
         for ([_][]const u8{ "generated-images/a.png", "generated-images/z.png" }) |path| allocator.free(try studio.read(path));
         for ([_]bool{ false, true }) |restarted| {
             if (restarted) try rig.restart();
             try expectMade(&rig, task_id, made, id, "generated-images/last.png");
-            try std.testing.expectEqual(anchor, rig.runOf(task_id, made).outputs.items[0].anchor.?);
+            const output = &rig.runOf(task_id, made).outputs.items[0];
+            try std.testing.expectEqual(anchor, output.anchor.?);
+            // Its reply still knows it by the name it gave it.
+            try std.testing.expectEqualStrings("generated-images/menu.png", output.nameAsRunEnded(made).?);
         }
     }
 }

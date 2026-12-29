@@ -21563,7 +21563,7 @@ test "Runtime snapshot budget includes JSON escaping and structural overhead" {
     try std.testing.expect(snapshot.len > controls.len * 5);
 }
 
-test "the longest entry of a Run's output fits its snapshot allowance beside its path" {
+test "the longest entry of a Run's output fits its snapshot allowance beside its paths" {
     var control = try testRuntime();
     defer control.deinit();
     var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
@@ -21579,13 +21579,23 @@ test "the longest entry of a Run's output fits its snapshot allowance beside its
 
     const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
     defer std.testing.allocator.free(storage);
-    const snapshot = try control.writeAggregateFixture(storage);
-    const start = std.mem.indexOf(u8, snapshot, "\"outputs\":[").? + "\"outputs\":[".len;
-    const entry = snapshot[start..][0..std.mem.indexOfScalar(u8, snapshot[start..], ']').?];
-    for ([_][]const u8{ "\"updated\":true", "\"open\":\"default_app\"", "\"contentVersion\":\"ffffffffffffffff\"" }) |field|
-        try std.testing.expect(std.mem.indexOf(u8, entry, field) != null);
-    // One more byte separates it from the next entry.
-    try std.testing.expect(entry.len - path.len + 1 <= control_limits.output_snapshot_overhead);
+    for ([_][]const u8{ "", "old.docx" }) |from| {
+        if (from.len != 0) {
+            output.renamed = .{ .from = &.{}, .run_id = 8 };
+            try control.replaceTracked(&output.renamed.?.from, from, from.len);
+        }
+        const snapshot = try control.writeAggregateFixture(storage);
+        const start = std.mem.indexOf(u8, snapshot, "\"outputs\":[").? + "\"outputs\":[".len;
+        const entry = snapshot[start..][0..std.mem.indexOfScalar(u8, snapshot[start..], ']').?];
+        for ([_][]const u8{ "\"updated\":true", "\"open\":\"default_app\"", "\"contentVersion\":\"ffffffffffffffff\"" }) |field|
+            try std.testing.expect(std.mem.indexOf(u8, entry, field) != null);
+        try std.testing.expectEqual(from.len != 0, std.mem.indexOf(u8, entry, "\"replyPath\"") != null);
+        // Of the bytes set aside for a path's every byte, one is written. Two
+        // paths have at least one each.
+        const spare: usize = if (from.len == 0) 0 else 2 * (control_limits.json_string_expansion - 1);
+        // One more byte separates it from the next entry.
+        try std.testing.expect(entry.len - path.len - from.len + 1 <= control_limits.output_snapshot_overhead + spare);
+    }
 }
 
 test "production pending UI concurrency fits the snapshot store with file changes" {
@@ -29193,6 +29203,131 @@ test "renamed outputs stay one output each, in their turn, in later turns and af
     try std.testing.expectEqualStrings(outputs[0].object.get("id").?.string, again[0].object.get("id").?.string);
     for ([_]u64{ 7, 8 }) |run_id|
         try std.testing.expectEqualStrings("generated-images/final.png", restored.task_runtime.outputFileReference(3, run_id, @splat(1)).?.locator);
+}
+
+/// Begins the next turn of Task 3 as one that is about to end.
+fn beginTestLaterRun(control: *Runtime, id: u64) !*task_test_state.RunRecord {
+    const task = control.testTask(3).?;
+    task.runtime.active_run_id = 0;
+    const slot = try control.reserveRunRecord(task, .{ .text = "go on" });
+    const run = &task.durable.runs[slot].?;
+    run.id = id;
+    run.route_id = task.runtime.routeId();
+    run.agent_handoff.store(.finishing, .release);
+    task.runtime.active_run_id = id;
+    task.runtime.active_operation = .{ .run = id };
+    return run;
+}
+
+fn endTestLaterRun(control: *Runtime, id: u64) !void {
+    try finishTestRun(control, 3, id);
+    finalizeTestTerminalEvents(control);
+}
+
+/// The outputs of each of Task 3's Runs, as the Renderer is given them.
+fn readTestRunOutputs(control: *Runtime, allocator: std.mem.Allocator) ![]const u8 {
+    var parsed = try readTestConversationOutputs(control, .{ .task_id = 3 });
+    defer parsed.deinit();
+    var outputs: std.json.ObjectMap = .empty;
+    defer outputs.deinit(std.testing.allocator);
+    for (parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items) |run|
+        try outputs.put(std.testing.allocator, run.object.get("id").?.string, run.object.get("outputs").?);
+    return std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = outputs }, .{});
+}
+
+test "each reply keeps what its Run called an output that later turns renamed, after a restart too" {
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var history = TestTaskPersistence{ .storage = storage };
+    var limits = testLimits();
+    limits.max_runs_per_task = 3;
+    const expected = std.mem.trimEnd(u8, contract_fixture.renamed_outputs, "\r\n");
+    {
+        var control = try testRuntimeWithLimits(limits, .{ .task_persistence = history.capability(null) });
+        defer control.deinit();
+        try recordTestOutput(&control, @splat(1), "report.md");
+        try recordTestOutput(&control, @splat(2), "report-v2.md");
+        try endTestLaterRun(&control, 7);
+
+        // Two turns pass the name on: report.md becomes report-v1.md, and then
+        // report-v2.md becomes report.md. Each changes the other file too.
+        for ([_]u64{ 8, 9 }, [_][2]?[]const u8{ .{ "report.md", "report-v1.md" }, .{ "report-v2.md", "report.md" } }, [_]u8{ 2, 1 }) |id, renamed, changed| {
+            const run = try beginTestLaterRun(&control, id);
+            try setTestMissingOutputs(run, &.{renamed});
+            run.updated_outputs = try std.testing.allocator.dupe(task_test_state.UpdatedOutput, &.{.of(std.fmt.bytesToHex(@as([16]u8, @splat(changed)), .lower), .{ .size_bytes = 50, .sha256 = @splat(5) })});
+            const given = findRun(control.testTask(3).?.durable.runs, 8).?.projection_content_version;
+            try endTestLaterRun(&control, id);
+            // A reply that only updated the one renamed shows it too, and is
+            // given to the Renderer again.
+            if (id == 9) try std.testing.expect(findRun(control.testTask(3).?.durable.runs, 8).?.projection_content_version > given);
+        }
+        const shown = try readTestRunOutputs(&control, std.testing.allocator);
+        defer std.testing.allocator.free(shown);
+        try std.testing.expectEqualStrings(expected, shown);
+        try std.testing.expect(control.projection_bytes <= control.limits.max_projection_bytes);
+        try TestSupport.commitTaskHistory(&control);
+    }
+    var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, limits, .{
+        .task_persistence = history.capability(storage[0..history.len]),
+    });
+    defer restored.deinit();
+    const again = try readTestRunOutputs(&restored, std.testing.allocator);
+    defer std.testing.allocator.free(again);
+    try std.testing.expectEqualStrings(expected, again);
+
+    // A credential found in the earlier name takes the name, and not the file.
+    try std.testing.expect(restored.redactAllProductProjectionsNoFail("report-v2"));
+    restored.invalidateProjectionSecurity();
+    const cleaned = try readTestRunOutputs(&restored, std.testing.allocator);
+    defer std.testing.allocator.free(cleaned);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "report-v2") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cleaned, "\"replyPath\""));
+    try std.testing.expectEqual(std.mem.count(u8, expected, "\"displayPath\":\"report.md\""), std.mem.count(u8, cleaned, "\"displayPath\":\"report.md\""));
+    try TestSupport.commitTaskHistory(&restored);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "report-v2") == null);
+    var reopened = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, limits, .{
+        .task_persistence = history.capability(storage[0..history.len]),
+    });
+    defer reopened.deinit();
+    const kept = try readTestRunOutputs(&reopened, std.testing.allocator);
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings(cleaned, kept);
+}
+
+test "an output leaves its path to the file that took it, in the turn that showed both and in those before" {
+    // In the first the turn before showed quote.md; in the second this turn did.
+    for ([_]bool{ true, false }) |earlier| {
+        var control = try testRuntime();
+        defer control.deinit();
+        if (earlier) try recordTestOutput(&control, @splat(1), "quote.md");
+        try endTestLaterRun(&control, 7);
+        const run = try beginTestLaterRun(&control, 8);
+        var shown = try testEnvelope(3, 8, "{\"tool_result\":{\"id\":\"show\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"\",\"is_error\":false}}");
+        defer shown.deinit();
+        try attachTestReceipts(&shown, &.{ try testOutputReceipt(2, "quote.md", 7, .file), try testOutputReceipt(3, "quote-a.md", 42, .file) });
+        try control.applyEvent(&shown);
+        try setTestMissingOutputs(run, &.{.{ "quote.md", "quote-a.md" }});
+        @constCast(run.execution.?.missing_outputs.items)[0].of = if (earlier) .earlier_runs else .ended_run;
+        try endTestLaterRun(&control, 8);
+        const Expected = struct { run: u64, path: []const u8, id: u8, name: ?[]const u8 = null, size: u64 };
+        const expected: []const Expected = if (earlier) &.{
+            .{ .run = 7, .path = "quote-a.md", .id = 1, .name = "quote.md", .size = 42 },
+            .{ .run = 8, .path = "quote.md", .id = 2, .size = 7 },
+            .{ .run = 8, .path = "quote-a.md", .id = 3, .size = 42 },
+            // One output, under the identity and in the place it had first.
+        } else &.{.{ .run = 8, .path = "quote-a.md", .id = 2, .size = 42 }};
+        var index: usize = 0;
+        for (control.testTask(3).?.durable.runs) |*slot| if (slot.*) |*owner| for (owner.outputs.items) |*output| {
+            const wanted = expected[index];
+            index += 1;
+            try std.testing.expectEqual(wanted.run, owner.id);
+            try std.testing.expectEqualStrings(wanted.path, output.locator);
+            try std.testing.expectEqual(@as([16]u8, @splat(wanted.id)), output.id);
+            try std.testing.expectEqual(wanted.size, output.digest.?.size_bytes);
+            try std.testing.expectEqualStrings(wanted.name orelse "", output.nameAsRunEnded(owner.id) orelse "");
+        };
+        try std.testing.expectEqual(expected.len, index);
+    }
 }
 
 test "late credential discovery revokes Output locators in current and durable projections" {
