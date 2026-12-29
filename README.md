@@ -4,7 +4,7 @@ MetaWork 是一款桌面 AI 助手，直接在你电脑的文件夹里干活：�
 
 支持 Windows 和 macOS，[到官网下载](https://metawork.metask-ai.com/)。每个版本的变化见[更新记录](CHANGELOG.md)。
 
-用着有问题或有建议，欢迎提 GitHub Issue，怎么写见[贡献指南](CONTRIBUTING.md)。
+用着有问题或有建议，欢迎提 GitHub Issue，也欢迎提 PR，怎么写见[贡献指南](CONTRIBUTING.md)。
 
 ## 从源码运行
 
