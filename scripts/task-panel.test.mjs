@@ -7769,18 +7769,18 @@ test("collapsed error details stay isolated across tasks, compose with partial r
     assert.equal(liveCopy.querySelector(".ai-activity-detail")?.tagName, "DIV");
 
     const details = notice.querySelector("details.run-error-details");
-    assert.equal(details.closest("[aria-live]"), null);
-    assert.equal(details.closest('[role="status"]'), null);
+    assert.equal(details.closest("[aria-live]") === null, true);
+    assert.equal(details.closest('[role="status"]') === null, true);
     assert.equal(liveCopy.contains(details), false);
 
     await user.click(details.querySelector("summary"));
     const panel = details.querySelector(".run-error-details-panel");
     assert.ok(panel);
-    assert.equal(panel.closest("[aria-live]"), null);
+    assert.equal(panel.closest("[aria-live]") === null, true);
     const copyButton = within(details).getByRole("button", {
       name: translate("zh-CN", "run.model_error.copy_details"),
     });
-    assert.equal(copyButton.closest("[aria-live]"), null);
+    assert.equal(copyButton.closest("[aria-live]") === null, true);
     view.unmount();
   }
 });
