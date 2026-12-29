@@ -99,8 +99,14 @@ const ModelEntry = struct {
     reasoning: contract.ReasoningEffortChoices = .{},
     vip_lock: ?contract.VipLock = null,
 
+    fn facts(self: *const ModelEntry) contract.ModelFacts {
+        var result: contract.ModelFacts = .fromMetadata(self.metadata);
+        result.lowest_effort = self.reasoning.lowest();
+        return result;
+    }
+
     fn seesImages(self: *const ModelEntry) bool {
-        return self.protocol != null and contract.ModelFacts.fromMetadata(self.metadata).image_input == true;
+        return self.protocol != null and self.facts().image_input == true;
     }
 
     fn generatesImages(self: *const ModelEntry) bool {
@@ -225,7 +231,7 @@ pub const CatalogSession = struct {
         var count: usize = 0;
         for (self.models.items) |*entry| {
             if (entry.protocol != protocol) continue;
-            const facts = contract.ModelFacts.fromMetadata(entry.metadata);
+            const facts = entry.facts();
             if (!facts.known()) continue;
             if (count == declarations.len) return error.SourceCandidateInvalid;
             declarations[count] = .{ .model = entry.id.view(), .facts = facts };
@@ -291,7 +297,7 @@ pub const CatalogSession = struct {
     /// What the catalog states about one model's execution.
     pub fn modelFacts(self: *const CatalogSession, model_id: []const u8) contract.ModelFacts {
         const index = self.findModel(model_id) orelse return .{};
-        return .fromMetadata(self.models.items[index].metadata);
+        return self.models.items[index].facts();
     }
 
     pub fn selectVisionModel(self: *const CatalogSession) ?[]const u8 {
@@ -770,7 +776,7 @@ const ModelEndpointsWire = struct {
 };
 
 /// Only `supported`, `efforts` and `default_effort` decide what a person may
-/// choose; `disable` serves ViewImage alone. The older Anthropic-style
+/// choose; `disable` serves the auxiliary calls alone. The older Anthropic-style
 /// `effort` and `thinking` declarations and the gateway's `translated` never
 /// do.
 const ReasoningWire = struct {
@@ -1858,7 +1864,7 @@ test "Metask model declarations freeze the exact execution route and survive own
     defer session.deinit();
     try TestSupport.loadCatalogResponse(&session, "principal", "synthetic-token",
         \\{"object":"list","has_more":false,"data":[
-        \\{"id":"glm-5.3-flash","object":"model","type":"model","max_input_tokens":1048576,"max_tokens":64000,"capabilities":{"endpoints":{"messages":{"supported":true}},"input":{"image":{"supported":true}}}},
+        \\{"id":"glm-5.3-flash","object":"model","type":"model","max_input_tokens":1048576,"max_tokens":64000,"capabilities":{"endpoints":{"messages":{"supported":true}},"input":{"image":{"supported":true}},"reasoning":{"supported":true,"efforts":["high","low","max"],"default_effort":"max"}}},
         \\{"id":"text-model","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true}},"input":{"image":{"supported":false}}}},
         \\{"id":"other-route","object":"model","type":"model","max_input_tokens":200000,"capabilities":{"endpoints":{"responses":{"supported":true}},"input":{"image":{"supported":true}}}},
         \\{"id":"image-model","object":"model","type":"model","capabilities":{"endpoints":{"images_generations":{"supported":true}},"input":{"image":{"supported":true}}}}
@@ -1872,11 +1878,12 @@ test "Metask model declarations freeze the exact execution route and survive own
     defer config.deinit();
     var owned = config.take();
     defer owned.deinit();
+    try std.testing.expectEqualDeep(session.modelFacts("glm-5.3-flash"), owned.input().target.declared());
     session.reset();
     const declarations = owned.input().target.model_declarations;
     try std.testing.expectEqual(@as(usize, 2), declarations.len);
     try std.testing.expectEqualStrings("glm-5.3-flash", declarations[0].model);
-    try std.testing.expectEqualDeep(contract.ModelFacts{ .image_input = true, .max_input_tokens = 1_048_576, .max_output_tokens = 64_000 }, declarations[0].facts);
+    try std.testing.expectEqualDeep(contract.ModelFacts{ .lowest_effort = .low, .image_input = true, .max_input_tokens = 1_048_576, .max_output_tokens = 64_000 }, declarations[0].facts);
     try std.testing.expectEqualStrings("text-model", declarations[1].model);
     try std.testing.expectEqualDeep(contract.ModelFacts{ .image_input = false }, declarations[1].facts);
 }

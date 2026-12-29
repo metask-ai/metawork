@@ -17,6 +17,12 @@ pub fn toAgent(protocol: models_contract.Protocol) agent.Protocol {
     };
 }
 
+pub fn toAgentEffort(effort: models_contract.ReasoningEffort) agent.CompletionEffort {
+    return switch (effort) {
+        inline else => |tag| @field(agent.CompletionEffort, @tagName(tag)),
+    };
+}
+
 test "every admitted Product protocol maps to an explicit Agent codec" {
     try std.testing.expectEqual(
         agent.Protocol.openai_responses,
@@ -34,4 +40,9 @@ test "every admitted Product protocol maps to an explicit Agent codec" {
         agent.Protocol.gemini_native,
         toAgent(.gemini_native),
     );
+}
+
+test "every Product effort maps to the Agent's of the same name" {
+    for (std.enums.values(models_contract.ReasoningEffort)) |effort|
+        try std.testing.expectEqualStrings(@tagName(effort), @tagName(toAgentEffort(effort)));
 }

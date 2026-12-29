@@ -195,7 +195,12 @@ const Host = struct {
             .credential = input.api_key,
         });
         defer completion.deinit();
-        try evaluation.runWithCompletion(self.init, .{ .completion = completion, .can_disable_reasoning = input.target.declared().can_disable_reasoning }, self.revision, protocol, input.target.model, self.repeats, &self.stop_requested, &observed);
+        const declared = input.target.declared();
+        try evaluation.runWithCompletion(self.init, .{
+            .completion = completion,
+            .can_disable_reasoning = declared.can_disable_reasoning,
+            .lowest_effort = if (declared.lowest_effort) |effort| protocol_adapter.toAgentEffort(effort) else null,
+        }, self.revision, protocol, input.target.model, self.repeats, &self.stop_requested, &observed);
     }
 
     fn stop(context: *anyopaque, runtime: *native.Runtime) !void {

@@ -500,6 +500,9 @@ const ReviewScenario = struct {
         /// Where the user's own model sources are kept, for a Task that
         /// switches to one. The caller stops them before `deinit`.
         custom_providers: ?struct { home: []const u8, vault: *TaskModelsVault } = null,
+        /// The account's catalog as the service sends it, with the Task's
+        /// model in it as `fixture-model`.
+        catalog: ?[]const u8 = null,
     };
 
     /// `ready` overrides the snapshot the fixture waits for before returning.
@@ -555,6 +558,7 @@ const ReviewScenario = struct {
         if (permission.custom_providers) |providers| try self.control.startCustomProviders(fixture.models_ports.testing.files(providers.home), providers.vault.port());
         errdefer if (permission.custom_providers != null) self.control.stopCustomProviders();
         try installControlExecution(&self.control);
+        if (permission.catalog) |response| try product_control.TestSupport.refreshMetaskCatalogResponse(&self.control, response);
         var input = productControlTaskInput();
         input.approval_mode = approval_mode;
         self.task_id = try self.control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&self.control));
@@ -750,13 +754,22 @@ const ReviewerTransport = struct {
     }
 };
 
-/// A model that keeps the first review it is asked for, as it was sent, and
-/// leaves the decision to the user.
+/// A model that keeps the first review and the first title it is asked for, as
+/// they were sent, and leaves the decision to the user.
 const SentReview = struct {
     /// Read once `sent` is reached.
     body: std.ArrayList(u8) = .empty,
     calls: std.atomic.Value(usize) = .init(0),
     sent: fixture.Reached = .{},
+    /// Read once `title_sent` is reached.
+    title: std.ArrayList(u8) = .empty,
+    title_calls: std.atomic.Value(usize) = .init(0),
+    title_sent: fixture.Reached = .{},
+
+    fn deinit(self: *@This()) void {
+        self.body.deinit(std.testing.allocator);
+        self.title.deinit(std.testing.allocator);
+    }
 
     fn create(context: ?*anyopaque, allocator: std.mem.Allocator, binding: lifecycle.ModelBinding) anyerror!*lifecycle.Completion {
         return lifecycle.Completion.init(allocator, .{ .context = context, .perform_fn = perform }, binding);
@@ -768,6 +781,10 @@ const SentReview = struct {
         if (is_review and self.calls.fetchAdd(1, .acq_rel) == 0) {
             self.body.appendSlice(std.testing.allocator, request.body) catch return error.OutOfMemory;
             self.sent.mark();
+        }
+        if (!is_review and self.title_calls.fetchAdd(1, .acq_rel) == 0) {
+            self.title.appendSlice(std.testing.allocator, request.body) catch return error.OutOfMemory;
+            self.title_sent.mark();
         }
         var writer = std.Io.Writer.fixed(buffer);
         std.json.Stringify.value(.{
@@ -2337,6 +2354,59 @@ test "Task permission review carries earlier user authorization into a continuat
     try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
 }
 
+test "the reviewer reasons with the lowest effort the catalog declares, and the automatic title still turns reasoning off" {
+    const response =
+        \\{{"object":"list","has_more":false,"data":[{{"id":"fixture-model","object":"model","type":"model","display_name":"Fixture model","capabilities":{{"endpoints":{{"messages":{{"supported":true}}}},"reasoning":{s}}}}}]}}
+    ;
+    for ([_]struct { reasoning: []const u8, review: []const u8, title: []const u8 }{
+        // Whatever the default and the order, and whether it can be turned off.
+        .{
+            .reasoning = "{\"supported\":true,\"efforts\":[\"max\",\"low\",\"high\"],\"default_effort\":\"max\",\"disable\":{\"supported\":true}}",
+            .review = ",\"output_config\":{\"effort\":\"low\"},\"thinking\":{\"type\":\"adaptive\"}}",
+            .title = ",\"thinking\":{\"type\":\"disabled\"}}",
+        },
+        .{
+            .reasoning = "{\"supported\":true,\"efforts\":[\"high\",\"max\"],\"default_effort\":\"max\",\"disable\":{\"supported\":false}}",
+            .review = ",\"output_config\":{\"effort\":\"high\"},\"thinking\":{\"type\":\"adaptive\"}}",
+            .title = ",\"max_tokens\":",
+        },
+        // Nothing to choose from: as before.
+        .{ .reasoning = "{\"supported\":true,\"disable\":{\"supported\":true}}", .review = ",\"thinking\":{\"type\":\"disabled\"}}", .title = ",\"thinking\":{\"type\":\"disabled\"}}" },
+        .{ .reasoning = "{\"supported\":true}", .review = ",\"max_tokens\":", .title = ",\"max_tokens\":" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.reasoning});
+        const catalog = try std.fmt.allocPrint(std.testing.allocator, response, .{case.reasoning});
+        defer std.testing.allocator.free(catalog);
+        var reviewer: SentReview = .{};
+        defer reviewer.deinit();
+        var configuration = productControlConfiguration();
+        configuration.completion_factory = .{ .context = &reviewer, .create_fn = SentReview.create };
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, .auto_review, "\"currentRunPhase\"", .{
+            .arguments_json = "{\"command\":\"node --check app.js\"}",
+            .input = "Validate the application.",
+            .catalog = catalog,
+        });
+        defer scenario.deinit();
+        for ([_]*fixture.Reached{ &reviewer.sent, &reviewer.title_sent }) |sent| {
+            var wait = beginControlWait(&scenario.control);
+            sent.alsoEnds(&wait);
+            while (true) : (try wait.next()) {
+                try scenario.control.drainAgentEvents();
+                scenario.control.syncLifecycle();
+                if (sent.isMarked()) break;
+            }
+        }
+        for ([_]struct { []const u8, []const u8 }{ .{ reviewer.body.items, case.review }, .{ reviewer.title.items, case.title } }) |sent| {
+            const body, const expected = sent;
+            // What a request says of reasoning comes last in it, after the
+            // output budget; one that says nothing ends there.
+            const at = std.mem.lastIndexOf(u8, body, ",\"max_tokens\":").?;
+            const budget = std.mem.indexOfAnyPos(u8, body, at + ",\"max_tokens\":".len, ",}").?;
+            try std.testing.expectEqualStrings(if (std.mem.startsWith(u8, expected, ",\"max_tokens\"")) "}" else expected, body[budget..]);
+        }
+    }
+}
+
 test "the reviewer is told of user messages it cannot see where the conversation may hold some, and is asked as before where it holds none" {
     const Segment = task_state.shared_session.Segment;
     for ([_]struct { name: []const u8, shared: bool = true, segments: []const Segment = &.{} }{
@@ -2352,7 +2422,7 @@ test "the reviewer is told of user messages it cannot see where the conversation
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var reviewer: SentReview = .{};
-        defer reviewer.body.deinit(std.testing.allocator);
+        defer reviewer.deinit();
         var configuration = productControlConfiguration();
         configuration.completion_factory = .{ .context = &reviewer, .create_fn = SentReview.create };
         const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, .manual, null, .{

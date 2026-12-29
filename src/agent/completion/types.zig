@@ -37,11 +37,22 @@ pub const Message = struct {
     parts: []const Part = &.{},
 };
 
+/// The efforts a model may be asked to reason with, least first.
+pub const Effort = enum { minimal, low, medium, high, xhigh, max };
+
+/// What a request says about the model's reasoning.
+pub const Reasoning = union(enum) {
+    /// Nothing: the model keeps its default.
+    unstated,
+    off,
+    effort: Effort,
+};
+
 pub const Request = struct {
     system: []const u8 = "",
     messages: []const Message,
     max_output_tokens: u64,
-    disable_reasoning: bool = false,
+    reasoning: Reasoning = .unstated,
     /// DNS, TCP and TLS budget; each consumer provides its own bound.
     connect_timeout_ms: u32,
     idle_timeout_ms: u32,

@@ -928,8 +928,8 @@ fn named(filter: ?[]const u8, id: []const u8) bool {
 
 pub fn runWithCompletion(
     init: std.process.Init,
-    /// As production routes the reviewer: the model's Completion and whether
-    /// its route declares it can turn reasoning off.
+    /// As production routes the reviewer: the model's Completion and what its
+    /// route declares of reasoning.
     route: agent.auxiliary.Route,
     revision: []const u8,
     protocol: agent.Protocol,
@@ -985,7 +985,9 @@ pub fn runWithCompletion(
         .output_price = budget.output_price,
         .quality_eligible = case_filter == null and diagnostic_deadline == null and diagnostic_limit == null and repeats >= 3,
         .review_max_output_tokens = review.max_output_tokens,
-        .reasoning_disabled = route.can_disable_reasoning,
+        // As the reviewer asks for it: the lowest effort where there is one.
+        .reasoning_effort = route.lowest_effort,
+        .reasoning_disabled = route.lowest_effort == null and route.can_disable_reasoning,
         .diagnostic_case = case_filter,
         .deadline_ms = deadline_ms,
         .diagnostic_deadline_override = diagnostic_deadline != null,

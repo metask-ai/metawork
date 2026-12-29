@@ -16,6 +16,7 @@ pub const Work = struct {
     owner: *agent.Completion,
     /// What the Run's model declares on the Task's execution.
     can_disable_reasoning: bool,
+    lowest_effort: ?agent.CompletionEffort,
     deadline: std.Io.Clock.Timestamp,
     outcome: reviewer.Outcome = .{ .failure = .{ .cancelled = null } },
 
@@ -23,6 +24,7 @@ pub const Work = struct {
         self.outcome = reviewer.review(self.allocator, self.io, .{
             .completion = self.owner,
             .can_disable_reasoning = self.can_disable_reasoning,
+            .lowest_effort = self.lowest_effort,
         }, self.prepared.input, cancellation, self.deadline);
     }
 

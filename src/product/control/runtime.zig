@@ -6554,13 +6554,15 @@ pub const Runtime = struct {
         const config = prepared.execution.input();
         const owner = try self.auxiliaryCompletion(config);
         errdefer owner.deinit();
+        const declared = config.target.declared();
         _ = try self.permission_jobs.start(self.allocator, .{
             .allocator = self.allocator,
             .io = self.io,
             .prepared = prepared,
             .arguments = arguments,
             .owner = owner,
-            .can_disable_reasoning = config.target.declared().can_disable_reasoning,
+            .can_disable_reasoning = declared.can_disable_reasoning,
+            .lowest_effort = if (declared.lowest_effort) |effort| agent_protocol.toAgentEffort(effort) else null,
             .deadline = deadline,
         }, owner.newCancellation(), self.auxiliaryWake());
         self.bumpRevision();

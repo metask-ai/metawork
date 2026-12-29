@@ -103,6 +103,7 @@ pub const large_copy_bytes = checkpoint.large_copy_bytes;
 /// One auxiliary call on top of Completion, shared by its consumers.
 pub const auxiliary = completion.auxiliary;
 pub const CompletionCancellation = completion.Cancellation;
+pub const CompletionEffort = completion.Effort;
 pub const CompletionMessage = completion.Message;
 pub const CompletionTransport = completion.Transport;
 pub const CompletionHttpRequest = completion.HttpRequest;

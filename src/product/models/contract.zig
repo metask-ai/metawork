@@ -230,6 +230,16 @@ pub const ReasoningEffortChoices = struct {
         return self.efforts[0..self.len];
     }
 
+    /// The least of `efforts`, whatever order they are declared in; null when
+    /// nothing is offered.
+    pub fn lowest(self: *const ReasoningEffortChoices) ?ReasoningEffort {
+        var least: ?ReasoningEffort = null;
+        for (self.slice()) |effort| if (least == null or @intFromEnum(effort) < @intFromEnum(least.?)) {
+            least = effort;
+        };
+        return least;
+    }
+
     pub fn offers(self: *const ReasoningEffortChoices, effort: ReasoningEffort) bool {
         return std.mem.indexOfScalar(ReasoningEffort, self.slice(), effort) != null;
     }
@@ -297,6 +307,19 @@ pub const ReasoningEffortView = struct {
 /// `read_failed`: the efforts saved before could not be read at start, so
 /// nothing is written over them.
 pub const ReasoningEffortResult = enum { accepted, unavailable, read_failed, persistence_failed };
+
+test "the lowest effort is the least offered, in whatever order, and none is without a choice" {
+    for ([_]struct { efforts: []const []const u8, lowest: ?ReasoningEffort }{
+        .{ .efforts = &.{ "max", "low", "high" }, .lowest = .low },
+        .{ .efforts = &.{ "medium", "minimal" }, .lowest = .minimal },
+        .{ .efforts = &.{ "none", "high", "max" }, .lowest = .high },
+        .{ .efforts = &.{"low"}, .lowest = null },
+        .{ .efforts = &.{}, .lowest = null },
+    }) |case| {
+        const choices = ReasoningEffortChoices.fromDeclaration(true, case.efforts, "max");
+        try std.testing.expectEqual(case.lowest, choices.lowest());
+    }
+}
 
 test "a model offers only its declared efforts, in order, with two distinct ones at least" {
     const Case = struct { supported: ?bool, efforts: []const []const u8, default_effort: ?[]const u8, offered: []const ReasoningEffort, default: ?ReasoningEffort };
@@ -564,6 +587,9 @@ pub const MetaskCatalogAvailability = enum { ready, loading, failed, absent };
 /// An explicit false image input remains an authoritative declaration.
 pub const ModelFacts = struct {
     can_disable_reasoning: bool = false,
+    /// The least of the efforts the model offers to choose; null when it
+    /// offers none. The metadata does not hold it.
+    lowest_effort: ?ReasoningEffort = null,
     image_input: ?bool = null,
     /// The model's full context window, as Anthropic's `/v1/models` reports it.
     max_input_tokens: ?u64 = null,

@@ -348,6 +348,9 @@ pub fn review(
     var outcome = auxiliary.call(route, .{
         .system = if (input.host.unseen_user_messages) policy_with_unseen else policy,
         .messages = &messages,
+        // Without reasoning it overlooks a step in a long command; more than
+        // the least only makes the user wait.
+        .reasoning = .lowest,
         .max_output_tokens = max_output_tokens,
         .connect_timeout_ms = connect_timeout_ms,
         .idle_timeout_ms = timeout_ms,
@@ -405,8 +408,8 @@ const FakeTransport = struct {
     failure: ?completion.TransportError = null,
     block_until_cancel: bool = false,
     cancel_on_response: ?*completion.Cancellation = null,
-    /// Whether the request must turn the model's thinking off.
-    disables_reasoning: bool = false,
+    /// What the request must say of the model's thinking.
+    reasoning: completion.Reasoning = .unstated,
     /// The policy the request must carry, all of it and nothing else.
     system: []const u8 = policy,
     /// Where the whole request is kept, for a test that compares it.
@@ -438,9 +441,17 @@ const FakeTransport = struct {
         std.testing.expectEqual(@as(i64, max_output_tokens), fields.get("max_tokens").?.integer) catch return error.Unexpected;
         std.testing.expectEqualStrings(self.system, fields.get("system").?.string) catch return error.Unexpected;
         std.testing.expect(!fields.contains("tools") and !fields.contains("stream")) catch return error.Unexpected;
-        if (self.disables_reasoning) {
-            std.testing.expectEqualStrings("disabled", fields.get("thinking").?.object.get("type").?.string) catch return error.Unexpected;
-        } else std.testing.expect(!fields.contains("thinking")) catch return error.Unexpected;
+        const thinking = if (fields.get("thinking")) |value| value.object.get("type").?.string else null;
+        const effort = if (fields.get("output_config")) |value| value.object.get("effort").?.string else null;
+        std.testing.expectEqualDeep(@as(?[]const u8, switch (self.reasoning) {
+            .unstated => null,
+            .off => "disabled",
+            .effort => "adaptive",
+        }), thinking) catch return error.Unexpected;
+        std.testing.expectEqualDeep(@as(?[]const u8, switch (self.reasoning) {
+            .effort => |least| @tagName(least),
+            .unstated, .off => null,
+        }), effort) catch return error.Unexpected;
         std.testing.expect(std.mem.indexOf(u8, request.body, "fixture-credential") == null) catch return error.Unexpected;
         self.entered.store(true, .release);
         if (self.block_until_cancel) {
@@ -790,17 +801,22 @@ test "one-shot review uses frozen Completion and returns advice without granting
     }
 }
 
-test "the reviewer turns thinking off only when the route declares the model can, with the same output budget" {
+test "the reviewer thinks with the lowest effort the route declares, and without one turns thinking off where the model can, with the same output budget" {
     const text = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .decision = "allow_once", .reason = "Bounded effect." }, .{});
     defer std.testing.allocator.free(text);
     const wire = try providerResponse(text, "end_turn");
     defer std.testing.allocator.free(wire);
-    for ([_]bool{ false, true }) |can_disable_reasoning| {
-        var fake = FakeTransport{ .response = wire, .disables_reasoning = can_disable_reasoning };
+    for ([_]struct { can_disable: bool, lowest: ?completion.Effort, sent: completion.Reasoning }{
+        .{ .can_disable = true, .lowest = .low, .sent = .{ .effort = .low } },
+        .{ .can_disable = false, .lowest = .high, .sent = .{ .effort = .high } },
+        .{ .can_disable = true, .lowest = null, .sent = .off },
+        .{ .can_disable = false, .lowest = null, .sent = .unstated },
+    }) |case| {
+        var fake = FakeTransport{ .response = wire, .reasoning = case.sent };
         const owner = try fake.owner();
         defer owner.deinit();
         var cancellation = owner.newCancellation();
-        const outcome = review(std.testing.allocator, std.testing.io, .{ .completion = owner, .can_disable_reasoning = can_disable_reasoning }, test_input, &cancellation, testDeadline(2000));
+        const outcome = review(std.testing.allocator, std.testing.io, .{ .completion = owner, .can_disable_reasoning = case.can_disable, .lowest_effort = case.lowest }, test_input, &cancellation, testDeadline(2000));
         // The fake fails the call on any other request shape.
         try std.testing.expectEqual(Decision.allow_once, outcome.suggestion.decision);
         try std.testing.expectEqual(@as(usize, 1), fake.calls);
