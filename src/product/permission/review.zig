@@ -517,8 +517,8 @@ const sent_before =
 ;
 /// SHA-256 of the whole request with that, and of the policy in it. A change of
 /// the policy changes both, and then they are to be taken anew.
-const request_before_sha256 = "a6f3dd8f9170a9a418f7b0d656b8031b7e8ff749fe2fe0d1f8d9fee497ec2717";
-const policy_before_sha256 = "505458ac4caa951726e062636eb16f2923427fe5535ad3aef3ede6ab6ec8245d";
+const request_before_sha256 = "2df67af0d71dfc89b05086a56b25844107a8a79e0104d0bd2cde56b0240aea22";
+const policy_before_sha256 = "b469fe7545efb19bbe9020f0407caba938e8ff5bdf1b78ff5420b7ea84b6ed26";
 
 fn sha256(bytes: []const u8) [64]u8 {
     var digest: [32]u8 = undefined;
