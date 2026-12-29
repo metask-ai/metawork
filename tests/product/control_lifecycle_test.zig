@@ -568,6 +568,9 @@ const ReviewScenario = struct {
             "\"currentRunPhase\":\"waiting_ui\""
         else
             "\"inputReady\":true");
+        // Shown as running, the Run may still be on its way into Core, where
+        // the plan and what a case makes Core report are waiting for it.
+        fake_core.waitRunsEntered(1);
         return self;
     }
 
@@ -15112,6 +15115,7 @@ test "Product Control compact cancellation and Task deletion wait for the Agent 
     fake_core.rearmControlled();
     const operation_id = try control.compactTaskAtBinding(task_id, 1);
     try waitControlSnapshot(&control, "\"phase\":\"compacting\"");
+    fake_core.waitCompactEntered();
     try std.testing.expectError(
         error.TaskBusy,
         control.runTask(task_id, .{ .text = "must wait" }),
@@ -15161,6 +15165,7 @@ test "Product Control terminal compact result wins a too-late cancellation race"
     fake_core.forceNextCompactAbortStatus(wire.STATUS_TOO_LATE);
     const operation_id = try control.compactTaskAtBinding(task_id, 1);
     try waitControlSnapshot(&control, "\"phase\":\"compacting\"");
+    fake_core.waitCompactEntered();
     try control.cancelCompact(task_id, operation_id);
     try waitControlSnapshot(&control, "\"phase\":\"stopping\"");
     fake_core.releaseControlled();
@@ -15340,6 +15345,7 @@ fn expectWorkerFailureCoverage(compact_operation: bool) !void {
     fake_core.rearmControlled();
     _ = try runPreparedTask(&control, blocker_id, .{ .text = "occupy the worker" });
     try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
+    fake_core.waitRunsEntered(if (compact_operation) 2 else 1);
     const operation_id = if (compact_operation)
         try control.compactTaskAtBinding(target_id, 1)
     else
@@ -15585,6 +15591,7 @@ test "graceful shutdown checkpoints an interrupted Run and restart continues wit
         try runPreparedTask(&first, task_id, .{ .text = "interrupt this Run during shutdown" }),
     );
     try waitControlSnapshot(&first, "\"currentRunPhase\":\"running\"");
+    fake_core.waitRunsEntered(2);
     first.shutdownExecutor();
     const shutdown_history = persistence_storage[0..persistence.len];
     try std.testing.expect(std.mem.indexOf(
@@ -16170,6 +16177,7 @@ test "queued pre-Core shutdown tail stays visible but does not invalidate its ch
         "\"title\":\"executor blocker\"",
         "\"currentRunPhase\":\"running\"",
     );
+    fake_core.waitRunsEntered(2);
     try std.testing.expectEqual(
         @as(u64, 2),
         try runPreparedTask(&first, continuation_task, .{ .text = "never entered AgentCore" }),

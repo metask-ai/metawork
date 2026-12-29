@@ -1904,10 +1904,11 @@ test "web site: a request head that stalls is closed at its deadline" {
     defer fixture.destroy();
     try fixture.folder(0);
     const port = try fixture.serve(0);
+    // Before the site can have accepted it, which is when the deadline starts.
+    const started = std.Io.Timestamp.now(testing.io, .awake);
     const stream = try connect(port);
     defer stream.close(testing.io);
     try send(stream, "GET / HTTP/1.1\r\nHost: 127.0.0.1");
-    const started = std.Io.Timestamp.now(testing.io, .awake);
     try testing.expectEqual(@as(usize, 0), try drain(stream));
     const elapsed = started.untilNow(testing.io, .awake).toMilliseconds();
     try testing.expect(elapsed >= 150 and elapsed < 5_000);
