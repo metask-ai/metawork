@@ -2648,12 +2648,15 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool, l
     defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
     const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
     defer std.testing.allocator.free(ssh);
+    var wakes: @import("lifecycle_fixture").ControlWakes = .{};
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = if (refresh_pressure) 1 else 4, .max_tasks = 1 }, .{
         .directories = .{ .canonical_user_home = home, .sensitive_places = &.{.{ .id = .ssh, .path = ssh }} },
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
         .skill_enablement = .{ .file_store = &enablement },
         .mcp = .{ .preparation = &preparation, .activation = activation, .management = managementConfiguration(&durable_registry, &runtime_manifest) },
+        .change_notifier = .{ .context = &wakes, .wake = @import("lifecycle_fixture").ControlWakes.changed },
+        .turn_start_wake = .{ .context = &wakes, .notify_fn = @import("lifecycle_fixture").ControlWakes.changed },
     });
     preparation_owned = false;
     manifest_owned = false;
@@ -3462,12 +3465,15 @@ fn expectProductMcpOutage(change: McpOutageChange) !void {
     defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
     const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
     defer std.testing.allocator.free(ssh);
+    var wakes: @import("lifecycle_fixture").ControlWakes = .{};
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, SelectionUpdates.port(runtime.runtimePort()), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
         .directories = .{ .canonical_user_home = home, .sensitive_places = &.{.{ .id = .ssh, .path = ssh }} },
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
         .skill_enablement = .{ .file_store = &enablement },
         .mcp = .{ .preparation = &preparation, .activation = activation, .management = managementConfiguration(&durable_registry, &runtime_manifest) },
+        .change_notifier = .{ .context = &wakes, .wake = @import("lifecycle_fixture").ControlWakes.changed },
+        .turn_start_wake = .{ .context = &wakes, .notify_fn = @import("lifecycle_fixture").ControlWakes.changed },
     });
     preparation_owned = false;
     manifest_owned = false;
@@ -5315,6 +5321,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     errdefer if (restarted_activation_owned) restarted_activation.deinit();
     try std.testing.expectEqual(agent.McpActivationState.ready, restarted_activation.state());
     var refresh_timer: McpRefreshTimerProbe = .{};
+    var restarted_wakes: @import("lifecycle_fixture").ControlWakes = .{};
     var restarted_control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -5323,6 +5330,8 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
         .{
             .directories = .{ .canonical_user_home = if (static_auth) root_storage[0..root_len] else null },
             .mcp_refresh_timer = refresh_timer.capability(),
+            .change_notifier = .{ .context = &restarted_wakes, .wake = @import("lifecycle_fixture").ControlWakes.changed },
+            .turn_start_wake = .{ .context = &restarted_wakes, .notify_fn = @import("lifecycle_fixture").ControlWakes.changed },
             .mcp = .{
                 .preparation = &restarted_preparation,
                 .activation = restarted_activation,
@@ -6102,6 +6111,7 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     defer for (0..2) |i| std.crypto.secureZero(u8, vault.keys[i][0..vault.lengths[i]]);
     const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
     defer std.testing.allocator.free(ssh);
+    var wakes: @import("lifecycle_fixture").ControlWakes = .{};
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
         .directories = .{ .canonical_user_home = home, .sensitive_places = &.{.{ .id = .ssh, .path = ssh }} },
         .task_persistence = typed_history.capability(),
@@ -6110,6 +6120,8 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
         .attachment_store = &originals,
         .attachment_images = .{ .decode_fn = product_control.TestSupport.attachment_images.decode },
         .mcp = .{ .preparation = &preparation, .activation = activation, .management = managementConfiguration(&registry, &manifest), .host_capabilities = .{ .connection_approval = true } },
+        .change_notifier = .{ .context = &wakes, .wake = @import("lifecycle_fixture").ControlWakes.changed },
+        .turn_start_wake = .{ .context = &wakes, .notify_fn = @import("lifecycle_fixture").ControlWakes.changed },
     });
     preparation_owned = false;
     manifest_owned = false;
@@ -7343,7 +7355,8 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     var typed_history: TaskSwitchHistory = .{ .file_store = &history };
     defer typed_history.deinit();
     var enablement: product_skill.enablement.FileStore = .{ .file = config_file.testing.file(.skill_enablement, root) };
-    var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4 }, .{ .directories = .{ .canonical_user_home = root }, .task_persistence = typed_history.capability(), .checkpoint_store = .{ .file_store = &checkpoints }, .skill_enablement = .{ .file_store = &enablement }, .mcp = .{ .preparation = &preparation, .management = configuration } });
+    var wakes: @import("lifecycle_fixture").ControlWakes = .{};
+    var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4 }, .{ .directories = .{ .canonical_user_home = root }, .task_persistence = typed_history.capability(), .checkpoint_store = .{ .file_store = &checkpoints }, .skill_enablement = .{ .file_store = &enablement }, .mcp = .{ .preparation = &preparation, .management = configuration }, .change_notifier = .{ .context = &wakes, .wake = @import("lifecycle_fixture").ControlWakes.changed }, .turn_start_wake = .{ .context = &wakes, .notify_fn = @import("lifecycle_fixture").ControlWakes.changed } });
     runtime_owned = false;
     preparation_owned = false;
     manifest_owned = false;

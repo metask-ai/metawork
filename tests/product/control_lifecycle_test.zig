@@ -878,6 +878,7 @@ test "a Run whose Core reports nothing shows running: its worker wakes Control a
     }
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
@@ -950,6 +951,7 @@ test "a compaction shows compacting as soon as its worker starts it: the wake co
     }
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
@@ -1755,6 +1757,7 @@ test "a message inserted while the reviewer holds a request, or before it takes 
         var spy: AnnouncementSpy = .{};
         var configuration = productControlConfiguration();
         configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+        configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
         configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
         configuration.run_notifier = spy.notifier();
         const scenario = try ReviewScenario.initPermission(configuration, 2, if (before_review) .ui_wait_repeated else .ui_wait, false, .auto_review, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes });
@@ -1814,6 +1817,7 @@ test "an inserted message drops each step asked about before the model saw it, a
         var configuration = productControlConfiguration();
         configuration.task_persistence = persistence.capability();
         configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+        configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
         configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
         configuration.run_notifier = spy.notifier();
         const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, true, mode, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes, .requests = 3, .adopt_before_request = 2 });
@@ -1864,6 +1868,7 @@ test "stopping on one request of a batch stops the Run, though Core goes on to a
         var transport: ReviewerTransport = .{};
         var configuration = productControlConfiguration();
         configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+        configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
         configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
         const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, true, mode, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes, .requests = requests });
         defer scenario.deinit();
@@ -1920,6 +1925,7 @@ test "a step asked about once the model saw the inserted message is kept, though
     var held: ReceiptAfterRequest = .{};
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &held.wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &held.wakes, .notify_fn = ControlWakes.changed };
     const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, true, .manual, null, .{
         .event_ready = .{ .context = &held, .notify_fn = ReceiptAfterRequest.eventReady },
         .requests = 1,
@@ -2856,6 +2862,7 @@ fn driveModeSwitchAudit(phase: AuditPhase) !task_state.UiRecord {
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
     configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1 }, configuration);
     defer control.deinit();
     defer transport.released.store(true, .release);
@@ -3029,6 +3036,7 @@ test "every way Product ends a request writes a review audit its own history and
     var wakes: ControlWakes = .{};
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, false, .manual, "\"currentRunPhase\":\"waiting_ui\"", .{ .arguments_json = "{\"command\":\"git status\"}", .wakes = &wakes });
     defer scenario.deinit();
     defer fake_core.releaseControlled();
@@ -3052,6 +3060,7 @@ test "a request handed straight to a person never shows an earlier request's rev
     var configuration = clock.configuration();
     configuration.directories.sensitive_places = &test_places;
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, false, .manual, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes });
     defer scenario.deinit();
     defer fake_core.releaseControlled();
@@ -3995,6 +4004,7 @@ test "Saved Workspace selection restores usable Manual roots without a picker" {
     {
         var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .task_persistence = persistence.capability(),
         });
@@ -4008,6 +4018,7 @@ test "Saved Workspace selection restores usable Manual roots without a picker" {
     var probe: WorkspaceSkillQueryProbe = .{};
     var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home },
         .task_persistence = persistence.capabilityRestored(restored_bytes),
     });
@@ -4046,7 +4057,7 @@ test "Saved Workspace selection rejects missing and non-directory roots after re
     const limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 };
     var workspace_id: u64 = undefined;
     {
-        var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .change_notifier = default_change_notifier, .task_persistence = persistence.capability() });
+        var original = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .change_notifier = default_change_notifier, .turn_start_wake = fixture.default_turn_start_wake, .task_persistence = persistence.capability() });
         defer original.deinit();
         workspace_id = try original.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
     }
@@ -4058,7 +4069,7 @@ test "Saved Workspace selection rejects missing and non-directory roots after re
             var file = try tmp.dir.createFile(std.testing.io, "saved", .{});
             file.close(std.testing.io);
         }
-        var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .change_notifier = default_change_notifier, .task_persistence = persistence.capabilityRestored(saved) });
+        var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, .{ .change_notifier = default_change_notifier, .turn_start_wake = fixture.default_turn_start_wake, .task_persistence = persistence.capabilityRestored(saved) });
         defer restored.deinit();
         try std.testing.expectError(error.WorkspaceUnavailable, restored.workspace.taskCreateAuthority(workspace_id, try restored.workspaceEpoch(workspace_id), false));
         try expectWorkspaceSkillProjection(&restored, workspace_id, false);
@@ -4096,6 +4107,7 @@ test "Automatic catalog refresh uses personal discovery before and after restart
             .max_runs_per_task = 1,
         }, .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = if (restore_workspace) null else &automatic_root },
             .task_persistence = if (restore_workspace) persistence.capabilityRestored(restored_bytes.?) else persistence.capability(),
             .skill_enablement = .{ .file_store = &enablement_store },
@@ -4190,6 +4202,7 @@ test "Product ownership: what an Automatic Task's first catalog comes to (S12 ta
             .max_runs_per_task = 1,
         }, .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = if (row.home) home else null, .testing_automatic_workspace_root = &automatic_root },
             .skill_enablement = .{ .file_store = &enablement_store },
         });
@@ -4235,6 +4248,7 @@ test "Automatic deletion retains Workspace authority until the catalog worker dr
         .max_runs_per_task = 1,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
         .skill_enablement = .{ .file_store = &enablement_store },
     });
@@ -4293,6 +4307,7 @@ test "Skill source authorization returns after close failures and checkpoint int
             .max_runs_per_task = 1,
         }, .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .task_persistence = persistence.capability(),
             .checkpoint_store = .{ .file_store = &checkpoint_store },
@@ -5044,6 +5059,7 @@ test "Task model rebind confirms a full target connection and restores the origi
         var records: product_control.TestSupport.RunLog = .{ .only = .@"task.recovery_finished" };
         configuration.log_sink = records.sink();
         configuration.change_notifier = .{ .context = &wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
+        configuration.turn_start_wake = .{ .context = &wake_loop, .notify_fn = fixture.LifecycleWakeLoop.wake };
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = persistence.capability();
         if (unknown) configuration.task_persistence.resolve_commit_fn = struct {
@@ -5508,6 +5524,7 @@ test "Task model rebind candidate close releases an earlier shared writer waiter
     var barrier = Barrier{ .persistence = .{ .storage = bytes } };
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
+    configuration.turn_start_wake = .{ .context = &wake_loop, .notify_fn = fixture.LifecycleWakeLoop.wake };
     configuration.directories.canonical_user_home = home;
     configuration.task_persistence = .{ .context = &barrier, .enabled = true, .commit_fn = Barrier.save, .confirmed_commit_fn = Barrier.save };
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
@@ -5693,6 +5710,7 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
         var records: product_control.TestSupport.RunLog = .{ .only = .@"task.recovery_finished" };
         configuration.log_sink = records.sink();
         configuration.change_notifier = .{ .context = &wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
+        configuration.turn_start_wake = .{ .context = &wake_loop, .notify_fn = fixture.LifecycleWakeLoop.wake };
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = persistence.capability();
         configuration.checkpoint_store = .{ .file_store = &checkpoints };
@@ -7767,6 +7785,7 @@ test "personal Skill installation and removal refresh the subscribed Composer ca
     var enablement: product_skill.enablement.FileStore = .{ .file = enablement_path.file(.skill_enablement) };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{}, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
         .skill_enablement = .{ .file_store = &enablement },
         .skill_management = .{ .file_store = &management, .staging_root = home },
@@ -8040,6 +8059,7 @@ test "definite descriptor failure preserves terminal history and leaves a recove
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -8147,6 +8167,7 @@ test "unknown descriptor commit remains retryable without freezing Product Task"
     configuration.task_persistence = persistence.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -8901,6 +8922,7 @@ const ScheduledApproval = struct {
         configuration.unattended_wait_timer = self.clock.timer();
         configuration.run_notifier = .{ .context = self, .enabled = true, .notify_fn = announce };
         configuration.change_notifier = .{ .context = &self.wakes, .wake = ControlWakes.changed };
+        configuration.turn_start_wake = .{ .context = &self.wakes, .notify_fn = ControlWakes.changed };
         self.control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, self.runtime.runtimePort(), .{
             .worker_count = 1,
             .queue_capacity = 1,
@@ -9397,6 +9419,7 @@ test "a scheduled run waits on its approval, ends it unanswered at the limit, an
             .run_clock = .{ .context = &clock, .now_unix_ms_fn = UnattendedClock.nowUnixMs },
             .unattended_wait_timer = clock.timer(),
             .change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed },
+            .turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed },
         },
     );
     defer control.deinit();
@@ -9556,6 +9579,7 @@ test "a plan due again while its previous run waits on an approval ends that wai
             .run_clock = .{ .context = &clock, .now_unix_ms_fn = UnattendedClock.nowUnixMs },
             .unattended_wait_timer = clock.timer(),
             .change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed },
+            .turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed },
         },
     );
     defer control.deinit();
@@ -9651,6 +9675,7 @@ test "scheduled admission rejects an unconfigured Task persistence capability" {
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
@@ -9722,6 +9747,7 @@ test "scheduled durable admission failure does not block an interactive Product 
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
@@ -9809,6 +9835,7 @@ fn expectScheduledAdmissionOutcomeUnknownRecovery(store_candidate: bool) !void {
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .schedule_timer = schedule_support.timer(),
             .schedule_persistence = schedule_support.persistence(),
@@ -9956,6 +9983,7 @@ test "interactive Product Task remains accepted when history commit outcome is u
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .task_persistence = task_persistence.capability(),
         },
@@ -10027,6 +10055,7 @@ test "a message queued behind an unknown history write starts once the writer re
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .task_persistence = task_persistence.capability(),
             .history_readback_timer = .{ .context = &timer, .enabled = true, .arm_after = Timer.arm, .cancel = Timer.cancel },
@@ -10107,7 +10136,7 @@ test "Product multimodal admission consumes staging and publishes metadata-only 
             .max_tasks = 1,
             .max_runs_per_task = 3,
         },
-        .{ .change_notifier = default_change_notifier, .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .change_notifier = default_change_notifier, .turn_start_wake = fixture.default_turn_start_wake, .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
     defer control.deinit();
     try installControlExecution(&control);
@@ -10365,8 +10394,21 @@ test "new accepted input does not inherit an abandoned direct Run preparation" {
     probe.attach(&control);
     defer probe.hold_queries.store(false, .release);
 
-    // A synchronous caller can leave after catalog_loading without retrying.
-    try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "abandoned request" }));
+    // Drive the local Reader until the old direct intent owns its catalog
+    // preparation, then leave without admitting that Run.
+    probe.hold_queries.store(true, .release);
+    var prepared = false;
+    var prep_wakes = beginControlWait(&control);
+    while (true) : (try prep_wakes.next()) {
+        try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "abandoned request" }));
+        try control.drainAgentEvents();
+        if (control.testTask(task_id).?.skill_preparation != null) {
+            prepared = true;
+            break;
+        }
+    }
+    try std.testing.expect(prepared);
+    probe.hold_queries.store(false, .release);
     try settleWorkspaceSkillQueries(&control, workspace_id);
     try probe.expectQueries(1);
     try std.testing.expect(control.testTask(task_id).?.skill_preparation != null);
@@ -10418,6 +10460,7 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
             .attachment_store = &attachment_store,
@@ -10511,6 +10554,7 @@ test "an explicit Run behind a waiting message reports what its own admission me
         .max_runs_per_task = 3,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home },
         .skill_enablement = .{ .file_store = &skill_enablement_store },
     });
@@ -10567,6 +10611,7 @@ test "Skill input is accepted once while fresh preparation waits and failed fres
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -10699,6 +10744,7 @@ test "Workspace incomplete catalog refresh preserves the committed last-good aut
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -10752,6 +10798,7 @@ test "handoff uses the persisted create receipt and only confirmed task headers 
     configuration.log_sink = records.sink();
     configuration.task_persistence = persistence.capability();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .max_tasks = 3 }, configuration);
     defer control.deinit();
     try installControlExecution(&control);
@@ -10982,7 +11029,7 @@ test "Task model selection during a Run persists intent for the next explicit ad
         control.syncLifecycle();
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
     }
-    _ = try control.runTaskAtBinding(id, epoch, .{ .text = "explicit latest intent" });
+    _ = try fixture.runPreparedTaskAtBinding(&control, id, epoch, .{ .text = "explicit latest intent" });
     var completed = false;
     var ended = beginControlWait(&control);
     while (true) : (try ended.next()) {
@@ -11725,6 +11772,7 @@ test "a plan's Runs use the plan's own effort, whatever is chosen elsewhere" {
         .max_runs_per_task = 1,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .testing_automatic_workspace_root = &automatic_root },
         .schedule_timer = schedule_support.timer(),
         .schedule_persistence = schedule_support.persistence(),
@@ -11943,6 +11991,7 @@ test "automatic Workspace admission is Task-owned with explicit Skill unavailabi
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .completion_factory = .{ .create_fn = fixture.createCompletion },
             .task_persistence = persistence.capability(),
@@ -12109,7 +12158,7 @@ test "automatic Workspace creation rolls back record and empty directory on Sess
             .max_tasks = 2,
             .max_runs_per_task = 1,
         },
-        .{ .change_notifier = default_change_notifier, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .change_notifier = default_change_notifier, .turn_start_wake = fixture.default_turn_start_wake, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
     defer control.deinit();
     try installControlExecution(&control);
@@ -12165,6 +12214,7 @@ fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurre
         .schedule_persistence = schedule.persistence(),
         .task_persistence = history.capability(),
         .change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed },
+        .turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed },
     });
     defer control.deinit();
     var vault: TaskModelsVault = .{};
@@ -12290,6 +12340,7 @@ test "Text schedule updates preserve historical Task profiles and create fresh a
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{
                 .automatic_workspace_system_root = root_a_storage[0..root_a_len],
                 .automatic_workspace_configuration_store = &automatic_configuration,
@@ -12479,6 +12530,7 @@ test "schedule rejection retains the automatic Task created before a full Run qu
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .testing_automatic_workspace_root = &automatic_root },
             .log_sink = records.sink(),
             .schedule_timer = schedule_support.timer(),
@@ -12560,6 +12612,7 @@ test "Workspace reauthorization reschedules the latest catalog query" {
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -12631,6 +12684,7 @@ test "Product Control rejects stale Skill identity before Session or Run mutatio
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -12717,6 +12771,7 @@ test "Product Control refreshes an idle Task from committed policy after an enab
         },
         .{
             .change_notifier = default_change_notifier,
+            .turn_start_wake = fixture.default_turn_start_wake,
             .directories = .{ .canonical_user_home = home },
             .skill_enablement = .{ .file_store = &skill_enablement_store },
         },
@@ -15073,6 +15128,7 @@ test "Product Control manual compact wakes Control after releasing its last work
     }
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -15288,7 +15344,7 @@ test "Product Control compact cancellation and Task deletion wait for the Agent 
     fake_core.waitCompactEntered();
     try std.testing.expectError(
         error.TaskBusy,
-        control.runTask(task_id, .{ .text = "must wait" }),
+        fixture.runPreparedTaskOutcome(&control, task_id, .{ .text = "must wait" }),
     );
     try control.deleteTask(task_id);
     try waitTaskDeleted(&control, task_id);
@@ -15492,6 +15548,7 @@ fn expectWorkerFailureCoverage(compact_operation: bool) !void {
     var configuration = productControlConfiguration();
     configuration.task_persistence = persistence.capability();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
@@ -16547,7 +16604,7 @@ test "expanded text and file limits reach AgentCore intact and reject overflow b
             .max_tasks = 1,
             .max_runs_per_task = 2,
         },
-        .{ .change_notifier = default_change_notifier, .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
+        .{ .change_notifier = default_change_notifier, .turn_start_wake = fixture.default_turn_start_wake, .attachment_store = &attachment_store, .attachment_images = .{ .decode_fn = fixture.decodeTestAttachmentImage }, .directories = .{ .testing_automatic_workspace_root = &automatic_root } },
     );
     defer control.deinit();
     try installControlExecution(&control);
@@ -16575,8 +16632,8 @@ test "expanded text and file limits reach AgentCore intact and reject overflow b
         id.* = descriptor.id;
     }
     const task_id = try control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&control), null, null, .{ .interactive = null });
-    try std.testing.expectError(error.ProjectionCapacity, control.runTask(task_id, .{ .text = text }));
-    try std.testing.expectError(error.ProjectionCapacity, control.runTask(task_id, .{
+    try std.testing.expectError(error.ProjectionCapacity, fixture.runPreparedTaskOutcome(&control, task_id, .{ .text = text }));
+    try std.testing.expectError(error.ProjectionCapacity, fixture.runPreparedTaskOutcome(&control, task_id, .{
         .multimodal = .{ .text = text, .attachment_ids = &ids },
     }));
     // The Core receives bounded references, never the 800 MB of file bodies.
@@ -17438,6 +17495,7 @@ test "recovery binding confirmation retains candidates and never writes on the m
         defer checkpoint_store.deinit();
         var configuration = productControlConfiguration();
         configuration.change_notifier = .{ .context = &wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
+        configuration.turn_start_wake = .{ .context = &wake_loop, .notify_fn = fixture.LifecycleWakeLoop.wake };
         configuration.directories.canonical_user_home = home;
         configuration.task_persistence = history.capability(null);
         configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
@@ -18065,7 +18123,7 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
                 var cancelled: std.atomic.Value(bool) = .init(false);
                 var source = try store.openVerified(baseline, &cancelled);
                 source.deinit();
-                try std.testing.expectError(error.TaskBusy, control.runTask(task_id, .{ .text = "unconfirmed baseline cannot execute" }));
+                try std.testing.expectError(error.TaskBusy, fixture.runPreparedTaskOutcome(&control, task_id, .{ .text = "unconfirmed baseline cannot execute" }));
                 // The writer reads the baseline back once by itself. It stays
                 // unknown, and the next readback waits for the writer's timer
                 // or the user.
@@ -18143,7 +18201,7 @@ test "approval metadata outcomes retain both checkpoints until canonical readbac
             old_source.deinit();
             var new_source = try store.openVerified(pending_blob, &cancelled);
             new_source.deinit();
-            try std.testing.expectError(error.TaskBusy, control.runTask(task_id, .{ .text = "unknown mode cannot execute" }));
+            try std.testing.expectError(error.TaskBusy, fixture.runPreparedTaskOutcome(&control, task_id, .{ .text = "unknown mode cannot execute" }));
             const writes = history.mode_writes;
             // The writer reads the mode back once by itself; it stays unknown.
             var resolved = beginControlWait(&control);
@@ -18500,6 +18558,7 @@ test "a Skill's Run makes way for a message with files, and that one for a Skill
         .max_runs_per_task = 4,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home },
         .skill_enablement = .{ .file_store = &skill_enablement_store },
         .attachment_store = &attachment_store,
@@ -18571,8 +18630,13 @@ test "a refused edit logs the recorded rewind position without the edited text" 
     try settleInputScenario(scenario);
 
     fake_core.forceNextRewindStatus(wire.STATUS_NOT_USER_MESSAGE);
+    var edit_wait = beginControlWait(&scenario.control);
     const result = try scenario.control.editTaskInput("edit-refused", scenario.task_id, run_id, .{ .text = "private-log-sentinel" });
     try std.testing.expectEqual(.accepted, result.outcome);
+    while (true) : (try edit_wait.next()) {
+        try scenario.control.drainAgentEvents();
+        if (findSubmission(task, "edit-refused")) |submission| if (submission.reason != null) break;
+    }
     try std.testing.expectEqual(.rewind_position_rejected, findSubmission(task, "edit-refused").?.reason.?);
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"task.rewind_position_rejected", .@"error", .{ .task_id = scenario.task_id, .position = 1, .refusal = "not_user_message", .source = "core", .origin = "internal", .message_count = 2, .compact_boundary = 0 });
@@ -20789,6 +20853,7 @@ test "a follow-up's Skill step and the Run admission after it each give back the
         .max_runs_per_task = 3,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home },
         .skill_enablement = .{ .file_store = &skill_enablement_store },
     });
@@ -20822,7 +20887,7 @@ test "image Run follow-up resolves the next configuration and admission rollback
     var image: ImageAdmissionProbe = .{};
     scenario.control.setImageRunPreparation(.{ .context = &image, .prepare_fn = ImageAdmissionProbe.prepare });
     defer scenario.control.setImageRunPreparation(null);
-    try std.testing.expectError(error.InvalidRunInput, scenario.control.runTask(scenario.task_id, .{ .text = "\xff" }));
+    try std.testing.expectError(error.InvalidRunInput, fixture.runPreparedTaskOutcome(&scenario.control, scenario.task_id, .{ .text = "\xff" }));
     try std.testing.expectEqual(@as(usize, 1), image.calls);
     try std.testing.expectEqual(@as(usize, 1), image.released);
     const task = scenario.control.testTask(scenario.task_id).?;
@@ -20886,10 +20951,10 @@ test "image Run duplicate bearer ownership does not revoke the Renderer on admis
             try std.testing.expectEqual(epoch, scenario.control.projectionSecurityEpoch());
         }
         try std.testing.expectEqual(@as(usize, 2), image.released);
-        try std.testing.expectError(error.InvalidRunInput, scenario.control.runTask(scenario.task_id, .{ .text = "\xff" }));
+        try std.testing.expectError(error.InvalidRunInput, fixture.runPreparedTaskOutcome(&scenario.control, scenario.task_id, .{ .text = "\xff" }));
         try std.testing.expectEqual(epoch, scenario.control.projectionSecurityEpoch());
         image.secret = "new-image-bearer";
-        try std.testing.expectError(error.InvalidRunInput, scenario.control.runTask(scenario.task_id, .{ .text = "\xff" }));
+        try std.testing.expectError(error.InvalidRunInput, fixture.runPreparedTaskOutcome(&scenario.control, scenario.task_id, .{ .text = "\xff" }));
         try std.testing.expectEqual(epoch + 1, scenario.control.projectionSecurityEpoch());
     }
 }
@@ -20936,6 +21001,7 @@ test "built-in source replacement keeps canonical Task catalog pinned until expl
         .max_runs_per_task = 1,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = home },
         .skill_enablement = .{ .file_store = &enablement_store },
     });
@@ -21038,6 +21104,7 @@ test "an approval change whose recovery opens a new Session commits its mode wit
     var history: TaskPersistenceProbe = .{};
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.turn_start_wake = .{ .context = &wakes, .notify_fn = ControlWakes.changed };
     configuration.directories.canonical_user_home = home;
     configuration.task_persistence = history.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
@@ -21731,6 +21798,1578 @@ fn runInstructionTurn(control: *product_control.Runtime, task_id: u64, text: []c
     return run;
 }
 
+test "Reader wake alone advances a direct Run through turn preparation" {
+    const Probe = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn check(context: ?*anyopaque, io: std.Io, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+        }
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    var reader_wakes: ControlWakes = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    // Keep this counter separate from Agent and ordinary Control notifications:
+    // a missing Reader relay must leave the direct Run unable to advance.
+    configuration.turn_start_wake = .{ .context = &reader_wakes, .notify_fn = ControlWakes.changed };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer control.deinit();
+    var probe: Probe = .{};
+    control.turn_start_reads.ops.context = &probe;
+    control.turn_start_reads.ops.probe_fn = Probe.check;
+    defer probe.release.set(std.testing.io);
+    try installControlExecution(&control);
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try waitInitialTaskCatalog(&control, task_id);
+    try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "start when the reader wakes" }));
+    try probe.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    var reader = reader_wakes.begin();
+    reader.deadline = .fromNow(std.testing.io, .{ .raw = .fromSeconds(30), .clock = .awake });
+    probe.release.set(std.testing.io);
+    const run_id = while (true) : (try reader.next()) {
+        try control.drainAgentEvents();
+        break control.runTask(task_id, .{ .text = "start when the reader wakes" }) catch |err| switch (err) {
+            error.CatalogLoading => continue,
+            else => return err,
+        };
+    };
+    try std.testing.expect(run_id != 0);
+    try std.testing.expect(reader_wakes.count.load(.acquire) > 0);
+}
+
+const TemporarilyUnreadableProject = struct {
+    fn read(_: ?*anyopaque, _: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+        return .{ .observation = .{ .failed = .io_error }, .outcome = .{ .unreadable = .io_error }, .transient = true };
+    }
+};
+
+fn waitInstructionQuestion(control: *product_control.Runtime, task_id: u64) !void {
+    var wakes = beginControlWait(control);
+    while (true) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (control.turn_start_reads.currentWait(task_id)) |wait| if (wait.question) {
+            var output: [512 * 1024]u8 = undefined;
+            const page = try control.writeViewFixture(&output, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, page, "\"turnStart\":{\"state\":\"question\"") != null);
+            return;
+        };
+        try wakes.next();
+    }
+}
+
+test "chmod 000 on workspace, global, or both reports the right instruction skip and model profile" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const Case = struct {
+        name: []const u8,
+        lock_project: bool,
+        lock_global: bool,
+        want_project_reason: ?[]const u8,
+        want_global_reason: ?[]const u8,
+        want_project_in_model: bool,
+        want_global_in_model: bool,
+    };
+    const cases = [_]Case{
+        .{
+            .name = "project_only",
+            .lock_project = true,
+            .lock_global = false,
+            .want_project_reason = "\"projectReason\":\"access_denied\"",
+            .want_global_reason = "\"globalReason\":null",
+            .want_project_in_model = false,
+            .want_global_in_model = true,
+        },
+        .{
+            .name = "global_only",
+            .lock_project = false,
+            .lock_global = true,
+            .want_project_reason = "\"projectReason\":null",
+            .want_global_reason = "\"globalReason\":\"access_denied\"",
+            .want_project_in_model = true,
+            .want_global_in_model = false,
+        },
+        .{
+            .name = "both",
+            .lock_project = true,
+            .lock_global = true,
+            .want_project_reason = "\"projectReason\":\"access_denied\"",
+            .want_global_reason = "\"globalReason\":\"access_denied\"",
+            .want_project_in_model = false,
+            .want_global_in_model = false,
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case={s}\n", .{case.name});
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var files = try InstructionFiles.init();
+        defer files.deinit();
+        try files.write(InstructionFiles.global_path, "Global rule.");
+        try files.write(InstructionFiles.project_path, "Project rule.");
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = files.home;
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 2,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        const ws_lock = if (case.lock_project) try files.tmp.dir.openDir(std.testing.io, "workspace", .{}) else null;
+        defer if (ws_lock) |d| {
+            d.setPermissions(std.testing.io, @enumFromInt(0o755)) catch {};
+            d.close(std.testing.io);
+        };
+        const g_lock = if (case.lock_global) try files.tmp.dir.openDir(std.testing.io, "home/.metawork", .{}) else null;
+        defer if (g_lock) |d| {
+            d.setPermissions(std.testing.io, @enumFromInt(0o755)) catch {};
+            d.close(std.testing.io);
+        };
+        if (ws_lock) |d| try d.setPermissions(std.testing.io, @enumFromInt(0o000));
+        if (g_lock) |d| try d.setPermissions(std.testing.io, @enumFromInt(0o000));
+        _ = try runInstructionTurn(&control, task_id, "check chmod");
+        var output: [512 * 1024]u8 = undefined;
+        const page = try control.writeViewFixture(&output, .{ .task_id = task_id });
+        errdefer std.debug.print("page turnStart mismatch for {s}: {s}\n", .{ case.name, page });
+        try std.testing.expect(std.mem.indexOf(u8, page, case.want_project_reason.?) != null);
+        try std.testing.expect(std.mem.indexOf(u8, page, case.want_global_reason.?) != null);
+        try std.testing.expectEqual(case.want_project_in_model, instructionProfile().find("host:user-instructions-project") != null);
+        try std.testing.expectEqual(case.want_global_in_model, instructionProfile().find("host:user-instructions-global") != null);
+    }
+}
+
+test "sending without unreadable project rules refuses an old project profile but can be resent" {
+    for ([_]bool{ true, false }) |had_project| {
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var files = try InstructionFiles.init();
+        defer files.deinit();
+        try files.write(InstructionFiles.global_path, "Global rule.");
+        if (had_project) try files.write(InstructionFiles.project_path, "Project rule.");
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = files.home;
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 4,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        _ = try runInstructionTurn(&control, task_id, "first");
+        const original_profile = instructionProfile();
+        const previous_runs = fake_core.run_calls;
+        const original_project_read = control.turn_start_reads.ops.project_fn;
+        control.turn_start_reads.ops.project_fn = TemporarilyUnreadableProject.read;
+        const accepted = try control.sendInput("unreadable-project", task_id, .{ .text = "keep this message" });
+        try std.testing.expectEqual(.accepted, accepted.outcome);
+        try waitInstructionQuestion(&control, task_id);
+        const revision = control.turn_start_reads.currentWait(task_id).?.revision;
+        fake_core.lock();
+        fake_core.forced_prompt_status = wire.STATUS_OUT_OF_MEMORY;
+        fake_core.unlock();
+        try std.testing.expect(control.answerTurnStart(task_id, "unreadable-project", revision, .continue_without));
+        const task = control.testTask(task_id).?;
+        var wakes = beginControlWait(&control);
+        while (true) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (if (had_project)
+                task.input_submissions.items.len != 0 and task.input_submissions.items[0].state != .waiting
+            else
+                fake_core.run_calls == previous_runs + 1) break;
+            try wakes.next();
+        }
+        if (had_project) {
+            const returned = task.input_submissions.items[0];
+            try std.testing.expectEqual(.failed, returned.state);
+            try std.testing.expectEqual(task_state.SendInputReason.admission_failed, returned.reason.?);
+            try std.testing.expectEqualStrings("keep this message", returned.input.text.value);
+            try std.testing.expect(returned.retry_payload != null);
+            try std.testing.expectEqual(previous_runs, fake_core.run_calls);
+            try std.testing.expect(std.meta.eql(original_profile, instructionProfile()));
+            fake_core.lock();
+            fake_core.forced_prompt_status = null;
+            fake_core.unlock();
+            control.turn_start_reads.ops.project_fn = original_project_read;
+            const recovered = try runInstructionTurn(&control, task_id, "after recovery");
+            try std.testing.expectEqual(task_state.product_instructions.State.applied, recovered.instructions.?.project.?.state);
+            try std.testing.expect(instructionProfile().find("host:user-instructions-project") != null);
+        } else {
+            try std.testing.expectEqual(previous_runs + 1, fake_core.run_calls);
+            try std.testing.expect(instructionProfile().find("host:user-instructions-project") == null);
+            control.turn_start_reads.ops.project_fn = original_project_read;
+        }
+    }
+}
+
+test "a missing or replaced Workspace reference returns its staged message before a model request" {
+    const Mode = enum { missing_file, file_became_directory, workspace_replaced };
+    for ([_]Mode{ .missing_file, .file_became_directory, .workspace_replaced }) |mode| {
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var files = try InstructionFiles.init();
+        defer files.deinit();
+        try files.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/note.txt", .data = "a staged file" });
+        const store_root = try std.fs.path.join(std.testing.allocator, &.{ files.home, "attachments" });
+        defer std.testing.allocator.free(store_root);
+        var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
+        defer store.deinit();
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = files.home;
+        configuration.attachment_store = &store;
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 2,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        const workspace_id = control.testTask(task_id).?.durable.workspace_id;
+        const workspace_epoch = control.testTask(task_id).?.durable.workspace_epoch;
+        const staged_id = try control.prepareAttachmentAdd();
+        try control.beginAttachmentReference(41, staged_id, .{ .file = .{ .workspace = .{
+            .task_id = task_id,
+            .workspace_id = workspace_id,
+            .workspace_epoch = workspace_epoch,
+            .path = "note.txt",
+        } } });
+        const Capture = struct {
+            done: bool = false,
+            id: u64 = 0,
+            fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.done = true;
+                if (result == .ready) self.id = result.ready[0].id;
+            }
+        };
+        var capture: Capture = .{};
+        var wakes = beginControlWait(&control);
+        while (!capture.done) {
+            control.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
+            if (!capture.done) try wakes.next();
+        }
+        try std.testing.expect(capture.id != 0);
+        try files.tmp.dir.deleteFile(std.testing.io, "workspace/note.txt");
+        if (mode == .file_became_directory)
+            try files.tmp.dir.createDir(std.testing.io, "workspace/note.txt", .default_dir);
+        if (mode == .workspace_replaced) {
+            try files.tmp.dir.rename("workspace", files.tmp.dir, "previous-workspace", std.testing.io);
+            try files.tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+        }
+        const sent = try control.sendInput("missing-reference", task_id, .{ .multimodal = .{ .text = "read the file", .attachment_ids = &.{capture.id} } });
+        try std.testing.expectEqual(.accepted, sent.outcome);
+        const task = control.testTask(task_id).?;
+        var settled = beginControlWait(&control);
+        while (true) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (task.input_submissions.items.len != 0 and task.input_submissions.items[0].state == .cancelled) break;
+            if (mode == .workspace_replaced)
+                if (control.turn_start_reads.currentWait(task_id)) |turn| if (turn.question) break;
+            try settled.next();
+        }
+        try std.testing.expectEqual(@as(usize, 0), fake_core.run_calls);
+        var view_buf: [512 * 1024]u8 = undefined;
+        const page = try control.writeViewFixture(&view_buf, .{ .task_id = task_id });
+        if (mode == .workspace_replaced and task.input_submissions.items[0].state != .cancelled) {
+            try std.testing.expect(std.mem.indexOf(u8, page, "\"turnStart\":{\"state\":\"question\",\"operationId\":\"missing-reference\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, page, "\"referencesUnresolved\":true") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, page, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"missing-reference\"") != null);
+        }
+        if (mode == .workspace_replaced and task.input_submissions.items[0].state != .cancelled) {
+            try control.stopTask(task_id);
+            try std.testing.expectEqual(.cancelled, task.input_submissions.items[0].state);
+        }
+        try std.testing.expect(task.input_submissions.items[0].retry_payload != null);
+        try std.testing.expectEqualStrings("read the file", task.input_submissions.items[0].input.multimodal.text.?);
+        try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items[0].input.multimodal.attachments.len);
+        try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items[0].retry_payload.?.attachments.len);
+        try std.testing.expectEqual(capture.id, task.input_submissions.items[0].retry_payload.?.attachments[0].resource_id);
+        try std.testing.expectEqualStrings("note.txt", task.input_submissions.items[0].input.multimodal.attachments[0].display_name);
+        if (mode == .file_became_directory)
+            try files.tmp.dir.deleteDir(std.testing.io, "workspace/note.txt");
+        if (mode == .workspace_replaced) {
+            try files.tmp.dir.deleteDir(std.testing.io, "workspace");
+            try files.tmp.dir.rename("previous-workspace", files.tmp.dir, "workspace", std.testing.io);
+        }
+        try files.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/note.txt", .data = "restored file" });
+        try std.testing.expectEqual(.accepted, (try control.retryTaskInput(task_id, "missing-reference", "restored-reference")).outcome);
+        try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+        try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+        const after_retry = try control.writeViewFixture(&view_buf, .{ .task_id = task_id });
+        try std.testing.expect(std.mem.indexOf(u8, after_retry, "\"turnStart\":{\"state\":\"returned\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, after_retry, "\"turnStart\":{\"state\":\"question\"") == null);
+    }
+}
+
+test "missing-reference notice clears on new message or delete, stays on refused retry, and yields to a later queued question" {
+    const Case = enum { new_message_clears, delete_clears, later_question_wins };
+    for ([_]Case{ .new_message_clears, .delete_clears, .later_question_wins }) |case| {
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var files = try InstructionFiles.init();
+        defer files.deinit();
+        try files.write(InstructionFiles.global_path, "Global rule.");
+        try files.write("workspace/note.txt", "referenced note");
+        const store_root = try std.fs.path.join(std.testing.allocator, &.{ files.home, "attachments" });
+        defer std.testing.allocator.free(store_root);
+        var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
+        defer store.deinit();
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = files.home;
+        configuration.attachment_store = &store;
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 4,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        const workspace_id = control.testTask(task_id).?.durable.workspace_id;
+        const workspace_epoch = control.testTask(task_id).?.durable.workspace_epoch;
+        const staged_id = try control.prepareAttachmentAdd();
+        try control.beginAttachmentReference(42, staged_id, .{ .file = .{ .workspace = .{
+            .task_id = task_id,
+            .workspace_id = workspace_id,
+            .workspace_epoch = workspace_epoch,
+            .path = "note.txt",
+        } } });
+        const Capture = struct {
+            done: bool = false,
+            id: u64 = 0,
+            fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.done = true;
+                if (result == .ready) self.id = result.ready[0].id;
+            }
+        };
+        var capture: Capture = .{};
+        var stage_wakes = beginControlWait(&control);
+        while (!capture.done) {
+            control.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
+            if (!capture.done) try stage_wakes.next();
+        }
+        try std.testing.expect(capture.id != 0);
+        try files.tmp.dir.deleteFile(std.testing.io, "workspace/note.txt");
+        if (case == .later_question_wins) {
+            // Hold A's reader so B is already queued behind A before A's
+            // missing-reference notice is recorded; only a later send clears it.
+            const Hold = struct {
+                entered: std.Io.Event = .unset,
+                release: std.Io.Event = .unset,
+                count: std.atomic.Value(u32) = .init(0),
+                fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+                    const self: *@This() = @ptrCast(@alignCast(context.?));
+                    if (self.count.fetchAdd(1, .acq_rel) == 0) {
+                        self.entered.set(io);
+                        self.release.waitUncancelable(io);
+                        return .{ .observation = .absent, .outcome = .absent };
+                    }
+                    return .{ .observation = .{ .failed = .io_error }, .outcome = .{ .unreadable = .io_error }, .transient = true };
+                }
+            };
+            var hold: Hold = .{};
+            const original_ctx = control.turn_start_reads.ops.context;
+            const original_project = control.turn_start_reads.ops.project_fn;
+            defer {
+                hold.release.set(std.testing.io);
+                control.turn_start_reads.ops.context = original_ctx;
+                control.turn_start_reads.ops.project_fn = original_project;
+            }
+            control.turn_start_reads.ops.context = &hold;
+            control.turn_start_reads.ops.project_fn = Hold.project;
+            try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{capture.id} } })).outcome);
+            try hold.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+            try std.testing.expectEqual(.accepted, (try control.sendInput("msg-b", task_id, .{ .text = "msg B" })).outcome);
+            hold.release.set(std.testing.io);
+            var wakes = beginControlWait(&control);
+            while (true) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                if (control.turn_start_reads.currentWait(task_id)) |w| if (w.question) break;
+                try wakes.next();
+            }
+            var buf: [512 * 1024]u8 = undefined;
+            const q_page = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, q_page, "\"turnStart\":{\"state\":\"question\",\"operationId\":\"msg-b\"") != null);
+            const rev = control.turn_start_reads.currentWait(task_id).?.revision;
+            try std.testing.expect(control.answerTurnStart(task_id, "msg-b", rev, .continue_without));
+            var done_wakes = beginControlWait(&control);
+            while (fake_core.run_calls == 0) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                if (fake_core.run_calls == 0) try done_wakes.next();
+            }
+            const after_b = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after_b, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+            const task = control.testTask(task_id).?;
+            var found_a = false;
+            for (task.input_submissions.items) |sub| {
+                if (std.mem.eql(u8, sub.submission.operation_id[0..sub.submission.operation_id_len], "ref-a")) {
+                    found_a = true;
+                    try std.testing.expect(sub.retry_payload != null);
+                    try std.testing.expectEqualStrings("msg A", sub.input.multimodal.text.?);
+                }
+            }
+            try std.testing.expect(found_a);
+            continue;
+        }
+        try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{capture.id} } })).outcome);
+        const task = control.testTask(task_id).?;
+        var wakes = beginControlWait(&control);
+        while (true) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (task.input_submissions.items.len != 0 and task.input_submissions.items[0].state == .cancelled) break;
+            try wakes.next();
+        }
+        var buf: [512 * 1024]u8 = undefined;
+        const before = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+        try std.testing.expect(std.mem.indexOf(u8, before, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+        // A refused retry must keep the returned notice.
+        try std.testing.expectError(error.InvalidInput, control.retryTaskInput(task_id, "ref-a", ""));
+        const still_there = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+        try std.testing.expect(std.mem.indexOf(u8, still_there, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+        if (case == .new_message_clears) {
+            try std.testing.expectEqual(.accepted, (try control.sendInput("new-msg", task_id, .{ .text = "fresh" })).outcome);
+            try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+        } else {
+            try std.testing.expectEqual(.deleted, control.deleteTaskInput(task_id, "ref-a"));
+        }
+        const after = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+        try std.testing.expect(std.mem.indexOf(u8, after, "\"turnStart\":{\"state\":\"returned\"") == null);
+    }
+}
+
+test "missing-reference notice clears on archive and task deletion while keeping archived retry payload" {
+    const Case = enum { archive_clears, delete_task_clears };
+    for ([_]Case{ .archive_clears, .delete_task_clears }) |case| {
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var files = try InstructionFiles.init();
+        defer files.deinit();
+        try files.write(InstructionFiles.global_path, "Global rule.");
+        try files.write("workspace/note.txt", "referenced note");
+        const store_root = try std.fs.path.join(std.testing.allocator, &.{ files.home, "attachments" });
+        defer std.testing.allocator.free(store_root);
+        var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
+        defer store.deinit();
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = files.home;
+        configuration.attachment_store = &store;
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 4,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        const workspace_id = control.testTask(task_id).?.durable.workspace_id;
+        const workspace_epoch = control.testTask(task_id).?.durable.workspace_epoch;
+        const staged_id = try control.prepareAttachmentAdd();
+        try control.beginAttachmentReference(42, staged_id, .{ .file = .{ .workspace = .{
+            .task_id = task_id,
+            .workspace_id = workspace_id,
+            .workspace_epoch = workspace_epoch,
+            .path = "note.txt",
+        } } });
+        const Capture = struct {
+            done: bool = false,
+            id: u64 = 0,
+            fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.done = true;
+                if (result == .ready) self.id = result.ready[0].id;
+            }
+        };
+        var capture: Capture = .{};
+        var stage_wakes = beginControlWait(&control);
+        while (!capture.done) {
+            control.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
+            if (!capture.done) try stage_wakes.next();
+        }
+        try std.testing.expect(capture.id != 0);
+        try files.tmp.dir.deleteFile(std.testing.io, "workspace/note.txt");
+        try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{capture.id} } })).outcome);
+        const task = control.testTask(task_id).?;
+        var wakes = beginControlWait(&control);
+        while (true) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (task.input_submissions.items.len != 0 and task.input_submissions.items[0].state == .cancelled) break;
+            try wakes.next();
+        }
+        var buf: [512 * 1024]u8 = undefined;
+        const before = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+        try std.testing.expect(std.mem.indexOf(u8, before, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+
+        if (case == .archive_clears) {
+            try control.setTaskArchived(task_id, true);
+            try std.testing.expect(control.turnStartProjection(task_id) == null);
+            try control.setTaskArchived(task_id, false);
+            try std.testing.expect(control.turnStartProjection(task_id) == null);
+            const after = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after, "\"turnStart\":{\"state\":\"returned\"") == null);
+            try std.testing.expect(task.input_submissions.items[0].retry_payload != null);
+            try std.testing.expectEqualStrings("msg A", task.input_submissions.items[0].input.multimodal.text.?);
+        } else {
+            try control.deleteTask(task_id);
+            try std.testing.expect(control.turnStartProjection(task_id) == null);
+            for (control.turn_start_reads.waits.items) |wait| {
+                try std.testing.expect(wait.task_id != task_id or !wait.missing_reference);
+            }
+        }
+    }
+}
+
+test "missing-reference notice clears on accepted edit, stays on refused edit, and is not shadowed by an inactive question" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write("workspace/note.txt", "referenced note");
+    const store_root = try std.fs.path.join(std.testing.allocator, &.{ files.home, "attachments" });
+    defer std.testing.allocator.free(store_root);
+    var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
+    defer store.deinit();
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    configuration.attachment_store = &store;
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 4,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    const first_run = try runInstructionTurn(&control, task_id, "first");
+    const task = control.testTask(task_id).?;
+    const first_run_id = first_run.id;
+
+    const workspace_id = task.durable.workspace_id;
+    const workspace_epoch = task.durable.workspace_epoch;
+    const staged_id = try control.prepareAttachmentAdd();
+    try control.beginAttachmentReference(42, staged_id, .{ .file = .{ .workspace = .{
+        .task_id = task_id,
+        .workspace_id = workspace_id,
+        .workspace_epoch = workspace_epoch,
+        .path = "note.txt",
+    } } });
+    const Capture = struct {
+        done: bool = false,
+        id: u64 = 0,
+        fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.done = true;
+            if (result == .ready) self.id = result.ready[0].id;
+        }
+    };
+    var capture: Capture = .{};
+    var stage_wakes = beginControlWait(&control);
+    while (!capture.done) {
+        control.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
+        if (!capture.done) try stage_wakes.next();
+    }
+    try std.testing.expect(capture.id != 0);
+    try files.tmp.dir.deleteFile(std.testing.io, "workspace/note.txt");
+    try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{capture.id} } })).outcome);
+    var wakes = beginControlWait(&control);
+    while (true) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.input_submissions.items.len != 0 and task.input_submissions.items[task.input_submissions.items.len - 1].state == .cancelled) break;
+        try wakes.next();
+    }
+    const before = control.turnStartProjection(task_id).?;
+    try std.testing.expectEqual(.returned, before.state);
+    try std.testing.expectEqualStrings("ref-a", before.operation_id.?);
+
+    // An inactive question earlier in the wait list must not shadow returned.
+    var stale_bytes: [64]u8 = @splat(0);
+    const stale_id = "stale-q";
+    @memcpy(stale_bytes[0..stale_id.len], stale_id);
+    try control.turn_start_reads.waits.insert(std.testing.allocator, 0, .{
+        .task_id = task_id,
+        .identity = .{ .queued = .{ .bytes = stale_bytes, .len = stale_id.len } },
+        .started_ms = 0,
+        .active = false,
+        .question = true,
+    });
+    const projected = control.turnStartProjection(task_id).?;
+    try std.testing.expectEqual(.returned, projected.state);
+    try std.testing.expectEqualStrings("ref-a", projected.operation_id.?);
+    _ = control.turn_start_reads.waits.orderedRemove(0);
+
+    // A refused edit keeps the returned notice.
+    try std.testing.expectError(error.InvalidInput, control.editTaskInput("", task_id, first_run_id, .{ .text = "edited" }));
+    try std.testing.expectEqual(.returned, control.turnStartProjection(task_id).?.state);
+
+    // An accepted edit clears the returned notice.
+    try std.testing.expectEqual(.accepted, (try control.editTaskInput("edited-1", task_id, first_run_id, .{ .text = "edited" })).outcome);
+    var edit_wakes = beginControlWait(&control);
+    while (task.durable.runs[1] == null or task.runtime.active_operation != .none or task.runtime.worker_leases.hasLive()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.durable.runs[1] == null or task.runtime.active_operation != .none or task.runtime.worker_leases.hasLive()) try edit_wakes.next();
+    }
+    if (control.turnStartProjection(task_id)) |ts| {
+        try std.testing.expect(ts.state != .returned);
+    }
+}
+
+test "returned missing-reference delete keeps notice until accepted message while manual delete clears it" {
+    const Case = enum { returned_to_draft_keeps_notice, manual_delete_clears_notice, sequential_returns_do_not_shadow, queued_question_returns_after_returned_delete, queued_slow_read_beats_returned_notice };
+    for ([_]Case{ .returned_to_draft_keeps_notice, .manual_delete_clears_notice, .sequential_returns_do_not_shadow, .queued_question_returns_after_returned_delete, .queued_slow_read_beats_returned_notice }) |case| {
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var files = try InstructionFiles.init();
+        defer files.deinit();
+        try files.write(InstructionFiles.global_path, "Global rule.");
+        try files.write("workspace/note-a.txt", "referenced note a");
+        try files.write("workspace/note-b.txt", "referenced note b");
+        const store_root = try std.fs.path.join(std.testing.allocator, &.{ files.home, "attachments" });
+        defer std.testing.allocator.free(store_root);
+        var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, store_root);
+        defer store.deinit();
+        const Clock = struct {
+            now_ms: std.atomic.Value(u64) = .init(10_000),
+            fn now(context: ?*anyopaque) ?u64 {
+                const self: *const @This() = @ptrCast(@alignCast(context.?));
+                return self.now_ms.load(.acquire);
+            }
+        };
+        var clock: Clock = .{};
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = files.home;
+        configuration.attachment_store = &store;
+        if (case == .queued_slow_read_beats_returned_notice) {
+            configuration.run_clock = .{ .context = &clock, .now_ms_fn = Clock.now };
+            configuration.turn_start_timer = .{ .enabled = true };
+        }
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 4,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        const workspace_id = control.testTask(task_id).?.durable.workspace_id;
+        const workspace_epoch = control.testTask(task_id).?.durable.workspace_epoch;
+
+        const stageRef = struct {
+            fn call(ctrl: *product_control.Runtime, tid: u64, wid: u64, wepoch: u64, req_id: u64, path: []const u8) !u64 {
+                const staged_id = try ctrl.prepareAttachmentAdd();
+                try ctrl.beginAttachmentReference(req_id, staged_id, .{ .file = .{ .workspace = .{
+                    .task_id = tid,
+                    .workspace_id = wid,
+                    .workspace_epoch = wepoch,
+                    .path = path,
+                } } });
+                const Capture = struct {
+                    done: bool = false,
+                    id: u64 = 0,
+                    fn complete(context: *anyopaque, _: u64, result: product_control.AttachmentStagingResult) void {
+                        const self: *@This() = @ptrCast(@alignCast(context));
+                        self.done = true;
+                        if (result == .ready) self.id = result.ready[0].id;
+                    }
+                };
+                var capture: Capture = .{};
+                var stage_wakes = beginControlWait(ctrl);
+                while (!capture.done) {
+                    ctrl.drainAttachmentStagingCompletions(.{ .context = &capture, .complete_fn = Capture.complete });
+                    if (!capture.done) try stage_wakes.next();
+                }
+                try std.testing.expect(capture.id != 0);
+                return capture.id;
+            }
+        }.call;
+
+        const id_a = try stageRef(&control, task_id, workspace_id, workspace_epoch, 42, "note-a.txt");
+        const id_b = if (case == .sequential_returns_do_not_shadow)
+            try stageRef(&control, task_id, workspace_id, workspace_epoch, 43, "note-b.txt")
+        else
+            0;
+        try files.tmp.dir.deleteFile(std.testing.io, "workspace/note-a.txt");
+        if (case == .sequential_returns_do_not_shadow) {
+            try files.tmp.dir.deleteFile(std.testing.io, "workspace/note-b.txt");
+        }
+
+        const task = control.testTask(task_id).?;
+        var buf: [512 * 1024]u8 = undefined;
+
+        if (case == .sequential_returns_do_not_shadow) {
+            const Hold = struct {
+                entered: std.Io.Event = .unset,
+                release: std.Io.Event = .unset,
+                count: std.atomic.Value(u32) = .init(0),
+                fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+                    const self: *@This() = @ptrCast(@alignCast(context.?));
+                    if (self.count.fetchAdd(1, .acq_rel) == 0) {
+                        self.entered.set(io);
+                        self.release.waitUncancelable(io);
+                    }
+                    return .{ .observation = .absent, .outcome = .absent };
+                }
+            };
+            var hold: Hold = .{};
+            const original_ctx = control.turn_start_reads.ops.context;
+            const original_project = control.turn_start_reads.ops.project_fn;
+            defer {
+                hold.release.set(std.testing.io);
+                control.turn_start_reads.ops.context = original_ctx;
+                control.turn_start_reads.ops.project_fn = original_project;
+            }
+            control.turn_start_reads.ops.context = &hold;
+            control.turn_start_reads.ops.project_fn = Hold.project;
+            try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{id_a} } })).outcome);
+            try hold.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+            try std.testing.expectEqual(.accepted, (try control.sendInput("ref-b", task_id, .{ .multimodal = .{ .text = "msg B", .attachment_ids = &.{id_b} } })).outcome);
+            hold.release.set(std.testing.io);
+            var wakes = beginControlWait(&control);
+            while (true) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                if (task.input_submissions.items.len == 2 and task.input_submissions.items[0].state == .cancelled and task.input_submissions.items[1].state == .cancelled) break;
+                try wakes.next();
+            }
+            // First unreturned missing-reference message is projected first.
+            const first_view = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, first_view, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+            try std.testing.expectEqual(.deleted, control.deleteReturnedTaskInput(task_id, "ref-a"));
+            // Second unreturned missing-reference message takes over instead of being shadowed by ref-a.
+            const second_view = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, second_view, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-b\"") != null);
+            try std.testing.expectEqual(.deleted, control.deleteReturnedTaskInput(task_id, "ref-b"));
+            try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
+            const retained_view = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, retained_view, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-b\"") != null);
+            try std.testing.expectEqual(.accepted, (try control.sendInput("fresh-msg", task_id, .{ .text = "fresh" })).outcome);
+            try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+            const cleared_view = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, cleared_view, "\"turnStart\":{\"state\":\"returned\"") == null);
+            continue;
+        }
+
+        if (case == .queued_question_returns_after_returned_delete) {
+            const Hold = struct {
+                entered: std.Io.Event = .unset,
+                release: std.Io.Event = .unset,
+                count: std.atomic.Value(u32) = .init(0),
+                fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+                    const self: *@This() = @ptrCast(@alignCast(context.?));
+                    if (self.count.fetchAdd(1, .acq_rel) == 0) {
+                        self.entered.set(io);
+                        self.release.waitUncancelable(io);
+                        return .{ .observation = .absent, .outcome = .absent };
+                    }
+                    return .{ .observation = .{ .failed = .io_error }, .outcome = .{ .unreadable = .io_error }, .transient = true };
+                }
+            };
+            var hold: Hold = .{};
+            const original_ctx = control.turn_start_reads.ops.context;
+            const original_project = control.turn_start_reads.ops.project_fn;
+            defer {
+                hold.release.set(std.testing.io);
+                control.turn_start_reads.ops.context = original_ctx;
+                control.turn_start_reads.ops.project_fn = original_project;
+            }
+            control.turn_start_reads.ops.context = &hold;
+            control.turn_start_reads.ops.project_fn = Hold.project;
+            try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{id_a} } })).outcome);
+            try hold.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+            try std.testing.expectEqual(.accepted, (try control.sendInput("msg-b", task_id, .{ .text = "msg B" })).outcome);
+            hold.release.set(std.testing.io);
+            var wakes = beginControlWait(&control);
+            while (true) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                if (control.turn_start_reads.currentWait(task_id)) |w| if (w.question) break;
+                try wakes.next();
+            }
+            // Deleting the returned message after restoring it to draft leaves msg-b's question active.
+            try std.testing.expectEqual(.deleted, control.deleteReturnedTaskInput(task_id, "ref-a"));
+            const q_page = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, q_page, "\"turnStart\":{\"state\":\"question\",\"operationId\":\"msg-b\"") != null);
+            const rev = control.turn_start_reads.currentWait(task_id).?.revision;
+            try std.testing.expect(control.answerTurnStart(task_id, "msg-b", rev, .continue_without));
+            var done_wakes = beginControlWait(&control);
+            while (fake_core.run_calls == 0) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                if (fake_core.run_calls == 0) try done_wakes.next();
+            }
+            // Once msg-b's question is answered, ref-a's retained returned notice reappears even though its record was deleted.
+            const after_b = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after_b, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+            continue;
+        }
+
+        if (case == .queued_slow_read_beats_returned_notice) {
+            const Hold = struct {
+                entered_a: std.Io.Event = .unset,
+                release_a: std.Io.Event = .unset,
+                entered_b: std.Io.Event = .unset,
+                release_b: std.Io.Event = .unset,
+                count: std.atomic.Value(u32) = .init(0),
+                fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+                    const self: *@This() = @ptrCast(@alignCast(context.?));
+                    if (self.count.fetchAdd(1, .acq_rel) == 0) {
+                        self.entered_a.set(io);
+                        self.release_a.waitUncancelable(io);
+                    } else {
+                        self.entered_b.set(io);
+                        self.release_b.waitUncancelable(io);
+                    }
+                    return .{ .observation = .absent, .outcome = .absent };
+                }
+            };
+            var hold: Hold = .{};
+            const original_ctx = control.turn_start_reads.ops.context;
+            const original_project = control.turn_start_reads.ops.project_fn;
+            defer {
+                hold.release_a.set(std.testing.io);
+                hold.release_b.set(std.testing.io);
+                control.turn_start_reads.ops.context = original_ctx;
+                control.turn_start_reads.ops.project_fn = original_project;
+            }
+            control.turn_start_reads.ops.context = &hold;
+            control.turn_start_reads.ops.project_fn = Hold.project;
+            try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{id_a} } })).outcome);
+            try hold.entered_a.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+            try std.testing.expectEqual(.accepted, (try control.sendInput("msg-b", task_id, .{ .text = "msg B" })).outcome);
+            hold.release_a.set(std.testing.io);
+            var wakes = beginControlWait(&control);
+            while (true) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                var a_cancelled = false;
+                for (task.input_submissions.items) |sub| {
+                    if (std.mem.eql(u8, sub.submission.operation_id[0..sub.submission.operation_id_len], "ref-a") and sub.state == .cancelled) {
+                        a_cancelled = true;
+                        break;
+                    }
+                }
+                if (a_cancelled and control.turn_start_reads.currentWait(task_id) != null) break;
+                try wakes.next();
+            }
+            try hold.entered_b.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+            try std.testing.expectEqual(.deleted, control.deleteReturnedTaskInput(task_id, "ref-a"));
+            // Advance clock past the 1s reading notice threshold while msg-b is still reading.
+            clock.now_ms.store(11_500, .release);
+            control.onTurnStartTimer();
+            const reading_view = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, reading_view, "\"turnStart\":{\"state\":\"reading\",\"operationId\":\"msg-b\"") != null);
+            hold.release_b.set(std.testing.io);
+            var run_wakes = beginControlWait(&control);
+            while (fake_core.run_calls == 0) {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                if (fake_core.run_calls == 0) try run_wakes.next();
+            }
+            const after_b_started = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after_b_started, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+            try std.testing.expectEqual(.accepted, (try control.sendInput("fresh-msg", task_id, .{ .text = "fresh" })).outcome);
+            try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+            const cleared_view = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, cleared_view, "\"turnStart\":{\"state\":\"returned\"") == null);
+            continue;
+        }
+
+        try std.testing.expectEqual(.accepted, (try control.sendInput("ref-a", task_id, .{ .multimodal = .{ .text = "msg A", .attachment_ids = &.{id_a} } })).outcome);
+        var wakes = beginControlWait(&control);
+        while (true) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (task.input_submissions.items.len != 0 and task.input_submissions.items[0].state == .cancelled) break;
+            try wakes.next();
+        }
+        const before = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+        try std.testing.expect(std.mem.indexOf(u8, before, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+
+        if (case == .returned_to_draft_keeps_notice) {
+            try std.testing.expectEqual(.deleted, control.deleteReturnedTaskInput(task_id, "ref-a"));
+            try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
+            const after_delete = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after_delete, "\"turnStart\":{\"state\":\"returned\",\"operationId\":\"ref-a\"") != null);
+            try std.testing.expectEqual(.accepted, (try control.sendInput("new-msg", task_id, .{ .text = "fresh" })).outcome);
+            try waitControlSnapshot(&control, "\"terminal\":{\"outcome\":\"completed\"");
+            const after_send = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after_send, "\"turnStart\":{\"state\":\"returned\"") == null);
+        } else {
+            try std.testing.expectEqual(.deleted, control.deleteTaskInput(task_id, "ref-a"));
+            try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
+            const after_manual = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+            try std.testing.expect(std.mem.indexOf(u8, after_manual, "\"turnStart\":{\"state\":\"returned\"") == null);
+        }
+    }
+}
+
+fn instructionProfileAt(session_index: usize, expected_run_id: u64) !fixture.FakePromptProfile {
+    const session = &fake_core.sessions[session_index];
+    session.lock();
+    defer session.unlock();
+    try std.testing.expect(session.in_use and !session.destroyed);
+    try std.testing.expectEqual(expected_run_id, session.run_id);
+    return session.prompt_profile;
+}
+
+fn waitTaskCompletedRuns(control: *product_control.Runtime, task_id: u64, expected_runs: usize) !*task_state.RunRecord {
+    const task = control.testTask(task_id).?;
+    var wakes = beginControlWait(control);
+    while (true) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.durable.runs[expected_runs - 1]) |*run| {
+            if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) {
+                try std.testing.expectEqual(product_task.RunOutcome.completed, task_state.productTerminalFacts(run).?.outcome);
+                return run;
+            }
+        }
+        try wakes.next();
+    }
+}
+
+test "turn start blocked project keeps global instructions after retry, bypass, second task, and global edit" {
+    const Clock = struct {
+        now_ms: std.atomic.Value(u64) = .init(10_000),
+        fn now(context: ?*anyopaque) ?u64 {
+            const self: *const @This() = @ptrCast(@alignCast(context.?));
+            return self.now_ms.load(.acquire);
+        }
+    };
+    const HoldProject = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        calls: std.atomic.Value(u32) = .init(0),
+        fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+            return .{ .observation = .absent, .outcome = .absent };
+        }
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 4, .max_sessions = 4 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write(InstructionFiles.project_path, "Project rule.");
+    var clock: Clock = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    configuration.run_clock = .{ .context = &clock, .now_ms_fn = Clock.now };
+    configuration.turn_start_timer = .{ .enabled = true };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 4,
+        .max_tasks = 4,
+        .max_runs_per_task = 4,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+
+    var hold: HoldProject = .{};
+    const original_ctx = control.turn_start_reads.ops.context;
+    const original_project = control.turn_start_reads.ops.project_fn;
+    defer {
+        hold.release.set(std.testing.io);
+        control.turn_start_reads.ops.context = original_ctx;
+        control.turn_start_reads.ops.project_fn = original_project;
+    }
+    control.turn_start_reads.ops.context = &hold;
+    control.turn_start_reads.ops.project_fn = HoldProject.project;
+
+    // (a) Project hangs -> question -> retry (still blocked) -> continue_without:
+    //     global instructions are delivered to execution, project is omitted,
+    //     and page projection reports only project skipped (not global).
+    const task1 = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("a-1", task1, .{ .text = "first turn" })).outcome);
+    try hold.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    clock.now_ms.store(20_000, .release);
+    control.onTurnStartTimer();
+    try waitInstructionQuestion(&control, task1);
+
+    const rev1 = control.turn_start_reads.currentWait(task1).?.revision;
+    try std.testing.expect(control.answerTurnStart(task1, "a-1", rev1, .retry));
+    try waitInstructionQuestion(&control, task1);
+    const rev2 = control.turn_start_reads.currentWait(task1).?.revision;
+    try std.testing.expect(control.answerTurnStart(task1, "a-1", rev2, .continue_without));
+    const run1 = try waitTaskCompletedRuns(&control, task1, 1);
+
+    const profile1 = try instructionProfileAt(0, run1.id);
+    const global1 = profile1.find("host:user-instructions-global");
+    try std.testing.expect(global1 != null);
+    try std.testing.expect(std.mem.endsWith(u8, profile1.sectionText(global1.?), "Global rule."));
+    try std.testing.expect(profile1.find("host:user-instructions-project") == null);
+    try std.testing.expectEqual(task_state.product_instructions.State.applied, run1.instructions.?.global.state);
+
+    var buf: [512 * 1024]u8 = undefined;
+    const notice1 = try control.writeViewFixture(&buf, .{ .task_id = task1 });
+    try std.testing.expect(std.mem.indexOf(u8, notice1, "\"turnStart\":{\"state\":\"notice\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice1, "\"projectReason\":\"io_error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice1, "\"globalReason\":null") != null);
+
+    // (b) Next message in the same task while still blocked: no question, runs with global and without project.
+    try std.testing.expectEqual(.accepted, (try control.sendInput("b-1", task1, .{ .text = "second turn" })).outcome);
+    const run2 = try waitTaskCompletedRuns(&control, task1, 2);
+    const profile2 = try instructionProfileAt(0, run2.id);
+    const global2 = profile2.find("host:user-instructions-global");
+    try std.testing.expect(global2 != null);
+    try std.testing.expect(std.mem.endsWith(u8, profile2.sectionText(global2.?), "Global rule."));
+    try std.testing.expect(profile2.find("host:user-instructions-project") == null);
+    try std.testing.expectEqual(task_state.product_instructions.State.applied, run2.instructions.?.global.state);
+
+    // (c) Another task in the same blocked workspace: asks question, continue_without delivers global.
+    const task2 = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("c-1", task2, .{ .text = "other task" })).outcome);
+    try waitInstructionQuestion(&control, task2);
+    const rev_c = control.turn_start_reads.currentWait(task2).?.revision;
+    try std.testing.expect(control.answerTurnStart(task2, "c-1", rev_c, .continue_without));
+    const run_c = try waitTaskCompletedRuns(&control, task2, 1);
+    const profile_c = try instructionProfileAt(1, run_c.id);
+    const global_c = profile_c.find("host:user-instructions-global");
+    try std.testing.expect(global_c != null);
+    try std.testing.expect(std.mem.endsWith(u8, profile_c.sectionText(global_c.?), "Global rule."));
+    try std.testing.expect(profile_c.find("host:user-instructions-project") == null);
+
+    // (d) While still blocked, global file changes between attempts: retry delivers the revised content.
+    const task3 = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("d-1", task3, .{ .text = "revised global" })).outcome);
+    try waitInstructionQuestion(&control, task3);
+    try files.write(InstructionFiles.global_path, "Global rule revised.");
+    const rev_d1 = control.turn_start_reads.currentWait(task3).?.revision;
+    try std.testing.expect(control.answerTurnStart(task3, "d-1", rev_d1, .retry));
+    try waitInstructionQuestion(&control, task3);
+    const rev_d2 = control.turn_start_reads.currentWait(task3).?.revision;
+    try std.testing.expect(control.answerTurnStart(task3, "d-1", rev_d2, .continue_without));
+    const run_d = try waitTaskCompletedRuns(&control, task3, 1);
+    const profile_d = try instructionProfileAt(2, run_d.id);
+    const global_d = profile_d.find("host:user-instructions-global");
+    try std.testing.expect(global_d != null);
+    try std.testing.expect(std.mem.endsWith(u8, profile_d.sectionText(global_d.?), "Global rule revised."));
+    try std.testing.expect(profile_d.find("host:user-instructions-project") == null);
+    try std.testing.expectEqual(@as(u32, 1), hold.calls.load(.acquire));
+
+    // Release the single stuck workspace reader and verify all reader slots return.
+    hold.release.set(std.testing.io);
+    var reap_wakes = beginControlWait(&control);
+    while (control.turn_start_reads.jobs.items.len != 0) {
+        control.turn_start_reads.reap();
+        if (control.turn_start_reads.jobs.items.len != 0) try reap_wakes.next();
+    }
+}
+
+test "turn start blocked project and blocked global ask at deadline, omit both, and return all reader slots" {
+    const Clock = struct {
+        now_ms: std.atomic.Value(u64) = .init(10_000),
+        fn now(context: ?*anyopaque) ?u64 {
+            const self: *const @This() = @ptrCast(@alignCast(context.?));
+            return self.now_ms.load(.acquire);
+        }
+    };
+    const DualHold = struct {
+        project_entered: std.Io.Event = .unset,
+        project_release: std.Io.Event = .unset,
+        global_entered: std.Io.Event = .unset,
+        global_release: std.Io.Event = .unset,
+        block_global: std.atomic.Value(bool) = .init(false),
+        inner_read: *const fn (?*anyopaque, std.Io, std.mem.Allocator, []const u8, ?[]const u8) anyerror!task_state.product_instructions.SourceResult,
+
+        fn read(context: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: ?[]const u8) anyerror!task_state.product_instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (root == null and self.block_global.load(.acquire)) {
+                self.global_entered.set(io);
+                self.global_release.waitUncancelable(io);
+            }
+            return self.inner_read(null, io, allocator, path, root);
+        }
+
+        fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.project_entered.set(io);
+            self.project_release.waitUncancelable(io);
+            return .{ .observation = .absent, .outcome = .absent };
+        }
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write(InstructionFiles.project_path, "Project rule.");
+    var clock: Clock = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    configuration.run_clock = .{ .context = &clock, .now_ms_fn = Clock.now };
+    configuration.turn_start_timer = .{ .enabled = true };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 2,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+
+    const original_ctx = control.turn_start_reads.ops.context;
+    const original_read = control.turn_start_reads.ops.read_fn;
+    const original_project = control.turn_start_reads.ops.project_fn;
+    var hold: DualHold = .{ .inner_read = original_read };
+    defer {
+        hold.project_release.set(std.testing.io);
+        hold.global_release.set(std.testing.io);
+        control.turn_start_reads.ops.context = original_ctx;
+        control.turn_start_reads.ops.read_fn = original_read;
+        control.turn_start_reads.ops.project_fn = original_project;
+    }
+    control.turn_start_reads.ops.context = &hold;
+    control.turn_start_reads.ops.read_fn = DualHold.read;
+    control.turn_start_reads.ops.project_fn = DualHold.project;
+
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("e-1", task_id, .{ .text = "dual hang" })).outcome);
+    try hold.project_entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    clock.now_ms.store(20_000, .release);
+    control.onTurnStartTimer();
+    try waitInstructionQuestion(&control, task_id);
+
+    // Now home also hangs when retrying.
+    hold.block_global.store(true, .release);
+    const rev1 = control.turn_start_reads.currentWait(task_id).?.revision;
+    try std.testing.expect(control.answerTurnStart(task_id, "e-1", rev1, .retry));
+    try hold.global_entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    // Before 10s deadline, must still wait for global instead of asking immediately.
+    clock.now_ms.store(25_000, .release);
+    control.onTurnStartTimer();
+    try std.testing.expect(!control.turn_start_reads.currentWait(task_id).?.question);
+    // At 10s deadline, question appears.
+    clock.now_ms.store(30_000, .release);
+    control.onTurnStartTimer();
+    try waitInstructionQuestion(&control, task_id);
+
+    const rev2 = control.turn_start_reads.currentWait(task_id).?.revision;
+    try std.testing.expect(control.answerTurnStart(task_id, "e-1", rev2, .continue_without));
+    const run = try waitTaskCompletedRuns(&control, task_id, 1);
+    const profile = try instructionProfileAt(0, run.id);
+    try std.testing.expect(profile.find("host:user-instructions-global") == null);
+    try std.testing.expect(profile.find("host:user-instructions-project") == null);
+
+    var buf: [512 * 1024]u8 = undefined;
+    const notice = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+    try std.testing.expect(std.mem.indexOf(u8, notice, "\"turnStart\":{\"state\":\"notice\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "\"projectReason\":\"io_error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "\"globalReason\":\"io_error\"") != null);
+
+    // Release both stuck reads and verify all reader slots return.
+    hold.global_release.set(std.testing.io);
+    hold.project_release.set(std.testing.io);
+    var reap_wakes = beginControlWait(&control);
+    while (control.turn_start_reads.jobs.items.len != 0) {
+        control.turn_start_reads.reap();
+        if (control.turn_start_reads.jobs.items.len != 0) try reap_wakes.next();
+    }
+}
+
+test "turn start ten retries while project is blocked stay within reader limit and release slots" {
+    const Clock = struct {
+        now_ms: std.atomic.Value(u64) = .init(10_000),
+        fn now(context: ?*anyopaque) ?u64 {
+            const self: *const @This() = @ptrCast(@alignCast(context.?));
+            return self.now_ms.load(.acquire);
+        }
+    };
+    const HoldProject = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+            return .{ .observation = .absent, .outcome = .absent };
+        }
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write(InstructionFiles.project_path, "Project rule.");
+    var clock: Clock = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    configuration.run_clock = .{ .context = &clock, .now_ms_fn = Clock.now };
+    configuration.turn_start_timer = .{ .enabled = true };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 2,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+
+    var hold: HoldProject = .{};
+    const original_ctx = control.turn_start_reads.ops.context;
+    const original_project = control.turn_start_reads.ops.project_fn;
+    defer {
+        hold.release.set(std.testing.io);
+        control.turn_start_reads.ops.context = original_ctx;
+        control.turn_start_reads.ops.project_fn = original_project;
+    }
+    control.turn_start_reads.ops.context = &hold;
+    control.turn_start_reads.ops.project_fn = HoldProject.project;
+
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("f-1", task_id, .{ .text = "ten retries" })).outcome);
+    try hold.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    clock.now_ms.store(20_000, .release);
+    control.onTurnStartTimer();
+    try waitInstructionQuestion(&control, task_id);
+
+    for (0..10) |_| {
+        const rev = control.turn_start_reads.currentWait(task_id).?.revision;
+        try std.testing.expect(control.answerTurnStart(task_id, "f-1", rev, .retry));
+        try std.testing.expect(control.turn_start_reads.jobs.items.len <= 4);
+        try waitInstructionQuestion(&control, task_id);
+        control.turn_start_reads.reap();
+        // Only the one stuck project reader remains; the global-only reader already finished and released its slot.
+        try std.testing.expectEqual(@as(usize, 1), control.turn_start_reads.jobs.items.len);
+    }
+
+    hold.release.set(std.testing.io);
+    var reap_wakes = beginControlWait(&control);
+    while (control.turn_start_reads.jobs.items.len != 0) {
+        control.turn_start_reads.reap();
+        if (control.turn_start_reads.jobs.items.len != 0) try reap_wakes.next();
+    }
+}
+
+test "turn start full reader after capacity recovery clears previous_unreturned and delivers project and global" {
+    const Clock = struct {
+        now_ms: std.atomic.Value(u64) = .init(10_000),
+        fn now(context: ?*anyopaque) ?u64 {
+            const self: *const @This() = @ptrCast(@alignCast(context.?));
+            return self.now_ms.load(.acquire);
+        }
+    };
+    const Hold = struct {
+        old_entered: std.Io.Event = .unset,
+        old_release: std.Io.Event = .unset,
+        other_entered: [3]std.Io.Event = .{ .unset, .unset, .unset },
+        other_release: std.Io.Event = .unset,
+        other_count: std.atomic.Value(u32) = .init(0),
+        new_entered: fixture.Reached = .{},
+        new_release: std.Io.Event = .unset,
+        w_calls: std.atomic.Value(u32) = .init(0),
+        workspace_w: []const u8,
+        inner_project: *const fn (?*anyopaque, std.Io, std.mem.Allocator, []const u8, []const u8, ?task_state.product_instructions.Observation, ?task_state.product_instructions.Fingerprint, bool) anyerror!task_state.product_instructions.SourceResult,
+
+        fn project(context: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: []const u8, global: ?task_state.product_instructions.Observation, installed: ?task_state.product_instructions.Fingerprint, unattended: bool) anyerror!task_state.product_instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (std.mem.eql(u8, root, self.workspace_w)) {
+                const call = self.w_calls.fetchAdd(1, .acq_rel);
+                if (call == 0) {
+                    self.old_entered.set(io);
+                    self.old_release.waitUncancelable(io);
+                    return .{ .observation = .absent, .outcome = .absent };
+                }
+                self.new_entered.mark();
+                self.new_release.waitUncancelable(io);
+                return self.inner_project(null, io, allocator, path, root, global, installed, unattended);
+            }
+            const idx = self.other_count.fetchAdd(1, .acq_rel);
+            if (idx < 3) self.other_entered[idx].set(io);
+            self.other_release.waitUncancelable(io);
+            return .{ .observation = .absent, .outcome = .absent };
+        }
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 8, .max_sessions = 6 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write(InstructionFiles.project_path, "Project rule.");
+    try files.tmp.dir.createDirPath(std.testing.io, "other0");
+    try files.tmp.dir.createDirPath(std.testing.io, "other1");
+    try files.tmp.dir.createDirPath(std.testing.io, "other2");
+    const other_roots = [_][:0]u8{
+        try files.tmp.dir.realPathFileAlloc(std.testing.io, "other0", std.testing.allocator),
+        try files.tmp.dir.realPathFileAlloc(std.testing.io, "other1", std.testing.allocator),
+        try files.tmp.dir.realPathFileAlloc(std.testing.io, "other2", std.testing.allocator),
+    };
+    defer for (other_roots) |r| std.testing.allocator.free(r);
+
+    var clock: Clock = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    configuration.run_clock = .{ .context = &clock, .now_ms_fn = Clock.now };
+    configuration.turn_start_timer = .{ .enabled = true };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 8,
+        .max_tasks = 6,
+        .max_runs_per_task = 2,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+
+    const original_ctx = control.turn_start_reads.ops.context;
+    const original_project = control.turn_start_reads.ops.project_fn;
+    var hold: Hold = .{ .workspace_w = files.workspace, .inner_project = original_project };
+    defer {
+        hold.old_release.set(std.testing.io);
+        hold.other_release.set(std.testing.io);
+        hold.new_release.set(std.testing.io);
+        control.turn_start_reads.ops.context = original_ctx;
+        control.turn_start_reads.ops.project_fn = original_project;
+    }
+    control.turn_start_reads.ops.context = &hold;
+    control.turn_start_reads.ops.project_fn = Hold.project;
+
+    // 1. Occupy all 4 reader slots: 1 stuck on workspace W + 3 on other workspaces.
+    const stuck_task = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("old-w", stuck_task, .{ .text = "old" })).outcome);
+    try hold.old_entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    var other_tasks: [3]u64 = undefined;
+    for (other_roots, 0..) |root, idx| {
+        other_tasks[idx] = try control.createTask(.{ .workspace_root = root, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        var op_buf: [16]u8 = undefined;
+        const op = try std.fmt.bufPrint(&op_buf, "other-{d}", .{idx});
+        try std.testing.expectEqual(.accepted, (try control.sendInput(op, other_tasks[idx], .{ .text = "busy" })).outcome);
+        try hold.other_entered[idx].waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    }
+
+    // 2. Advance clock past deadline so old-w blocks workspace W, then send on task_t while all 4 slots are full.
+    clock.now_ms.store(20_000, .release);
+    control.onTurnStartTimer();
+    const task_t = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("g-1", task_t, .{ .text = "wait for slot" })).outcome);
+    try std.testing.expect(control.turn_start_reads.currentWait(task_t).?.previous_unreturned);
+    try std.testing.expect(control.turn_start_reads.currentWait(task_t).?.capacity_waiting);
+
+    // 3. Cancel stuck_task and release old-w so workspace W recovers and frees a slot.
+    var wake_new = beginControlWait(&control);
+    hold.new_entered.alsoEnds(&wake_new);
+    try control.stopTask(stuck_task);
+    hold.old_release.set(std.testing.io);
+    while (!hold.new_entered.isMarked()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (!hold.new_entered.isMarked()) try wake_new.next();
+    }
+
+    // At this exact point, task_t's full reader finished .global and published .project.
+    // Syncing lifecycle must NOT abort the healthy full reader into a spurious question.
+    try control.drainAgentEvents();
+    control.syncLifecycle();
+    try std.testing.expect(!control.turn_start_reads.currentWait(task_t).?.question);
+    try std.testing.expect(!control.turn_start_reads.currentWait(task_t).?.previous_unreturned);
+
+    // 4. Release the project read: task_t completes with BOTH global and project, no question, no skip notice.
+    hold.new_release.set(std.testing.io);
+    const run_t = try waitTaskCompletedRuns(&control, task_t, 1);
+    const profile_t = try instructionProfileAt(4, run_t.id);
+    const global_idx = profile_t.find("host:user-instructions-global");
+    const project_idx = profile_t.find("host:user-instructions-project");
+    try std.testing.expect(global_idx != null);
+    try std.testing.expect(project_idx != null);
+    try std.testing.expect(std.mem.endsWith(u8, profile_t.sectionText(global_idx.?), "Global rule."));
+    try std.testing.expect(std.mem.endsWith(u8, profile_t.sectionText(project_idx.?), "Project rule."));
+    try std.testing.expectEqual(task_state.product_instructions.State.applied, run_t.instructions.?.global.state);
+    try std.testing.expectEqual(task_state.product_instructions.State.applied, run_t.instructions.?.project.?.state);
+    if (control.turnStartProjection(task_t)) |ts| {
+        try std.testing.expect(ts.state != .question);
+        try std.testing.expect(!ts.project_unreadable);
+        try std.testing.expect(!ts.previous_unreturned);
+        try std.testing.expect(ts.project_reason == null);
+        try std.testing.expect(ts.global_reason == null);
+    }
+
+    // Release the 3 filler tasks and reap all slots.
+    for (other_tasks) |tid| try control.stopTask(tid);
+    hold.other_release.set(std.testing.io);
+    var reap_wakes = beginControlWait(&control);
+    while (control.turn_start_reads.jobs.items.len != 0) {
+        control.turn_start_reads.reap();
+        if (control.turn_start_reads.jobs.items.len != 0) try reap_wakes.next();
+    }
+}
+
+test "turn start runTask refuses blocked trusted workspace immediately and runs with global after bypass" {
+    const Clock = struct {
+        now_ms: std.atomic.Value(u64) = .init(10_000),
+        fn now(context: ?*anyopaque) ?u64 {
+            const self: *const @This() = @ptrCast(@alignCast(context.?));
+            return self.now_ms.load(.acquire);
+        }
+    };
+    const HoldProject = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+            return .{ .observation = .absent, .outcome = .absent };
+        }
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 4, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write(InstructionFiles.project_path, "Project rule.");
+    var clock: Clock = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    configuration.run_clock = .{ .context = &clock, .now_ms_fn = Clock.now };
+    configuration.turn_start_timer = .{ .enabled = true };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 4,
+        .max_tasks = 2,
+        .max_runs_per_task = 4,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+
+    var hold: HoldProject = .{};
+    const original_ctx = control.turn_start_reads.ops.context;
+    const original_project = control.turn_start_reads.ops.project_fn;
+    defer {
+        hold.release.set(std.testing.io);
+        control.turn_start_reads.ops.context = original_ctx;
+        control.turn_start_reads.ops.project_fn = original_project;
+    }
+    control.turn_start_reads.ops.context = &hold;
+    control.turn_start_reads.ops.project_fn = HoldProject.project;
+
+    // 1. Block the trusted workspace with task1's reader past deadline.
+    const task1 = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("i-1", task1, .{ .text = "stuck" })).outcome);
+    try hold.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    clock.now_ms.store(20_000, .release);
+    control.onTurnStartTimer();
+    try waitInstructionQuestion(&control, task1);
+
+    // 2. Direct runTask on task2 (same blocked trusted workspace, no bypass):
+    //    must immediately return error.WorkspaceUnavailable, spawn no new reader,
+    //    and leave no .command Wait behind.
+    const task2 = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    const jobs_before = control.turn_start_reads.jobs.items.len;
+    try std.testing.expectError(error.WorkspaceUnavailable, control.runTask(task2, .{ .text = "direct blocked" }));
+    try std.testing.expectEqual(jobs_before, control.turn_start_reads.jobs.items.len);
+    for (control.turn_start_reads.waits.items) |wait| {
+        try std.testing.expect(!(wait.task_id == task2 and wait.identity == .command));
+    }
+
+    // 3. After continue_without marks bypass on task1, direct runTask on task1
+    //    succeeds and still carries global instructions (without project).
+    const rev = control.turn_start_reads.currentWait(task1).?.revision;
+    try std.testing.expect(control.answerTurnStart(task1, "i-1", rev, .continue_without));
+    _ = try waitTaskCompletedRuns(&control, task1, 1);
+
+    const direct_run_id = try runPreparedTask(&control, task1, .{ .text = "direct after bypass" });
+    const run2 = try waitTaskCompletedRuns(&control, task1, 2);
+    try std.testing.expectEqual(direct_run_id, run2.id);
+    const profile2 = try instructionProfileAt(0, run2.id);
+    const global2 = profile2.find("host:user-instructions-global");
+    try std.testing.expect(global2 != null);
+    try std.testing.expect(std.mem.endsWith(u8, profile2.sectionText(global2.?), "Global rule."));
+    try std.testing.expect(profile2.find("host:user-instructions-project") == null);
+    try std.testing.expectEqual(task_state.product_instructions.State.applied, run2.instructions.?.global.state);
+
+    hold.release.set(std.testing.io);
+    var reap_wakes = beginControlWait(&control);
+    while (control.turn_start_reads.jobs.items.len != 0) {
+        control.turn_start_reads.reap();
+        if (control.turn_start_reads.jobs.items.len != 0) try reap_wakes.next();
+    }
+}
+
 test "a Run carries the user's instruction files, and a later Run replaces them only when a file changed" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
@@ -21899,6 +23538,7 @@ test "a working directory that is not explicitly trusted, and a scheduled Task, 
         .max_runs_per_task = 1,
     }, .{
         .change_notifier = default_change_notifier,
+        .turn_start_wake = fixture.default_turn_start_wake,
         .directories = .{ .canonical_user_home = files.home, .testing_automatic_workspace_root = &automatic_root },
         .schedule_timer = schedule_support.timer(),
         .schedule_persistence = schedule_support.persistence(),
@@ -22452,6 +24092,7 @@ const RecoveryContract = struct {
         self.vault = .{};
         self.configuration = productControlConfiguration();
         self.configuration.change_notifier = .{ .context = &self.wake_loop, .wake = fixture.LifecycleWakeLoop.wake };
+        self.configuration.turn_start_wake = .{ .context = &self.wake_loop, .notify_fn = fixture.LifecycleWakeLoop.wake };
         self.configuration.directories.canonical_user_home = self.home;
         self.configuration.task_persistence = self.held.capability();
         self.configuration.checkpoint_store = .{ .file_store = &self.checkpoints };

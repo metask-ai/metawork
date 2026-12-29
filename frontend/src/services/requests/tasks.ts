@@ -41,6 +41,7 @@ import {
   decodeTaskProjectResult,
   decodeWithdrawInputResult,
   decodeStopInputResult,
+  decodeTurnStartAnswerResult,
   decodeDeleteInputResult,
   decodeExecutionRestartResult,
 } from "../../contracts/decode-contracts.ts";
@@ -445,6 +446,23 @@ export class TaskRequests {
       operationId,
     );
   }
+  async answerTurnStart(
+    taskId: string,
+    operationId: string,
+    revision: string,
+    answer: "retry" | "continue_without",
+  ) {
+    return decodeTurnStartAnswerResult(
+      await this.#invoke(commands.answerTurnStart, {
+        taskId,
+        operationId,
+        revision,
+        answer,
+      }),
+      taskId,
+      operationId,
+    );
+  }
   /** Deletes a queued message. */
   async withdrawInput(taskId: string, operationId: string) {
     return decodeWithdrawInputResult(
@@ -454,9 +472,17 @@ export class TaskRequests {
     );
   }
   /** Deletes a message the user stopped before it started (#701). */
-  async deleteInput(taskId: string, operationId: string) {
+  async deleteInput(
+    taskId: string,
+    operationId: string,
+    options?: { returnedToDraft?: boolean },
+  ) {
     return decodeDeleteInputResult(
-      await this.#invoke(commands.deleteInput, { taskId, operationId }),
+      await this.#invoke(commands.deleteInput, {
+        taskId,
+        operationId,
+        ...(options?.returnedToDraft ? { returnedToDraft: true } : {}),
+      }),
       taskId,
       operationId,
     );

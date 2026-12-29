@@ -1106,7 +1106,10 @@ const App = struct {
         // now, and it closes last, after the execution process.
         if (self.account_started) if (self.account_coordinator) |coordinator|
             coordinator.beginShutdown();
-        if (self.control) |control| control.beginShutdown();
+        if (self.control) |control| {
+            control.revokeTurnStartWake();
+            control.beginShutdown();
+        }
         if (self.office_component) |*component| {
             if (self.control) |control| control.attachOfficeComponentJobs(null);
             component.deinit();
@@ -1167,8 +1170,8 @@ const App = struct {
         // Every file action has ended above. What is still served from the
         // Workspaces stops before the platform's services are released.
         if (self.platform.web_sites) |sites| sites.shutdown();
-        // Required-wake producers are joined above. Release the relay and
-        // platform references even if Agent shutdown reports an error.
+        // Reader wake was synchronously revoked before this relay stops.
+        // Release platform references even if Agent shutdown reports an error.
         defer self.platform.stop(native_runtime);
         // Ending the link is the execution process's shutdown: it closes
         // every Session it holds and leaves, and the host's grace period
@@ -1226,6 +1229,7 @@ const App = struct {
             if (self.late_sharing) |*late| late.shutdown();
             self.agent_shutdown = true;
         }
+        const turn_detached = if (control) |initialized| initialized.finishTurnStartAfterLink() else false;
         if (control) |initialized| {
             initialized.syncLifecycle();
             initialized.relinquishAgentSessionsAfterRuntimeShutdown();
@@ -1242,7 +1246,7 @@ const App = struct {
         if (account_runtime.detached()) return true;
         account_runtime.deinit();
         std.heap.c_allocator.destroy(account_runtime);
-        return rename_scan_detached;
+        return rename_scan_detached or turn_detached;
     }
 
     /// Product no longer lets the Workspace at `root` be read: nothing is
@@ -1548,6 +1552,13 @@ const App = struct {
                         control.onHistoryReadbackTimer();
                         if (self.dispatcher) |dispatcher|
                             try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
+                if (timer.id == app_platform.turn_start_timer_id) {
+                    if (self.control) |control| {
+                        control.onTurnStartTimer();
+                        if (self.dispatcher) |dispatcher| try dispatcher.emitProductChanged();
                     }
                     return;
                 }
@@ -1942,6 +1953,12 @@ fn logSecondary(io: std.Io, launch: ?logging.Launch, report: *const instance.Lau
     });
 }
 
+/// Reader completion may hold its own revocation lock. Only the Adapter's
+/// nonblocking relay is safe while a Bridge callback holds the Host lock.
+fn turnStartWake(platform: *app_platform.Adapter) @FieldType(product_control.Configuration, "turn_start_wake") {
+    return .{ .context = platform, .notify_fn = app_platform.Adapter.notifyAgentEvents };
+}
+
 pub fn run(init: std.process.Init) !void {
     // The execution half runs instead of the application. It must fork before
     // the Native SDK runner is entered, because a process that reaches the
@@ -2266,6 +2283,7 @@ pub fn run(init: std.process.Init) !void {
             .context = &app.platform,
             .wake = app_platform.Adapter.notifyAgentEvents,
         },
+        .turn_start_wake = turnStartWake(&app.platform),
         .directories = .{
             .canonical_user_home = paths_state.canonical_user_home,
             .product_data_root = paths_state.dataDir(),
@@ -2309,6 +2327,12 @@ pub fn run(init: std.process.Init) !void {
             .enabled = true,
             .arm_after = app_platform.Adapter.armHistoryReadbackTimer,
             .cancel = app_platform.Adapter.cancelHistoryReadbackTimer,
+        },
+        .turn_start_timer = .{
+            .context = &app.platform,
+            .enabled = true,
+            .arm_after = app_platform.Adapter.armTurnStartTimer,
+            .cancel = app_platform.Adapter.cancelTurnStartTimer,
         },
         .media_fetch_timer = .{
             .context = &app.platform,
@@ -2562,6 +2586,12 @@ fn readModelLoad(context: *anyopaque, read: models_contract.MenuSink(.load)) voi
 fn readModelRatios(context: *anyopaque, read: models_contract.MenuSink(.ratio)) void {
     const coordinator: *models_coordinator.Coordinator = @ptrCast(@alignCast(context));
     coordinator.readModelRatios(read);
+}
+
+test "turn-start completion uses the Adapter relay, not the Host wake" {
+    var adapter = app_platform.Adapter.init(std.testing.io, std.Thread.getCurrentId());
+    const chosen = turnStartWake(&adapter).?;
+    try std.testing.expect(chosen.notify_fn == app_platform.Adapter.notifyAgentEvents);
 }
 
 test "Application remains a composition root with explicit platform limits" {

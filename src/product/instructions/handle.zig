@@ -17,6 +17,7 @@ pub const OpenError = error{
     FileNotFound,
     AccessDenied,
     NotRegularFile,
+    Disconnected,
     InputOutput,
 };
 
@@ -32,7 +33,7 @@ pub fn openRegular(io: std.Io, path: []const u8) OpenError!Opened {
     errdefer file.close(io);
     const stat = file.stat(io) catch |err| return switch (err) {
         error.AccessDenied, error.PermissionDenied => error.AccessDenied,
-        else => error.InputOutput,
+        else => if (disconnectedError(err)) error.Disconnected else error.InputOutput,
     };
     if (stat.kind != .file) return error.NotRegularFile;
     return .{ .file = try blocking(file), .stat = stat };
@@ -46,7 +47,7 @@ fn openWithoutWaiting(io: std.Io, path: []const u8) OpenError!std.Io.File {
             error.FileNotFound, error.NotDir => error.FileNotFound,
             error.AccessDenied, error.PermissionDenied => error.AccessDenied,
             error.IsDir => error.NotRegularFile,
-            else => error.InputOutput,
+            else => if (disconnectedError(err)) error.Disconnected else error.InputOutput,
         };
     }
     const posix = std.posix;
@@ -55,16 +56,38 @@ fn openWithoutWaiting(io: std.Io, path: []const u8) OpenError!std.Io.File {
     if (@hasField(posix.O, "NOCTTY")) flags.NOCTTY = true;
     if (@hasField(posix.O, "LARGEFILE")) flags.LARGEFILE = true;
     flags.NONBLOCK = true;
-    const fd = posix.openat(posix.AT.FDCWD, path, flags, 0) catch |err| return switch (err) {
-        error.FileNotFound, error.NotDir => error.FileNotFound,
-        error.AccessDenied, error.PermissionDenied => error.AccessDenied,
-        error.IsDir => error.NotRegularFile,
-        // A FIFO without a writer, or a device, can refuse a read-only open
-        // outright rather than wait.
-        error.NoDevice, error.WouldBlock, error.DeviceBusy => error.NotRegularFile,
-        else => error.InputOutput,
+    const path_z = posix.toPosixPath(path) catch return error.InputOutput;
+    const fd: posix.fd_t = while (true) {
+        const rc = posix.system.openat(posix.AT.FDCWD, &path_z, flags, @as(std.c.mode_t, 0));
+        switch (posix.errno(rc)) {
+            .SUCCESS => break @intCast(rc),
+            .INTR => continue,
+            // Match std.posix.openatZ: macOS may report SRCH for a vanished
+            // file, which the standard wrapper also calls FileNotFound.
+            .NOENT, .NOTDIR, .SRCH => return error.FileNotFound,
+            .ACCES, .PERM => return error.AccessDenied,
+            .ISDIR => return error.NotRegularFile,
+            // A device or FIFO can refuse open without a reader; neither is
+            // evidence that an established Workspace volume disconnected.
+            .NODEV, .NXIO, .AGAIN, .BUSY => return error.NotRegularFile,
+            .NOTCONN, .NETDOWN, .NETUNREACH, .HOSTDOWN, .HOSTUNREACH, .TIMEDOUT => return error.Disconnected,
+            else => return error.InputOutput,
+        }
     };
     return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+}
+
+/// std.Io maps Windows BAD_NETWORK_PATH/BAD_NETWORK_NAME to NetworkNotFound.
+/// Other NTSTATUS values currently arrive as Unexpected and are ambiguous;
+/// they remain ordinary I/O failures unless the ten-second deadline fires.
+pub fn disconnectedError(err: anyerror) bool {
+    const name = @errorName(err);
+    inline for ([_][]const u8{
+        "NetworkNotFound",  "NetworkDown",       "NetworkUnreachable",     "HostDown",
+        "HostUnreachable",  "SocketUnconnected", "ConnectionDisconnected", "DeviceNotConnected",
+        "VolumeDismounted", "TimedOut",
+    }) |known| if (std.mem.eql(u8, name, known)) return true;
+    return false;
 }
 
 /// Clears `O_NONBLOCK` from a regular file's handle. Windows handles were
@@ -94,6 +117,15 @@ fn blocking(file: std.Io.File) OpenError!std.Io.File {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "only explicit disconnected errors interrupt a project instruction read" {
+    try testing.expect(disconnectedError(error.NetworkNotFound));
+    try testing.expect(disconnectedError(error.NetworkDown));
+    try testing.expect(disconnectedError(error.VolumeDismounted));
+    try testing.expect(!disconnectedError(error.InputOutput));
+    try testing.expect(!disconnectedError(error.Unexpected));
+    try testing.expect(!disconnectedError(error.NoDevice));
+}
 
 fn tmpPath(dir: std.testing.TmpDir, name: []const u8) ![]u8 {
     const root = try dir.dir.realPathFileAlloc(testing.io, ".", testing.allocator);

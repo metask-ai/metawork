@@ -710,6 +710,7 @@ fn taskLeaves(self: *Runtime, slot: *RunSlot) product_task.Leaves {
 fn execute(context: *ExecContext, need: protocol.Need) protocol.Outcome {
     const task_id = need.ticket.task_id;
     return switch (need.work) {
+        .prepare_turn_start => |request| .{ .turn_start = exec_resources.prepareTurnStart(context.control, task_id, request) },
         .prepare_skills => |skill_step| .{ .skills = prepareSkills(context, task_id, need.ticket.binding_epoch, skill_step) },
         .prepare_initial_catalog => |initial_step| .{ .initial_catalog = prepareInitialCatalog(context, task_id, need.ticket.binding_epoch, initial_step) },
         .prepare_mcp_reference => |membership| .{ .mcp = prepareMcp(context, task_id, membership) },
@@ -759,24 +760,13 @@ fn prepareSkills(context: *ExecContext, task_id: u64, binding_epoch: u64, skill_
     switch (skill_step) {
         .start => |scope| {
             exec_resources.bindSkillWorkspace(context.control, scope.workspace_id) catch |err| return .{ .refused = err };
-            const generation = context.skill.prepareWorkspaceCatalog(scope.workspace_id, scope.workspace_epoch) catch |err| return switch (err) {
-                error.CatalogUnavailable => .unavailable,
-                else => .{ .refused = err },
-            };
-            return .{ .started = generation };
+            return exec_resources.prepareTurnSkillStart(context.control, task_id, scope, false);
         },
         .restart => |scope| {
-            const generation = context.skill.prepareWorkspaceCatalog(scope.workspace_id, scope.workspace_epoch) catch |err| return .{ .refused = err };
-            return .{ .restarted = generation };
+            return exec_resources.prepareTurnSkillStart(context.control, task_id, scope, true);
         },
         .poll => |poll| {
-            const result = context.skill.workspacePreparation(poll.scope.workspace_id, poll.scope.workspace_epoch, poll.generation) catch |err| return .{ .refused = err };
-            return switch (result) {
-                .pending => .pending,
-                .stale => .stale,
-                .ready => .ready,
-                .unavailable => .unavailable,
-            };
+            return exec_resources.pollTurnSkill(context.control, task_id, poll.scope, poll.generation);
         },
         .install => {
             // The driver takes each offer back after its `settle`.

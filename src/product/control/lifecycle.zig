@@ -193,6 +193,8 @@ pub fn scheduleContinuationConfirmation(schedule: *const product_schedule.Runtim
 pub fn advanceTaskInputs(self: *Runtime) void {
     defer reapTaskInputResources(self);
     task_driver.drive(self);
+    self.pruneTurnStartWaits();
+    self.rearmTurnStartTimerNoFail();
     // A first Run admitted here asks for its title now, beside the Run.
     self.syncAutomaticTitleJobs();
     self.flushDeferredMcpRetryNoFail();

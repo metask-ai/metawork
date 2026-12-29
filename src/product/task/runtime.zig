@@ -1138,6 +1138,20 @@ pub const OfficeAnswer = union(enum) {
 pub const OfficeAnswerResult = enum { refused, declined, continued };
 
 pub const ProjectionEffects = struct {
+    /// A borrowed, process-local fact for the Task page. Control computes it
+    /// before entering Task projection; Task only serializes the value.
+    pub const TurnStart = struct {
+        state: enum { reading, question, returned, notice },
+        operation_id: ?[]const u8,
+        revision: u64,
+        project_unreadable: bool,
+        references_unresolved: bool,
+        previous_unreturned: bool,
+        project_reason: ?product_instructions.Unreadable,
+        global_reason: ?product_instructions.Unreadable,
+        skill_skipped: bool,
+    };
+
     now_ms: ?u64 = null,
     checkpoint_health: checkpoint_store.Health = .unavailable,
     max_pending_inputs_per_task: usize = 64,
@@ -1149,6 +1163,7 @@ pub const ProjectionEffects = struct {
     file_reference_paths: task_view.FileReferencePaths,
     catalog: task_view.CatalogProjection,
     max_pending_ui_json_bytes: usize,
+    turn_start: ?TurnStart = null,
     /// The Office component's facts, for the card of the Task's request.
     office: office_request.Facts = .{},
 
@@ -2878,7 +2893,7 @@ pub const Runtime = struct {
         return input_queue.discardInputPayloads(self, run);
     }
 
-    pub fn hasInputContinuation(self: *Runtime, task_id: u64) bool {
+    pub fn hasInputContinuation(self: *const Runtime, task_id: u64) bool {
         return input_queue.hasInputContinuation(self, task_id);
     }
 
@@ -6167,6 +6182,17 @@ pub const Runtime = struct {
         return task_state.submissionHasExecution(task, operation_id);
     }
 
+    /// Whether a turn-start reader still belongs to the queue head that
+    /// requested it. A failed, stopped or restarted message cannot use a
+    /// late filesystem result.
+    pub fn turnStartInputPending(self: *const Runtime, task_id: u64, operation_id: []const u8) bool {
+        const task = self.findConst(task_id) orelse return false;
+        for (task.input_submissions.items) |record| {
+            if (record.state == .waiting and std.mem.eql(u8, operation_id, record.submission.operationId())) return true;
+        }
+        return false;
+    }
+
     /// Bounds both returned bytes and matching work. Positions visit fields, not
     /// a copied corpus; live streaming output is never searchable.
     pub fn writeSearchProjection(self: *const Runtime, writer: *std.Io.Writer, text: task_view.TextProjection, query: []const u8, after: ?SearchCursor, revision: u64, security_epoch: u64) (task_view.Error || error{InvalidViewRequest})!void {
@@ -6530,6 +6556,22 @@ pub const Runtime = struct {
             .run_end = end,
             .file_references = .{ .scratch = self.allocator, .paths = effects.file_reference_paths },
         });
+        writer.writeAll(",\"turnStart\":") catch return error.SnapshotTooLarge;
+        if (effects.turn_start) |turn| {
+            var revision_buf: [32]u8 = undefined;
+            const revision = std.fmt.bufPrint(&revision_buf, "{d}", .{turn.revision}) catch unreachable;
+            std.json.Stringify.value(.{
+                .state = turn.state,
+                .operationId = turn.operation_id,
+                .revision = revision,
+                .projectUnreadable = turn.project_unreadable,
+                .referencesUnresolved = turn.references_unresolved,
+                .previousUnreturned = turn.previous_unreturned,
+                .projectReason = turn.project_reason,
+                .globalReason = turn.global_reason,
+                .skillSkipped = turn.skill_skipped,
+            }, .{}, writer) catch return error.SnapshotTooLarge;
+        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
         // The card of the Task's Office request, under the Run that raised
         // it. Continuing is a message: what would refuse one refuses it.
         writer.writeAll(",\"officeRequest\":") catch return error.SnapshotTooLarge;
@@ -11730,6 +11772,7 @@ test "Task queue logs a message's waits as they change and nothing after its Run
         }
         fn answer(self: *@This(), work: protocol.Work) protocol.Outcome {
             switch (work) {
+                .prepare_turn_start => return .{ .turn_start = .ready },
                 .prepare_skills => switch (self.admission) {
                     .retry => |err| return .{ .skills = .{ .refused = err } },
                     .admitted => |id| {

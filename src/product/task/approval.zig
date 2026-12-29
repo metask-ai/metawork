@@ -1070,7 +1070,7 @@ fn releaseOutcome(outcome: protocol.Outcome) protocol.Settled {
             },
             .committed, .failed, .writer_busy => {},
         },
-        .skills, .mcp, .binding, .run_resources, .restore_inputs, .removal, .deletion_mark, .retirement, .initial_catalog => unreachable,
+        .turn_start, .skills, .mcp, .binding, .run_resources, .restore_inputs, .removal, .deletion_mark, .retirement, .initial_catalog => unreachable,
     }
     return .{};
 }

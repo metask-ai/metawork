@@ -31,6 +31,42 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runFileReferenceLinks } from "../frontend/src/stores/run-file-references.ts";
 
+test("App revokes turn reader wake before stopping the platform relay", () => {
+  const source = readFileSync(
+    new URL("../src/app.zig", import.meta.url),
+    "utf8",
+  );
+  const start = source.indexOf("fn stop(context: *anyopaque");
+  const end = source.indexOf("fn closeAfterRunner", start);
+  assert.ok(start >= 0 && end > start);
+  const stop = source.slice(start, end);
+  const revoke = stop.indexOf("control.revokeTurnStartWake()");
+  const relayStop = stop.indexOf("defer self.platform.stop(native_runtime)");
+  assert.ok(revoke >= 0 && relayStop > revoke);
+  assert.ok(
+    source.indexOf("initialized.finishTurnStartAfterLink()", end) > end,
+  );
+});
+
+test("archiving and deleting a Task prune turn readers before another deadline", () => {
+  const source = readFileSync(
+    new URL("../src/product/control/runtime.zig", import.meta.url),
+    "utf8",
+  );
+  const archive = source.slice(
+    source.indexOf("pub fn setTaskArchived("),
+    source.indexOf("pub fn markTaskCompletionSeen("),
+  );
+  const deletion = source.slice(
+    source.indexOf("pub fn deleteTask("),
+    source.indexOf("pub fn currentRevision("),
+  );
+  for (const action of [archive, deletion]) {
+    assert.match(action, /self\.pruneTurnStartWaits\(\)/);
+    assert.match(action, /self\.rearmTurnStartTimerNoFail\(\)/);
+  }
+});
+
 import {
   assertDisconnected,
   decodeAccountCommandResult,
@@ -360,6 +396,35 @@ test("Task index and detail require their Host action blockers", () => {
   const misplaced = clone(view);
   misplaced.taskPage.task.archiveBlocker = null;
   assert.throws(() => decodeScopedSnapshot(misplaced), /unexpected fields: 1/);
+});
+
+test("a turn-start question is a strict Task page fact", () => {
+  const view = productViewFixture(fixture);
+  const question = {
+    state: "question",
+    operationId: "input-1",
+    revision: "1",
+    projectUnreadable: true,
+    referencesUnresolved: true,
+    previousUnreturned: false,
+    projectReason: "io_error",
+    globalReason: null,
+    skillSkipped: false,
+  };
+  view.taskPage.turnStart = question;
+  assert.deepEqual(decodeScopedSnapshot(view).taskPage.turnStart, question);
+  const missing = clone(view);
+  delete missing.taskPage.turnStart.revision;
+  assert.throws(() => decodeScopedSnapshot(missing), /revision/);
+  const unknown = clone(view);
+  unknown.taskPage.turnStart.projectReason = "network_disk";
+  assert.throws(() => decodeScopedSnapshot(unknown), /projectReason/);
+  const unnamed = clone(view);
+  unnamed.taskPage.turnStart.operationId = null;
+  assert.throws(
+    () => decodeScopedSnapshot(unnamed),
+    /turn-start message identity/,
+  );
 });
 
 test("project entry removal is a strict fact independent of Task directory and Workspace authorization", () => {

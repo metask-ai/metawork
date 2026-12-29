@@ -5,6 +5,7 @@ import { useHostSession } from "../../services/react/host.tsx";
 import { useNavigationActions } from "../../stores/react/navigation.ts";
 import { BalanceRechargePrompt } from "./BalanceRechargePrompt.tsx";
 import { useSharedText } from "./hooks/shared-text.ts";
+import { useTurnStartAnswer } from "./hooks/turn-start.ts";
 import type { TaskRun } from "./hooks/task-run.ts";
 import { SharedMessages } from "./SharedMessages.tsx";
 import { ExecutionRefused } from "./ExecutionRefused.tsx";
@@ -67,8 +68,10 @@ export function TaskConversation({
   | "onOpenSentAttachment"
   | "quotesAvailable"
   | "onAddQuotes"
+  | "onCancelTurnStart"
 >) {
   const { generation, unavailable } = useHostSession();
+  const answerTurnStart = useTurnStartAnswer();
   const navigation = useNavigationActions();
   const metaskPages = given.metaskPages;
   const shared = useSharedText(task ?? undefined, snapshot.securityEpoch);
@@ -135,6 +138,16 @@ export function TaskConversation({
         onRunError={given.onRunError}
         key={`${generation}:${snapshot.securityEpoch}:${snapshot.historyEpoch}`}
         task={task}
+        turnStart={
+          snapshot.taskPage?.task.id === activeTaskId
+            ? snapshot.taskPage.turnStart
+            : null
+        }
+        onAnswerTurnStart={async (operationId, revision, answer) => {
+          if (!task) return false;
+          return answerTurnStart(task.id, operationId, revision, answer);
+        }}
+        onCancelTurnStart={given.onCancelTurnStart}
         writtenElsewhere={writtenElsewhere}
         renderRunSupplement={given.renderRunSupplement}
         memory={run.memory}
