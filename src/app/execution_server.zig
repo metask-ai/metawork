@@ -93,10 +93,10 @@ const exit_log_ms: u64 = 50;
 
 /// The most such a process waits for its last frame to be written. It goes as
 /// soon as that is written, or cannot be: this bounds only a link whose other
-/// end takes nothing. With what both halves may wait out a shortage
-/// (`shortage.Policy.budget_ms`), it stays inside the UI half's heartbeat
-/// deadline.
-pub const default_last_frame_ms: u64 = 1_000;
+/// end takes nothing, for as long as the UI half may stop reading to wait out a
+/// shortage of its own. With what both halves may wait one out, it stays inside
+/// the UI half's heartbeat deadline.
+pub const default_last_frame_ms: u64 = (agent_link.shortage.Policy{}).budget_ms;
 
 /// How often a callback whose caller can withdraw it looks at whether it
 /// has. The answer itself wakes it at once; this only bounds how late a Stop
@@ -303,12 +303,12 @@ const Server = struct {
     /// neither: what the UI half may tell the user rests on that report.
     ///
     /// A machine out of memory fails several threads at once. Only the first
-    /// to get here reports and logs; the others give it all the time it may
-    /// take before they end the process themselves, rather than end it under
-    /// its report.
+    /// to get here reports, logs and ends the process; the others would end it
+    /// under its report, so they do only when it has long had the time it may
+    /// take.
     fn fail(self: *Server, exit: Exit) noreturn {
         if (self.exiting.swap(true, .acq_rel)) {
-            std.Io.sleep(self.io, .fromMilliseconds(@intCast(exit_log_ms * 2 + self.last_frame_ms)), .awake) catch {};
+            std.Io.sleep(self.io, .fromMilliseconds(@intCast(exit_log_ms + 2 * self.last_frame_ms)), .awake) catch {};
             hardExit(@intFromEnum(exit));
         }
         const headroom = if (exit == .resource_unavailable) commit_headroom.system.read() else null;
