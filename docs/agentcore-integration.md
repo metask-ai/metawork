@@ -303,7 +303,7 @@ Agent 对校验成功的文件按上述规则产出回执。结果 `delivered` �
 
 Run 没有可用图片配置时仍可执行普通对话；若模型调用图片工具，Core 可以先询问权限，允许后返回 `unavailable`，不发送图片请求或创建文件。`accept_edits` 下使用当次合法审批，Host 不伪造 `allow_session`；`full_access` 和 noninteractive 继续遵循既有 Core 与 Product 合同。Host 解析默认或目录回退模型不构成生成授权；每次调用都是可能收费的新生成意图，工具必须说明失败或取消也可能已生成，禁止自动重试。
 
-旧工具集合 checkpoint 的迁移、真实服务与目标平台验收以[验证规范](validation.md#generateimage-工具集合迁移的恢复缺口)为准；不合法的 report 继续 fail closed，不以 SDK patch、checkpoint 改写或另一套旧工具 Runtime 绕过。
+从旧工具集合的 checkpoint 恢复时，不合法的 report 继续 fail closed，不以 SDK patch、checkpoint 改写或另一套旧工具 Runtime 绕过。
 
 图片执行 client 消费 Host 已解析的来源、target、model、credential 与输出能力。请求体只有 `model`、`prompt`、`n`、`response_format`，以及按比例算出的 `size`，任何来源都不传 `watermark`；该字段是 Metask 网关的扩展，缺省为 `false`，即不开启服务商的可见水印。正式输入只接受有界 HTTPS URL，拒绝 userinfo、query、fragment、控制字符及不安全结构，不在 Agent 复制 Models 的正式地址政策。隔离 fixture 入口只接受固定 loopback Images Generation 目标，不能借该入口访问正式服务。图片 codec、deadline、每 Session 固定并发槽和进程级 owned buffer 预算由 Agent 统一约束，生产与缩小测试预算使用同一校验。working reservation 包含请求、响应缓冲、解码图片与发送前预分配的结果：响应在原缓冲内扫描两遍，第一遍校验结构并算出图片大小，第二遍把内嵌的 Base64 流式解码进图片，不另配解析 scratch；返回网址时图片下载进同一响应缓冲，不另行分配；生产预算每次约 26 MiB，256 MiB 总预算可同时容纳 9 个调用。排队与重发规则见上文。请求发出但没有 saved receipt 时，即使服务拒绝、响应无效或落盘失败，也不能承诺未生成或未计费；工具说明须覆盖这些失败的禁止自动重试语义。
 
