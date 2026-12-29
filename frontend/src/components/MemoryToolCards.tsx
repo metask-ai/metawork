@@ -1,7 +1,7 @@
 // ManageMemory in a Task: the tool card's account of what the Memory store
 // did. A write's card is one line saying what the store wrote and where;
 // opened, it shows the note's text as the Host's result carries it, the
-// store's own write, never the call's arguments (docs/requirements.md §5.4).
+// store's own write, never the call's arguments (docs/ui-design.md §9.1).
 import type {
   MemoryToolPresentation,
   MemoryToolResult,
