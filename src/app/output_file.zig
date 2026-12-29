@@ -407,7 +407,7 @@ const OfficeMetadata = struct {
 
     fn init(bytes: []const u8, name: []const u8, namespace: []const u8) !OfficeMetadata {
         var metadata: OfficeMetadata = .{
-            .remaining = if (std.mem.startsWith(u8, bytes, "ï»¿")) bytes[3..] else bytes,
+            .remaining = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes,
             .root = "",
         };
         const root = try metadata.readTag();
@@ -511,6 +511,15 @@ pub fn officeContentType(bytes: []const u8, part: []const u8) ![]const u8 {
         }
     }
     return matching_override orelse matching_default orelse error.RestrictedOutput;
+}
+
+test "Office package metadata may start with a byte order mark" {
+    const relationships = "\xef\xbb\xbf<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" ++
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>";
+    try std.testing.expectEqualStrings("xl/workbook.xml", try officeMainPart(relationships));
+    const manifest = "\xef\xbb\xbf<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">" ++
+        "<Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>";
+    try std.testing.expectEqualStrings("application/xml", try officeContentType(manifest, "xl/workbook.xml"));
 }
 
 /// What a delivery receipt may name, the same wherever it was written: a
