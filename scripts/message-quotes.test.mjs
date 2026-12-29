@@ -300,7 +300,9 @@ test("Escape leaves the text selected, and the menu opens on it again", async (t
   render(withI18n(createElement(Harness, { onAdd() {} })));
   const words = choose("selected words");
   await rightClick(words);
-  assert.equal(selected(), "", "the open menu has the focus");
+  await waitFor(() =>
+    assert.equal(selected(), "", "the open menu has the focus"),
+  );
   await act(async () =>
     fireEvent.keyDown(document.activeElement, { key: "Escape" }),
   );
@@ -314,7 +316,9 @@ test("a press outside only closes the menu, and leaves the text selected", async
   clearSelectionOnFocus(t);
   render(withI18n(createElement(Harness, { onAdd() {} })));
   await rightClick(choose("selected words"));
-  assert.equal(selected(), "", "the open menu has the focus");
+  await waitFor(() =>
+    assert.equal(selected(), "", "the open menu has the focus"),
+  );
   await act(async () => {
     fireEvent.pointerDown(document.body);
     fireEvent.mouseDown(document.body);
