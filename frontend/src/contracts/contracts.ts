@@ -1176,6 +1176,8 @@ export const runGuidances = [
   "compact_conversation",
   "review_connector",
   "review_workspace",
+  "check_network",
+  "check_network_and_endpoint",
   "none",
 ] as const;
 export const runProviderReasons = [
@@ -1189,6 +1191,7 @@ export type RunFeedback = {
   guidance: (typeof runGuidances)[number];
   reason: (typeof runProviderReasons)[number] | null;
   retryUnsent?: true;
+  collapseDetails?: true;
 };
 /** Why the execution process that took a Run's turn went (#701). */
 export const executionLosses = ["resource_exhaustion", "unexpected"] as const;

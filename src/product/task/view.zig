@@ -557,6 +557,8 @@ fn writeTerminal(writer: *std.Io.Writer, text: TextProjection, run: *const task_
         run.event_projection_failure != null, @tagName(feedback.guidance),
     }) catch return error.SnapshotTooLarge;
     if (feedback.reason) |reason| jsonValue(writer, @tagName(reason)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    if (feedback.collapse_details)
+        writer.writeAll(",\"collapseDetails\":true") catch return error.SnapshotTooLarge;
     if (run.unsent_input != null and run.retryableBudgetRefusal())
         writer.writeAll(",\"retryUnsent\":true") catch return error.SnapshotTooLarge;
     // Why the execution process went, as recorded for this Run when the loss
@@ -4011,4 +4013,114 @@ test "a PresentFiles call and an older DeliverFile call are the same kind of ste
     tool.name = @constCast("DeliverFile");
     tool.input = @constCast("{\"path\":\"report.docx\"}");
     try std.testing.expectEqualStrings("report.docx", runningTarget(&tool, arena.allocator()).?);
+}
+
+test "writeTerminal projects Host-decided connection guidance and collapseDetails without persisting feedback" {
+    const text: ExcerptTestText = .{ .secret = "sk-known-secret" };
+    const Case = struct {
+        source: ?task_state.RunModelError.Source,
+        category: agent.ModelError.Category,
+        http_status: ?u16 = null,
+        code: ?[]const u8 = null,
+        expected_feedback: []const u8,
+    };
+    for ([_]Case{
+        .{
+            .source = .metask,
+            .category = .connection,
+            .expected_feedback = "\"feedback\":{\"guidance\":\"check_network\",\"reason\":null,\"collapseDetails\":true}",
+        },
+        .{
+            .source = .custom_provider,
+            .category = .connection,
+            .expected_feedback = "\"feedback\":{\"guidance\":\"check_network_and_endpoint\",\"reason\":null,\"collapseDetails\":true}",
+        },
+        .{
+            .source = null,
+            .category = .connection,
+            .expected_feedback = "\"feedback\":{\"guidance\":\"check_network\",\"reason\":null,\"collapseDetails\":true}",
+        },
+        .{
+            .source = .metask,
+            .category = .stream_interrupted,
+            .http_status = 200,
+            .expected_feedback = "\"feedback\":{\"guidance\":\"none\",\"reason\":null,\"collapseDetails\":true}",
+        },
+        .{
+            .source = .metask,
+            .category = .stream_interrupted,
+            .http_status = 200,
+            .code = "stream_error",
+            .expected_feedback = "\"feedback\":{\"guidance\":\"none\",\"reason\":null}",
+        },
+        .{
+            .source = .metask,
+            .category = .connection,
+            .http_status = 502,
+            .expected_feedback = "\"feedback\":{\"guidance\":\"check_network\",\"reason\":null}",
+        },
+        .{
+            .source = .custom_provider,
+            .category = .timeout,
+            .http_status = 200,
+            .expected_feedback = "\"feedback\":{\"guidance\":\"none\",\"reason\":null,\"collapseDetails\":true}",
+        },
+        .{
+            .source = .custom_provider,
+            .category = .timeout,
+            .http_status = 504,
+            .expected_feedback = "\"feedback\":{\"guidance\":\"none\",\"reason\":null}",
+        },
+        .{
+            .source = .metask,
+            .category = .timeout,
+            .http_status = 200,
+            .code = "timeout_error",
+            .expected_feedback = "\"feedback\":{\"guidance\":\"none\",\"reason\":null}",
+        },
+        .{
+            .source = .metask,
+            .category = .connection,
+            .code = "insufficient_balance",
+            .expected_feedback = "\"feedback\":{\"guidance\":\"recharge\",\"reason\":\"metask_insufficient_balance\"}",
+        },
+    }) |case| {
+        var detail: task_state.RunModelError = .{
+            .source = case.source,
+            .detail = try agent.ModelError.init(.{
+                .run_id = 42,
+                .category = case.category,
+                .code = case.code,
+                .message = "transport error",
+                .http_status = case.http_status,
+                .retry = .retryable,
+                .attempts = 2,
+            }),
+        };
+        var run = testOutputRun(7, &.{}).?;
+        run.terminal_payload = .{
+            .exclude_on_product_terminal = false,
+            .phase = .failed,
+            .outcome = .failed,
+            .cause = .provider_failure,
+            .session_disposition_at_completion = .reusable,
+            .model_error = &detail,
+        };
+        run.terminal_publication.store(.published, .release);
+        run.event_stream_finalized = true;
+        run.projection_content_version = 1;
+        var runs = [_]?task_state.RunRecord{run};
+        var task: task_state.Task = undefined;
+        task.durable.runs = &runs;
+        task.deletion = .idle;
+
+        var storage: [2048]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&storage);
+        try writeTerminal(&writer, text.projection(), &runs[0].?, task_state.productTerminalFacts(&runs[0].?).?);
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), case.expected_feedback) != null);
+
+        writer = std.Io.Writer.fixed(&storage);
+        try writeRunManifest(&writer, text.projection(), &task);
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), case.expected_feedback) != null);
+    }
 }

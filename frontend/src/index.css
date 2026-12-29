@@ -3656,7 +3656,7 @@ summary::-webkit-details-marker {
 }
 
 .ai-activity-copy p,
-.ai-activity-copy span {
+.ai-activity-detail {
   margin: 0;
 }
 
@@ -3665,7 +3665,8 @@ summary::-webkit-details-marker {
   font-weight: 500;
 }
 
-.ai-activity-copy span {
+.ai-activity-detail,
+.ai-activity-detail > span {
   display: block;
   margin-top: 2px;
 }
@@ -3687,6 +3688,11 @@ summary::-webkit-details-marker {
 
 .run-terminal-activity {
   grid-template-columns: 10px minmax(0, 1fr);
+  align-items: start;
+}
+
+.run-terminal-activity > .ai-activity-mark {
+  margin-top: 7px;
 }
 
 .run-service-message {
@@ -3695,45 +3701,11 @@ summary::-webkit-details-marker {
   user-select: text;
 }
 
-.run-error-details {
-  margin-top: 6px;
-  min-width: 0;
-  max-width: 100%;
-}
-
 .run-error-details > summary {
   list-style: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 44px;
-  padding: 10px 8px 10px 0;
-  border-radius: 6px;
-  color: var(--ui-content-muted);
-  font-size: var(--text-label);
-  font-weight: 500;
-  line-height: 1.4;
-  cursor: pointer;
-  user-select: none;
-}
-
-.run-error-details > summary::marker,
-.run-error-details > summary::-webkit-details-marker {
-  display: none;
-  content: "";
-}
-
-.run-error-details > summary span {
-  display: inline-flex;
-  align-items: center;
-  margin-top: 0;
 }
 
 .run-error-details-chevron {
-  width: 14px;
-  height: 14px;
-  justify-content: center;
-  color: currentColor;
   transition: transform 150ms ease;
 }
 
@@ -3747,86 +3719,6 @@ summary::-webkit-details-marker {
   }
 }
 
-.run-error-details > summary:hover {
-  color: var(--ui-content-primary);
-}
-
-.run-error-details-panel {
-  margin-top: 6px;
-  padding: 10px 12px;
-  border: 1px solid var(--ui-border);
-  border-radius: 8px;
-  background: var(--ui-surface-panel-2);
-  color: var(--ui-content-primary);
-  display: grid;
-  gap: 8px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.run-error-details-list {
-  display: grid;
-  gap: 6px;
-  margin: 0;
-  min-width: 0;
-}
-
-.run-error-details-row {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.run-error-details-row dt {
-  color: var(--ui-content-muted);
-  font-size: var(--text-micro);
-  font-weight: 500;
-}
-
-.run-error-details-row dd {
-  margin: 0;
-  min-width: 0;
-  color: var(--ui-content-primary);
-  font-family: var(--font-mono);
-  font-size: var(--text-label);
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-  user-select: text;
-}
-
-.run-error-details-row dd span {
-  display: inline;
-  margin-top: 0;
-}
-
-.run-error-details-row code {
-  font-family: inherit;
-  font-size: inherit;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.run-error-details-actions {
-  display: flex;
-  justify-content: flex-start;
-  padding-top: 2px;
-}
-
-.run-error-details-copy {
-  min-height: 44px;
-  height: auto;
-  padding: 10px 12px;
-  border: 1px solid var(--ui-border);
-  background: var(--ui-surface-panel);
-  color: var(--ui-content-primary);
-  font-size: var(--text-label);
-}
-
-.run-error-details-copy span {
-  display: inline;
-  margin-top: 0;
-}
-
 .run-error-details-copy[data-copy-state="copied"] {
   color: var(--ui-content-success);
 }
@@ -3835,6 +3727,7 @@ summary::-webkit-details-marker {
   color: var(--ui-content-error);
 }
 
+.run-terminal-activity > .run-error-details,
 .run-terminal-activity .ai-activity-action {
   min-width: 0;
   grid-column: 2;

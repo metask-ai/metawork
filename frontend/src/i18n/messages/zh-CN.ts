@@ -159,6 +159,9 @@ export const zhCN: Record<MessageId, string> = {
     "请到连接器页面检查 {name} 的连接，恢复后再发送。",
   "run.guidance.review_workspace":
     "请确认项目文件夹没有被移动或删除，然后再发送。",
+  "run.guidance.check_network": "请检查网络连接。",
+  "run.guidance.check_network_and_endpoint":
+    "请检查网络连接，并确认模型服务已启动、请求地址正确。",
   "run.environment_fault.connector": "连接器 {name} 不可用",
   "run.environment_fault.working_directory": "工作目录不存在或无法进入",
   "run.environment_fault.command_start": "命令无法启动",
@@ -168,8 +171,6 @@ export const zhCN: Record<MessageId, string> = {
   "run.provider_failure.partial_title": "回复未能完整生成",
   "run.model_error.open_account": "打开账号设置",
   "run.model_error.open_models": "打开模型设置",
-  "run.model_error.connection_guidance":
-    "请检查网络连接。使用自定义模型时，也请核对请求地址。",
   "run.model_error.details": "详细信息",
   "run.model_error.copy_details": "复制详细信息",
   "run.model_error.detail.message": "原始信息",

@@ -3236,14 +3236,15 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
           "executionLoss",
         ]);
         const feedbackPath = path + ".feedback";
+        const feedbackRecord = record(terminalItem.feedback, feedbackPath);
         const feedback = object(terminalItem.feedback, feedbackPath, [
           "guidance",
           "reason",
-          ...(Object.hasOwn(
-            record(terminalItem.feedback, feedbackPath),
-            "retryUnsent",
-          )
+          ...(Object.hasOwn(feedbackRecord, "retryUnsent")
             ? ["retryUnsent"]
+            : []),
+          ...(Object.hasOwn(feedbackRecord, "collapseDetails")
+            ? ["collapseDetails"]
             : []),
         ]);
         if (
@@ -3255,10 +3256,18 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
             ))
         )
           fail(feedbackPath, "Retry requires a budget-refused input");
+        if (
+          Object.hasOwn(feedback, "collapseDetails") &&
+          feedback.collapseDetails !== true
+        )
+          fail(feedbackPath, "collapseDetails must be true when present");
         const result = {
           feedback: {
             ...(feedback.retryUnsent === true
               ? { retryUnsent: true as const }
+              : {}),
+            ...(feedback.collapseDetails === true
+              ? { collapseDetails: true as const }
               : {}),
             guidance: enumValue(
               feedback.guidance,
@@ -3382,6 +3391,13 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
             feedbackPath,
             "model guidance requires a Custom Provider authentication error",
           );
+        if (
+          result.feedback.collapseDetails === true &&
+          (result.outcome !== "failed" ||
+            result.cause !== "provider_failure" ||
+            result.modelError === null)
+        )
+          fail(feedbackPath, "collapseDetails requires a primary model error");
         return result;
       })();
 }

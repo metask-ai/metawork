@@ -134,7 +134,6 @@ import {
   formatModelErrorDetailsText,
   formatRunTimestamp,
   modelErrorDetailFields,
-  modelErrorDetailsCollapsed,
   modelErrorMessageVisible,
   type ModelErrorDetailField,
   type ModelErrorDetailFieldKey,
@@ -418,41 +417,45 @@ function ModelErrorTechnicalDetails({
 
   return (
     <details
-      className="run-error-details"
+      className="run-error-details mt-1.5 min-w-0"
       onToggle={(event) => setExpanded(event.currentTarget.open)}
     >
-      <summary className="focus-ring" tabIndex={0}>
-        <span className="run-error-details-chevron" aria-hidden="true">
+      <summary className="focus-ring inline-flex min-h-11 cursor-pointer select-none items-center gap-1.5 rounded-md py-2.5 pr-2 font-medium text-(--ui-content-muted) hover:text-(--ui-content-primary)">
+        <span
+          className="run-error-details-chevron inline-flex size-3.5 items-center justify-center"
+          aria-hidden="true"
+        >
           <Icon name="chevron-right" />
         </span>
         <span>{t("run.model_error.details")}</span>
       </summary>
       {expanded && (
-        <div className="run-error-details-panel">
-          <dl className="run-error-details-list">
+        <div className="run-error-details-panel mt-1.5 grid min-w-0 gap-2 rounded-lg border border-(--ui-border) bg-(--ui-surface-panel-2) px-3 py-2.5">
+          <dl className="m-0 grid min-w-0 gap-1.5">
             {fields.map((field) => (
-              <div key={field.key} className="run-error-details-row">
-                <dt>{labels[field.key]}</dt>
-                <dd>
+              <div key={field.key} className="grid min-w-0 gap-0.5">
+                <dt className="text-[length:var(--text-micro)] font-medium text-(--ui-content-muted)">
+                  {labels[field.key]}
+                </dt>
+                <dd className="m-0 min-w-0 select-text font-mono text-(--ui-content-primary) [overflow-wrap:anywhere]">
                   {field.key === "message" ? (
                     <span className="run-service-message">{field.value}</span>
                   ) : (
-                    <code>{field.value}</code>
+                    <code className="whitespace-pre-wrap">{field.value}</code>
                   )}
                 </dd>
               </div>
             ))}
           </dl>
-          <div className="run-error-details-actions">
-            <CopyButton
-              size="lg"
-              className="run-error-details-copy"
-              copyLabel={t("run.model_error.copy_details")}
-              copiedLabel={t("copy.copied")}
-              failedLabel={t("copy.failed")}
-              onCopy={() => writePlainClipboard(copyText)}
-            />
-          </div>
+          <CopyButton
+            variant="secondary"
+            size="lg"
+            className="run-error-details-copy justify-self-start px-3 text-[length:var(--text-label)]"
+            copyLabel={t("run.model_error.copy_details")}
+            copiedLabel={t("copy.copied")}
+            failedLabel={t("copy.failed")}
+            onCopy={() => writePlainClipboard(copyText)}
+          />
         </div>
       )}
     </details>
@@ -2643,32 +2646,21 @@ const RunExchange = memo(function RunExchange({
             guidance === "review_changes"
           ? t("run.guidance.tool_loop")
           : t(`run.guidance.${guidance}`)
-      : !terminal?.feedback.reason && modelError?.category === "connection"
-        ? t("run.model_error.connection_guidance")
-        : undefined;
+      : undefined;
   const summary = terminalNoticeLabel(run, t, connectorNames);
   const collapsedModelError =
-    modelError !== null &&
-    modelErrorDetailsCollapsed(modelError, terminal?.feedback.reason ?? null)
+    modelError !== null && terminal?.feedback.collapseDetails === true
       ? modelError
       : null;
   const collapsedDetailFields = collapsedModelError
     ? modelErrorDetailFields(collapsedModelError)
     : [];
   const terminalDetail = collapsedModelError ? (
-    guidanceText ||
-    collapsedDetailFields.length > 0 ||
-    run.refusedInput?.replacedTurnGone ? (
+    guidanceText || run.refusedInput?.replacedTurnGone ? (
       <>
         {guidanceText && <span>{guidanceText}</span>}
         {run.refusedInput?.replacedTurnGone && (
           <span>{t("run.refused_input.replaced_turn_gone")}</span>
-        )}
-        {collapsedDetailFields.length > 0 && (
-          <ModelErrorTechnicalDetails
-            key={`${taskId}:${run.id}`}
-            fields={collapsedDetailFields}
-          />
         )}
       </>
     ) : undefined
@@ -2683,6 +2675,10 @@ const RunExchange = memo(function RunExchange({
   ) : (
     guidanceText
   );
+  const terminalDetails =
+    collapsedModelError && collapsedDetailFields.length > 0 ? (
+      <ModelErrorTechnicalDetails fields={collapsedDetailFields} />
+    ) : undefined;
   const reportError =
     onReport && terminal && (run.phase === "failed" || terminal.modelError)
       ? () => onReport(runErrorRequest(run, summary))
@@ -2938,6 +2934,7 @@ const RunExchange = memo(function RunExchange({
             state={outcomeState(terminal.outcome)}
             label={summary}
             detail={terminalDetail}
+            details={terminalDetails}
             announce={announceTerminal}
             action={
               primarySettingsAction ||

@@ -21,10 +21,6 @@ export type RunPresentation = {
   showTerminalNotice: boolean;
 };
 
-const alwaysCollapsedModelErrorCategories: ReadonlySet<
-  RunModelError["category"]
-> = new Set(["connection", "stream_interrupted"]);
-
 export type ModelErrorDetailFieldKey =
   "message" | "code" | "httpStatus" | "requestId" | "attempts";
 
@@ -32,11 +28,6 @@ export type ModelErrorDetailField = {
   key: ModelErrorDetailFieldKey;
   value: string;
 };
-
-export type ModelErrorCollapseSource = Pick<
-  RunModelError,
-  "category" | "httpStatus" | "code" | "type"
->;
 
 export type ModelErrorDetailSource = Pick<
   RunModelError,
@@ -57,34 +48,6 @@ export function modelErrorMessageVisible(
   modelError: Pick<RunModelError, "message" | "hostRedacted">,
 ): boolean {
   return modelErrorTextVisible(modelError.message, modelError.hostRedacted);
-}
-
-/**
- * Core-authored transport/network failures keep technical details behind a
- * collapsed disclosure; business errors and provider-authored explanations
- * (including HTTP 408/504 and in-stream provider timeout errors) stay directly
- * visible.
- */
-export function modelErrorDetailsCollapsed(
-  modelError: ModelErrorCollapseSource,
-  reason: string | null = null,
-): boolean {
-  if (reason !== null) return false;
-  if (alwaysCollapsedModelErrorCategories.has(modelError.category)) {
-    return true;
-  }
-  if (modelError.category !== "timeout") {
-    return false;
-  }
-  const hasProviderHttpError =
-    typeof modelError.httpStatus === "number" &&
-    Number.isFinite(modelError.httpStatus) &&
-    modelError.httpStatus >= 400;
-  const hasProviderCode =
-    typeof modelError.code === "string" && modelError.code.trim() !== "";
-  const hasProviderType =
-    typeof modelError.type === "string" && modelError.type.trim() !== "";
-  return !(hasProviderHttpError || hasProviderCode || hasProviderType);
 }
 
 export function modelErrorDetailFields(
