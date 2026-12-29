@@ -4,7 +4,7 @@ import type { RunView, TaskView } from "../../contracts/contracts.ts";
 export type RechargePromptTask = Pick<TaskView, "currentRunId" | "runs">;
 
 /**
- * The balance prompt of the conversation in view (docs/ui-design.md, Run):
+ * The balance prompt of the conversation in view (scripts/recharge-prompt.test.mjs):
  * the end of the current Run it last took in, and the Run it asks about
  * until the person answers.
  *

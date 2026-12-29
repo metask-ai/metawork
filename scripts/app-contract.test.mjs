@@ -29,6 +29,43 @@ import {
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { runFileReferenceLinks } from "../frontend/src/stores/run-file-references.ts";
+
+test("App revokes turn reader wake before stopping the platform relay", () => {
+  const source = readFileSync(
+    new URL("../src/app.zig", import.meta.url),
+    "utf8",
+  );
+  const start = source.indexOf("fn stop(context: *anyopaque");
+  const end = source.indexOf("fn closeAfterRunner", start);
+  assert.ok(start >= 0 && end > start);
+  const stop = source.slice(start, end);
+  const revoke = stop.indexOf("control.revokeTurnStartWake()");
+  const relayStop = stop.indexOf("defer self.platform.stop(native_runtime)");
+  assert.ok(revoke >= 0 && relayStop > revoke);
+  assert.ok(
+    source.indexOf("initialized.finishTurnStartAfterLink()", end) > end,
+  );
+});
+
+test("archiving and deleting a Task prune turn readers before another deadline", () => {
+  const source = readFileSync(
+    new URL("../src/product/control/runtime.zig", import.meta.url),
+    "utf8",
+  );
+  const archive = source.slice(
+    source.indexOf("pub fn setTaskArchived("),
+    source.indexOf("pub fn markTaskCompletionSeen("),
+  );
+  const deletion = source.slice(
+    source.indexOf("pub fn deleteTask("),
+    source.indexOf("pub fn currentRevision("),
+  );
+  for (const action of [archive, deletion]) {
+    assert.match(action, /self\.pruneTurnStartWaits\(\)/);
+    assert.match(action, /self\.rearmTurnStartTimerNoFail\(\)/);
+  }
+});
 
 import {
   assertDisconnected,
@@ -76,6 +113,51 @@ const fixture = JSON.parse(
     "utf8",
   ),
 );
+
+test("a reply names the files the Host places in the Workspace, and no name that is not one of them", () => {
+  const read = (name) =>
+    JSON.parse(
+      readFileSync(
+        new URL(
+          `../frontend/src/contracts/__fixtures__/${name}.fixture`,
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
+  const view = read("product-view");
+  const run = view.taskPage.task.runs[0];
+  run.fileReferences = read("run-file-links");
+  const links = runFileReferenceLinks(
+    decodeScopedSnapshot(view).taskPage.task.runs[0],
+  );
+  assert.deepEqual(
+    Object.fromEntries([...links].map(([name, { path }]) => [name, path])),
+    {
+      "图表.md": "docs/图表.md",
+      "./图表.md": "docs/图表.md",
+      "100%25.md": "100%25.md",
+      "./100%25.md": "100%25.md",
+      "报告#2.md": "docs/报告#2.md",
+      "docs/报告#2.md": "docs/报告#2.md",
+      "./docs/报告#2.md": "docs/报告#2.md",
+    },
+  );
+  // A file outside opens nothing, and still takes its name from one inside.
+  run.fileReferences.links.push({
+    id: "inside",
+    title: "",
+    displayPath: "docs/外部.md",
+    path: "docs/外部.md",
+  });
+  const shared = runFileReferenceLinks(
+    decodeScopedSnapshot(view).taskPage.task.runs[0],
+  );
+  assert.equal(shared.has("外部.md"), false);
+  assert.equal(shared.get("docs/外部.md").path, "docs/外部.md");
+  delete run.fileReferences.links[0].path;
+  assert.throws(() => decodeScopedSnapshot(view), /missing \(1\): path/);
+});
 
 test("MCP installation operations are strict safe facts with terminal history", () => {
   const operation = {
@@ -314,6 +396,35 @@ test("Task index and detail require their Host action blockers", () => {
   const misplaced = clone(view);
   misplaced.taskPage.task.archiveBlocker = null;
   assert.throws(() => decodeScopedSnapshot(misplaced), /unexpected fields: 1/);
+});
+
+test("a turn-start question is a strict Task page fact", () => {
+  const view = productViewFixture(fixture);
+  const question = {
+    state: "question",
+    operationId: "input-1",
+    revision: "1",
+    projectUnreadable: true,
+    referencesUnresolved: true,
+    previousUnreturned: false,
+    projectReason: "io_error",
+    globalReason: null,
+    skillSkipped: false,
+  };
+  view.taskPage.turnStart = question;
+  assert.deepEqual(decodeScopedSnapshot(view).taskPage.turnStart, question);
+  const missing = clone(view);
+  delete missing.taskPage.turnStart.revision;
+  assert.throws(() => decodeScopedSnapshot(missing), /revision/);
+  const unknown = clone(view);
+  unknown.taskPage.turnStart.projectReason = "network_disk";
+  assert.throws(() => decodeScopedSnapshot(unknown), /projectReason/);
+  const unnamed = clone(view);
+  unnamed.taskPage.turnStart.operationId = null;
+  assert.throws(
+    () => decodeScopedSnapshot(unnamed),
+    /turn-start message identity/,
+  );
 });
 
 test("project entry removal is a strict fact independent of Task directory and Workspace authorization", () => {
@@ -938,7 +1049,7 @@ function endedFixture(phase, ended) {
   return value;
 }
 
-test("process groups require bounded counts, consistent results, their last step and sampled thinking duration", () => {
+test("process groups require consistent counts and results, their last step and sampled thinking duration", () => {
   const view = productViewFixture(fixture);
   const lastTool = {
     order: "21",
@@ -971,13 +1082,27 @@ test("process groups require bounded counts, consistent results, their last step
     decodeScopedSnapshot(view).taskPage.task.runs[0].process.segments,
     [group],
   );
+  // However many calls there are between two texts, they are one group.
+  for (const read of [18, 57]) {
+    const lastOrder = String(read + 4);
+    const long = {
+      ...group,
+      lastOrder,
+      tools: { read, write: 1, edit: 2 },
+      lastTool: { ...lastTool, order: lastOrder },
+    };
+    process.segments = [long];
+    assert.deepEqual(
+      decodeScopedSnapshot(view).taskPage.task.runs[0].process.segments,
+      [long],
+    );
+  }
   // Too many changed files to name: only their number is known.
   process.segments = [
     { ...group, completed: { read: 9, write: 1, edit: 2 }, changedFiles: [] },
   ];
   assert.doesNotThrow(() => decodeScopedSnapshot(view));
   for (const change of [
-    { tools: { read: 18, write: 1, edit: 2 } },
     { lastTool: null },
     { lastTool: { ...lastTool, kind: "bash" } },
     { lastTool: { ...lastTool, order: "22" } },
@@ -1697,6 +1822,7 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
     ],
     ["Write", { kind: "write", target: "/workspace/main.ts" }],
     ["Edit", { kind: "edit", target: "/workspace/main.ts" }],
+    ["Skill", { kind: "skill", target: "frontend-design" }],
     ["Glob", { kind: "glob", pattern: "**/*.ts", scope: "/workspace" }],
     [
       "Grep",
@@ -2891,7 +3017,13 @@ test("an ended Run says how many files still come and how many will not, and not
   assert.equal("mediaJobs" in decodeAppSnapshot(value).tasks[0].runs[0], false);
   // As the Host writes it (src/product/control/runtime.zig, "media fetch").
   const mediaJobs = JSON.parse(
-    '{"video":{"making":1,"lost":0},"audio":{"making":0,"lost":0}}',
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/media-jobs.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
   );
   run.mediaJobs = mediaJobs;
   assert.deepEqual(
@@ -2901,8 +3033,9 @@ test("an ended Run says how many files still come and how many will not, and not
   for (const invalid of [
     null,
     { video: mediaJobs.video },
-    { ...mediaJobs, audio: { making: -1, lost: 0 } },
-    { ...mediaJobs, audio: { making: 0, lost: 0, id: "vid_1" } },
+    { ...mediaJobs, audio: { ...mediaJobs.audio, making: -1 } },
+    { ...mediaJobs, audio: { ...mediaJobs.audio, id: "vid_1" } },
+    { ...mediaJobs, audio: { making: 0, lost: 0 } },
   ]) {
     run.mediaJobs = invalid;
     assert.throws(() => decodeAppSnapshot(value), /mediaJobs/);
@@ -3443,6 +3576,7 @@ test("MCP management is capability-gated and identity checked", () => {
     applyFailureCount: 0,
     runtimeUncertain: false,
     runtimeTimeoutLimitMs: 120000,
+    closeWarning: null,
     authorizationOperation: { kind: "idle" },
     desiredGeneration: "1",
     runtimeAlignment: "current",
@@ -5854,8 +5988,16 @@ test("active input shared fixture preserves exact receipts and adoption history"
     terminal: terminal("failed"),
   });
   assert.throws(() => decodeAppSnapshot(failedSource));
+  // An edited message replaced the turn it went into, so no page has that Run.
   transferred.tasks[0].runs.pop();
-  assert.throws(() => decodeAppSnapshot(transferred));
+  Object.assign(transferred.tasks[0], {
+    currentRunId: "0",
+    currentRunPhase: null,
+    activeOperation: null,
+  });
+  assert.deepEqual(decodeAppSnapshot(transferred), transferred);
+  sourceRun.additionalInputs[0].transferredToRunId = "1";
+  assert.throws(() => decodeAppSnapshot(transferred), /later Run/);
   assert.throws(() => decodeSendInputResult(wire.accepted, "1", "other"));
   assert.throws(() =>
     decodeSendInputResult(

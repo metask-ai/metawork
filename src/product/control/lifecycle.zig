@@ -52,6 +52,8 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     var changed = self.syncSkillCatalogsNoFail();
     changed = self.commitMcpRefreshJobNoFail() or changed;
     changed = self.syncMcpHealthNoFail() or changed;
+    // Before what waits for a directory: a message, a plan that is due.
+    changed = @import("workspace_checks.zig").sync(self) or changed;
     // What the watching thread saw of shared conversations.
     changed = @import("shared_watch.zig").serve(self) or changed;
     // Office requests Runs raised on their tool callbacks' threads.
@@ -107,10 +109,9 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     var durable_changed = task_sync.durable_changed or recovery.durable_changed;
     // What ended Runs were not given: Runs' callbacks noted it, and looks at it
     // came back.
-    if (@import("media_fetch.zig").sync(self)) {
-        changed = true;
-        durable_changed = true;
-    }
+    const media = @import("media_fetch.zig").sync(self);
+    changed = media.projection_changed or media.durable_changed or changed;
+    durable_changed = media.durable_changed or durable_changed;
     if (self.finalizeWorkspaceRemovalsNoFail()) {
         changed = true;
         durable_changed = true;
@@ -192,8 +193,11 @@ pub fn scheduleContinuationConfirmation(schedule: *const product_schedule.Runtim
 pub fn advanceTaskInputs(self: *Runtime) void {
     defer reapTaskInputResources(self);
     task_driver.drive(self);
+    self.pruneTurnStartWaits();
+    self.rearmTurnStartTimerNoFail();
     // A first Run admitted here asks for its title now, beside the Run.
     self.syncAutomaticTitleJobs();
+    self.flushDeferredMcpRetryNoFail();
 }
 
 pub fn reapTaskInputResources(self: *Runtime) void {

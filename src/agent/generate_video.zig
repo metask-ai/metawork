@@ -136,3 +136,66 @@ test "GenerateVideo submits again after a concurrency refusal and names what a r
     try std.testing.expectEqualStrings("{\"status\":\"outcome_unknown\",\"reason\":\"insufficient_balance\"}", try media_job.result(tool, &buffer, .{ .failed = .outcome_unknown }, .insufficient_balance));
     try std.testing.expectEqualStrings("{\"status\":\"download_failed\"}", try media_job.result(tool, &buffer, .{ .failed = .download_failed }, null));
 }
+
+test "a look at a finished video asks for its file 3 s after its status at the earliest, once, and a stop ends the wait" {
+    const Gateway = struct {
+        io: std.Io,
+        asked_ns: ?i96 = null,
+        /// Queries and downloads.
+        requests: [2]usize = .{ 0, 0 },
+        /// Stopped as the status is answered.
+        stop: ?*http.Cancellation = null,
+
+        fn now(self: *const @This()) i96 {
+            return std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+        }
+        fn perform(context: ?*anyopaque, request: http.HttpRequest, _: *const http.Cancellation, buffer: []u8) http.Error!http.Response {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (request.method != .get) return error.Unexpected;
+            self.requests[@intFromBool(request.stream != null)] += 1;
+            const early = if (self.asked_ns) |at| self.now() - at < 3 * std.time.ns_per_s else false;
+            self.asked_ns = self.now();
+            if (early) return .{ .status = 429, .body = &.{} };
+            if (request.stream) |stream| {
+                var reader: std.Io.Reader = .fixed("\x00\x00\x00\x18ftypisom rest of the video");
+                stream.receive_fn(stream.context, "video/mp4", null, &reader);
+                return .{ .status = 200, .body = &.{} };
+            }
+            if (self.stop) |cancellation| cancellation.request();
+            const body = "{\"id\":\"vid_1\",\"status\":\"completed\"}";
+            @memcpy(buffer[0..body.len], body);
+            return .{ .status = 200, .body = buffer[0..body.len] };
+        }
+        fn read(_: *anyopaque, out: []u8) ?usize {
+            @memcpy(out[0..13], "synthetic-key");
+            return 13;
+        }
+        fn commit(_: *anyopaque, _: *const media_job.Id, _: ?*std.Io.Reader, _: ?u64, _: *const http.Cancellation) media_job.Outcome {
+            return .{ .saved = media_job.Receipt.init("generated-videos/a.mp4", 28) catch unreachable };
+        }
+        fn look(self: *@This(), cancellation: *http.Cancellation) !media_job.Fetched {
+            const transport: http.Transport = .{ .context = self, .perform_fn = perform };
+            return media_job.fetch(.video, std.testing.allocator, self.io, .{
+                .endpoint = "https://videos.example.test/v1/videos",
+                .source = "fixture-source",
+                .credential = .{ .context = self, .read_fn = read },
+                .transport = transport,
+                .output = .{ .context = self, .commit_fn = commit },
+            }, &try media_job.Id.init("vid_1"), cancellation);
+        }
+    };
+    // The waits alone move the time.
+    const io = images.ManualClock.start(true);
+    var cancellation: http.Cancellation = .{};
+    var gateway: Gateway = .{ .io = io };
+    try std.testing.expectEqualDeep(media_job.Fetched{ .saved = try .init("generated-videos/a.mp4", 28) }, try gateway.look(&cancellation));
+    try std.testing.expectEqual([2]usize{ 1, 1 }, gateway.requests);
+    // Asked about a moment ago: refused, and left to the next look.
+    var recent: Gateway = .{ .io = io };
+    recent.asked_ns = recent.now();
+    try std.testing.expectEqualDeep(media_job.Fetched{ .later = .{ .http_status = 429 } }, try recent.look(&cancellation));
+    try std.testing.expectEqual([2]usize{ 1, 0 }, recent.requests);
+    var stopped: Gateway = .{ .io = io, .stop = &cancellation };
+    try std.testing.expectEqualDeep(media_job.Fetched{ .later = null }, try stopped.look(&cancellation));
+    try std.testing.expectEqual([2]usize{ 1, 0 }, stopped.requests);
+}

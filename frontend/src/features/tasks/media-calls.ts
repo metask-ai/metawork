@@ -65,8 +65,13 @@ export function mediaCall(tool: ToolView): MediaCall {
     .filter(({ path }) => path);
   if (tool.state === "running")
     return { order: tool.order, state: "generating", files, reason: null };
-  const result = resultFields(tool.content);
-  if (result.status === "cancelled")
+  // A failed call's record wraps what the tool answered; the Host unwraps it.
+  const result = resultFields(tool.errorDetail ?? tool.content);
+  // The Host names why an outcome is unknown, unless the turn was stopped.
+  if (
+    result.status === "cancelled" ||
+    (result.status === "outcome_unknown" && result.reason === undefined)
+  )
     return { order: tool.order, state: "stopped", files, reason: null };
   if (tool.state === "completed" && !tool.isError)
     return { order: tool.order, state: "saved", files, reason: null };
@@ -91,13 +96,29 @@ export function mediaCallFailure(call: MediaCall, kind: MediaKind): MessageId {
  * A file the turn ended without: the gateway still makes it and it joins the
  * turn once it is done, or it will not come.
  */
-export type LeftMedia = { state: "making" } | { state: "lost" };
+export type LeftMedia = {
+  state: "making" | "lost" | "waitingForWorkspace" | "savedWaitingForWorkspace";
+};
 export type MediaStatus = MediaCall | LeftMedia;
+
+export function isLeftMedia(call: MediaStatus): call is LeftMedia {
+  return (
+    call.state === "making" ||
+    call.state === "lost" ||
+    call.state === "waitingForWorkspace" ||
+    call.state === "savedWaitingForWorkspace"
+  );
+}
 
 export type MediaTile =
   { key: string; output: OutputView } | { key: string; call: MediaStatus };
 
-const leftStates = ["making", "lost"] as const;
+const leftStates = [
+  "making",
+  "waitingForWorkspace",
+  "savedWaitingForWorkspace",
+  "lost",
+] as const;
 export function leftMedia(counts: LeftMediaCounts | undefined): MediaTile[] {
   return leftStates.flatMap((state) =>
     Array.from({ length: counts?.[state] ?? 0 }, (_, index) => ({

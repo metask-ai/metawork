@@ -9,7 +9,11 @@ import { unified } from "unified";
 import remarkParse from "remark-parse";
 import { referencePlugin } from "../components/ai/markdown-file-links.ts";
 import { markdownSyntax } from "../components/ai/markdown-syntax.ts";
-import { runFileReferenceLinks } from "../stores/run-file-references.ts";
+import {
+  replyFilePath,
+  replyOutput,
+  runFileReferenceLinks,
+} from "../stores/run-file-references.ts";
 import { resolveWorkspaceFileLink } from "../stores/workspace-file-links.ts";
 import { deriveAssistantOutputParts } from "../features/tasks/assistant-output.ts";
 import { fileTargetShown } from "../features/tasks/reply-files.ts";
@@ -175,7 +179,12 @@ export function conversationFiles(
           ? resolveWorkspaceFileLink(value, workspace?.canonicalRoot ?? null)
           : null;
       if (path?.kind === "unavailable") continue;
-      const ref = aliases.get(path?.path ?? value);
+      const link = aliases.get(path?.path ?? value);
+      const named = path?.path ?? (link && replyFilePath(run, value, link));
+      // An output is listed above, where it is now.
+      if (named === undefined || replyOutput(run, named) !== undefined)
+        continue;
+      const ref = link?.path === named ? link : undefined;
       if (ref) {
         add(
           workspaceConversationFile(
@@ -185,7 +194,7 @@ export function conversationFiles(
               runId: run.id,
               fileReferenceId: ref.id,
             },
-            ref.displayPath,
+            ref.path,
             run.submittedAtUnixMs,
           ),
         );

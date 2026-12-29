@@ -104,6 +104,7 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "task_shared_session", "4c069cb86676fb58773b70635e294f2648817466eb92c19d03e7f3be669c95f3" },
     .{ "run_media_jobs", "9564a0b24cc08270b22a933ed5e6b926c3d1931c4349c28a293e9e5cbbb953c9" },
     .{ "task_title_by_user", "32ce74acde6c6dd5bd8c203fe711965ca9bb08497cd25f73a2006b789f54d49a" },
+    .{ "output_names", "afede886017b62bb48f419010f4faeb703aa772fb59be34a8bcda10897865bee" },
 };
 
 test "a merged history migration never changes" {
@@ -475,6 +476,31 @@ test "model error history survives restart and credential sanitization with exac
             try std.testing.expectEqual(sql.MutationOutcome.committed, outcome);
             if (history.load(a, database.capability())) |_| return error.InvalidModelErrorAccepted else |_| {}
         } else try std.testing.expectEqual(sql.MutationOutcome.constraint, outcome);
+    }
+}
+
+test "a credential in an output's path hides the output, and one in the name it had takes that name alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{ .{ "report.md", "late-credential.md" }, .{ "late-credential.md", "report.md" } }, [_]bool{ false, true }) |names, hidden| {
+        errdefer std.debug.print("now {s}, before {s}\n", .{ names[0], names[1] });
+        const state = try history.fixture(a);
+        var outputs = [_]history.wire.OutputWire{.{ .id = "01" ** 16, .locator = names[0], .kind = "file", .anchor = null, .size_bytes = 42, .sha256 = "ab" ** 32, .redacted = false, .renamed = .{ .from = names[1], .run_id = 9 } }};
+        state.tasks[0].runs[0].outputs = &outputs;
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = try temporaryPath(a, temporary.dir) }, schema.migrations);
+        defer database.destroy() catch unreachable;
+        _ = try save(a, database.capability(), state);
+        var repository = schema.repository.Repository.init(std.testing.allocator, database.capability(), history.limits, digest_key);
+        defer repository.deinit();
+        try repository.seed(state, .{});
+        try repository.sanitize(&.{"late-credential"}, @splat(3));
+        const output = (try history.load(a, database.capability())).tasks[0].runs[0].outputs[0];
+        try std.testing.expectEqual(hidden, output.redacted);
+        try std.testing.expectEqualStrings(if (hidden) "" else "report.md", output.locator);
+        try std.testing.expect(output.renamed == null);
     }
 }
 
@@ -2071,6 +2097,37 @@ test "history schema 36 keeps an audio output audio, leaves one written before a
     const outputs = (try history.load(allocator, reopened.capability())).tasks[0].runs[0].outputs;
     try std.testing.expectEqualStrings("file", outputs[0].kind.?);
     try std.testing.expectEqualStrings("audio", outputs[1].kind.?);
+}
+
+test "history schema 45 keeps the name an output had, reads one written before as never renamed, and is refused by an older version" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const state = try history.fixture(allocator);
+    const path = try temporaryPath(allocator, temporary.dir);
+    const previous_migrations = schema.migrations[0..44];
+    const update = "UPDATE runs SET outputs_json=?1";
+    const before = "[{\"id\":\"" ++ "01" ** 16 ++ "\",\"locator\":\"report.md\",\"kind\":\"file\",\"anchor\":null,\"size_bytes\":42,\"sha256\":\"" ++ "ab" ** 32 ++ "\",\"redacted\":false}]";
+    {
+        const previous = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, previous_migrations);
+        defer previous.destroy() catch unreachable;
+        try insertAtVersion(allocator, previous.capability(), state, previous_migrations.len);
+        try std.testing.expectEqual(sql.MutationOutcome.committed, previous.capability().mutate(&.{.{ .statement = .{ .sql = update, .params = &.{.{ .text = before }} }, .expected_changes = .any }}));
+    }
+    const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer database.destroy() catch unreachable;
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, previous_migrations));
+    const outputs = (try history.load(allocator, database.capability())).tasks[0].runs[0].outputs;
+    try std.testing.expect(outputs[0].renamed == null);
+    outputs[0].locator = "report-v1.md";
+    outputs[0].renamed = .{ .from = "report.md", .run_id = 9 };
+    const after = try std.json.Stringify.valueAlloc(allocator, outputs, .{});
+    try std.testing.expectEqual(sql.MutationOutcome.committed, database.capability().mutate(&.{.{ .statement = .{ .sql = update, .params = &.{.{ .text = after }} }, .expected_changes = .any }}));
+    const renamed = (try history.load(allocator, database.capability())).tasks[0].runs[0].outputs[0].renamed.?;
+    try std.testing.expectEqualStrings("report.md", renamed.from);
+    try std.testing.expectEqual(@as(u64, 9), renamed.run_id);
 }
 
 test "history schema 30 reads an output written before kinds and places without rewriting it" {

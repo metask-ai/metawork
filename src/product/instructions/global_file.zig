@@ -113,7 +113,7 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, path: []const u8, credenti
         error.FileNotFound => .{ .state = .absent },
         error.AccessDenied => .{ .state = .unreadable, .reason = .access_denied },
         error.NotRegularFile => .{ .state = .unreadable, .reason = .not_regular_file },
-        error.InputOutput => .{ .state = .unreadable, .reason = .io_error, .failure = .{ .stage = .open, .err = err } },
+        error.Disconnected, error.InputOutput => .{ .state = .unreadable, .reason = .io_error, .failure = .{ .stage = .open, .err = err } },
     };
     defer opened.file.close(io);
     const size = opened.stat.size;

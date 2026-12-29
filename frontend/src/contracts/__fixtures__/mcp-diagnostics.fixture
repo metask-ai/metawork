@@ -9,6 +9,7 @@
   "process_spawn_failed",
   "host_resources_unavailable",
   "process_stdio_closed",
+  "process_close_timed_out",
   "refresh_not_scheduled",
   "refresh_paused",
   "catalog_expired",

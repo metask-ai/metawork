@@ -16,8 +16,8 @@ import {
 } from "./reply-files.ts";
 import {
   ReplyMarkdown,
+  type ReplyFileLink,
   type ReplyLocalLinks,
-  type ReplyReference,
 } from "./ReplyMarkdown.tsx";
 import { useSelectionQuoteMenu } from "./SelectionQuoteMenu.tsx";
 import {
@@ -31,7 +31,11 @@ import {
   AttachmentThumbnail,
   type AttachmentThumbnailLoader,
 } from "../../components/AttachmentThumbnail.tsx";
-import { runFileReferenceLinks } from "../../stores/run-file-references.ts";
+import {
+  replyFilePath,
+  replyOutput,
+  runFileReferenceLinks,
+} from "../../stores/run-file-references.ts";
 import { runMessage } from "../../stores/run-input.ts";
 import { resolveWorkspaceFileLink } from "../../stores/workspace-file-links.ts";
 import {
@@ -49,6 +53,7 @@ import {
 import { maxDerivedSourceBytes } from "../../contracts/contracts.ts";
 import type { MessageQuote } from "../../contracts/message-quotes.ts";
 import { ConversationRail } from "./ConversationRail.tsx";
+import { TurnStartCard } from "./TurnStartCard.tsx";
 import {
   createRailPosition,
   pendingRailJumpValid,
@@ -60,7 +65,8 @@ import {
   runMessageReadingId,
 } from "./conversation-rail.ts";
 import type {
-  FileReferenceView,
+  WaitingInputView,
+  RunFileLink,
   MediaTarget,
   MessageIdentity,
   PendingUi,
@@ -71,6 +77,7 @@ import type {
   RunOutcome,
   RunView,
   TaskView,
+  TurnStartView,
   UiResponsePayload,
 } from "../../contracts/contracts.ts";
 import {
@@ -94,12 +101,13 @@ import { useAutosizeTextarea } from "../../components/ui/textarea.tsx";
 import { writePlainClipboard } from "../../platform/clipboard.ts";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
-import { isRunInFlight } from "../../stores/selectors.ts";
+import { isRunInFlight, startingInput } from "../../stores/selectors.ts";
 import {
   RunProcess,
   RunStage,
   RunStageAnnouncement,
   RunElapsed,
+  StartingLine,
 } from "./RunProcess.tsx";
 import { liveTarget } from "./live-line.ts";
 import {
@@ -796,6 +804,13 @@ type TaskContentProps = {
   /** A Run of this Task ended with a model error. */
   onRunError?: (task: TaskView, run: RunView) => void;
   task: TaskView | null;
+  turnStart?: TurnStartView | null;
+  onAnswerTurnStart?: (
+    operationId: string,
+    revision: string,
+    answer: "retry" | "continue_without",
+  ) => Promise<boolean>;
+  onCancelTurnStart?: (operationId: string) => void;
   /** Every projected Run of `task`, loaded or not, in Run order. */
   runManifest?: readonly RunManifest[];
   /**
@@ -853,6 +868,8 @@ type TaskContentProps = {
   onDiscardInputRetry?: (taskId: string, operationId: string) => void;
   /** Deletes a message the user stopped before it started. */
   onDeleteInput?: (taskId: string, operationId: string) => void;
+  /** What can be done about a message that waits for the history. */
+  renderWaitingActions?: (input: WaitingInputView) => ReactNode;
   /**
    * Replaces one earlier message and reruns the conversation from it. The
    * text is this run's own recorded input as the user edited it; nothing here
@@ -895,12 +912,6 @@ type TaskContentProps = {
     name: string,
     opener: HTMLButtonElement,
   ) => void;
-  onPreviewFile: (
-    taskId: string,
-    runId: string,
-    reference: FileReferenceView,
-    opener: HTMLButtonElement,
-  ) => void;
   /** Reads a Run's Tool records page by page for its execution details. */
   loadRunTools?: RunToolsLoader;
   /** The snapshot's security epoch; Tool pages from another one are dropped. */
@@ -937,6 +948,9 @@ export function TaskContent({
   onReport,
   onRunError,
   task,
+  turnStart,
+  onAnswerTurnStart,
+  onCancelTurnStart,
   renderRunSupplement,
   snapshotReceivedAt,
   synchronized = true,
@@ -965,7 +979,6 @@ export function TaskContent({
   onOpenConnectors: onOpenConnectorsProp,
   connectorNames = noConnectorNames,
   metaskPages,
-  onPreviewFile: onPreviewFileProp,
   loadRunTools,
   securityEpoch,
   runToolsCache,
@@ -980,6 +993,7 @@ export function TaskContent({
   onReviewFileChanges: onReviewFileChangesProp,
   onRespond,
   renderPendingUi,
+  renderWaitingActions,
   localSubmissions,
   history,
   runManifest = emptyManifest,
@@ -996,7 +1010,6 @@ export function TaskContent({
   const onOpenSettings = useEventCallback(onOpenSettingsProp);
   const onOpenConnectors = useEventCallback(onOpenConnectorsProp);
   const onShowOutputs = useEventCallback(onShowOutputsProp);
-  const onPreviewFile = useEventCallback(onPreviewFileProp);
   const onPreviewWorkspaceFile = useEventCallback(onPreviewWorkspaceFileProp);
   const onOpenSentAttachment = useEventCallback(onOpenSentAttachmentProp);
   const onReviewFileChanges = useEventCallback(onReviewFileChangesProp);
@@ -1288,6 +1301,16 @@ export function TaskContent({
   );
 
   const waitsForHistory = historyUnconfirmed && !isRunInFlight(task);
+  const turnStartCardVisible = Boolean(
+    turnStart &&
+    onAnswerTurnStart &&
+    onCancelTurnStart &&
+    !(waitsForHistory && turnStart.state === "reading"),
+  );
+  // They change with every draft: only a message that has them is drawn again
+  // for that.
+  const waitingActions =
+    waitsForHistory && startingInput(task) ? renderWaitingActions : undefined;
   const renderSubmission = useCallback(
     (record: ReadingSubmission) => {
       // The reading plan places later Run inputs at their submission anchors.
@@ -1299,6 +1322,12 @@ export function TaskContent({
         record.submission.receivedAtUnixMs,
         nowUnixMs,
       );
+      const turnStartReplacesLine =
+        turnStartCardVisible &&
+        turnStart !== null &&
+        turnStart !== undefined &&
+        (turnStart.state === "reading" || turnStart.state === "question") &&
+        turnStart.operationId === record.submission.operationId;
       return (
         <UserInputMessage
           key={record.submission.operationId}
@@ -1314,17 +1343,23 @@ export function TaskContent({
           }
           notice={
             <>
-              <p className="projection-note">
-                {t(
-                  record.state === "waiting"
-                    ? waitsForHistory
-                      ? "input.waiting_for_history"
-                      : "input.waiting"
-                    : record.state === "cancelled"
+              {record.state === "waiting" ? (
+                turnStartReplacesLine ? null : waitsForHistory ? (
+                  <StartingLine message="input.waiting_for_history">
+                    {waitingActions?.(record)}
+                  </StartingLine>
+                ) : (
+                  <StartingLine />
+                )
+              ) : (
+                <p className="projection-note">
+                  {t(
+                    record.state === "cancelled"
                       ? "input.cancelled"
                       : "input.unexecuted",
-                )}
-              </p>
+                  )}
+                </p>
+              )}
               {record.reason && record.state === "failed" && (
                 <p className="projection-note">
                   {t(`mutation.reason.${record.reason}` as MessageId, {
@@ -1462,6 +1497,10 @@ export function TaskContent({
       taskTitle,
       task?.compactBlocker,
       waitsForHistory,
+      waitingActions,
+      turnStartCardVisible,
+      turnStart?.state,
+      turnStart?.operationId,
       onCompact,
       onInspectDraft,
       responseDisabled,
@@ -1504,7 +1543,8 @@ export function TaskContent({
       opening.current.clear();
     }
     if (!task || !taskId) {
-      node.scrollTop = 0;
+      // Only a message whose Task is still to be made reads here.
+      node.scrollTop = node.scrollHeight;
       placed(node);
       setShowJumpLatest(false);
       previousTaskId.current = null;
@@ -2280,7 +2320,6 @@ export function TaskContent({
                 onOpenSettings={onOpenSettings}
                 onOpenConnectors={onOpenConnectors}
                 connectorNames={connectorNames}
-                onPreviewFile={onPreviewFile}
                 onReviewFileChanges={onReviewFileChanges}
                 loadFilePreview={loadFilePreview}
                 loadFileThumbnail={loadFileThumbnail}
@@ -2330,6 +2369,18 @@ export function TaskContent({
           </p>
         )}
         {plan?.after.map(renderOutside)}
+        {turnStartCardVisible &&
+          turnStart &&
+          onAnswerTurnStart &&
+          onCancelTurnStart && (
+            <TurnStartCard
+              key={`${turnStart.operationId}:${turnStart.revision}:${turnStart.state}`}
+              view={turnStart}
+              disabled={responseDisabled}
+              onAnswer={onAnswerTurnStart}
+              onCancel={onCancelTurnStart}
+            />
+          )}
         {!task &&
           localSubmissions?.map((entry) => (
             <Fragment key={`submission:${entry.operationId}`}>
@@ -2363,7 +2414,6 @@ type RunExchangeProps = Pick<
   | "onOpenSettings"
   | "onOpenConnectors"
   | "connectorNames"
-  | "onPreviewFile"
   | "onReviewFileChanges"
   | "loadFilePreview"
   | "loadFileThumbnail"
@@ -2450,7 +2500,6 @@ const RunExchange = memo(function RunExchange({
   onOpenSettings,
   onOpenConnectors,
   connectorNames = noConnectorNames,
-  onPreviewFile,
   onReviewFileChanges,
   loadFilePreview,
   loadFileThumbnail,
@@ -2711,11 +2760,10 @@ const RunExchange = memo(function RunExchange({
   const lastDeliveryEntry = [...readingFlow]
     .reverse()
     .find(isDelivery)?.identity;
-  // It leads to what the reply does not show already: other turns' outputs.
   const outputsEntry = outputsEnabled &&
     run.terminal !== null &&
     run.outputs.length > 0 &&
-    outputsCount > run.outputs.length &&
+    outputsCount > 0 &&
     onShowOutputs && (
       <button
         type="button"
@@ -2742,22 +2790,46 @@ const RunExchange = memo(function RunExchange({
       />
     );
   const runLinks = runFileReferenceLinks(run);
-  const referenceLink = (reference: FileReferenceView): ReplyReference => ({
-    label: t("file_preview.open", { path: reference.displayPath }),
-    onOpen: (opener: HTMLButtonElement) =>
-      onPreviewFile(taskId, run.id, reference, opener),
-    file: menuFile(
-      {
-        kind: "reference",
-        taskId,
-        runId: run.id,
-        fileReferenceId: reference.id,
-      },
-      reference.displayPath,
-    ),
-  });
+  /**
+   * Opens the reply's output of that path, which a later turn may have renamed,
+   * or else the path. The menu acts on that output, on the Run's reference to
+   * the path if it has one, or on the path.
+   */
+  const fileLink = (name: string, reference?: RunFileLink): ReplyFileLink => {
+    if (!onPreviewWorkspaceFile || !workspaceIdentity)
+      return {
+        unavailable: t("file_preview.link_unavailable.workspace_unavailable"),
+      };
+    const output = replyOutput(run, name);
+    const path = output?.displayPath ?? name;
+    const file = output
+      ? menuFile(
+          { kind: "output", taskId, runId: run.id, outputId: output.id },
+          path,
+          { openable: output.open !== undefined },
+        )
+      : menuFile(
+          reference?.path === name
+            ? {
+                kind: "reference",
+                taskId,
+                runId: run.id,
+                fileReferenceId: reference.id,
+              }
+            : { kind: "workspace", taskId, ...workspaceIdentity, path },
+          path,
+        );
+    return {
+      label: t("file_preview.open", { path }),
+      onOpen: (opener) => onPreviewWorkspaceFile(taskId, path, opener),
+      file,
+    };
+  };
   const references = new Map(
-    [...runLinks].map(([text, reference]) => [text, referenceLink(reference)]),
+    [...runLinks].map(([text, reference]) => [
+      text,
+      fileLink(replyFilePath(run, text, reference), reference),
+    ]),
   );
   const localLinks: ReplyLocalLinks = (destination) => {
     const link = resolveWorkspaceFileLink(destination, workspaceRoot ?? null);
@@ -2765,26 +2837,7 @@ const RunExchange = memo(function RunExchange({
       return {
         unavailable: t(`file_preview.link_unavailable.${link.reason}`),
       };
-    // The Run reference remains the identity for its exact path.
-    const reference = runLinks.get(link.path);
-    if (reference?.displayPath === link.path) return referenceLink(reference);
-    if (!onPreviewWorkspaceFile || !workspaceIdentity)
-      return {
-        unavailable: t("file_preview.link_unavailable.workspace_unavailable"),
-      };
-    return {
-      label: t("file_preview.open", { path: link.path }),
-      onOpen: (opener) => onPreviewWorkspaceFile(taskId, link.path, opener),
-      file: menuFile(
-        {
-          kind: "workspace",
-          taskId,
-          ...workspaceIdentity,
-          path: link.path,
-        },
-        link.path,
-      ),
-    };
+    return fileLink(link.path, runLinks.get(link.path));
   };
   const disclosureKey = `${taskId}:${run.id}`;
   const expandedToolIds =
@@ -2821,14 +2874,6 @@ const RunExchange = memo(function RunExchange({
     segments: run.process.segments,
     current: lastGroup?.segment ?? null,
   });
-  // A text that grows shows its own progress, and one that ended the turn
-  // leaves nothing to say of it being put away.
-  const textIsProgress =
-    lastWork?.kind === "assistant" &&
-    synchronized &&
-    !requestingStop &&
-    (presentation.activity?.kind === "writing_response" ||
-      presentation.activity?.kind === "finalizing");
   const completed = run.phase === "completed";
   const supplementSlot = renderRunSupplement?.({
     taskId,
@@ -2878,13 +2923,8 @@ const RunExchange = memo(function RunExchange({
     <Fragment key="slot">{supplementSlot}</Fragment>,
     presentation.active && compactionRow,
     <Fragment key="run">
-      {live && !lastGroup && !textIsProgress && (
-        <RunStage
-          target={live}
-          connectorNames={connectorNames}
-          cards={cards}
-          afterText={lastWork?.kind === "assistant"}
-        />
+      {live && !lastGroup && (
+        <RunStage target={live} connectorNames={connectorNames} cards={cards} />
       )}
       {live && isCurrent && <RunStageAnnouncement target={live} />}
       <div className="run-terminal-feedback">

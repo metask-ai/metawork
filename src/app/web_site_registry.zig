@@ -1,7 +1,7 @@
 //! The local web sites a user has opened, and every port this identity has
 //! handed out: `web-sites.json` (schema 1). A port once used is never handed to
 //! another site, so a page's browser storage never passes to another folder
-//! (docs/product-architecture.md, 工作区文件打开).
+//! (docs/product-architecture.md §4.3, 打开文件和网页).
 //!
 //! Strict as settings are: an unknown field, another schema, an oversized
 //! file or a port outside this identity's range is not understood. Such a

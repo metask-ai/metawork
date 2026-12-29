@@ -411,6 +411,16 @@ test("on screen a step waits its turn while stopping and lost touch never do", (
   assert.equal(text().dataset.live, "false");
 });
 
+test("a failed step keeps the sweep while the run continues", (ctx) => {
+  const pass = heldClock(ctx);
+  const view = render(stage(failure("1")));
+  const live = () =>
+    view.container.querySelector('.run-line-text[data-live="true"]');
+  assert.ok(live().querySelector(".run-step-failed"));
+  pass(failureShownMs);
+  assert.equal(live().textContent, "Working");
+});
+
 test("words that only linger leave a file's name to its card at once", (ctx) => {
   const pass = heldClock(ctx);
   const at = (wanted, cards) =>
@@ -775,13 +785,13 @@ test("someone who asked for less motion sees no sweep, no fade and no turn", () 
   const reduced = rules.filter(({ media }) =>
     media?.includes("prefers-reduced-motion: reduce"),
   );
-  let moving = 0;
+  const moving = new Set();
   for (const { selectors, body, media } of rules) {
     if (media) continue;
     for (const property of ["animation", "transition"]) {
       if (!new RegExp(`(^|[;\\s])${property}:`).test(body)) continue;
       for (const selector of selectors) {
-        moving += 1;
+        moving.add(selector);
         assert.ok(
           reduced.some(
             (rule) =>
@@ -793,7 +803,14 @@ test("someone who asked for less motion sees no sweep, no fade and no turn", () 
       }
     }
   }
-  assert.ok(moving >= 5);
+  assert.deepEqual(
+    moving,
+    new Set([
+      ".run-line-body > .run-line-text",
+      '.run-line-text[data-live="true"]',
+      ".run-line-chevron",
+    ]),
+  );
   // Without the sweep its words must not stay see-through.
   const still = reduced.find(({ body }) => body.includes("background: none"));
   assert.match(still.body, /color: inherit/);

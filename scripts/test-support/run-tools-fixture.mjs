@@ -33,6 +33,13 @@ export const processToolsFixture = JSON.parse(
     "utf8",
   ),
 );
+/** What the record of a failed Host tool holds: the tool's answer in
+ * AgentCore's envelope, and beside it the answer as the Host unwraps it. */
+export function failedAnswer(detail) {
+  const envelope = JSON.parse(processToolsFixture.stoppedTool.content);
+  envelope.error.detail = detail;
+  return { content: JSON.stringify(envelope), errorDetail: detail };
+}
 const hostKinds = new Map(Object.entries(processToolsFixture.kinds));
 
 function fixtureKind(name = "") {
@@ -142,7 +149,7 @@ export function withToolSummary(run) {
   for (const { reference } of candidates) {
     if (seen.has(reference.displayPath)) continue;
     seen.add(reference.displayPath);
-    links.push(reference);
+    links.push({ ...reference, path: reference.path ?? reference.displayPath });
   }
   // Records listed by the fixture decide the summary; otherwise keep the
   // Host's. The listed records stay on the object for the page cache.

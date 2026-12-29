@@ -1087,6 +1087,8 @@ export const enUS = {
     "The system doesn't have the resources to start the process. Free some resources and retry the connection.",
   "mcp.diagnostic.process_stdio_closed":
     "The process started, then its standard input and output closed. Check its arguments and dependencies.",
+  "mcp.diagnostic.process_close_timed_out":
+    "The connector did not exit normally. Its previous process may still be running; check resources it uses before reconnecting.",
   "mcp.diagnostic.refresh_not_scheduled":
     "Automatic refresh couldn't be scheduled.",
   "mcp.diagnostic.refresh_paused":
@@ -1495,8 +1497,6 @@ export const enUS = {
     "Only text can be added during a run. Your draft is preserved.",
   "input.not_ready":
     "This run is not accepting input. Your draft is preserved.",
-  "input.submitting": "Submitting…",
-  "input.waiting": "Waiting",
   "input.waiting_for_history":
     "Checking whether the last change was saved. This is sent by itself after that.",
   "queue.label": "Queued messages",
@@ -1781,6 +1781,10 @@ export const enUS = {
   "media.making":
     "Still generating. Once submitted it can't be stopped; it will appear here when done, charged as usual",
   "media.lost": "Couldn't be retrieved",
+  "media.waitingForWorkspace":
+    "The workspace folder can't be found, so this can't be saved yet. Put it back and it will be fetched automatically. After 24 hours from submission it can no longer be fetched.",
+  "media.savedWaitingForWorkspace":
+    "The workspace folder can't be found. The file is already saved. Put the folder back before you quit MetaWork and it will show up automatically.",
   "media.reason.insufficient_balance": "Insufficient balance",
   "media.reason.quota_exhausted": "Authorized quota used up",
   "media.reason.content_rejected":
@@ -1909,12 +1913,26 @@ export const enUS = {
   "tool.duration_ms": "{count} ms",
   "tool.output_shortened": "Long details were shortened",
   "privacy.sensitive_hidden": "Sensitive values were hidden",
-  "file_preview.title": "File preview",
   "file_preview.state.capacity":
     "Too many previews are open. Close some and retry.",
   "file_preview.state.image_limit":
     "This image is too large to preview in the app.",
   "file_preview.state.animated_image": "Only static images can be previewed.",
+  "file_preview.state.document_limit":
+    "This file is too large to preview in the app.",
+  "file_preview.document.encrypted":
+    "This file has a password and cannot be previewed in the app.",
+  "file_preview.document.damaged":
+    "This file is damaged or not in the expected format, so it cannot be previewed.",
+  "file_preview.document.formulas":
+    "Some formulas have no result yet and are blank here. Open and save the file once in Excel or WPS to fill them in.",
+  "file_preview.document.cell_pictures":
+    "WPS pictures inside cells are not shown here",
+  "file_preview.document.pictures": "Some pictures are not shown here",
+  "file_preview.document.equations":
+    "Equations in this document are not shown here",
+  "file_preview.document.damaged_part":
+    "Part of this file is damaged and is not shown",
   "file_preview.loading": "Loading preview…",
   "file_preview.reduced": "Original {width} × {height}, shown reduced",
   "file_preview.close": "Close file preview",
@@ -2209,13 +2227,13 @@ export const enUS = {
   "conversation.context_usage_summary": "{percent} used · {used} / {total}",
   "web_page.open": "Open a web page",
   "web_page.title": "Web page",
+  "web_page.view": "View web page",
   "web_page.new_tab": "New page",
   "web_page.back": "Back",
   "web_page.forward": "Forward",
   "web_page.reload": "Reload",
   "web_page.stop": "Stop loading",
   "web_page.address": "Web address",
-  "web_page.file": "File shown",
   "web_page.address_placeholder": "Enter a web address",
   "web_page.open_in_browser": "Open in browser",
   "web_page.not_address":
@@ -2224,6 +2242,10 @@ export const enUS = {
     "Files can’t be downloaded here. Open the page in your browser to download.",
   "web_page.incomplete":
     "This page also uses files next to it, so it’s incomplete here. Open it in your browser.",
+  "web_page.pdf.not_saved":
+    "The file wasn’t saved. Right-click the tab above and choose “Save as…”.",
+  "web_page.pdf.failed": "Couldn’t open this PDF file.",
+  "web_page.pdf.ended": "This PDF file closed unexpectedly.",
   "web_page.problem.network":
     "Couldn’t connect to this site. Check your network and try again.",
   "web_page.problem.host_not_found":
@@ -3503,5 +3525,42 @@ export const enUS = {
   "shared.messages.image": "[Image]",
   "shared.messages.unknown": "[This part cannot be shown]",
   "shared.messages.truncated": "Long content, cut short",
+  "turn_start.reading": "Reading the working folder…",
+  "turn_start.question_title": "The working folder is temporarily unavailable",
+  "turn_start.body_project":
+    "This message has not been sent. The project instructions in AGENTS.md cannot be read right now. The disk or network may be disconnected.",
+  "turn_start.body_reference":
+    "This message has not been sent. A referenced file cannot be read right now. The disk or network may be disconnected.",
+  "turn_start.body_both":
+    "This message has not been sent. The project instructions in AGENTS.md and a referenced file cannot be read right now. The disk or network may be disconnected.",
+  "turn_start.previous_unreturned":
+    "The previous read has not returned yet. Please try again later.",
+  "turn_start.continue_project":
+    "This turn will not include the project instructions.",
+  "turn_start.continue_reference":
+    "The referenced file could not be checked. Its path will be included as written.",
+  "turn_start.retry": "Try again",
+  "turn_start.continue": "Send anyway",
+  "turn_start.cancel": "Cancel",
+  "turn_start.project_skipped":
+    "Project instructions were not included in this turn: {reason}.",
+  "turn_start.global_skipped":
+    "Global instructions were not included in this turn: {reason}.",
+  "turn_start.skill_skipped":
+    "Skills were not read in time, so no skills were included in this turn.",
+  "turn_start.file_missing":
+    "The referenced file is missing. This message was not sent.",
+  "turn_start.return_kept":
+    "The message was kept for later retrieval; the current draft was not replaced.",
+  "turn_start.stale":
+    "This question has changed. Please try the current option again.",
+  "turn_start.reason.access_denied": "permission was denied",
+  "turn_start.reason.not_regular_file": "the path is not a regular file",
+  "turn_start.reason.outside_workspace":
+    "the link points outside the working folder",
+  "turn_start.reason.not_utf8": "the file is not UTF-8 text",
+  "turn_start.reason.invalid_path": "the file path is unsupported",
+  "turn_start.reason.io_error": "the read failed",
+  "turn_start.reason.unavailable_now": "the file is temporarily unavailable",
 } as const;
 export type MessageId = keyof typeof enUS;

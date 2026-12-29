@@ -187,7 +187,6 @@ pub fn compactReason(err: anyerror) ?CompactReason {
         error.TaskBusy,
         error.TaskPersistenceOutcomeUnknown,
         error.RestoreBusy,
-        error.McpRestoreBusy,
         => .task_busy,
         error.RecoveryUnavailable,
         error.SessionReleasing,

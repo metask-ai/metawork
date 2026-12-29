@@ -466,7 +466,8 @@ export function TaskComposer({
         accessRequired={Boolean(
           newTaskDraftActive &&
           composerWorkspace &&
-          composerWorkspace.authorization !== "available",
+          composerWorkspace.authorization !== "available" &&
+          composerWorkspace.authorization !== "checking",
         )}
         workspaceLabel={
           composerWorkspace?.displayName || composerWorkspaceTitle
@@ -560,23 +561,20 @@ export function TaskComposer({
         }
         stopDisabled={submission.stopDisabled}
         queue={
-          activeTask && !newTaskDraftActive ? (
-            <MessageQueue
-              messages={queued}
-              sending={submission.queued}
-              draft={currentComposerDraft}
-              draftOf={queuedMessageDraft}
-              shortcutEnabled={queueShortcutEnabled}
-              historyUnconfirmed={
-                snapshot.capabilities.taskHistoryPersistenceHealth ===
-                "outcome_unknown"
-              }
-              runInFlight={taskOperationInFlight}
-              onAction={(message, action) =>
-                void queueAction(activeTask, message, action)
-              }
-            />
-          ) : null
+          <MessageQueue
+            messages={queued}
+            sending={submission.queued}
+            draft={currentComposerDraft}
+            draftOf={queuedMessageDraft}
+            shortcutEnabled={queueShortcutEnabled}
+            historyUnconfirmed={
+              snapshot.capabilities.taskHistoryPersistenceHealth ===
+              "outcome_unknown"
+            }
+            onAction={(message, action) => {
+              if (activeTask) void queueAction(activeTask, message, action);
+            }}
+          />
         }
         queueing={Boolean(
           activeTask && !newTaskDraftActive && taskOperationInFlight,

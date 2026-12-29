@@ -31,6 +31,13 @@ function startStdio() {
   )
     process.exit(72);
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  if (options.holdPipesAfterEof) {
+    const parent = process.ppid;
+    setInterval(() => {
+      if (process.ppid !== parent) process.exit(0);
+    }, 100);
+    setTimeout(() => process.exit(0), 30_000);
+  }
   input.on("line", (line) => {
     if (Buffer.byteLength(line, "utf8") > 1024 * 1024) process.exit(70);
     let message;
@@ -1432,6 +1439,7 @@ function parseOptions(args) {
   let brokenToolCalls = 0;
   let httpStatus = null;
   let rejectedTool = false;
+  let holdPipesAfterEof = false;
   for (let index = 0; index < args.length; index += 1) {
     switch (args[index]) {
       case "--protocol":
@@ -1466,6 +1474,9 @@ function parseOptions(args) {
         break;
       case "--require-env":
         requireEnv = true;
+        break;
+      case "--hold-pipes-after-eof":
+        holdPipesAfterEof = true;
         break;
       case "--drop-first-tool-call":
         dropFirstToolCall = true;
@@ -1541,6 +1552,7 @@ function parseOptions(args) {
     emptyCatalogFile,
     toolFile,
     requireEnv,
+    holdPipesAfterEof,
     dropFirstToolCall,
     brokenToolCalls,
     httpStatus,

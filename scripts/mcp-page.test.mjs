@@ -306,6 +306,7 @@ function pageElement(management, query = "", overrides = {}, locale = "en-US") {
         applyFailureCount: 0,
         runtimeUncertain: false,
         runtimeTimeoutLimitMs: 120000,
+        closeWarning: null,
         ...management,
       },
       capabilities: {
@@ -365,6 +366,34 @@ test("MCP page groups verified server state without presenting a marketplace", (
   assert.equal(screen.queryByText(/marketplace|install/i), null);
   assert.equal(screen.queryByRole("dialog"), null);
   assert.equal(document.querySelector(".mcp-workspace"), null);
+});
+
+test("MCP close timeout uses the existing row, detail and operation notice in both languages", () => {
+  const disabled = { ...servers.find((server) => !server.desiredEnabled) };
+  disabled.diagnostic = "process_close_timed_out";
+  for (const locale of ["en-US", "zh-CN"]) {
+    const management = {
+      availability: "degraded",
+      managementHealth: "ready",
+      operation: "idle",
+      desiredGeneration: "7",
+      runtimeAlignment: "current",
+      redacted: false,
+      closeWarning: { serverId: disabled.id, serial: "1" },
+      servers: [disabled],
+    };
+    const text = translate(locale, "mcp.diagnostic.process_close_timed_out");
+    const view = render(pageElement(management, "", {}, locale));
+    assert.ok(
+      screen.getByRole("region", {
+        name: translate(locale, "mcp.section.disabled"),
+      }),
+    );
+    assert.ok(screen.getAllByText(text).length >= 2);
+    view.rerender(pageElement({ ...management, servers: [] }, "", {}, locale));
+    assert.ok(screen.getByText(text));
+    cleanup();
+  }
 });
 
 test("MCP marks only the current member connecting and preserves healthy rows", () => {
@@ -3135,4 +3164,66 @@ test("MCP acceptance can submit connection test on a disabled saved server", asy
       assert.match(dialog.getByRole("status").textContent, /cannot be tested/i),
     { container: document.body },
   );
+});
+
+test("MCP page disables affected controls and shows reconnecting/refreshing during background auto-retry", () => {
+  render(
+    pageElement({
+      availability: "ready",
+      managementHealth: "ready",
+      operation: "refreshing",
+      authorizationOperation: { kind: "idle" },
+      desiredGeneration: "4",
+      runtimeAlignment: "current",
+      redacted: false,
+      servers: [
+        {
+          ...servers[0],
+          canAuthorize: false,
+          desiredEnabled: true,
+          runtimeStatus: "disconnected",
+          connectionRecovery: "reconnecting",
+          newTaskAccess: "unavailable",
+        },
+        {
+          ...servers[1],
+          canAuthorize: false,
+        },
+      ],
+    }),
+  );
+  const refreshButton = screen.getByRole("button", { name: "Refreshing…" });
+  assert.equal(refreshButton.disabled, true);
+  assert.equal(refreshButton.getAttribute("aria-busy"), "true");
+  assert.equal(
+    screen.getByRole("button", { name: "Add manually" }).disabled,
+    true,
+  );
+  assert.equal(
+    screen
+      .getByRole("switch", { name: /GitHub/ })
+      .getAttribute("aria-disabled"),
+    "true",
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: /GitHub/ }));
+  const dialog = within(screen.getByRole("dialog", { name: "GitHub" }));
+  dialog.getByText(/reconnecting automatically/i);
+  assert.equal(
+    dialog.getByRole("button", { name: "Reconnect now" }).disabled,
+    true,
+  );
+  assert.equal(
+    dialog.getByRole("button", { name: "Edit connection" }).disabled,
+    true,
+  );
+  assert.equal(
+    dialog.getByRole("button", { name: "Delete connector" }).disabled,
+    true,
+  );
+  fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+
+  fireEvent.click(screen.getByRole("button", { name: /Notion/ }));
+  const oauthDialog = within(screen.getByRole("dialog", { name: "Notion" }));
+  assert.equal(oauthDialog.queryByRole("button", { name: /Sign in/i }), null);
 });

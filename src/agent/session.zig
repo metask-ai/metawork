@@ -2850,6 +2850,10 @@ pub const Session = struct {
     }
 
     pub fn executeBegunRun(self: *Session, run_id: u64, generation: u64) TerminalResult {
+        // Read before Core has this Run: a stop or close that comes meanwhile
+        // needs no abort and is found right below.
+        const earlier_jobs = self.backgroundJobs() catch null;
+        defer if (earlier_jobs) |jobs| jobs.deinit();
         self.lock();
         std.debug.assert(run_id == self.active_run_id);
         std.debug.assert(generation == self.active_run_generation);
@@ -2985,7 +2989,7 @@ pub const Session = struct {
             while (self.active_callback_refs != 0) self.wait();
         }
         while (self.abort_calls_in_progress != 0) self.wait();
-        const closing = self.state == .closing;
+        var closing = self.state == .closing;
         const continues_history = self.run_input.? == .continue_history;
         var completed_input = self.run_input.?;
         self.run_input = null;
@@ -3106,6 +3110,19 @@ pub const Session = struct {
             });
             self.failCoreIdentityLocked();
         }
+        // The user stopped the Run, so what it left in the background stops
+        // before anyone hears that it ended. Not the lock but `run_done` keeps
+        // the Session from being closed or used meanwhile, and every call made
+        // beside the Run has returned, as Core asks of the calls that follow.
+        if (!self.dependency_contract_failure and typed_status == .ok and stop_reason == .aborted and self.stoppedByUserLocked()) {
+            self.unlock();
+            const stopped = self.stopRunCommands(run_id, earlier_jobs);
+            self.lock();
+            stopped catch {
+                self.dependency_contract_failure = true;
+            };
+            closing = closing or self.state == .closing;
+        }
         if (self.dependency_contract_failure) {
             failure = .dependency_contract;
             self.state = .poisoned;
@@ -3141,6 +3158,101 @@ pub const Session = struct {
         self.unlock();
         _ = self.agent_runtime.notifyEventConsumer();
         return terminal;
+    }
+
+    /// AgentCore's `jobs->list`, as far as stopping commands needs it: the
+    /// shell commands this Session has put in the background so far, ended
+    /// ones too.
+    const BackgroundJobs = struct {
+        const Command = struct { id: []const u8, status: []const u8 };
+        shell: []const Command,
+
+        fn has(self: BackgroundJobs, id: []const u8) bool {
+            for (self.shell) |command| if (std.mem.eql(u8, command.id, id)) return true;
+            return false;
+        }
+    };
+
+    /// Null when AgentCore refused or memory ran out.
+    fn backgroundJobs(self: *Session) error{ContractViolation}!?std.json.Parsed(BackgroundJobs) {
+        const allocator = self.agent_runtime.allocator;
+        const api = self.agent_runtime.api;
+        var reply = saved_session.call(allocator, api, api.jobs().list(), self.raw, "{}") catch return null;
+        defer reply.deinit(allocator);
+        return switch (reply) {
+            .ok => |bytes| std.json.parseFromSlice(BackgroundJobs, allocator, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+                error.OutOfMemory => null,
+                else => error.ContractViolation,
+            },
+            .refused => null,
+            .contract_violation => error.ContractViolation,
+        };
+    }
+
+    fn stoppedByUserLocked(self: *const Session) bool {
+        const signal = self.termination_signal orelse return false;
+        return signal == .interrupted and signal.interrupted == .user_cancel;
+    }
+
+    /// Stops the commands this Run put in the background, whether the model
+    /// asked for it or AgentCore moved them there. Those in `earlier`, listed
+    /// before the Run began, stay: the user may be using a server an earlier
+    /// Run started. Without that list nobody can tell them apart and none is
+    /// stopped. Not under the lock: AgentCore stops one within seconds on
+    /// Windows, but on macOS waits for the killed shell without a limit, as
+    /// when it stops one in the foreground.
+    ///
+    /// What AgentCore does not reach goes on:
+    /// - a process the command detached itself (`&`, `nohup`,
+    ///   `Start-Process`) once its shell has ended: AgentCore lists none;
+    /// - one that left the process group on macOS, or on Windows was started
+    ///   by a service or the task scheduler, or whose command got no Job
+    ///   Object. AgentCore reports such a command stopped all the same;
+    /// - a command that only reads, which AgentCore started while the model
+    ///   was still answering in a Session without Skills for the model: it is
+    ///   listed under no Session. It writes no file.
+    fn stopRunCommands(self: *Session, run_id: u64, earlier: ?std.json.Parsed(BackgroundJobs)) error{ContractViolation}!void {
+        const began_ms = bootMilliseconds(self.agent_runtime.io);
+        var stopped: u32 = 0;
+        // Null when it is not known which commands are this Run's.
+        var not_stopped: ?u32 = null;
+        if (earlier) |before| if (try self.backgroundJobs()) |now| {
+            defer now.deinit();
+            var left: u32 = 0;
+            for (now.value.shell) |command| {
+                if (!std.mem.eql(u8, command.status, "running") or before.value.has(command.id)) continue;
+                switch (try self.stopCommand(command.id)) {
+                    .stopped => stopped += 1,
+                    .ended_itself => {},
+                    .not_stopped => left += 1,
+                }
+            }
+            not_stopped = left;
+        };
+        if (stopped == 0 and not_stopped == 0) return;
+        if (self.agent_runtime.log_sink) |sink| sink.record(if (not_stopped == 0) .info else .warn, .@"run.background_commands_stopped", .{
+            .task_id = self.task_id,
+            .run_id = run_id,
+            .stopped = stopped,
+            .not_stopped = not_stopped,
+            .elapsed_ms = bootMilliseconds(self.agent_runtime.io) -| began_ms,
+        });
+    }
+
+    fn stopCommand(self: *Session, id: []const u8) error{ContractViolation}!enum { stopped, ended_itself, not_stopped } {
+        const allocator = self.agent_runtime.allocator;
+        const api = self.agent_runtime.api;
+        const request = std.json.Stringify.valueAlloc(allocator, .{ .kind = "shell", .id = id }, .{}) catch return .not_stopped;
+        defer allocator.free(request);
+        // Without memory for the answer nobody knows whether it stopped.
+        var reply = saved_session.call(allocator, api, api.jobs().cancel(), self.raw, request) catch return .not_stopped;
+        defer reply.deinit(allocator);
+        return switch (reply) {
+            .ok => .stopped,
+            // The Session was usable a moment ago, so this is the command's state.
+            .refused => |refused| if (refused.status_code == wire.STATUS_INVALID_STATE) .ended_itself else .not_stopped,
+            .contract_violation => error.ContractViolation,
+        };
     }
 
     fn finishBeforeCoreCallLocked(self: *Session) TerminalResult {

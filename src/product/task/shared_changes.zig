@@ -16,6 +16,7 @@
 const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const task_state = @import("product_task_state");
+const checkpoint_store = @import("product_task_checkpoint_store");
 const task_deletion = @import("product_task_deletion");
 const task_policy = @import("product_task_policy");
 const sharing = @import("product_task_sharing");
@@ -568,17 +569,37 @@ fn record(self: *Runtime, task: *Task, title: []const u8) bool {
     return true;
 }
 
+/// What came of the user keeping a Task in MetaWork alone.
+pub const KeptAlone = enum {
+    kept,
+    /// Nothing changed.
+    refused,
+    /// The Task stays shared, and is marked: its checkpoint, which was to take
+    /// the copy's place, is gone or damaged.
+    checkpoint_lost,
+};
+
 /// The user keeps a Task whose shared copy was deleted elsewhere, or can be
-/// opened by nobody any more. False, and nothing changed, unless this one
-/// session is known to be so.
-pub fn keepUnshared(self: *Runtime, task_id: u64) bool {
-    const task = find(self, task_id) orelse return false;
-    if (task.sharing != .viewer) return false;
-    return switch (task.sharing.viewer.remote) {
+/// opened by nobody any more. Refused unless this one session is known to be
+/// so. A copy too large leaves the checkpoint as all there is to go on from,
+/// and no Task is shared again, so that file is read first.
+pub fn keepUnshared(self: *Runtime, task_id: u64, checkpoints: ?*checkpoint_store.FileStore) KeptAlone {
+    const task = find(self, task_id) orelse return .refused;
+    if (task.sharing != .viewer) return .refused;
+    const left = switch (task.sharing.viewer.remote) {
         .deleted => detach(self, task, .absent),
-        .too_large => sharing_runtime.checkpointUsable(task) and detach(self, task, .present),
+        .too_large => left: {
+            if (!sharing_runtime.checkpointUsable(task)) return .refused;
+            const store = checkpoints orelse return .refused;
+            store.verify(task.durable.checkpoint.?.blob) catch |err| {
+                task.durable.checkpoint_anchor = task_state.CheckpointAnchor.ofFailure(err) orelse return .refused;
+                return .checkpoint_lost;
+            };
+            break :left detach(self, task, .present);
+        },
         else => false,
     };
+    return if (left) .kept else .refused;
 }
 
 /// The Task goes on in MetaWork alone, from its checkpoint, before its shared
@@ -638,4 +659,5 @@ fn sharesNothing(self: *Runtime, task: *Task) void {
     for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.refusedInput() != null) self.releaseUnsentInput(run);
     task.shared_progress = .{};
     task.shared_tail = null;
+    task.shared_unconfirmed = null;
 }

@@ -68,8 +68,8 @@ pub const Kind = enum {
 
 /// What the last download of a call got, for the Host's failure record: its
 /// HTTP status when a response came back, the class of the transport error
-/// that failed it, and how many were made. It never holds the URL or anything
-/// signed in it.
+/// that failed it, and how many were made. Before the first one it is what the
+/// last status query got. It never holds the URL or anything signed in it.
 pub const DownloadEvidence = struct {
     attempts: u8 = 0,
     http_status: ?u16 = null,
@@ -388,7 +388,7 @@ fn follow(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, call:
     var interval_ns = poll_interval_ns;
     while (state == .pending) {
         if (!call.pause(interval_ns)) return .{ .failed = .outcome_unknown };
-        switch (query(tool, allocator, input, &call.cancellation, &initial.id, buffer)) {
+        switch (query(tool, allocator, input, &call.cancellation, &initial.id, buffer, evidence)) {
             .answered => |job| {
                 state = job.state;
                 answer = job.body;
@@ -433,49 +433,66 @@ pub const Fetched = union(enum) {
     lost: Failure,
     /// The gateway knows no such job under the credential sent.
     unknown_job,
-    /// Not done, or not reachable now.
-    later,
+    /// Not done, or not reachable now: then with what its last request got.
+    later: ?DownloadEvidence,
 };
 
 /// Looks once at a job that outlived its call, and downloads its file when it
 /// is done. It only reads: nothing is ever submitted. `input` needs no model.
-pub fn fetch(kind: Kind, allocator: std.mem.Allocator, input: Input, id: *const Id, cancellation: *const http.Cancellation) Fetched {
-    return switch (kind) {
-        inline else => |known| fetchJob(comptime known.tool(), allocator, input, id, cancellation),
+pub fn fetch(kind: Kind, allocator: std.mem.Allocator, io: std.Io, input: Input, id: *const Id, cancellation: *const http.Cancellation) Fetched {
+    const found = switch (kind) {
+        inline else => |known| fetchJob(comptime known.tool(), allocator, io, input, id, cancellation),
     };
+    // What a stop broke off is no failure of the gateway's.
+    return if (found == .later and cancellation.isRequested()) .{ .later = null } else found;
 }
 
-fn fetchJob(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, id: *const Id, cancellation: *const http.Cancellation) Fetched {
-    const buffer = allocator.alloc(u8, max_json_bytes) catch return .later;
+fn fetchJob(comptime tool: Tool, allocator: std.mem.Allocator, io: std.Io, input: Input, id: *const Id, cancellation: *const http.Cancellation) Fetched {
+    const buffer = allocator.alloc(u8, max_json_bytes) catch return .{ .later = null };
     defer {
         std.crypto.secureZero(u8, buffer);
         allocator.free(buffer);
     }
-    const job = switch (query(tool, allocator, input, cancellation, id, buffer)) {
+    var evidence: DownloadEvidence = .{};
+    const job = switch (query(tool, allocator, input, cancellation, id, buffer, &evidence)) {
         .answered => |job| job,
-        .again, .unusable => return .later,
+        .again, .unusable => return .{ .later = evidence },
         .unknown_job => return .unknown_job,
     };
     switch (job.state) {
-        .pending => return .later,
+        .pending => return .{ .later = null },
         .failed => return .{ .lost = .provider_rejected },
         .complete => {},
     }
     var url_storage: [images.max_image_url_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &url_storage);
     const url = fileAddress(tool, allocator, input, id, job.body, &url_storage) catch |err|
-        return if (err == error.OutOfMemory) .later else .{ .lost = .invalid_response };
-    var evidence: DownloadEvidence = .{};
+        return if (err == error.OutOfMemory) .{ .later = null } else .{ .lost = .invalid_response };
+    // The gateway refuses a second request about one job within 3 s, and a
+    // file it serves itself is such a request. A look that asked for it at
+    // once would be refused, and so would every look after it.
+    if (tool.delivery == .content and !waited(io, cancellation, input.poll_interval_ms)) return .{ .later = null };
     return switch (download(tool, input, cancellation, id, url, &evidence)) {
-        .again => .later,
+        .again => .{ .later = evidence },
         .done => |outcome| switch (outcome) {
             .saved => |receipt| .{ .saved = receipt },
             .failed => |failure| switch (failure) {
                 .invalid_response, .output_failed, .cleanup_incomplete => .{ .lost = failure },
-                else => .later,
+                else => .{ .later = evidence },
             },
         },
     };
+}
+
+/// Waits `duration_ms`. False when it is stopped first.
+fn waited(io: std.Io, cancellation: *const http.Cancellation, duration_ms: u32) bool {
+    const end = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, duration_ms) * std.time.ns_per_ms;
+    while (!cancellation.isRequested()) {
+        const remaining = end - std.Io.Timestamp.now(io, .awake).nanoseconds;
+        if (remaining <= 0) return true;
+        std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromNanoseconds(@min(remaining, 50 * std.time.ns_per_ms)), .clock = .awake } }, io) catch return false;
+    }
+    return false;
 }
 
 const Query = union(enum) {
@@ -487,12 +504,15 @@ const Query = union(enum) {
 };
 
 /// Asks the gateway once about a job. The answer stays in `buffer`.
-fn query(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, cancellation: *const http.Cancellation, id: *const Id, buffer: []u8) Query {
+fn query(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, cancellation: *const http.Cancellation, id: *const Id, buffer: []u8, evidence: *DownloadEvidence) Query {
     var url_buffer: [max_job_url_bytes]u8 = undefined;
-    const response = request(tool, input, cancellation, jobUrl(&url_buffer, input.endpoint, id, ""), &.{}, null, buffer, null) catch |err| return switch (err) {
-        error.DnsFailed, error.ConnectFailed, error.TlsFailed, error.WriteFailed, error.ReadFailed => .again,
-        else => .unusable,
+    evidence.* = .{};
+    const response = request(tool, input, cancellation, jobUrl(&url_buffer, input.endpoint, id, ""), &.{}, null, buffer, null) catch |err| {
+        const class = images.transportError(err);
+        evidence.transport_error = class;
+        return if (class == .other) .unusable else .again;
     };
+    evidence.http_status = response.status;
     switch (response.status) {
         200 => {},
         404 => return .unknown_job,

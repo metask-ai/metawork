@@ -6,7 +6,7 @@
 // scripts/frontend-boundaries.test.mjs go through the same function.
 //
 // Layer names are the directory names, whose owners
-// docs/project-structure.md §2 defines. A rename that forgets this table
+// docs/architecture.md §8 defines. A rename that forgets this table
 // fails R1 on every file it moved, instead of the rules going quiet.
 // services/react/ is a layer of its own: the only part of services/ that may
 // use React. stores/react/ is the same for stores/: the React binding of the
@@ -141,6 +141,13 @@ const rawChannelLayers = new Set(["services"]);
  */
 const nativeSdkPackage = "@native-sdk/cli";
 export const nativeSdkImportExceptions = ["native-sdk.d.ts"];
+
+/**
+ * R13: the component that draws Office documents. One module names it, types
+ * included, so that another can take its place there alone.
+ */
+const officeComponentPackage = "@silurus/ooxml";
+export const officeComponentModule = "features/task-panel/office-document.ts";
 
 /**
  * R7: the Host access points. Getting the client, whether through
@@ -545,6 +552,17 @@ export function checkBoundaries(files, options = {}) {
             path,
             specifier,
             `only services/ imports ${nativeSdkPackage}, types included`,
+          );
+        if (
+          (specifier === officeComponentPackage ||
+            specifier.startsWith(`${officeComponentPackage}/`)) &&
+          path !== officeComponentModule
+        )
+          report(
+            "R13",
+            path,
+            specifier,
+            `only ${officeComponentModule} imports ${officeComponentPackage}, types included`,
           );
         continue;
       }

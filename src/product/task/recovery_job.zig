@@ -285,7 +285,6 @@ pub const Failure = enum {
     checkpoint_mismatch,
     checkpoint_io,
     runtime_busy,
-    runtime_refresh_required,
     runtime_unavailable,
     session_capacity,
     restore_rejected,
@@ -427,7 +426,6 @@ pub const RestoreCapabilities = struct {
     original: agent.SessionRestoreInputs,
     skill: ?*agent.SkillRestoreInputs,
     mcp: ?*agent.McpSelection,
-    mcp_catalog_generation: ?u64 = null,
 
     pub fn deinit(self: *RestoreCapabilities) agent.Error!void {
         if (self.mcp) |selection| selection.deinit();
@@ -492,6 +490,9 @@ pub const Job = struct {
     durable_budget: ?agent.SessionOpenOptions.DurableBudget = null,
     /// What AgentCore's refusal means for a shared conversation.
     answered: ?sharing.Answer = null,
+    /// AgentCore no longer had the connectors the Session was to open with,
+    /// and it opened without them: their tools are to be listed again.
+    mcp_dropped: bool = false,
     /// Set where that refusal is no failure.
     declined: ?Declined = null,
     attempt: PreparedAttempt,
@@ -689,38 +690,28 @@ pub const Job = struct {
             },
         };
         var report: ?agent.CheckpointRestoreReport = null;
-        var binding = if (self.attempt.checkpoint) |checkpoint| restored: {
-            var source = self.store.?.openVerified(checkpoint.blob, &self.cancellation) catch |err| return .{ .failure = switch (err) {
-                error.Cancelled => .cancelled,
-                error.BlobMissing => missing: {
-                    self.answered = .checkpoint_unusable;
-                    break :missing .checkpoint_missing;
-                },
-                error.BlobMismatch => mismatch: {
-                    self.answered = .checkpoint_unusable;
-                    break :mismatch .checkpoint_mismatch;
-                },
-                else => .checkpoint_io,
-            } };
-            defer source.deinit();
-            var restored = agent_session.restore(self.runtime, .{
-                .session = options,
-                .checkpoint_limits = self.checkpoint_limits,
-                .source = .{ .context = &source, .read_fn = readCheckpoint },
-                .expectation = .{
-                    .logical_session_id = checkpoint.session.logical_session_id,
-                    .checkpoint_generation = checkpoint.blob.generation,
-                    .last_run_id = checkpoint.session.last_run_id,
-                    .last_compact_id = checkpoint.session.last_compact_id,
-                    .told = if (checkpoint.session.told) |told| .{ .last_run_id = told.last_run_id, .last_compact_id = told.last_compact_id } else null,
-                    .message_count = checkpoint.session.message_count,
-                    .model = checkpoint.session.model,
-                    .revoke_session_grants = self.attempt.last_live_profile_run_id > checkpoint.session.last_run_id,
-                },
-            }) catch |err| return self.refused(err);
-            report = restored.report;
-            break :restored restored.takeBinding();
-        } else agent_session.Binding.open(self.runtime, options) catch |err| return self.refused(err);
+        var binding = switch (self.openSession(options, &report)) {
+            .binding => |value| value,
+            .failure => |reason| return .{ .failure = reason },
+            .refused => |err| opened: {
+                // Connectors that changed a moment ago do not keep a Session
+                // from opening: it opens without them, as a Task is created
+                // without them, and its next Run brings what there is then.
+                switch (err) {
+                    error.McpNotRefreshed, error.InvalidMcpSelection, error.StaleMcpSelection => {},
+                    else => return self.refused(err),
+                }
+                if (options.mcp_selection == null) return self.refused(err);
+                self.mcp_dropped = true;
+                var without = options;
+                without.mcp_selection = null;
+                break :opened switch (self.openSession(without, &report)) {
+                    .binding => |value| value,
+                    .failure => |reason| return .{ .failure = reason },
+                    .refused => |again| return self.refused(again),
+                };
+            },
+        };
         if (self.cancellation.load(.acquire)) return self.rejectCandidate(&binding, report, .cancelled);
         var access = binding.acquireAccess() catch {
             return self.rejectCandidate(&binding, report, .restore_rejected);
@@ -766,6 +757,43 @@ pub const Job = struct {
         } };
     }
 
+    /// Opens the attempt's Session: its checkpoint's Conversation, or, with
+    /// none, a new one or a saved one.
+    fn openSession(self: *Job, options: agent.SessionOpenOptions, report: *?agent.CheckpointRestoreReport) union(enum) { binding: agent_session.Binding, failure: Failure, refused: anyerror } {
+        const checkpoint = self.attempt.checkpoint orelse
+            return .{ .binding = agent_session.Binding.open(self.runtime, options) catch |err| return .{ .refused = err } };
+        var source = self.store.?.openVerified(checkpoint.blob, &self.cancellation) catch |err| return .{ .failure = switch (err) {
+            error.Cancelled => .cancelled,
+            error.BlobMissing => missing: {
+                self.answered = .checkpoint_unusable;
+                break :missing .checkpoint_missing;
+            },
+            error.BlobMismatch => mismatch: {
+                self.answered = .checkpoint_unusable;
+                break :mismatch .checkpoint_mismatch;
+            },
+            else => .checkpoint_io,
+        } };
+        defer source.deinit();
+        var restored = agent_session.restore(self.runtime, .{
+            .session = options,
+            .checkpoint_limits = self.checkpoint_limits,
+            .source = .{ .context = &source, .read_fn = readCheckpoint },
+            .expectation = .{
+                .logical_session_id = checkpoint.session.logical_session_id,
+                .checkpoint_generation = checkpoint.blob.generation,
+                .last_run_id = checkpoint.session.last_run_id,
+                .last_compact_id = checkpoint.session.last_compact_id,
+                .told = if (checkpoint.session.told) |told| .{ .last_run_id = told.last_run_id, .last_compact_id = told.last_compact_id } else null,
+                .message_count = checkpoint.session.message_count,
+                .model = checkpoint.session.model,
+                .revoke_session_grants = self.attempt.last_live_profile_run_id > checkpoint.session.last_run_id,
+            },
+        }) catch |err| return .{ .refused = err };
+        report.* = restored.report;
+        return .{ .binding = restored.takeBinding() };
+    }
+
     fn refused(self: *Job, err: anyerror) Outcome {
         self.answered = sharing.facts.answerOf(err);
         self.declined = .of(self.attempt.saved_session, err);
@@ -796,12 +824,6 @@ fn readCheckpoint(context: ?*anyopaque, destination: []u8) agent.CheckpointSourc
 
 fn mapRestoreError(err: anyerror) Failure {
     return switch (err) {
-        error.McpRefreshInProgress => .runtime_busy,
-        error.McpNotRefreshed,
-        error.StaleMcpSelection,
-        error.InvalidMcpSelection,
-        error.McpCatalogBindingMismatch,
-        => .runtime_refresh_required,
         error.RuntimeShuttingDown => .runtime_unavailable,
         error.SessionCapacity => .session_capacity,
         else => .restore_rejected,
@@ -809,18 +831,6 @@ fn mapRestoreError(err: anyerror) Failure {
 }
 
 test "restore Runtime serialization failures remain retryable job outcomes" {
-    try std.testing.expectEqual(
-        Failure.runtime_refresh_required,
-        mapRestoreError(error.McpNotRefreshed),
-    );
-    try std.testing.expectEqual(
-        Failure.runtime_refresh_required,
-        mapRestoreError(error.StaleMcpSelection),
-    );
-    try std.testing.expectEqual(
-        Failure.runtime_busy,
-        mapRestoreError(error.McpRefreshInProgress),
-    );
     try std.testing.expectEqual(
         Failure.runtime_unavailable,
         mapRestoreError(error.RuntimeShuttingDown),
@@ -843,7 +853,6 @@ test "a restore whose skills cannot be borrowed refuses instead of reopening wit
         },
         .skill = inputs,
         .mcp = null,
-        .mcp_catalog_generation = null,
     };
 
     // `run` turns this into `.{ .failure = .runtime_unavailable }`, which is

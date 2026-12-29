@@ -4,7 +4,7 @@
 
 本文定义 Foundation 的 Storage 服务族：SQL 合同与直接 SQLite backend。它是能原样搬到另一个应用的基础服务，只提供无业务语义的 SQL、事务、迁移和数据库生命周期；依赖上不依赖任何业务 owner，数据库实例由 Application 创建、管理生命周期并以借用 capability 注入使用方。基础能力本身不批准迁移或接入任何 Product 数据，每个使用方都须显式完成 owner composition。
 
-Foundation 的定位与依赖规则见[高层架构](architecture.md)，源码 owner 见[工程结构与所有权](project-structure.md)，验证责任见[验证规范](validation.md)。
+Foundation 的定位与依赖规则见[高层架构](architecture.md#8-源码放在哪里)，验证责任见[验证规范](validation.md)。
 
 ## 1. 决策与范围
 

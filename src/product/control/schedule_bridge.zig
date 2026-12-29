@@ -34,7 +34,10 @@ pub const ScheduleAuthority = struct {
 
     pub fn binding(self: *const ScheduleAuthority) product_schedule.ExecutionBinding {
         return .{
-            .available = !self.control.shutting_down and self.control.skill.identitySourceTrusted(),
+            // While the automatic root is looked for, what is due waits: that
+            // nobody knows yet changes no plan.
+            .available = !self.control.shutting_down and self.control.skill.identitySourceTrusted() and
+                !self.control.workspace.automaticRootChecking(),
             .automatic_workspace_available = self.control.automaticWorkspacesAvailable(),
             .context = self,
             .admit_fn = admit,

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { toolFailure } from "../frontend/src/features/tasks/tool-failure.ts";
 import { translate } from "../frontend/src/i18n/runtime.ts";
+import { failedAnswer } from "./test-support/run-tools-fixture.mjs";
 
 // A failed step as its Tool record says, with the result the tool wrote.
 function failed(name, content, values = {}) {
@@ -30,6 +31,9 @@ function failed(name, content, values = {}) {
     ...values,
   };
 }
+/** The same for a Host tool, whose answer comes in AgentCore's envelope. */
+const answered = (name, answer, values) =>
+  failed(name, "", { ...failedAnswer(answer), ...values });
 const kinds = {
   ViewImage: "view_image",
   GenerateImage: "generate_image",
@@ -113,8 +117,9 @@ test("ViewImage says why it could not view an image", () => {
   );
 });
 
-test("a generation says the reason its result names, a plain failure without one, and stopped when cancelled", () => {
-  const says = (result) => row(failed("GenerateImage", JSON.stringify(result)));
+test("a generation says the reason its result names, a plain failure without one, and stopped when its turn was", () => {
+  const says = (result) =>
+    row(answered("GenerateImage", JSON.stringify(result)));
   assert.equal(
     says({ status: "provider_rejected", reason: "insufficient_balance" }),
     "余额不足",
@@ -129,9 +134,13 @@ test("a generation says the reason its result names, a plain failure without one
     "生成失败",
   );
   assert.equal(says({ status: "cancelled" }), "已停止");
+  // The Host gives a reason for every unknown outcome but a stopped one's.
+  for (const name of ["GenerateImage", "GenerateVideo", "GenerateAudio"])
+    assert.equal(row(answered(name, '{"status":"outcome_unknown"}')), "已停止");
+  assert.equal(says({ status: "outcome_unknown", reason: "new" }), "生成失败");
   assert.equal(
     row(
-      failed(
+      answered(
         "GenerateVideo",
         '{"status":"provider_rejected","reason":"quota_exhausted"}',
       ),
@@ -139,7 +148,7 @@ test("a generation says the reason its result names, a plain failure without one
     "授权额度已用完",
   );
   // A video the Host would not submit after one whose outcome is unknown.
-  const unsent = failed(
+  const unsent = answered(
     "GenerateVideo",
     '{"status":"not_sent","reason":"previous_outcome_unknown"}',
   );
@@ -148,7 +157,7 @@ test("a generation says the reason its result names, a plain failure without one
     row(unsent, "en-US"),
     "Not sent: the previous video's outcome is unknown",
   );
-  const unspoken = failed(
+  const unspoken = answered(
     "GenerateAudio",
     '{"status":"not_sent","reason":"previous_outcome_unknown"}',
   );
@@ -158,7 +167,7 @@ test("a generation says the reason its result names, a plain failure without one
     "Not sent: the previous audio's outcome is unknown",
   );
   assert.equal(
-    row(failed("GenerateAudio", '{"status":"download_failed"}')),
+    row(answered("GenerateAudio", '{"status":"download_failed"}')),
     "生成失败",
   );
 });
@@ -179,10 +188,10 @@ test("other Host tools say a plain failure, stopped when cancelled, and nothing 
     ],
     ["LoadPythonRuntime", '{"status":"unavailable"}'],
   ])
-    assert.equal(row(failed(name, content)), "失败", name);
+    assert.equal(row(answered(name, content)), "失败", name);
   assert.equal(
     row(
-      failed(
+      answered(
         "ReadOffice",
         '{"status":"cancelled","message":"The read was cancelled."}',
       ),
@@ -190,7 +199,7 @@ test("other Host tools say a plain failure, stopped when cancelled, and nothing 
     "已停止",
   );
   // The step's own line already gives the Host's reason for a refusal.
-  const refused = failed(
+  const refused = answered(
     "ManageScheduledTasks",
     '{"status":"refused","reason":"limit_reached","message":"MetaWork already keeps 16 scheduled tasks"}',
     {

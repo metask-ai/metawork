@@ -76,7 +76,7 @@ pub const SettingsState = enum {
     unreadable,
 };
 
-/// On when the user made no readable choice (docs/requirements.md, 记忆).
+/// On when the user made no readable choice (docs/product-architecture.md §4.8).
 pub const default_enabled = true;
 
 pub const SaveOutcome = union(enum) {

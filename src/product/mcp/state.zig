@@ -575,6 +575,8 @@ pub fn mcpMembershipKeeps(servers: []const mcp_configuration.ServerWire, tool: M
 
 pub const RefreshCause = enum { user, ttl_expired, catalog_blocked, after_apply, retry, connection_lost };
 
+pub const RefreshPauseReason = enum { consecutive_failures, apply_outcome_unknown };
+
 /// AgentCore retired this member's connection after a FATAL exchange and only
 /// a catalog refresh opens a replacement. Kept until a refresh that opened its
 /// connections after the loss shows the server healthy, or the member leaves
@@ -593,13 +595,30 @@ pub const ConnectionLoss = struct {
     /// Reconnection refreshes that ended without the server healthy.
     attempts: u8 = 0,
     next_attempt_ms: ?u64 = null,
-    /// Every attempt failed. Only a user refresh reconnects on its own
-    /// again; any later refresh that finds the server healthy still ends it.
+    /// Monotonic timestamp (ms) when the last reconnection attempt ended,
+    /// used to enforce the cooldown ladder after exhaustion.
+    last_attempt_ended_ms: ?u64 = null,
+    /// Consecutive failed cooldown retries after exhaustion (0 -> 1m, 1 -> 5m, >=2 -> 15m).
+    cooldown_failures: u8 = 0,
+    /// Every attempt failed. Timer-driven reconnection stops; user activity
+    /// (foreground return or task/message entry) may trigger a single cooldown
+    /// retry, and any later refresh that finds the server healthy still ends it.
     exhausted: bool = false,
 
     /// Immediately, then these waits after each failed attempt.
     pub const retry_delays_ms = [_]u64{ 5_000, 30_000, 120_000, 300_000 };
     pub const max_attempts: u8 = retry_delays_ms.len + 1;
+    /// Cooldown ladder after exhaustion or consecutive_failures catalog pause:
+    /// 1m -> 5m -> 15m, remaining at 15m until recovery or explicit user refresh.
+    pub const cooldown_delays_ms = [_]u64{
+        1 * std.time.ms_per_min,
+        5 * std.time.ms_per_min,
+        15 * std.time.ms_per_min,
+    };
+
+    pub fn cooldownDelayMs(failures: u8) u64 {
+        return cooldown_delays_ms[@min(@as(usize, failures), cooldown_delays_ms.len - 1)];
+    }
 };
 
 /// The server is connected in `activation` and its catalog is still fresh:
@@ -631,10 +650,17 @@ pub const McpProductState = struct {
     refresh_not_before_ms: ?u64 = null,
     refresh_failures: u8 = 0,
     refresh_paused: bool = false,
+    refresh_pause_reason: ?RefreshPauseReason = null,
+    refresh_pause_cooldown_ended_ms: ?u64 = null,
+    refresh_pause_cooldown_failures: u8 = 0,
     refresh_visible: bool = false,
     refresh_schedule_failed: bool = false,
     connection_test: ?McpConnectionTest = null,
     process_observations: std.ArrayList(mcp_configuration.ProcessObservation) = .empty,
+    close_warning_server_id: ?[]u8 = null,
+    close_warning_source: [32]u8 = @splat(0),
+    close_warning_attempt: u64 = 0,
+    close_warning_serial: u64 = 0,
     configuration_apply_state: McpConfigurationApplyState = .idle,
     apply_target: ?mcp_configuration.RuntimeApplyTarget = null,
     runtime_uncertain: bool = false,
@@ -677,6 +703,7 @@ pub const McpProductState = struct {
     pub fn deinit(self: *McpProductState) void {
         for (self.process_observations.items) |value| self.preparation.allocator.free(value.server_id);
         self.process_observations.deinit(self.preparation.allocator);
+        if (self.close_warning_server_id) |id| self.preparation.allocator.free(id);
         for (self.task_references.items) |*reference| reference.deinit();
         self.task_references.deinit(self.preparation.allocator);
         if (self.authorization_operation) |*operation|

@@ -932,6 +932,34 @@ test "XLSX marks hidden rows and columns and lists them in the overview" {
     try std.testing.expect(field(many, "hiddenColumnsTruncated").?.bool);
 }
 
+/// The same package, with its relationships and content types each starting
+/// with a UTF-8 byte order mark, as some writers save them.
+fn withByteOrderMarks(a: Allocator, package: []const u8) ![]u8 {
+    var entries: std.ArrayList(Entry) = .empty;
+    var rest = package;
+    while (std.mem.startsWith(u8, rest, &std.zip.local_file_header_sig)) {
+        const size = std.mem.readInt(u32, rest[18..22], .little);
+        const name = rest[30..][0..std.mem.readInt(u16, rest[26..28], .little)];
+        const data = rest[30 + name.len ..][0..size];
+        const marked = eq(u8, name, "_rels/.rels") or eq(u8, name, "[Content_Types].xml");
+        try entries.append(a, .{ .name = name, .data = if (marked) try std.mem.concat(a, u8, &.{ "\xef\xbb\xbf", data }) else data });
+        rest = rest[30 + name.len + size ..];
+    }
+    return zip(a, entries.items);
+}
+
+test "ReadOffice reads packages whose metadata starts with a byte order mark" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.a();
+    try f.put("a.xlsx", try withByteOrderMarks(a, try selectionBook(a)));
+    try std.testing.expectEqualStrings("A1", cell(rowsOf(blocks(try f.page(.{ .path = "a.xlsx" }))[0])[0], "A").?);
+    try f.put("a.docx", try withByteOrderMarks(a, try docx(a, try wp(a, "正文"), null)));
+    try std.testing.expectEqualStrings("正文", field(field(try f.page(.{ .path = "a.docx" }), "items").?.array.items[0], "t").?.string);
+    try f.put("a.pptx", try withByteOrderMarks(a, try deckOne(a)));
+    try std.testing.expectEqualStrings("季度汇报", field(field(try f.page(.{ .path = "a.pptx" }), "slides").?.array.items[0], "title").?.string);
+}
+
 test "ReadOffice names password-protected files, macro-enabled packages and missing content types" {
     var f = Fixture.init();
     defer f.deinit();

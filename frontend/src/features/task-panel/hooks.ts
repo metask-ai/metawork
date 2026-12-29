@@ -4,7 +4,6 @@ import type {
   AppSnapshot,
   FileActionState,
   FilePreviewLoadOptions,
-  FileReferenceView,
   FileTarget,
   TaskView,
 } from "../../contracts/contracts.ts";
@@ -23,15 +22,13 @@ import type {
   ChangedFile,
   RunFileChange,
 } from "../../stores/file-change-groups.ts";
-import { findRunFileReference } from "../../stores/run-file-references.ts";
 import { sidePanelFocusReturnTarget } from "./focus-return.ts";
 import { webPageAddress } from "./web-page-address.ts";
 import {
   createTaskPanelOutputsTab,
-  createTaskPanelPreviewTab,
   createTaskPanelReviewTab,
   createTaskPanelWorkspaceTab,
-  htmlFileTab,
+  pageFileTab,
   taskPanelFileTarget,
   type TaskPanelFileTab,
   type TaskPanelTab,
@@ -59,9 +56,8 @@ type TaskPanelHost = {
 
 /** The file a tab shows, whose menu its button opens. */
 export function taskPanelFile(tab: TaskPanelTab): MenuFile | null {
-  const target = taskPanelFileTarget(tab);
-  return target && "displayPath" in tab
-    ? { target, displayPath: tab.displayPath }
+  return tab.kind === "workspace"
+    ? { target: taskPanelFileTarget(tab), displayPath: tab.displayPath }
     : null;
 }
 
@@ -71,8 +67,6 @@ export type TaskPanelInput = {
   /** The Task the App shows, and its id, while it shows one. */
   activeTask: TaskView | null;
   activeTaskId: string | null;
-  /** Keeps a Run's history read while a tab shows that Run. */
-  retainHistory(taskId: string, runId: string): void;
 };
 
 /**
@@ -91,7 +85,6 @@ export function useTaskPanel({
   snapshot,
   activeTask,
   activeTaskId,
-  retainHistory,
 }: TaskPanelInput) {
   const client: TaskPanelHost = useHostClient();
   const { generation, ready, viewSyncFailed, unavailable } = useHostSession();
@@ -120,46 +113,14 @@ export function useTaskPanel({
       });
     });
   }
-  function openFilePreview(
-    taskId: string,
-    runId: string,
-    reference: FileReferenceView,
-    opener: HTMLButtonElement,
-  ) {
-    const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
-    const run = task?.runs.find((candidate) => candidate.id === runId);
-    if (!task || !run || activeTaskIdRef.current !== taskId) return;
-    // The reference may come from a Tool page rather than the snapshot; the
-    // Host resolves it within this Task and Run either way.
-    openReference(
-      taskId,
-      runId,
-      findRunFileReference(run, reference.id) ?? reference,
-      opener,
-    );
-  }
-  function openReference(
-    taskId: string,
-    runId: string,
-    selected: FileReferenceView,
-    opener: HTMLButtonElement,
-  ) {
-    const tab = createTaskPanelPreviewTab(taskId, runId, selected);
-    setOpen(true);
-    openers.current.set(tab.tabId, opener);
-    retainHistory(taskId, runId);
-    target.openPreview(taskId, runId, selected);
-    showFile(tab);
-    focusTab(tab.tabId);
-  }
   /**
-   * Shows a file in its tab as the result it is: an HTML file as a web page,
-   * any other as its preview. Either way it is read now.
+   * Shows a file in its tab as the result it is: an HTML file or a PDF in a
+   * page, any other as its preview. Either way it is read now.
    */
   function showFile(tab: TaskPanelFileTab) {
     views.showResult(tab.tabId);
-    if (htmlFileTab(tab) && webPagesAvailable)
-      webPages.openFile(tab.tabId, taskPanelFileTarget(tab)!, tab.displayPath);
+    if (pageFileTab(tab) && webPagesAvailable)
+      webPages.openFile(tab.tabId, taskPanelFileTarget(tab), tab.displayPath);
     else previews.open(tab);
   }
   /** Shows the source of an HTML file. It opens no web page. */
@@ -169,7 +130,7 @@ export function useTaskPanel({
   }
   function refreshPreview() {
     const active = target.activeTab;
-    if (active && "displayPath" in active) previews.open(active);
+    if (active?.kind === "workspace") previews.open(active);
   }
   /**
    * Opens the review at a turn of the Task, and at one of its files if given.
@@ -242,7 +203,7 @@ export function useTaskPanel({
     () =>
       new Set(
         target.session.tabs.flatMap((tab) =>
-          "displayPath" in tab ? [tab.tabId] : [],
+          tab.kind === "workspace" ? [tab.tabId] : [],
         ),
       ),
     [target.session.tabs],
@@ -263,7 +224,6 @@ export function useTaskPanel({
   );
   const workspaceFilesAvailable = Boolean(
     task &&
-    task.lifecycle === "open" &&
     task.deletionStatus === "idle" &&
     workspace?.authorization === "available" &&
     !workspace.redacted &&
@@ -343,21 +303,6 @@ export function useTaskPanel({
     setOpen(true);
     openWorkspaceFile(path, opener);
   }
-  function openOutputPreview(
-    taskId: string,
-    path: string,
-    opener: HTMLButtonElement,
-    videoTarget?: Extract<FileTarget, { kind: "output" }>,
-  ) {
-    if (!videoTarget)
-      return openConversationWorkspaceFile(taskId, path, opener);
-    if (activeTaskIdRef.current !== taskId || !workspaceFilesAvailable) return;
-    const tab = target.selectTarget(videoTarget);
-    if (tab?.kind !== "output") return;
-    openers.current.set(tab.tabId, opener);
-    previews.open(tab);
-    focusTab(tab.tabId);
-  }
   /** Opens the source of an output that would otherwise show as a web page. */
   function openOutputSource(
     taskId: string,
@@ -368,7 +313,7 @@ export function useTaskPanel({
     setOpen(true);
     openWorkspaceFile(path, opener, showSource);
   }
-  // The pages of the web tabs, and of the tabs that show an HTML file. They
+  // The pages of the web tabs, and of the tabs whose file one shows. They
   // live as long as their tabs, whether or not the panel is open.
   const [webPages] = useState(() => new WebPages(client.webPages));
   const webPagesAvailable = Boolean(task && !unavailable);
@@ -563,18 +508,14 @@ export function useTaskPanel({
     /** The Task's workspace, and whether its files can be read now. */
     workspace,
     workspaceFilesAvailable,
-    /** Opens a file a Run refers to in a preview tab. */
-    openFilePreview,
     /** Opens the review of a Run's file changes, at one file if given. */
     openFileChanges,
     /** Opens the Task's outputs, for the Task it names only. */
     showOutputs(taskId: string, opener: HTMLButtonElement) {
       if (task?.id === taskId) showConversationOutputs(opener);
     },
-    /** Opens a workspace file the conversation names in a preview tab. */
+    /** Opens a workspace file the conversation or an output names in its tab. */
     openWorkspaceFile: openConversationWorkspaceFile,
-    /** A delivered video keeps its output identity while opening and refreshing. */
-    openOutputPreview,
     openOutputSource,
     /** Opens a web page in a tab, or an empty one without an address. */
     openWebPage,
@@ -582,8 +523,8 @@ export function useTaskPanel({
     /** The pages of the tabs, as the store their views read. */
     webPages,
     /**
-     * The page an HTML file's tab shows now; undefined while it shows the
-     * source, and for any other tab but a web tab.
+     * The page the tab of an HTML file or a PDF shows now; undefined while it
+     * shows the source, and for any other tab but a web tab.
      */
     webPageShown(tab: TaskPanelTab): string | undefined {
       return tab.kind === "web" ||

@@ -8,6 +8,7 @@ const file_preview = @import("product_control_file_preview");
 const product_task = @import("metawork_product_task");
 const product_workspace = @import("metawork_product_workspace");
 const product_control = @import("metawork_product_control");
+const control_ports = @import("metawork_product_control_ports");
 const models_contract = @import("metawork_product_models_contract");
 const models_ports = @import("product_models_ports");
 const mcp_configuration = @import("metawork_product_mcp").contract;
@@ -188,9 +189,11 @@ const FrozenFileDelivery = struct {
     io: std.Io,
     main_thread_id: std.Thread.Id,
     root: []u8,
+    refs: std.atomic.Value(usize) = .init(1),
     /// A Run may inspect through one delivery from two workers; only the
     /// file actions, which inspect once per delivery, read this back.
     last_error: std.atomic.Value(ErrorCode) = .init(0),
+    readings: output_file.Readings = .init(std.heap.c_allocator),
 
     fn prepare(io: std.Io, main_thread_id: std.Thread.Id, root: []const u8) ?product_task.OwnedFileDelivery {
         if (std.Thread.getCurrentId() != main_thread_id) return null;
@@ -201,7 +204,18 @@ const FrozenFileDelivery = struct {
             return null;
         };
         self.* = .{ .io = io, .main_thread_id = main_thread_id, .root = owned };
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
+        return .{
+            .input = .{ .context = self, .inspect_fn = inspect },
+            .release_fn = release,
+            .last_error_fn = lastError,
+            .stamp_fn = stamp,
+            .rename_search = .{ .retain_fn = retain, .files_of_size_fn = filesOfSize, .inode_fn = inodeOf },
+        };
+    }
+
+    fn inodeOf(context: *anyopaque, path: []const u8, facts: *const product_task.OwnedFileDelivery.Facts) ?std.Io.File.INode {
+        const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
+        return self.readings.inodeOf(self.io, path, &.{ .size_bytes = facts.size_bytes, .modified_ns = facts.modified_ns, .sha256 = facts.sha256 });
     }
 
     fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) product_task.OwnedFileDelivery.OutputStamp {
@@ -247,6 +261,7 @@ const FrozenFileDelivery = struct {
                 else => .read_failed,
             };
         } };
+        self.readings.add(self.io, path, &value);
         return .{ .verified = .{
             .size_bytes = value.size_bytes,
             .sha256 = value.sha256,
@@ -260,9 +275,60 @@ const FrozenFileDelivery = struct {
         } };
     }
 
+    fn retain(context: *anyopaque) void {
+        const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
+        _ = self.refs.fetchAdd(1, .acq_rel);
+    }
+
     fn release(context: *anyopaque) void {
         const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
-        std.debug.assert(std.Thread.getCurrentId() == self.main_thread_id);
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        self.readings.deinit();
+        std.heap.c_allocator.free(self.root);
+        std.heap.c_allocator.destroy(self);
+    }
+};
+
+/// A detached directory probe owns only its path. It cannot refer to App or
+/// the main Io, because a disconnected volume may outlive shutdown.
+const FrozenMediaWorkspaceProbe = struct {
+    root: []u8,
+    main_thread_id: std.Thread.Id,
+
+    fn prepare(context: *anyopaque, authority: product_workspace.TaskAuthority) ?control_ports.MediaWorkspaceProbe {
+        const self: *App = @ptrCast(@alignCast(context));
+        if (std.Thread.getCurrentId() != self.main_thread_id) return null;
+        const allocator = std.heap.c_allocator;
+        const root = allocator.dupe(u8, authority.canonical_root) catch return null;
+        const probe = allocator.create(FrozenMediaWorkspaceProbe) catch {
+            allocator.free(root);
+            return null;
+        };
+        probe.* = .{ .root = root, .main_thread_id = self.main_thread_id };
+        return .{ .context = probe, .check_fn = check, .release_fn = release };
+    }
+
+    fn check(context: *anyopaque) control_ports.MediaWorkspaceState {
+        const self: *FrozenMediaWorkspaceProbe = @ptrCast(@alignCast(context));
+        std.debug.assert(std.Thread.getCurrentId() != self.main_thread_id);
+        // This instance belongs to this detached thread; the global single-
+        // threaded instance explicitly does not support concurrent callers.
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        defer threaded.deinit();
+        const io = threaded.io();
+        // openRoot's inferred error set varies by target; the matching error
+        // names still have the same meaning on either platform.
+        var root = output_file.openRoot(io, self.root) catch |err| return switch (@as(anyerror, err)) {
+            error.FileNotFound, error.NetworkNotFound => .missing,
+            error.NotDir, error.InvalidWorkspaceRoot, error.SymLinkLoop, error.AccessDenied, error.PermissionDenied => .unwritable,
+            else => .unknown,
+        };
+        root.close(io);
+        return .ready;
+    }
+
+    fn release(context: *anyopaque) void {
+        const self: *FrozenMediaWorkspaceProbe = @ptrCast(@alignCast(context));
         std.heap.c_allocator.free(self.root);
         std.heap.c_allocator.destroy(self);
     }
@@ -311,6 +377,7 @@ const App = struct {
     mcp_budget: ?*mcp_platform.CatalogBudget = null,
     mcp_oauth_refresh: ?mcp_oauth_coordinator.Coordinator = null,
     mcp_candidate_turn: bool = false,
+    test_stop_mcp_closes: if (builtin.is_test) ?*const fn (std.Io) anyerror!void else void = if (builtin.is_test) null else {},
     log_deadline: ?std.Io.Clock.Timestamp = null,
     exit_reason: enum { unknown, user_quit, startup_failed } = .unknown,
     last_auto_reload_ns: ?u64 = null,
@@ -542,6 +609,8 @@ const App = struct {
             mcp_host_environment,
         );
         self.mcp_management.?.log_sink = configuration.log_sink;
+        self.mcp_management.?.host_environment.log_sink = configuration.log_sink;
+        self.mcp_management.?.host_environment.main_thread_id = self.main_thread_id;
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).attachMcpManagementHost(
             mcp_bridge_adapter.host(&self.mcp_management.?),
         );
@@ -580,6 +649,7 @@ const App = struct {
         control_storage.setAccountUnauthorizedReport(account.unauthorizedReport());
         models_management.setUnauthorizedReport(account.unauthorizedReport());
         control_storage.setFileDeliveryPreparation(.{ .context = self, .prepare_fn = prepareFileDelivery, .validate_path_fn = output_file.validatePath });
+        control_storage.setMediaWorkspaceProbePreparation(.{ .context = self, .prepare_fn = FrozenMediaWorkspaceProbe.prepare });
         control_storage.setFileEffects(self.platform.fileEffects());
         control_storage.setFileSave(self.platform.fileSave());
         control_storage.setWorkspaceRevocation(.{ .context = self, .revoke_fn = workspaceRevoked });
@@ -1016,6 +1086,9 @@ const App = struct {
 
     fn stop(context: *anyopaque, native_runtime: *native_sdk.Runtime) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context));
+        mcp_platform.beginShutdownClose(self.io);
+        defer mcp_platform.endShutdownClose();
+        if (builtin.is_test) if (self.test_stop_mcp_closes) |close_members| try close_members(self.io);
         self.recovery_dialog = null;
         self.recovery_pending = false;
         self.log_deadline = logging.deadline(self.io, execution_host.stop_grace_ms);
@@ -1039,7 +1112,10 @@ const App = struct {
         // now, and it closes last, after the execution process.
         if (self.account_started) if (self.account_coordinator) |coordinator|
             coordinator.beginShutdown();
-        if (self.control) |control| control.beginShutdown();
+        if (self.control) |control| {
+            control.revokeTurnStartWake();
+            control.beginShutdown();
+        }
         if (self.office_component) |*component| {
             if (self.control) |control| control.attachOfficeComponentJobs(null);
             component.deinit();
@@ -1100,8 +1176,8 @@ const App = struct {
         // Every file action has ended above. What is still served from the
         // Workspaces stops before the platform's services are released.
         if (self.platform.web_sites) |sites| sites.shutdown();
-        // Required-wake producers are joined above. Release the relay and
-        // platform references even if Agent shutdown reports an error.
+        // Reader wake was synchronously revoked before this relay stops.
+        // Release platform references even if Agent shutdown reports an error.
         defer self.platform.stop(native_runtime);
         // Ending the link is the execution process's shutdown: it closes
         // every Session it holds and leaves, and the host's grace period
@@ -1137,10 +1213,9 @@ const App = struct {
     }
 
     /// What is left to close once the runner returns, in the one order every
-    /// exit takes. Product Control is composed last and reads Account until
-    /// its own teardown ends, so it closes first and Account is released only
-    /// after it. True when Account left a worker running: its Runtime is
-    /// kept, and the process has to end without waiting for that thread.
+    /// exit takes. A detached file scan owns its frozen source and Io backend
+    /// until the OS call returns. If one remains after Run workers join, end
+    /// the process before run() returns and its Io backend can be released.
     fn closeAfterRunner(self: *App, account_runtime: *account_api.Runtime) bool {
         if (self.mcp_management) |*coordinator| {
             coordinator.deinit();
@@ -1152,6 +1227,7 @@ const App = struct {
         }
         const control: ?*product_control.Runtime = if (self.control_initialized) self.control_storage.? else null;
         if (control) |initialized| initialized.shutdownExecutor();
+        const rename_scan_detached = if (control) |initialized| initialized.renameScanDetached() else false;
         // Ending the link is the execution process's shutdown, and it cannot
         // fail: whatever Sessions the process held end with it.
         if (!self.agent_shutdown) {
@@ -1159,6 +1235,7 @@ const App = struct {
             if (self.late_sharing) |*late| late.shutdown();
             self.agent_shutdown = true;
         }
+        const turn_detached = if (control) |initialized| initialized.finishTurnStartAfterLink() else false;
         if (control) |initialized| {
             initialized.syncLifecycle();
             initialized.relinquishAgentSessionsAfterRuntimeShutdown();
@@ -1175,7 +1252,7 @@ const App = struct {
         if (account_runtime.detached()) return true;
         account_runtime.deinit();
         std.heap.c_allocator.destroy(account_runtime);
-        return false;
+        return rename_scan_detached or turn_detached;
     }
 
     /// Product no longer lets the Workspace at `root` be read: nothing is
@@ -1408,8 +1485,10 @@ const App = struct {
                 // Any timer may find a renewal due: the Account beat can be
                 // late, and what this timer asks for may need the result.
                 if (self.account_coordinator) |coordinator| {
+                    // A one-shot timer does not ring again: a notice that
+                    // fails is reported, and the timer still handled.
                     if (coordinator.tick()) if (self.dispatcher) |dispatcher| if (dispatcher.connectedWindow() != null)
-                        try dispatcher.emitProductChanged();
+                        dispatcher.emitProductChanged() catch |err| native_runtime.recordDispatchError(@tagName(value), err);
                     if (coordinator.ownsTimer(timer.id)) return;
                 }
                 if (timer.id == feedback_coordinator.timer_id) {
@@ -1466,11 +1545,26 @@ const App = struct {
                     }
                     return;
                 }
+                if (timer.id == app_platform.workspace_check_timer_id) {
+                    if (self.control) |control| {
+                        control.onWorkspaceCheckTimer();
+                        if (self.dispatcher) |dispatcher|
+                            try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
                 if (timer.id == app_platform.history_readback_timer_id) {
                     if (self.control) |control| {
                         control.onHistoryReadbackTimer();
                         if (self.dispatcher) |dispatcher|
                             try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
+                if (timer.id == app_platform.turn_start_timer_id) {
+                    if (self.control) |control| {
+                        control.onTurnStartTimer();
+                        if (self.dispatcher) |dispatcher| try dispatcher.emitProductChanged();
                     }
                     return;
                 }
@@ -1865,6 +1959,12 @@ fn logSecondary(io: std.Io, launch: ?logging.Launch, report: *const instance.Lau
     });
 }
 
+/// Reader completion may hold its own revocation lock. Only the Adapter's
+/// nonblocking relay is safe while a Bridge callback holds the Host lock.
+fn turnStartWake(platform: *app_platform.Adapter) @FieldType(product_control.Configuration, "turn_start_wake") {
+    return .{ .context = platform, .notify_fn = app_platform.Adapter.notifyAgentEvents };
+}
+
 pub fn run(init: std.process.Init) !void {
     // The execution half runs instead of the application. It must fork before
     // the Native SDK runner is entered, because a process that reaches the
@@ -1876,15 +1976,14 @@ pub fn run(init: std.process.Init) !void {
     var launch_report: instance.LaunchReport = .{};
     var log_arbitration_failure = true;
     errdefer |err| if (log_arbitration_failure) logSecondary(init.io, launch, &launch_report, err);
-    // Closing may leave an Account request running that no cancel reaches.
-    // What it uses lives on the heap and is not freed then, and once every
-    // other part of closing has run the process ends here: returning would
-    // wait for that thread, which may still touch what this frame held.
-    var account_detached = false;
-    defer if (account_detached) std.process.exit(0);
-    errdefer if (account_detached) std.process.exit(1);
+    // Closing may leave an Account request or a file scan in an OS call that
+    // cancellation cannot wake. Their owned sources survive close; after
+    // other cleanup the process exits here, before init.io can be torn down.
+    var background_detached = false;
+    defer if (background_detached) std.process.exit(0);
+    errdefer if (background_detached) std.process.exit(1);
     const http_engine = try std.heap.c_allocator.create(@import("metawork_http_transport").Engine);
-    defer if (!account_detached) std.heap.c_allocator.destroy(http_engine);
+    defer if (!background_detached) std.heap.c_allocator.destroy(http_engine);
     var app = App{
         .env_map = init.environ_map,
         .io = init.io,
@@ -2017,7 +2116,7 @@ pub fn run(init: std.process.Init) !void {
     }
     http_engine.init(std.heap.c_allocator, init.io);
     http_engine.log_sink = logging.sink();
-    defer if (!account_detached) http_engine.deinit();
+    defer if (!background_detached) http_engine.deinit();
     errdefer app.exit_reason = .startup_failed;
 
     // Fault capture belongs to the instance that owns the data root, and only
@@ -2186,6 +2285,11 @@ pub fn run(init: std.process.Init) !void {
             .context = &app.platform,
             .wake = app_platform.Adapter.notifyMainLoop,
         },
+        .media_probe_notifier = .{
+            .context = &app.platform,
+            .wake = app_platform.Adapter.notifyAgentEvents,
+        },
+        .turn_start_wake = turnStartWake(&app.platform),
         .directories = .{
             .canonical_user_home = paths_state.canonical_user_home,
             .product_data_root = paths_state.dataDir(),
@@ -2230,11 +2334,26 @@ pub fn run(init: std.process.Init) !void {
             .arm_after = app_platform.Adapter.armHistoryReadbackTimer,
             .cancel = app_platform.Adapter.cancelHistoryReadbackTimer,
         },
+        .turn_start_timer = .{
+            .context = &app.platform,
+            .enabled = true,
+            .arm_after = app_platform.Adapter.armTurnStartTimer,
+            .cancel = app_platform.Adapter.cancelTurnStartTimer,
+        },
         .media_fetch_timer = .{
             .context = &app.platform,
             .enabled = true,
             .arm_after = app_platform.Adapter.armMediaFetchTimer,
             .cancel = app_platform.Adapter.cancelMediaFetchTimer,
+        },
+        .workspace_checks = .{
+            .background = true,
+            .timer = .{
+                .context = &app.platform,
+                .enabled = true,
+                .arm_after = app_platform.Adapter.armWorkspaceCheckTimer,
+                .cancel = app_platform.Adapter.cancelWorkspaceCheckTimer,
+            },
         },
         .end_execution = .{ .context = &app, .end_fn = App.endExecution },
         .shared_session_timer = .{
@@ -2335,7 +2454,7 @@ pub fn run(init: std.process.Init) !void {
     // so it is released after it: Control reads Account until it is gone.
     const account_http = try std.heap.c_allocator.create(metask_http_transport.Adapter);
     account_http.* = .{ .http = http_engine };
-    defer if (!account_detached) std.heap.c_allocator.destroy(account_http);
+    defer if (!background_detached) std.heap.c_allocator.destroy(account_http);
     var account_loopback = oauth_loopback_transport.Adapter.init(init.io);
     defer account_loopback.deinit();
     const account_runtime = try std.heap.c_allocator.create(account_api.Runtime);
@@ -2351,7 +2470,7 @@ pub fn run(init: std.process.Init) !void {
         },
     );
     account_runtime.log_sink = logging.sink();
-    defer account_detached = app.closeAfterRunner(account_runtime);
+    defer background_detached = app.closeAfterRunner(account_runtime);
 
     var account_coordinator_state = account_coordinator.Coordinator.init(
         account_runtime,
@@ -2475,6 +2594,12 @@ fn readModelRatios(context: *anyopaque, read: models_contract.MenuSink(.ratio)) 
     coordinator.readModelRatios(read);
 }
 
+test "turn-start completion uses the Adapter relay, not the Host wake" {
+    var adapter = app_platform.Adapter.init(std.testing.io, std.Thread.getCurrentId());
+    const chosen = turnStartWake(&adapter).?;
+    try std.testing.expect(chosen.notify_fn == app_platform.Adapter.notifyAgentEvents);
+}
+
 test "Application remains a composition root with explicit platform limits" {
     try std.testing.expectEqual(@as(usize, 1024 * 1024), native_sdk.bridge.max_message_bytes);
     try std.testing.expectEqual(@as(usize, 8192), native_sdk.platform.max_window_event_detail_bytes);
@@ -2494,6 +2619,37 @@ test "a generated file's clock reads the system's own time and zone on a worker"
     try std.testing.expect(reading.unix_seconds >= before);
     const zone: product_control.SystemTimeZone = .{ .context = &platform, .read_fn = app_platform.Adapter.systemTimeZone };
     try std.testing.expectEqual(zone.utcOffsetSeconds(reading.unix_seconds), reading.utc_offset_seconds);
+}
+
+test "media Workspace probe distinguishes an absent root, a file, and a replacement directory" {
+    const Check = struct {
+        fn run(probe: *FrozenMediaWorkspaceProbe, result: *control_ports.MediaWorkspaceState) void {
+            result.* = FrozenMediaWorkspaceProbe.check(probe);
+        }
+        fn state(probe: *FrozenMediaWorkspaceProbe) !control_ports.MediaWorkspaceState {
+            var result: control_ports.MediaWorkspaceState = undefined;
+            (try std.Thread.spawn(.{}, @This().run, .{ probe, &result })).join();
+            return result;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });
+    defer std.testing.allocator.free(root);
+    var probe = FrozenMediaWorkspaceProbe{ .root = root, .main_thread_id = std.Thread.getCurrentId() };
+    try std.testing.expectEqual(control_ports.MediaWorkspaceState.missing, try Check.state(&probe));
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+    // The generated-videos child is absent; save will create it.
+    try std.testing.expectEqual(control_ports.MediaWorkspaceState.ready, try Check.state(&probe));
+    try tmp.dir.deleteDir(std.testing.io, "workspace");
+    const file = try tmp.dir.createFile(std.testing.io, "workspace", .{});
+    file.close(std.testing.io);
+    try std.testing.expectEqual(control_ports.MediaWorkspaceState.unwritable, try Check.state(&probe));
+    try tmp.dir.deleteFile(std.testing.io, "workspace");
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+    try std.testing.expectEqual(control_ports.MediaWorkspaceState.ready, try Check.state(&probe));
 }
 
 test "Application canonical paths test roots" {
@@ -2643,7 +2799,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
     const chosen = try chosen_dir.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(chosen);
     const own = data.fixture.paths.automaticWorkspaceSystemRoot().?;
-    for ([_][]const u8{ "report.html", "other.html", "private.json" }) |name| {
+    for ([_][]const u8{ "report.html", "other.html", "private.json", "paper.pdf" }) |name| {
         try cleanup.Site.makeFile(own, key, name);
         try chosen_dir.dir.writeFile(io, .{ .sub_path = name, .data = "kept words" });
     }
@@ -2683,7 +2839,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
         states: [8]product_control.FileActionState = undefined,
         count: usize = 0,
         /// Which pages were last told to be incomplete.
-        incomplete: [4]bool = @splat(false),
+        incomplete: [6]bool = @splat(false),
         released: [2]u64 = undefined,
         released_count: usize = 0,
         logged: std.ArrayList(u8) = .empty,
@@ -2780,7 +2936,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
         }
     };
     pages.incompleteChanged();
-    try std.testing.expectEqualSlices(bool, &.{ false, false, true, true }, &seen.incomplete);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, true }, seen.incomplete[0..4]);
     const file_url = pages.pages[1].file.?.site.url();
     Second.at(pages, "https://example.com/", false);
     try std.testing.expect(!seen.incomplete[2]);
@@ -2812,6 +2968,20 @@ test "web pages show a file only as far as its Workspace allows, and end with it
     try std.testing.expectEqual(.restricted, try Open.run(control, &seen, 5, Open.target(2, "../report.html")));
     try std.testing.expectEqual(3, harness.null_platform.webview_count);
 
+    // A PDF is given alone even from a directory served whole, and its site
+    // goes with the page. The default browser has no part in it.
+    try std.testing.expectEqual(.opened, try Open.run(control, &seen, 4, Open.target(1, "paper.pdf")));
+    try std.testing.expectEqual(200, try Seen.status(pages, 3, "paper.pdf"));
+    try std.testing.expectEqual(404, try Seen.status(pages, 3, "report.html"));
+    try std.testing.expectEqual(@as(usize, 0), Browser.url_len);
+    var paper: [web_site.max_url_bytes]u8 = undefined;
+    const paper_url = try std.fmt.bufPrint(&paper, "{s}", .{pages.pages[3].file.?.site.url()});
+    pages.host().close_fn(pages, 4);
+    try Seen.refused(paper_url);
+    // Shown again it is another opening, which ends with its Workspace.
+    try std.testing.expectEqual(.opened, try Open.run(control, &seen, 5, Open.target(1, "paper.pdf")));
+    const reopened_url = try std.fmt.bufPrint(&paper, "{s}", .{pages.pages[3].file.?.site.url()});
+
     var urls: [3][web_site.max_url_bytes]u8 = undefined;
     var served: [3][]const u8 = undefined;
     for (&urls, &served, 0..) |*buffer, *url, index| url.* = try std.fmt.bufPrint(buffer, "{s}", .{pages.pages[index].file.?.site.url()});
@@ -2819,8 +2989,9 @@ test "web pages show a file only as far as its Workspace allows, and end with it
     pages.navigated(.{ .window_id = 1, .label = web_pages.policies[1].label, .url = "https://example.com/", .can_go_back = true, .can_go_forward = false });
 
     try control.deleteTask(1);
-    try std.testing.expectEqualSlices(u64, &.{1}, seen.released[0..seen.released_count]);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 5 }, seen.released[0..seen.released_count]);
     try Seen.refused(served[0]);
+    try Seen.refused(reopened_url);
     try std.testing.expectEqual(200, try Seen.status(pages, 1, "report.html"));
     seen.released_count = 0;
     try control.removeWorkspace(3);
@@ -2831,7 +3002,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
 
     // The logs say that sites served and stopped, and nothing of what.
     try std.testing.expect(std.mem.indexOf(u8, seen.logged.items, "web_site.serving") != null);
-    for ([_][]const u8{ "127.0.0.1", "http", "report", "other", "private", "missing", "incomplete", key, std.fs.path.basename(chosen) }) |secret|
+    for ([_][]const u8{ "127.0.0.1", "http", "report", "other", "private", "paper", "missing", "incomplete", key, std.fs.path.basename(chosen) }) |secret|
         try std.testing.expect(std.mem.indexOf(u8, seen.logged.items, secret) == null);
 }
 
@@ -3125,6 +3296,30 @@ test "MCP Application composition imports the startup owner" {
     std.testing.refAllDecls(mcp_management_coordinator);
 }
 
+test "MCP App stop shares its deadline across two stuck connector closes" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    const main_thread = std.Thread.getCurrentId();
+    var app: App = .{
+        .env_map = &environment,
+        .io = io,
+        .frontend_asset_root = "",
+        .main_thread_id = main_thread,
+        .automation = undefined,
+        .platform = app_platform.Adapter.init(io, main_thread),
+        .completion_transport = undefined,
+        .test_stop_mcp_closes = mcp_platform.testing.closeTwoSlow,
+    };
+    try App.stop(&app, &harness.runtime);
+    try std.testing.expect(app.exit_logged);
+}
+
 test {
     std.testing.refAllDecls(app_settings);
     std.testing.refAllDecls(config_files);
@@ -3214,87 +3409,208 @@ test "Application file delivery freezes Workspace root and keeps all file reads 
     try std.testing.expectEqual(.cancelled, work.outcome.?.failed);
 }
 
+/// A Workspace on a real disk, with what a Run read in it and what the end of
+/// the Run finds, both off the main thread as its worker does.
+const DeliveredFiles = struct {
+    const state = product_task.testing.state_module;
+    const io = std.testing.io;
+    const never: std.atomic.Value(bool) = .init(false);
+
+    tmp: std.testing.TmpDir,
+    root: []u8,
+    delivery: product_task.OwnedFileDelivery,
+    /// Each file as the Run showed it, and as it found an earlier Run's.
+    shown: std.ArrayList(agent.OutputReceipt) = .empty,
+    tracked: std.ArrayList(state.TrackedOutput) = .empty,
+
+    fn init() !DeliveredFiles {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "workspace/images");
+        try tmp.dir.createDirPath(io, "workspace/site");
+        const base = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(base);
+        const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });
+        errdefer std.testing.allocator.free(root);
+        return .{ .tmp = tmp, .root = root, .delivery = FrozenFileDelivery.prepare(io, std.Thread.getCurrentId(), root) orelse return error.OutOfMemory };
+    }
+
+    fn deinit(self: *DeliveredFiles) void {
+        self.shown.deinit(std.testing.allocator);
+        self.tracked.deinit(std.testing.allocator);
+        self.delivery.deinit();
+        std.testing.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    /// Writes files that hold their own names, and reads each.
+    fn show(self: *DeliveredFiles, comptime names: []const []const u8) !void {
+        inline for (names) |name| {
+            try self.tmp.dir.writeFile(io, .{ .sub_path = "workspace/" ++ name, .data = name });
+            try self.read(name);
+        }
+    }
+
+    fn read(self: *DeliveredFiles, comptime name: []const u8) !void {
+        const Reading = struct {
+            fn run(input: agent.FileDeliveryInput, result: *agent.FileDeliveryInspection) void {
+                result.* = input.inspect_fn(input.context, name, &never);
+            }
+        };
+        var result: agent.FileDeliveryInspection = undefined;
+        const thread = try std.Thread.spawn(.{}, Reading.run, .{ self.delivery.input, &result });
+        thread.join();
+        try self.shown.append(std.testing.allocator, try .init(@splat(1), name, result.verified));
+        try self.tracked.append(std.testing.allocator, .{ .id = @splat('1'), .locator = @constCast(name), .before = result.verified });
+    }
+
+    const Expected = []const struct { []const u8, ?[]const u8 };
+
+    /// What becomes of the files when the Run that ends showed them, and when
+    /// an earlier one did.
+    fn expect(self: *DeliveredFiles, own: Expected, earlier: Expected) !void {
+        try self.find(self.shown.items, &.{}, own);
+        try self.find(&.{}, self.tracked.items, earlier);
+    }
+
+    fn find(self: *DeliveredFiles, shown: []const agent.OutputReceipt, tracked: []const state.TrackedOutput, expected: Expected) !void {
+        const Search = struct {
+            arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
+            missing: anyerror![]const state.MissingOutputs.Entry = error.NotStarted,
+            fn run(search: *@This(), delivery: *const product_task.OwnedFileDelivery, own: []const agent.OutputReceipt, others: []const state.TrackedOutput) void {
+                search.missing = product_task.testing.execution_module.missing_outputs.find(search.arena.allocator(), delivery, own, others, &never);
+            }
+        };
+        var search: Search = .{};
+        defer search.arena.deinit();
+        const thread = try std.Thread.spawn(.{}, Search.run, .{ &search, &self.delivery, shown, tracked });
+        thread.join();
+        const missing = try search.missing;
+        errdefer for (missing) |entry| std.debug.print("{s}>{s}\n", .{ entry.path, entry.now orelse "" });
+        try std.testing.expectEqual(expected.len, missing.len);
+        for (expected, missing) |wanted, entry| {
+            try std.testing.expectEqualStrings(wanted[0], entry.path);
+            try std.testing.expectEqualStrings(wanted[1] orelse "", entry.now orelse "");
+        }
+    }
+};
+
 test "Application file delivery follows renamed outputs and gives up only what is certainly gone" {
     const io = std.testing.io;
-    const TrackedOutput = product_task.testing.state_module.TrackedOutput;
-    // What a Run's worker does, off the main thread.
-    const Work = struct {
-        delivery: *const product_task.OwnedFileDelivery,
-        path: []const u8 = "",
-        shown: []const agent.OutputReceipt = &.{},
-        tracked: []const TrackedOutput = &.{},
-        read: agent.FileDeliveryInspection = .{ .failed = .unavailable },
-        arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
-        missing: anyerror![]const product_task.testing.state_module.MissingOutputs.Entry = error.NotStarted,
-
-        const never: std.atomic.Value(bool) = .init(false);
-        fn check(self: *@This()) void {
-            if (self.path.len != 0) self.read = self.delivery.input.inspect_fn(self.delivery.input.context, self.path, &never);
-            self.missing = product_task.testing.execution_module.missing_outputs.find(self.arena.allocator(), self.delivery, self.shown, self.tracked, &never);
-        }
-        fn execute(self: *@This()) !void {
-            const thread = try std.Thread.spawn(.{}, check, .{self});
-            thread.join();
-        }
-        fn expect(self: *@This(), expected: []const struct { []const u8, ?[]const u8 }) !void {
-            try self.execute();
-            defer _ = self.arena.reset(.free_all);
-            const missing = try self.missing;
-            try std.testing.expectEqual(expected.len, missing.len);
-            for (expected, missing) |wanted, entry| {
-                try std.testing.expectEqualStrings(wanted[0], entry.path);
-                try std.testing.expectEqualStrings(wanted[1] orelse "", entry.now orelse "");
-            }
-        }
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "workspace/images");
-    try tmp.dir.createDirPath(io, "workspace/site");
-    const base = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(base);
-    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });
-    defer std.testing.allocator.free(root);
-    var delivery = FrozenFileDelivery.prepare(io, std.Thread.getCurrentId(), root).?;
-    defer delivery.deinit();
-
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    const dir = files.tmp.dir;
     // Two pictures of one size, and a document in the Workspace itself.
-    const names = [_][]const u8{ "images/one.png", "images/two.png", "report.docx" };
-    var shown: [names.len]agent.OutputReceipt = undefined;
-    var tracked: [names.len]TrackedOutput = undefined;
-    for (names, &shown, &tracked) |name, *receipt, *output| {
-        var path: [64]u8 = undefined;
-        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&path, "workspace/{s}", .{name}), .data = name });
-        var reading: Work = .{ .delivery = &delivery, .path = name };
-        try reading.execute();
-        defer reading.arena.deinit();
-        receipt.* = try .init(@splat(1), name, reading.read.verified);
-        output.* = .{ .id = @splat('1'), .locator = @constCast(name), .recorded = .{ .size_bytes = receipt.size_bytes, .sha256 = receipt.sha256 } };
-    }
-    var turn: Work = .{ .delivery = &delivery, .shown = &shown };
-    var later: Work = .{ .delivery = &delivery, .tracked = &tracked };
-    try turn.expect(&.{});
-    try later.expect(&.{});
+    try files.show(&.{ "images/one.png", "images/two.png", "report.docx" });
+    try files.expect(&.{}, &.{});
 
-    try tmp.dir.rename("workspace/images/two.png", tmp.dir, "workspace/images/menu.png", io);
-    try tmp.dir.rename("workspace/report.docx", tmp.dir, "workspace/年度报告.docx", io);
-    for ([_]*Work{ &turn, &later }) |work|
-        try work.expect(&.{ .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } });
+    try dir.rename("workspace/images/two.png", dir, "workspace/images/menu.png", io);
+    try dir.rename("workspace/report.docx", dir, "workspace/年度报告.docx", io);
+    const renamed: DeliveredFiles.Expected = &.{ .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } };
+    try files.expect(renamed, renamed);
 
     // Moved to another folder: the turn's own output is given up, an earlier
     // one is left as it is.
-    try tmp.dir.rename("workspace/images/one.png", tmp.dir, "workspace/site/one.png", io);
-    try turn.expect(&.{ .{ "images/one.png", null }, .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } });
-    try later.expect(&.{ .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } });
+    try dir.rename("workspace/images/one.png", dir, "workspace/site/one.png", io);
+    try files.expect(&.{ .{ "images/one.png", null }, renamed[0], renamed[1] }, renamed);
+
+    // Another Run read nothing under the old names, and follows none.
+    var other = FrozenFileDelivery.prepare(io, std.Thread.getCurrentId(), files.root).?;
+    defer other.deinit();
+    std.mem.swap(product_task.OwnedFileDelivery, &files.delivery, &other);
+    try files.expect(&.{.{ "images/one.png", null }}, &.{});
+    std.mem.swap(product_task.OwnedFileDelivery, &files.delivery, &other);
 
     // A Workspace that is not there says nothing of its files.
-    try tmp.dir.rename("workspace", tmp.dir, "elsewhere", io);
-    try turn.expect(&.{});
-    try tmp.dir.rename("elsewhere", tmp.dir, "workspace", io);
+    try dir.rename("workspace", dir, "elsewhere", io);
+    try files.expect(&.{}, &.{});
+    try dir.rename("elsewhere", dir, "workspace", io);
 
     // A folder that is gone holds none of its files.
-    try tmp.dir.deleteTree(io, "workspace/images");
-    try turn.expect(&.{ .{ "images/one.png", null }, .{ "images/two.png", null }, .{ "report.docx", "年度报告.docx" } });
+    try dir.deleteTree(io, "workspace/images");
+    try files.expect(&.{ .{ "images/one.png", null }, .{ "images/two.png", null }, .{ "report.docx", "年度报告.docx" } }, &.{.{ "report.docx", "年度报告.docx" }});
+}
+
+test "Application file delivery follows a renamed output past a copy of it" {
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    const dir = files.tmp.dir;
+    try files.show(&.{"quote.md"});
+    for ([_][]const u8{ "workspace/quote-backup.md", "workspace/quote-zero.md" }) |copy|
+        try dir.writeFile(std.testing.io, .{ .sub_path = copy, .data = "quote.md" });
+    try dir.rename("workspace/quote.md", dir, "workspace/quote-final.md", std.testing.io);
+    const renamed: DeliveredFiles.Expected = &.{.{ "quote.md", "quote-final.md" }};
+    try files.expect(renamed, renamed);
+    // The turn showed the copy, and not the file under its new name.
+    try files.read("quote-backup.md");
+    try files.expect(renamed, renamed);
+}
+
+test "Application file delivery follows a renamed output whose old name another file took" {
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    const dir = files.tmp.dir;
+    try files.show(&.{"quote.md"});
+    try dir.rename("workspace/quote.md", dir, "workspace/quote-a.md", std.testing.io);
+    try dir.writeFile(std.testing.io, .{ .sub_path = "workspace/quote.md", .data = "another client" });
+    try files.read("quote-a.md");
+    const renamed: DeliveredFiles.Expected = &.{.{ "quote.md", "quote-a.md" }};
+    try files.find(files.shown.items, &.{}, renamed);
+    try files.find(files.shown.items[1..], files.tracked.items[0..1], renamed);
+}
+
+test "Application file delivery leaves an output where it is when an edit keeps the old file as a backup" {
+    const io = std.testing.io;
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    const dir = files.tmp.dir;
+    // `sed -i.bak`: the backup has the number and the bytes that were shown.
+    try files.show(&.{"quote.md"});
+    try dir.rename("workspace/quote.md", dir, "workspace/quote.md.bak", io);
+    try dir.writeFile(io, .{ .sub_path = "workspace/quote.md", .data = "the latest" });
+    try files.expect(&.{}, &.{});
+    // Shown again, the latest is what the turn has at the path.
+    try files.read("quote.md");
+    try files.find(files.shown.items[1..], files.tracked.items[0..1], &.{});
+}
+
+test "Application file delivery does not take a copy left behind for the output" {
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    try files.show(&.{"quote.md"});
+    try files.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/quote-backup.md", .data = "quote.md" });
+    try files.tmp.dir.deleteFile(std.testing.io, "workspace/quote.md");
+    try files.expect(&.{}, &.{});
+}
+
+test "Application file delivery does not follow a file that took the place of the one it read, or its number" {
+    const io = std.testing.io;
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    const dir = files.tmp.dir;
+    try files.show(&.{ "report.docx", "images/one.png" });
+    // Saved through another file, and renamed after that. The clock may give
+    // both writes one time, and what was read of them would then be the same.
+    const first = try dir.statFile(io, "workspace/report.docx", .{});
+    {
+        const second = try dir.createFile(io, "workspace/report.tmp", .{});
+        defer second.close(io);
+        try second.writeStreamingAll(io, "report.docx");
+        try second.setTimestamps(io, .{ .modify_timestamp = .{ .new = first.mtime.addDuration(.fromSeconds(1)) } });
+    }
+    try dir.rename("workspace/report.tmp", dir, "workspace/report.docx", io);
+    try dir.rename("workspace/report.docx", dir, "workspace/final.docx", io);
+    // Some disks give the number of a deleted file to the next one.
+    try dir.deleteFile(io, "workspace/images/one.png");
+    try dir.writeFile(io, .{ .sub_path = "workspace/images/new.png", .data = "images/two.png" });
+    try files.expect(&.{.{ "images/one.png", null }}, &.{});
+    // Shown again after it was saved, the file it is now is known.
+    try dir.rename("workspace/final.docx", dir, "workspace/report.docx", io);
+    try files.read("report.docx");
+    try dir.rename("workspace/report.docx", dir, "workspace/final.docx", io);
+    const again: DeliveredFiles.Expected = &.{.{ "report.docx", "final.docx" }};
+    try files.find(files.shown.items[2..], &.{}, again);
+    try files.find(&.{}, files.tracked.items[2..], again);
 }
 
 // Compiled only by the explicit account-evaluation build entry.
@@ -3335,7 +3651,6 @@ test "main-loop wake consumes catalog completion and fairly schedules MCP recove
     const fixture = @import("lifecycle_fixture");
     fixture.fake_core.reset();
     const mcp = @import("metawork_product_mcp");
-    const control_ports = @import("metawork_product_control_ports");
     const Effects = struct {
         now_ms: u64 = 0,
         maintenances: usize = 0,
@@ -3706,11 +4021,11 @@ test "Renderer error reports before connect reach ui.log with bounded repeats an
     var bad_window = source;
     bad_window.window_id += 1;
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(first, bad_window, &response), "handler_failed") != null);
-    const unsafe = prefix ++ "{\"kind\":\"error\",\"name\":\"SyntaxError\",\"message\":\"private-log-sentinel\",\"messageBytes\":20,\"location\":null}}";
+    const unsafe = prefix ++ "{\"kind\":\"error\",\"name\":\"SyntaxError\",\"message\":\"private-log-sentinel\",\"messageBytes\":20,\"location\":null,\"taskId\":null}}";
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(unsafe, source, &response), "handler_failed") != null);
     for (0..22) |line| {
         var buf: [512]u8 = undefined;
-        const request = try std.fmt.bufPrint(&buf, "{s}{{\"kind\":\"render\",\"name\":\"TypeError\",\"message\":null,\"messageBytes\":10,\"location\":{{\"file\":\"main\",\"line\":{d},\"column\":1}}}}}}", .{ prefix, line });
+        const request = try std.fmt.bufPrint(&buf, "{s}{{\"kind\":\"render\",\"name\":\"TypeError\",\"message\":null,\"messageBytes\":10,\"location\":{{\"file\":\"main\",\"line\":{d},\"column\":1}},\"taskId\":null}}}}", .{ prefix, line });
         try std.testing.expect(std.mem.indexOf(u8, native.dispatch(request, source, &response), "\"ok\":true") != null);
     }
     // The worker can already write every first occurrence while the Bridge
@@ -3721,9 +4036,17 @@ test "Renderer error reports before connect reach ui.log with bounded repeats an
     try std.testing.expectEqual(20, std.mem.count(u8, early_log, "\"event\":\"renderer.error\""));
     Host.now_ns += std.time.ns_per_min;
     try std.testing.expect(!dispatcher.onTimer(Host.timer_id));
-    const owned = prefix ++ "{\"kind\":\"unhandledrejection\",\"name\":\"BridgeCommandTimeoutError\",\"message\":\"" ++ "a" ** 511 ++ "\",\"messageBytes\":514,\"location\":null}}";
+    const owned = prefix ++ "{\"kind\":\"unhandledrejection\",\"name\":\"BridgeCommandTimeoutError\",\"message\":\"" ++ "a" ** 511 ++ "\",\"messageBytes\":514,\"location\":null,\"taskId\":null}}";
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(owned, source, &response), "\"ok\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, native.dispatch(owned, source, &response), "\"ok\":true") != null);
+    // Two Tasks refused at the same place are told apart; again, one is counted.
+    for ([_][]const u8{ "160", "137", "160" }) |task_id| {
+        var buf: [512]u8 = undefined;
+        const refused = try std.fmt.bufPrint(&buf, "{s}{{\"kind\":\"error\",\"name\":\"TaskDetailContractError\",\"message\":\"$.taskPage.task: rule\",\"messageBytes\":21,\"location\":null,\"taskId\":\"{s}\"}}}}", .{ prefix, task_id });
+        try std.testing.expect(std.mem.indexOf(u8, native.dispatch(refused, source, &response), "\"ok\":true") != null);
+    }
+    const unnamed = prefix ++ "{\"kind\":\"error\",\"name\":\"TaskDetailContractError\",\"message\":null,\"messageBytes\":21,\"location\":null,\"taskId\":\"a title\"}}";
+    try std.testing.expect(std.mem.indexOf(u8, native.dispatch(unnamed, source, &response), "handler_failed") != null);
     dispatcher.stopIngress();
     _ = logging.flush(logging.deadline(io, 2000));
     try scanBridgeLogs(path, "--renderer");

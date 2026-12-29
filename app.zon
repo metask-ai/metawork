@@ -4,7 +4,7 @@
     .display_name = "MetaWork",
     .description = "A native workbench for structured agent sessions.",
     .publisher = "Hangzhou Yuan Renwu Technology Co., Ltd.",
-    .version = "0.3.11",
+    .version = "0.3.12",
     .minimum_os_version = .{ .macos = "13.0" },
     // Lets the Task panel's web pages load http sites; nothing else may.
     .info_plist = .{ .macos = "packaging/macos/Info.plist" },
@@ -195,6 +195,7 @@
             .{ .name = "metawork.tasks.interruptWithInput", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.withdrawInput", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.stopInput", .origins = .{"zero://app"} },
+            .{ .name = "metawork.tasks.answerTurnStart", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.deleteInput", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.recover", .origins = .{"zero://app"} },
             .{ .name = "metawork.execution.restart", .origins = .{"zero://app"} },

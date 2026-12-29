@@ -8,8 +8,6 @@ const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 
 pub const digest_bytes = std.crypto.hash.sha2.Sha256.digest_length;
-pub const max_task_directories: usize = 4096;
-pub const max_blobs_per_task: usize = 16 * 1024;
 const lock_file_name = ".file-change-store.lock";
 
 pub const Error = error{
@@ -227,78 +225,69 @@ pub const FileStore = struct {
     /// Deletes what no reference names, only in directories numbered from
     /// `owned_floor` up: lower ones belong to an earlier history. The
     /// directories of `held_tasks` are referenced whole: their history
-    /// holds those Tasks without knowing which blobs they use.
+    /// holds those Tasks without knowing which blobs they use. It goes by
+    /// names and opens no blob, because the window waits for it and there may
+    /// be thousands. A directory it cannot clean stays for the next start
+    /// without holding up the others.
     pub fn cleanupOrphans(
         self: *FileStore,
         allocator: std.mem.Allocator,
         referenced: []const Identity,
-        max_bytes: usize,
         owned_floor: u64,
         held_tasks: []const u64,
     ) Error!void {
-        const capacity = max_task_directories * max_blobs_per_task;
-        var entries: std.ArrayList(StoredEntry) = .empty;
-        defer entries.deinit(allocator);
+        var kept: Kept = .empty;
+        defer kept.deinit(allocator);
+        try kept.ensureTotalCapacity(allocator, std.math.cast(u32, referenced.len) orelse return error.ResourceLimit);
+        for (referenced) |identity| kept.putAssumeCapacity(.of(identity), {});
         var task_ids: std.ArrayList(u64) = .empty;
         defer task_ids.deinit(allocator);
-        var root_iterable = self.root.openDir(self.io, ".", .{
-            .iterate = true,
-            .follow_symlinks = false,
-        }) catch return error.DirectoryUnavailable;
-        defer root_iterable.close(self.io);
-        var root_iterator = root_iterable.iterate();
-        var task_count: usize = 0;
-        while (root_iterator.next(self.io) catch return error.DirectoryUnavailable) |entry| {
-            if (entry.kind == .file and std.mem.eql(u8, entry.name, lock_file_name))
-                continue;
-            if (entry.kind != .directory) continue;
-            const task_id = parseTaskDirectory(entry.name) orelse continue;
-            if (task_id < owned_floor or std.mem.indexOfScalar(u64, held_tasks, task_id) != null) continue;
-            if (task_count == max_task_directories) return error.ResourceLimit;
-            task_count += 1;
-            try task_ids.append(allocator, task_id);
-            var task_dir = self.root.openDir(self.io, entry.name, .{
+        {
+            var root_iterable = self.root.openDir(self.io, ".", .{
                 .iterate = true,
                 .follow_symlinks = false,
             }) catch return error.DirectoryUnavailable;
-            defer task_dir.close(self.io);
-            var iterator = task_dir.iterate();
-            var task_entries: usize = 0;
-            while (iterator.next(self.io) catch return error.DirectoryUnavailable) |blob_entry| {
-                if (blob_entry.kind != .file) continue;
-                const stored = parseStoredEntry(
-                    self.io,
-                    task_dir,
-                    task_id,
-                    blob_entry.name,
-                    max_bytes,
-                ) catch |err| switch (err) {
-                    error.InvalidIdentity, error.ResourceLimit => continue,
-                    else => return err,
-                };
-                if (task_entries == max_blobs_per_task or
-                    entries.items.len == capacity) return error.ResourceLimit;
-                task_entries += 1;
-                try entries.append(allocator, stored);
+            defer root_iterable.close(self.io);
+            var iterator = root_iterable.iterate();
+            while (iterator.next(self.io) catch return error.DirectoryUnavailable) |entry| {
+                if (entry.kind != .directory) continue;
+                const task_id = parseTaskDirectory(entry.name) orelse continue;
+                if (task_id < owned_floor or std.mem.indexOfScalar(u64, held_tasks, task_id) != null) continue;
+                try task_ids.append(allocator, task_id);
             }
         }
-        for (entries.items) |stored| {
-            if (!stored.temporary and identityReferenced(stored.identity, referenced))
+        for (task_ids.items) |task_id| {
+            self.cleanupTaskOrphans(allocator, task_id, &kept) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 continue;
-            var task_name_storage: [32]u8 = undefined;
-            const task_name = try taskDirectoryName(
-                stored.identity.task_id,
-                &task_name_storage,
-            );
-            var task_dir = self.root.openDir(self.io, task_name, .{
-                .follow_symlinks = false,
-            }) catch return error.DirectoryUnavailable;
-            defer task_dir.close(self.io);
-            task_dir.deleteFile(self.io, stored.name()) catch return error.WriteFailed;
-            if (!syncDirectory(self.io, task_dir, null))
-                return error.PersistenceOutcomeUnknown;
+            };
+            self.deleteTaskDirectoryIfEmpty(task_id) catch {};
         }
-        for (task_ids.items) |task_id| try self.deleteTaskDirectoryIfEmpty(task_id);
+    }
+
+    fn cleanupTaskOrphans(self: *FileStore, allocator: std.mem.Allocator, task_id: u64, kept: *const Kept) Error!void {
+        var task_name_storage: [32]u8 = undefined;
+        const task_name = try taskDirectoryName(task_id, &task_name_storage);
+        // Listed before anything is deleted: an iterator may not see the rest
+        // of a directory that changes under it.
+        var orphans: std.ArrayList(BlobName) = .empty;
+        defer orphans.deinit(allocator);
+        {
+            var listed = self.root.openDir(self.io, task_name, .{ .iterate = true, .follow_symlinks = false }) catch return error.DirectoryUnavailable;
+            defer listed.close(self.io);
+            var iterator = listed.iterate();
+            while (iterator.next(self.io) catch return error.DirectoryUnavailable) |entry| {
+                if (entry.kind != .file) continue;
+                const name = BlobName.parse(task_id, entry.name) orelse continue;
+                if (name.blob) |blob| if (kept.contains(blob)) continue;
+                try orphans.append(allocator, name);
+            }
+        }
+        if (orphans.items.len == 0) return;
+        var task_dir = self.root.openDir(self.io, task_name, .{ .follow_symlinks = false }) catch return error.DirectoryUnavailable;
+        defer task_dir.close(self.io);
+        for (orphans.items) |*orphan| task_dir.deleteFile(self.io, orphan.slice()) catch return error.WriteFailed;
+        _ = syncDirectory(self.io, task_dir, null);
     }
 
     fn deleteTaskDirectoryIfEmpty(self: *FileStore, task_id: u64) Error!void {
@@ -321,14 +310,61 @@ pub const FileStore = struct {
     }
 };
 
-const StoredEntry = struct {
-    identity: Identity,
-    file_name: [160]u8,
-    file_name_len: usize,
-    temporary: bool,
+/// What a blob's place says of it, without its size: one whose content or
+/// size is wrong still belongs to the change that names it.
+const BlobKey = struct {
+    task_id: u64,
+    run_generation: u64,
+    change_order: u64,
+    digest: [digest_bytes]u8,
 
-    fn name(self: *const StoredEntry) []const u8 {
-        return self.file_name[0..self.file_name_len];
+    fn of(identity: Identity) BlobKey {
+        return .{
+            .task_id = identity.task_id,
+            .run_generation = identity.run_generation,
+            .change_order = identity.change_order,
+            .digest = identity.digest,
+        };
+    }
+};
+
+const Kept = std.AutoHashMapUnmanaged(BlobKey, void);
+
+/// The name of a file this store wrote: a blob, or a write that was
+/// interrupted.
+const BlobName = struct {
+    bytes: [160]u8 = undefined,
+    len: usize,
+    /// Null for an interrupted write, which nothing references.
+    blob: ?BlobKey,
+
+    fn slice(self: *const BlobName) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    /// Null for a name this store does not give.
+    fn parse(task_id: u64, name: []const u8) ?BlobName {
+        if (name.len > 160) return null;
+        var parsed: BlobName = .{ .len = name.len, .blob = null };
+        @memcpy(parsed.bytes[0..name.len], name);
+        const temporary = ".file-change.";
+        if (std.mem.startsWith(u8, name, temporary) and std.mem.endsWith(u8, name, ".tmp") and
+            name.len == temporary.len + 16 + ".tmp".len and
+            isLowerHex(name[temporary.len .. name.len - ".tmp".len])) return parsed;
+        if (!std.mem.endsWith(u8, name, ".diff")) return null;
+        var parts = std.mem.splitScalar(u8, name[0 .. name.len - ".diff".len], '-');
+        const run_generation = std.fmt.parseInt(u64, parts.next() orelse return null, 10) catch return null;
+        const change_order = std.fmt.parseInt(u64, parts.next() orelse return null, 10) catch return null;
+        const hex = parts.next() orelse return null;
+        if (parts.next() != null or hex.len != digest_bytes * 2 or run_generation == 0 or change_order == 0) return null;
+        var digest: [digest_bytes]u8 = undefined;
+        _ = std.fmt.hexToBytes(&digest, hex) catch return null;
+        const blob: BlobKey = .{ .task_id = task_id, .run_generation = run_generation, .change_order = change_order, .digest = digest };
+        var canonical_storage: [160]u8 = undefined;
+        const canonical = blobName(blob, &canonical_storage) catch return null;
+        if (!std.mem.eql(u8, canonical, name)) return null;
+        parsed.blob = blob;
+        return parsed;
     }
 };
 
@@ -353,92 +389,14 @@ fn parseTaskDirectory(name: []const u8) ?u64 {
     return if (std.mem.eql(u8, canonical, name)) task_id else null;
 }
 
-fn blobName(identity: Identity, storage: []u8) Error![]const u8 {
+/// `identity` is an `Identity` or a `BlobKey`.
+fn blobName(identity: anytype, storage: []u8) Error![]const u8 {
     const digest = std.fmt.bytesToHex(identity.digest, .lower);
     return std.fmt.bufPrint(storage, "{d}-{d}-{s}.diff", .{
         identity.run_generation,
         identity.change_order,
         digest,
     }) catch error.InvalidIdentity;
-}
-
-fn parseStoredEntry(
-    io: std.Io,
-    task_dir: std.Io.Dir,
-    task_id: u64,
-    name: []const u8,
-    max_bytes: usize,
-) Error!StoredEntry {
-    if (name.len > 160) return error.InvalidIdentity;
-    var file_name = [_]u8{0} ** 160;
-    @memcpy(file_name[0..name.len], name);
-    if (std.mem.startsWith(u8, name, ".file-change.") and
-        std.mem.endsWith(u8, name, ".tmp") and
-        name.len == ".file-change.".len + 16 + ".tmp".len and
-        isLowerHex(name[".file-change.".len .. name.len - ".tmp".len]))
-        return .{
-            .identity = .{
-                .task_id = task_id,
-                .run_generation = 0,
-                .change_order = 0,
-                .digest = [_]u8{0} ** digest_bytes,
-                .byte_size = 0,
-            },
-            .file_name = file_name,
-            .file_name_len = name.len,
-            .temporary = true,
-        };
-    if (!std.mem.endsWith(u8, name, ".diff")) return error.InvalidIdentity;
-    const stem = name[0 .. name.len - ".diff".len];
-    const first = std.mem.indexOfScalar(u8, stem, '-') orelse
-        return error.InvalidIdentity;
-    const second_relative = std.mem.indexOfScalar(u8, stem[first + 1 ..], '-') orelse
-        return error.InvalidIdentity;
-    const second = first + 1 + second_relative;
-    if (first == 0 or second == first + 1 or stem.len - second - 1 != digest_bytes * 2)
-        return error.InvalidIdentity;
-    const run_generation = std.fmt.parseInt(u64, stem[0..first], 10) catch
-        return error.InvalidIdentity;
-    const change_order = std.fmt.parseInt(u64, stem[first + 1 .. second], 10) catch
-        return error.InvalidIdentity;
-    var digest: [digest_bytes]u8 = undefined;
-    _ = std.fmt.hexToBytes(&digest, stem[second + 1 ..]) catch
-        return error.InvalidIdentity;
-    var file = task_dir.openFile(io, name, .{
-        .follow_symlinks = false,
-        .resolve_beneath = true,
-    }) catch return error.DirectoryUnavailable;
-    defer file.close(io);
-    const length = file.length(io) catch return error.DirectoryUnavailable;
-    const identity: Identity = .{
-        .task_id = task_id,
-        .run_generation = run_generation,
-        .change_order = change_order,
-        .digest = digest,
-        .byte_size = length,
-    };
-    try validateIdentity(identity, max_bytes);
-    var canonical_storage: [160]u8 = undefined;
-    const canonical = try blobName(identity, &canonical_storage);
-    if (!std.mem.eql(u8, canonical, name)) return error.InvalidIdentity;
-    return .{
-        .identity = identity,
-        .file_name = file_name,
-        .file_name_len = name.len,
-        .temporary = false,
-    };
-}
-
-fn identityReferenced(identity: Identity, referenced: []const Identity) bool {
-    for (referenced) |candidate| {
-        if (candidate.task_id == identity.task_id and
-            candidate.run_generation == identity.run_generation and
-            candidate.change_order == identity.change_order and
-            candidate.byte_size == identity.byte_size and
-            std.mem.eql(u8, &candidate.digest, &identity.digest))
-            return true;
-    }
-    return false;
 }
 
 fn isLowerHex(value: []const u8) bool {
@@ -556,8 +514,22 @@ test "file change store cleans only unreferenced blobs and empty task directorie
         .sub_path = "foreign-artifact.txt",
         .data = "leave me too",
     });
+    // Names decide, not sizes: a damaged blob that is referenced stays, and an
+    // unreferenced one goes however large it is.
+    const damaged = try store.put(7, 3, 1, "damaged", 1024);
+    var name_storage: [2][160]u8 = undefined;
+    const damaged_name = try blobName(damaged, &name_storage[0]);
+    var empty = damaged;
+    empty.change_order = 2;
+    const empty_name = try blobName(empty, &name_storage[1]);
+    try task_dir.writeFile(std.testing.io, .{ .sub_path = damaged_name, .data = "cut" });
+    try task_dir.writeFile(std.testing.io, .{ .sub_path = empty_name, .data = "" });
+    const interrupted = ".file-change.0123456789abcdef.tmp";
+    try task_dir.writeFile(std.testing.io, .{ .sub_path = interrupted, .data = "half" });
     task_dir.close(std.testing.io);
-    try store.cleanupOrphans(std.testing.allocator, &.{retained}, 1024, 1, &.{});
+    try store.cleanupOrphans(std.testing.allocator, &.{ retained, damaged }, 1, &.{});
+    try std.testing.expectError(error.BlobMismatch, store.verify(damaged, 1024));
+    try std.testing.expectError(error.BlobMissing, store.verify(empty, 1024));
 
     const restored = try store.readAlloc(std.testing.allocator, retained, 1024);
     defer std.testing.allocator.free(restored);
@@ -583,6 +555,7 @@ test "file change store cleans only unreferenced blobs and empty task directorie
         .{ .follow_symlinks = false },
     );
     foreign_artifact.close(std.testing.io);
+    try std.testing.expectError(error.FileNotFound, foreign_artifact_dir.statFile(std.testing.io, interrupted, .{}));
     foreign_artifact_dir.close(std.testing.io);
 }
 
@@ -604,7 +577,7 @@ test "file change store reports the highest Task number and cleans only owned, u
     try store.root.writeFile(io, .{ .sub_path = "12", .data = "not a directory" });
     try std.testing.expectEqual(@as(u64, 12), try store.highestTaskNumber());
 
-    try store.cleanupOrphans(std.testing.allocator, &.{}, 1024, 5, &.{10});
+    try store.cleanupOrphans(std.testing.allocator, &.{}, 5, &.{10});
     try store.verify(below, 1024);
     try std.testing.expectError(error.BlobMissing, store.verify(owned, 1024));
     try store.verify(held, 1024);

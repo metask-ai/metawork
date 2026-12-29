@@ -89,14 +89,21 @@ pub fn requireFileLocation(self: *const Runtime, location: file_target.Location)
         return error.RestrictedFile;
 }
 
+/// The path below `root` a Run's reference is read at, and the Renderer opens
+/// it by. Null when no read may reach it.
+pub fn referencePath(root: []const u8, kind: @FieldType(product_task.FileReference, "locator_kind"), locator: []const u8, storage: []u8) ?[]const u8 {
+    const relative = referenceRelativePath(.host, root, switch (kind) {
+        .workspace_path => .{ .relative = locator },
+        .absolute_path => .{ .absolute = locator },
+        .uri => return null,
+    }, storage) orelse return null;
+    return if (file_preview.validWorkspacePath(relative, false)) relative else null;
+}
+
 pub fn referenceLocation(self: *const Runtime, target: FileTarget.Reference, scratch: *[file_target.max_path_bytes]u8) file_target.Error!file_target.Location {
     const reference = self.task_runtime.fileReference(target.task_id, target.run_id, target.id) orelse return error.UnknownFile;
-    const relative = referenceRelativePath(.host, reference.workspace_root, switch (reference.locator_kind) {
-        .workspace_path => .{ .relative = reference.locator },
-        .absolute_path => .{ .absolute = reference.locator },
-        .uri => return error.UnsupportedFile,
-    }, scratch) orelse return error.RestrictedFile;
-    if (!file_preview.validWorkspacePath(relative, false)) return error.RestrictedFile;
+    if (reference.locator_kind == .uri) return error.UnsupportedFile;
+    const relative = referencePath(reference.workspace_root, reference.locator_kind, reference.locator, scratch) orelse return error.RestrictedFile;
     return .{
         .workspace_id = reference.workspace_id,
         .workspace_epoch = reference.workspace_epoch,
@@ -308,7 +315,7 @@ fn recordFileActionFailure(self: *const Runtime, operation: FileOperation, state
 fn filePreviewFailureLevel(state: FilePreviewState, failure: ?file_preview.Failure) ?product_log.Level {
     const value = failure orelse return null;
     return switch (state) {
-        .ready, .busy, .stale_security, .missing, .unsupported, .image_limit, .animated_image, .changing, .capacity => null,
+        .ready, .busy, .stale_security, .missing, .unsupported, .image_limit, .animated_image, .document_limit, .changing, .capacity => null,
         .restricted => if (refusedBySystem(value.err)) .@"error" else null,
         .failed => if (shuttingDown(value.err)) null else .@"error",
     };
@@ -756,11 +763,11 @@ pub const ReferenceInput = struct {
         const input: *const ReferenceInput = @ptrCast(@alignCast(context));
         return switch (use) {
             .kept => input.current(),
-            // Sending decides whether the Workspace file is still there,
-            // not the Renderer's check before the send: a resend never
-            // runs that check, and the model is pointed at this very file.
+            // Presence is checked by the turn-start reader after acceptance;
+            // this callback stays on the owner thread and only checks the
+            // current authority and reference identity.
             .sent => |task_id| input.task_id == task_id and input.current() and switch (input.source) {
-                .workspace => |file| referencedFilePresent(input.control, file.location),
+                .workspace => true,
                 .message => true,
             },
         };
@@ -844,15 +851,88 @@ pub fn beginAttachmentReference(self: *Runtime, completion: u64, id: u64, target
 /// regular file. Sending decides it, not the Renderer's check before the
 /// send: a resend never runs that check, and the model is pointed at
 /// this very file. A link or a directory in its place is not the file.
-pub fn referencedFilePresent(self: *const Runtime, location: file_target.Location) bool {
-    if (!file_preview.validWorkspacePath(location.relative, false)) return false;
-    var root = std.Io.Dir.openDirAbsolute(self.io, location.root, .{ .follow_symlinks = false }) catch return false;
-    defer root.close(self.io);
+pub const ReferenceCheck = enum { present, missing, unresolved };
+
+pub const WorkspaceReference = union(enum) { message_attachment, missing, workspace: file_target.Location };
+
+/// Borrows the current file location without touching disk. Only the turn
+/// reader may subsequently check its presence; a message attachment has no
+/// Workspace path to check.
+pub fn workspaceReference(self: *const Runtime, id: u64, task_id: u64) WorkspaceReference {
+    const source = self.attachments.draftSource(id) orelse return .missing;
+    if (source.workspace_path == null) return .message_attachment;
+    const input: *const ReferenceInput = @ptrCast(@alignCast(source.context));
+    if (input.task_id != task_id or !input.current()) return .missing;
+    return switch (input.source) {
+        .workspace => |file| .{ .workspace = file.location },
+        .message => .message_attachment,
+    };
+}
+
+/// A detached turn reader calls this with copied location bytes. Failure to
+/// open the Workspace root is unresolved: a mount can be absent for now.
+pub fn checkReferencedFile(io: std.Io, location: file_target.Location) ReferenceCheck {
+    if (!file_preview.validWorkspacePath(location.relative, false)) return .missing;
+    const root = std.Io.Dir.openDirAbsolute(io, location.root, .{ .follow_symlinks = false }) catch return .unresolved;
+    defer root.close(io);
     const separator = std.mem.lastIndexOfScalar(u8, location.relative, '/');
-    var parent = file_preview.openWorkspaceDirectory(self.io, root, if (separator) |pos| location.relative[0..pos] else "") catch return false;
-    defer parent.close(self.io);
-    const stat = parent.statFile(self.io, std.fs.path.basename(location.relative), .{ .follow_symlinks = false }) catch return false;
-    return stat.kind == .file;
+    const parent = file_preview.openWorkspaceDirectory(io, root, if (separator) |pos| location.relative[0..pos] else "") catch |err| return switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => missingIfRootReadable(io, root, location.root),
+        else => .unresolved,
+    };
+    defer parent.close(io);
+    const stat = parent.statFile(io, std.fs.path.basename(location.relative), .{ .follow_symlinks = false }) catch |err| return switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => missingIfRootReadable(io, root, location.root),
+        else => .unresolved,
+    };
+    if (!sameWorkspaceRoot(io, root, location.root)) return .unresolved;
+    return if (stat.kind == .file) .present else .missing;
+}
+
+fn missingIfRootReadable(io: std.Io, root: std.Io.Dir, path: []const u8) ReferenceCheck {
+    return if (sameWorkspaceRoot(io, root, path)) .missing else .unresolved;
+}
+
+/// An open directory handle remains valid on macOS after the path is moved.
+/// Reopen its original path and compare identities before reporting a fact
+/// about the current Workspace rather than the displaced directory.
+fn sameWorkspaceRoot(io: std.Io, original: std.Io.Dir, path: []const u8) bool {
+    const before = original.stat(io) catch return false;
+    if (before.kind != .directory) return false;
+    const current = std.Io.Dir.openDirAbsolute(io, path, .{ .follow_symlinks = false }) catch return false;
+    defer current.close(io);
+    const after = current.stat(io) catch return false;
+    return after.kind == .directory and after.inode == before.inode;
+}
+
+test "a turn checks workspace references with a typed result" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const location: file_target.Location = .{ .workspace_id = 1, .workspace_epoch = 1, .root = root, .relative = "note.txt" };
+    try std.testing.expectEqual(ReferenceCheck.missing, checkReferencedFile(std.testing.io, location));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "note.txt", .data = "hello" });
+    try std.testing.expectEqual(ReferenceCheck.present, checkReferencedFile(std.testing.io, location));
+    const disconnected: file_target.Location = .{ .workspace_id = 1, .workspace_epoch = 1, .root = "/a-workspace-root-that-is-not-open", .relative = "note.txt" };
+    try std.testing.expectEqual(ReferenceCheck.unresolved, checkReferencedFile(std.testing.io, disconnected));
+}
+
+test "a moved Workspace handle cannot prove a reference missing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const held = try std.Io.Dir.openDirAbsolute(std.testing.io, path, .{ .follow_symlinks = false });
+    defer held.close(std.testing.io);
+    tmp.dir.rename("workspace", tmp.dir, "elsewhere", std.testing.io) catch |err| {
+        if (builtin.os.tag == .windows and (err == error.AccessDenied or err == error.PermissionDenied or err == error.InUse)) return error.SkipZigTest;
+        return err;
+    };
+    try std.testing.expectEqual(ReferenceCheck.unresolved, missingIfRootReadable(std.testing.io, held, path));
+    try tmp.dir.createDir(std.testing.io, "workspace", .default_dir);
+    try std.testing.expectEqual(ReferenceCheck.unresolved, missingIfRootReadable(std.testing.io, held, path));
 }
 
 /// The Agent's file tools take absolute paths, so a referenced Workspace
@@ -1215,7 +1295,7 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
             self.preview_lane.release(taken);
             continue;
         }
-        if (state == .ready and (raw.image_info != null or raw.video or raw.audio != null)) {
+        if (state == .ready and (raw.image_info != null or raw.video or raw.audio != null or raw.document != null)) {
             if (self.projection_security_epoch == 0) state = .failed else {
                 const overlap = filePreviewCredentialOverlap(self) catch |err| {
                     recordFilePreviewFailure(self, raw.mode, raw.subject, raw.location, raw.completion_id, .failed, .{ .stage = .allocate, .err = err });
@@ -1305,21 +1385,25 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
             announcePreviewMedia(self, sink, image);
             continue;
         }
-        // Bound each drain without paying one event-loop wake per 32 KiB.
-        const end = @min(raw.content.len, image.scanned + file_preview_scan_bytes);
-        const scan_end = end + @min(image.overlap, raw.content.len - end);
-        if (self.containsKnownCredential(raw.content[image.scanned..scan_end])) {
-            self.preview_lane.release(image.taken);
-            slot.* = null;
-            sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .restricted, .content = "", .truncated = false, .redacted = false });
-            continue;
+        // An Office document is the user's own file shown on their own screen,
+        // and compressed besides: its bytes would tell nothing of its text.
+        if (raw.document == null) {
+            // Bound each drain without paying one event-loop wake per 32 KiB.
+            const end = @min(raw.content.len, image.scanned + file_preview_scan_bytes);
+            const scan_end = end + @min(image.overlap, raw.content.len - end);
+            if (self.containsKnownCredential(raw.content[image.scanned..scan_end])) {
+                self.preview_lane.release(image.taken);
+                slot.* = null;
+                sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .restricted, .content = "", .truncated = false, .redacted = false });
+                continue;
+            }
+            image.scanned = end;
+            if (end != raw.content.len) {
+                _ = self.change_notifier.notify();
+                continue;
+            }
         }
-        image.scanned = end;
-        if (end != raw.content.len) {
-            _ = self.change_notifier.notify();
-            continue;
-        }
-        // Only what passed the check reaches the disk.
+        // Any other file reaches the disk only once it passed the check.
         if (self.preview_lane.copy(image.taken)) |_| {
             image.copying = true;
         } else |err| {
@@ -1333,14 +1417,14 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
     }
 }
 
-/// Hands the copy of a checked image, video or audio file over.
+/// Hands the copy of an image, video, audio file or document over.
 fn announcePreviewMedia(self: *Runtime, sink: FilePreviewSink, image: *runtime_module.PreviewMediaSlot) void {
     const raw = image.taken.completion;
     const copy = raw.copy.?;
     var media: FilePreviewMedia = .{
         .id = raw.completion_id,
         .size_bytes = copy.size_bytes,
-        .media_type = if (raw.audio) |format| format.mediaType() else "video/mp4",
+        .media_type = if (raw.document) |document| document.mediaType() else if (raw.audio) |format| format.mediaType() else "video/mp4",
         .security_epoch = image.security_epoch,
         .version = copy.version,
     };

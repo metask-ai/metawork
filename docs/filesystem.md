@@ -2,7 +2,7 @@
 
 > 状态：Foundation `fs` 族的承诺、不承诺、失败分类、崩溃后状态与平台依据的 source of truth
 
-`fs` 族只补 std 没有、或者不能跨平台保证的文件系统能力。std 已经能完整做到的读写、列目录、取文件信息和一般的打开，不再包一层。Foundation 的定位与依赖规则见[高层架构](architecture.md)，源码 owner 见[工程结构与所有权](project-structure.md)。
+`fs` 族只补 std 没有、或者不能跨平台保证的文件系统能力。std 已经能完整做到的读写、列目录、取文件信息和一般的打开，不再包一层。Foundation 的定位与依赖规则见[高层架构](architecture.md#8-源码放在哪里)。
 
 ## 1. 范围与原则
 

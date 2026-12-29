@@ -168,6 +168,7 @@ pub const MediaJobKind = media_job.Kind;
 pub const MediaJobId = media_job.Id;
 pub const MediaJobFailure = media_job.Failure;
 pub const MediaJobFetched = media_job.Fetched;
+pub const MediaJobEvidence = media_job.DownloadEvidence;
 pub const submittedMediaJob = media_job.submitted;
 pub const fetchMediaJob = media_job.fetch;
 pub const max_media_job_file_bytes = media_job.max_file_bytes;
