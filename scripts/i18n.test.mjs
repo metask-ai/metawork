@@ -67,6 +67,21 @@ test("Metask authorization rejection tells the user to sign in again", () => {
   assert.doesNotMatch(zhCN["account.error.metask_access"], /保留/u);
 });
 
+test("account refresh failure copy states sign-out and sign-in again without assuming a single cause", () => {
+  assert.match(zhCN["account.error.refresh"], /已退出登录/u);
+  assert.match(zhCN["account.error.refresh"], /请重新登录/u);
+  assert.doesNotMatch(
+    zhCN["account.error.refresh"],
+    /没能确认|未能确认|确认结果|保护账号安全|连接中断|断网|过期|失效|撤销|移除/u,
+  );
+  assert.match(enUS["account.error.refresh"], /signed out/iu);
+  assert.match(enUS["account.error.refresh"], /sign in again/iu);
+  assert.doesNotMatch(
+    enUS["account.error.refresh"],
+    /confirm|secure|security|interrupted|disconnect|expired|revoked|removed/iu,
+  );
+});
+
 test("task counts follow locale plural rules", () => {
   assert.equal(taskCountMessageId("en-US", 1), "task.count.one");
   assert.equal(taskCountMessageId("en-US", 0), "task.count.other");
