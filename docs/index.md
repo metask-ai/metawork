@@ -13,7 +13,7 @@
 | 技能、Office、工具审批 | [技能](product-architecture.md#24-skill-authority-与本地资产)、[审批](requirements.md#55-审批与输入) | [工具](agentcore-integration.md#host-tools)、[审批界面](ui-design.md#9-审批) |
 | 定时任务、消息页 | [定时任务](product-architecture.md#23-scheduled-task)、[消息页](product-architecture.md#210-消息收件箱) | [定时协议](renderer-bridge-contract.md#定时任务)、[消息协议](renderer-bridge-contract.md#inbox-commands) |
 | 保存、删除、改数据格式 | [放哪里](data-storage.md#1-先分种类)、[改格式](data-storage.md#6-改格式) | [落盘](filesystem.md#5-落盘)、[SQL](storage-architecture.md#3-backend-neutral-sql-contract)、[过渡兼容](transition-compatibility.md#登记表) |
-| 模块归属、进程、安全、日志 | [模块归属](project-structure.md#2-稳定源码根)、[进程](architecture.md#5-部署状态与故障域) | [安全边界](architecture.md#6-安全边界)、[日志隐私](logging.md#5-隐私) |
+| 模块归属、进程、安全、日志 | [模块归属](architecture.md#8-源码放在哪里)、[进程](architecture.md#5-部署状态与故障域) | [安全边界](architecture.md#6-安全边界)、[日志隐私](logging.md#5-隐私) |
 | 升级 SDK、换依赖 | [Native SDK](architecture.md#35-native-sdk)、[AgentCore ABI](agentcore-abi-v1.md#1-范围与机器真源) | [调用与恢复](agentcore-abi-v1.md#3-调用与恢复验收) |
 | 发版、安装、应用内更新 | [发布流程](release.md#从版本提交到正式产物)、[更新](product-architecture.md#28-应用内更新) | [macOS](macos-distribution.md#正式-dmg)、[Windows](windows-distribution.md#签名边界) |
 | 选测试、判断能否交付 | [选验证入口](validation.md#按失败模式选择验证入口) | [测试归属](validation.md#测试归属)、[没验证的](validation.md#未闭合验证缺口) |
