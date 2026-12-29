@@ -26,15 +26,20 @@ import {
 const editable =
   'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
 
-/** The same as the copy shortcut, on the selection the menu was opened on. */
-function copySelection(document: Document, range: Range, text: string) {
+/** Selects what the menu was opened on, if its text is still there. */
+function selectAgain(document: Document, range: Range, text: string) {
   const selection = document.getSelection();
   // The text may have been rendered again since; what was chosen then goes.
-  if (selection && range.toString() === text) {
-    selection.removeAllRanges();
-    selection.addRange(range);
-    if (document.execCommand("copy")) return;
-  }
+  if (!selection || range.toString() !== text) return false;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  return true;
+}
+
+/** The same as the copy shortcut, on the selection the menu was opened on. */
+function copySelection(document: Document, range: Range, text: string) {
+  if (selectAgain(document, range, text) && document.execCommand("copy"))
+    return;
   void writePlainClipboard(text).catch(() => undefined);
 }
 
@@ -65,6 +70,8 @@ export function useSelectionQuoteMenu({
   const keyboardOpen = useRef(false);
   /** The Composer takes the focus from "add"; anything else gives it back. */
   const added = useRef(false);
+  /** A press beside the menu gives no selection back. */
+  const pressedOutside = useRef(false);
   const [open, setOpen] = useState(false);
   const [menu, setMenu] = useState<{
     anchor: ContextMenuAnchor;
@@ -153,10 +160,24 @@ export function useSelectionQuoteMenu({
     show(range, event.clientX, event.clientY, false);
   }
 
+  /** WebKit clears the selection as the menu takes the focus. */
+  function restoreSelection() {
+    const document = viewport.current?.ownerDocument;
+    if (!menu || !document || pressedOutside.current) return;
+    // The focus goes back first: that can clear it too.
+    window.requestAnimationFrame(() => {
+      if (document.getSelection()?.rangeCount === 0)
+        selectAgain(document, menu.range, menu.text);
+    });
+  }
+
   const element = (
     <Menu.Root
       open={open}
-      onOpenChange={setOpen}
+      onOpenChange={(next, details) => {
+        pressedOutside.current = details.reason === "outside-press";
+        setOpen(next);
+      }}
       onOpenChangeComplete={(opened) => {
         if (opened && keyboardOpen.current)
           // Let the menu register its items before focusing one.
@@ -186,13 +207,13 @@ export function useSelectionQuoteMenu({
             ref={popup}
             className="selection-quote-menu"
             aria-label={t("quote.menu")}
-            finalFocus={() =>
-              added.current
-                ? false
-                : trigger.current?.isConnected
-                  ? trigger.current
-                  : viewport.current
-            }
+            finalFocus={() => {
+              if (added.current) return false;
+              restoreSelection();
+              return trigger.current?.isConnected
+                ? trigger.current
+                : viewport.current;
+            }}
           >
             <Menu.Item
               disabled={!available || !onAddQuotes || !menu?.quotes.length}
