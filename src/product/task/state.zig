@@ -1536,8 +1536,22 @@ pub const OutputRecord = struct {
     /// before every output was read.
     digest: ?Digest,
     redacted: bool = false,
+    /// What it was called before a later Run first renamed it. A reply's text
+    /// keeps the names its Run ended with.
+    renamed: ?Renamed = null,
 
     pub const Digest = struct { size_bytes: u64, sha256: [32]u8 };
+    /// `run_id` is the Run that renamed it. `from` is owned projection bytes;
+    /// one a credential was taken out of names nothing.
+    pub const Renamed = struct { from: []u8, run_id: u64, redacted: bool = false };
+
+    /// What the output was called as a Run ended, as far as it is known: null
+    /// where that is its present name.
+    pub fn nameAsRunEnded(self: *const OutputRecord, run_id: u64) ?[]const u8 {
+        const renamed = self.renamed orelse return null;
+        if (renamed.redacted or run_id >= renamed.run_id or std.mem.eql(u8, renamed.from, self.locator)) return null;
+        return renamed.from;
+    }
 };
 
 /// A file an earlier Run delivered, as this Run left it after changing it
@@ -1715,7 +1729,8 @@ pub const RunExecution = struct {
     missing_outputs: MissingOutputs = .{},
 };
 
-/// The outputs whose files were gone from their paths when a Run ended.
+/// The outputs whose files were gone from their paths when a Run ended, or
+/// had another file in their place.
 pub const MissingOutputs = struct {
     arena: ?std.heap.ArenaAllocator = null,
     items: []const Entry = &.{},
@@ -1723,8 +1738,10 @@ pub const MissingOutputs = struct {
     recovered_ids: []const [32]u8 = &.{},
 
     /// `now` is where the same file is; null for an output of that Run whose
-    /// file is certainly nowhere it was looked for.
-    pub const Entry = struct { path: []const u8, now: ?[]const u8 };
+    /// file is certainly nowhere it was looked for. Where another file took
+    /// the path, only the records that mean the one that moved follow it:
+    /// that Run's own, or those of the Runs before it.
+    pub const Entry = struct { path: []const u8, now: ?[]const u8, of: enum { every_run, ended_run, earlier_runs } = .every_run };
 
     pub fn deinit(self: *MissingOutputs) void {
         if (self.arena) |*arena| arena.deinit();

@@ -3467,6 +3467,34 @@ test "Application file delivery follows a renamed output past a copy of it" {
     try files.expect(renamed, renamed);
 }
 
+test "Application file delivery follows a renamed output whose old name another file took" {
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    const dir = files.tmp.dir;
+    try files.show(&.{"quote.md"});
+    try dir.rename("workspace/quote.md", dir, "workspace/quote-a.md", std.testing.io);
+    try dir.writeFile(std.testing.io, .{ .sub_path = "workspace/quote.md", .data = "another client" });
+    try files.read("quote-a.md");
+    const renamed: DeliveredFiles.Expected = &.{.{ "quote.md", "quote-a.md" }};
+    try files.find(files.shown.items, &.{}, renamed);
+    try files.find(files.shown.items[1..], files.tracked.items[0..1], renamed);
+}
+
+test "Application file delivery leaves an output where it is when an edit keeps the old file as a backup" {
+    const io = std.testing.io;
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    const dir = files.tmp.dir;
+    // `sed -i.bak`: the backup has the number and the bytes that were shown.
+    try files.show(&.{"quote.md"});
+    try dir.rename("workspace/quote.md", dir, "workspace/quote.md.bak", io);
+    try dir.writeFile(io, .{ .sub_path = "workspace/quote.md", .data = "the latest" });
+    try files.expect(&.{}, &.{});
+    // Shown again, the latest is what the turn has at the path.
+    try files.read("quote.md");
+    try files.find(files.shown.items[1..], files.tracked.items[0..1], &.{});
+}
+
 test "Application file delivery does not take a copy left behind for the output" {
     var files = try DeliveredFiles.init();
     defer files.deinit();

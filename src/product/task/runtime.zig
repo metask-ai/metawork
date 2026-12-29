@@ -7511,6 +7511,7 @@ fn redactTaskProjection(
         }
         for (run.outputs.items) |*output| {
             output.redacted = effects.redact(output.locator, credential) or output.redacted;
+            if (output.renamed) |*renamed| renamed.redacted = effects.redact(renamed.from, credential) or renamed.redacted;
         }
         if (task_state.terminalPayload(run)) |terminal| {
             const mutable = @constCast(terminal);
@@ -8895,7 +8896,10 @@ pub fn deinitRun(
     for (run.file_changes) |*entry| if (entry.*) |*change|
         deinitFileChange(self, effects, change);
     if (run.file_changes.len != 0) self.allocator.free(run.file_changes);
-    for (run.outputs.items) |output| releaseProjectedSlice(self, effects, output.locator);
+    for (run.outputs.items) |output| {
+        releaseProjectedSlice(self, effects, output.locator);
+        if (output.renamed) |renamed| releaseProjectedSlice(self, effects, renamed.from);
+    }
     run.outputs.deinit(self.allocator);
     self.allocator.free(run.updated_outputs);
     run.media_jobs.deinit(self.allocator);

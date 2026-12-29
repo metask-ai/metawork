@@ -1658,7 +1658,7 @@ fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const ta
             if (std.mem.eql(u8, &value.id, &hex)) break true;
         } else false;
         const left = task_policy.leftContent(run, output).?;
-        try writeOutputRecord(writer, text, canonical.id, output, .{ .kind = left.kind, .digest = left.digest }, .{ .updated = updated }, file_open);
+        try writeOutputRecord(writer, text, canonical.id, output, .{ .kind = left.kind, .digest = left.digest }, .{ .updated = updated, .reply_path = output.nameAsRunEnded(run.id) }, file_open);
         output_count += 1;
     }
     var first_observation = output_count == 0;
@@ -1674,7 +1674,7 @@ fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const ta
         } else {
             const output = task_policy.outputByIdentity(task, id) orelse continue;
             if (!first_observation) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            try writeOutputRecord(writer, text, output.id, output, .{ .kind = output.kind, .digest = task_policy.latestOutputContent(task, output, run.id) }, .{ .updated = true, .elsewhere = true }, file_open);
+            try writeOutputRecord(writer, text, output.id, output, .{ .kind = output.kind, .digest = task_policy.latestOutputContent(task, output, run.id) }, .{ .updated = true, .elsewhere = true, .reply_path = output.nameAsRunEnded(run.id) }, file_open);
             first_observation = false;
         }
     }
@@ -1710,6 +1710,8 @@ const OutputPlacement = struct {
     updated: bool = false,
     /// An earlier Run's output listed with this Run: it has no place here.
     elsewhere: bool = false,
+    /// What the reply calls it, where a later Run renamed it.
+    reply_path: ?[]const u8 = null,
 };
 
 /// One output, whatever made it: its kind and place say how it shows. The
@@ -1726,6 +1728,10 @@ fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, o
         writer.print(",\"open\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, if (hidden) "" else output.locator);
+    if (placement.reply_path) |path| if (!hidden and !text.containsSensitive(path)) {
+        writer.writeAll(",\"replyPath\":") catch return error.SnapshotTooLarge;
+        try text.writeJson(writer, path);
+    };
     if (content.kind) |kind|
         writer.print(",\"kind\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge
     else
