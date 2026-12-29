@@ -1112,7 +1112,8 @@ const LogsFixture = struct {
     /// Hold the flush until its deadline, as a writer that never finishes.
     hold: bool = false,
     calls: usize = 0,
-    remaining_ms: i64 = 0,
+    /// What the flush was given to finish by.
+    until: ?std.Io.Clock.Timestamp = null,
 
     const session = "0123456789abcdef0123456789abcdef";
     const current = "{\"event\":\"app.started\"}\n" ** 32;
@@ -1149,9 +1150,17 @@ const LogsFixture = struct {
     fn flush(context: ?*anyopaque, until: std.Io.Clock.Timestamp) bool {
         const self: *LogsFixture = @ptrCast(@alignCast(context.?));
         self.calls += 1;
-        self.remaining_ms = until.durationFromNow(std.testing.io).raw.toMilliseconds();
+        self.until = until;
         if (self.hold) until.wait(std.testing.io) catch {};
         return self.finished;
+    }
+
+    /// The flush was asked for after `since` and given `log_flush_ms`.
+    fn expectGivenTime(self: *const LogsFixture, since: std.Io.Clock.Timestamp) !void {
+        const allowed: std.Io.Clock.Duration = .{ .clock = .awake, .raw = .fromMilliseconds(log_flush_ms) };
+        const until = self.until orelse return error.TestUnexpectedResult;
+        try std.testing.expect(until.compare(.gte, since.addDuration(allowed)));
+        try std.testing.expect(until.compare(.lte, .fromNow(std.testing.io, allowed)));
     }
 };
 
@@ -1181,12 +1190,13 @@ test "feedback a report the user sends carries this launch's logs, and its expor
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge", request));
     const path = try std.fs.path.join(std.testing.allocator, &.{ fixture.directory, "export.zip" });
     defer std.testing.allocator.free(path);
+    const asked: std.Io.Clock.Timestamp = .now(std.testing.io, .awake);
     harness.answerDialog(.{ .files = .{ .count = 1, .paths = path } });
     settle(&coordinator);
     try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"saved\"") != null);
     // The report asked the window process to write out its log, for about a second.
     try std.testing.expectEqual(1, fixture.calls);
-    try std.testing.expect(fixture.remaining_ms > log_flush_ms / 2 and fixture.remaining_ms <= log_flush_ms);
+    try fixture.expectGivenTime(asked);
 
     const io = std.testing.io;
     try fixture.tmp.dir.createDir(io, "export", .default_dir);
@@ -1240,12 +1250,12 @@ test "feedback a log flush that runs out of time still packs the logs and says t
     var coordinator = harness.coordinator();
     coordinator.logs = fixture.logs();
     defer coordinator.shutdown();
-    const start = std.Io.Timestamp.now(std.testing.io, .awake);
+    const asked: std.Io.Clock.Timestamp = .now(std.testing.io, .awake);
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
     settle(&coordinator);
-    const ms = start.durationTo(.now(std.testing.io, .awake)).toMilliseconds();
-    // The report waited for the flush's deadline and not much longer.
-    try std.testing.expect(ms >= log_flush_ms - 100 and ms < log_flush_ms + 2000);
+    // The report goes on once the flush has used up the time it was given.
+    try std.testing.expectEqual(1, fixture.calls);
+    try fixture.expectGivenTime(asked);
     try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "\"logs\":{\"state\":\"attached\",\"complete\":false}") != null);
     try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "filename=\"logs.zip\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);

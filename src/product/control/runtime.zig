@@ -33200,14 +33200,16 @@ const McpCooldownControlHarness = struct {
         try std.testing.expectEqual(@as(u8, 5), mcp_testing.state(mcp).refresh_failures);
     }
 
+    /// Until the Task takes a new Run at once: its last one is over, and the
+    /// worker has let go of its leases. It lets go after the terminal is
+    /// published, and an input sent before that waits in the queue.
     fn waitUntilTaskIdle(self: *@This(), task_id: u64) !void {
         var wait = beginTestControlWait(&self.control);
-        while (self.control.task_runtime.taskRunInProgress(task_id)) {
+        while (true) : (try wait.next()) {
             try self.control.drainAgentEvents();
-            if (!self.control.task_runtime.taskRunInProgress(task_id)) break;
-            try wait.next();
+            const task = self.control.testTask(task_id) orelse return error.TestUnexpectedResult;
+            if (!self.control.task_runtime.taskRunInProgress(task_id) and !task.runtime.worker_leases.hasLive()) return;
         }
-        try self.control.drainAgentEvents();
     }
 };
 

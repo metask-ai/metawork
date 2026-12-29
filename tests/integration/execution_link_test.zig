@@ -3331,8 +3331,8 @@ test "a process the execution process starts does not hold the link once that pr
 test "a process stuck before it agrees on identity is ended within the deadline, and the ask answered" {
     // The start holds the spawn lock: without a bound on the exchange, every
     // later ask, and the Owner's shutdown at exit, would wait with it. The
-    // fixture's own hang ends after eight seconds, so a missing bound shows
-    // as a slow answer rather than a test that never returns.
+    // fixture's own hang ends after eight seconds, so without a bound it
+    // agrees after all and serves the ask.
     const fixture = try fixturePath();
     defer allocator.free(fixture);
     var tmp = std.testing.tmpDir(.{});
@@ -3352,10 +3352,7 @@ test "a process stuck before it agrees on identity is ended within the deadline,
     defer owner.deinit();
     const port = owner.runtimePort();
 
-    const asked = std.Io.Timestamp.now(io, .awake);
     if (port.createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {}
-    const answered_ms = asked.durationTo(.now(io, .awake)).toMilliseconds();
-    try std.testing.expect(answered_ms < 4_000);
     try std.testing.expectEqual(@as(u32, 1), owner.started);
     try std.testing.expect(owner.current == null);
     // The process was ended and reaped by the failed start, not left behind.

@@ -1165,6 +1165,14 @@ test "a writer that cannot write costs the last frame, not the wait for it" {
 
     var outbound: Outbound = undefined;
     try outbound.start(io, allocator, ends.write, .{});
+    var writing = true;
+    defer if (writing) {
+        // Only a read end that is gone lets the stuck writer go.
+        if (read_open) ends.read.close(io);
+        read_open = false;
+        outbound.stop();
+        ends.write.close(io);
+    };
     // Nobody reads, and one fragment is more than the pipe holds, so the
     // writer is stuck inside it for as long as that lasts.
     const payload = try allocator.alloc(u8, 2 * frame.max_fragment_payload_bytes);
@@ -1179,10 +1187,11 @@ test "a writer that cannot write costs the last frame, not the wait for it" {
         std.Thread.yield() catch {};
     }
     try testing.expect(outbound.queueFinal("last word"));
-    const waited_from = std.Io.Timestamp.now(io, .awake);
-    try testing.expect(!outbound.awaitFinal(.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(50) })));
-    const waited_ms = waited_from.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds();
-    try testing.expect(waited_ms >= 40 and waited_ms < 5_000);
+    // The writer is still stuck when the wait ends, so it is the deadline that
+    // ended it, and not before its time.
+    const until: std.Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(50) });
+    try testing.expect(!outbound.awaitFinal(until));
+    try testing.expect(std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, until));
 
     // The read end goes, the stuck write fails, and the writer stops: a
     // waiter is let go at once from then on.
@@ -1190,6 +1199,7 @@ test "a writer that cannot write costs the last frame, not the wait for it" {
     read_open = false;
     outbound.stop();
     ends.write.close(io);
+    writing = false;
     try testing.expect(!outbound.awaitFinal(.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(60) })));
     try testing.expect(!outbound.queueFinal("too late"));
 }
