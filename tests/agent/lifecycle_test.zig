@@ -2657,13 +2657,12 @@ test "recovery capacity observation counts only an owned route scheduled for rel
     try std.testing.expect(runtime.restoreAdmission(null) != .available);
     try std.testing.expect(runtime.restoreAdmission(route) == .available);
     try std.testing.expect(runtime.restoreAdmission(route + 1) != .available);
-    // Pure refresh preserves admission. Apply has a distinct busy result,
-    // which must never be interpreted as Session capacity pressure.
-    runtime.mcp_operation.phase = .refresh;
-    try std.testing.expectEqual(.available, runtime.restoreAdmission(route));
-    runtime.mcp_operation.phase = .apply;
-    try std.testing.expectEqual(.mcp_busy, runtime.restoreAdmission(route));
-    try std.testing.expectEqual(.mcp_busy, runtime.restoreAdmission(null));
+    // Neither a refresh nor an apply of the connectors holds a restore back.
+    for ([_]@TypeOf(runtime.mcp_operation.phase){ .refresh, .apply }) |phase| {
+        runtime.mcp_operation.phase = phase;
+        try std.testing.expectEqual(.available, runtime.restoreAdmission(route));
+        try std.testing.expectEqual(.capacity_reached, runtime.restoreAdmission(null));
+    }
     runtime.mcp_operation.phase = .idle;
     try session.close(.session_close);
     try runtime.releaseClosedSession(session);

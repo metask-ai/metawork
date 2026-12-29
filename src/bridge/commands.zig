@@ -148,6 +148,7 @@ pub const insert_input = "metawork.tasks.insertInput";
 pub const interrupt_with_input = "metawork.tasks.interruptWithInput";
 pub const withdraw_input = "metawork.tasks.withdrawInput";
 pub const stop_input = "metawork.tasks.stopInput";
+pub const answer_turn_start = "metawork.tasks.answerTurnStart";
 pub const delete_input = "metawork.tasks.deleteInput";
 pub const recover_run = "metawork.tasks.recover";
 pub const restart_execution = "metawork.execution.restart";
@@ -324,6 +325,7 @@ pub const product = [_][]const u8{
     interrupt_with_input,
     withdraw_input,
     stop_input,
+    answer_turn_start,
     delete_input,
     recover_run,
     restart_execution,

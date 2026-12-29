@@ -315,6 +315,7 @@ pub const Diagnostic = enum {
     process_spawn_failed,
     host_resources_unavailable,
     process_stdio_closed,
+    process_close_timed_out,
     refresh_not_scheduled,
     refresh_paused,
     catalog_expired,
@@ -332,6 +333,7 @@ pub const Diagnostic = enum {
 /// A server row's diagnostic: the first that holds, in this order.
 fn serverDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire, status: McpRuntimeStatus, apply_status: McpApplyStatus) ?Diagnostic {
     if (mcp.runtime_uncertain) return .runtime_outcome_unknown;
+    if (mcp.close_warning_server_id) |id| if (std.mem.eql(u8, id, server.id)) return .process_close_timed_out;
     if (apply_status == .waiting_auth) return .authorization_recovery_pending;
     if (apply_status == .capacity) return .connection_capacity_full;
     if (status == .disconnected) return connectionLossDiagnostic(mcp, server);
@@ -372,6 +374,7 @@ fn connectionLossDiagnostic(mcp: *const mcp_state.McpProductState, server: mcp_c
 fn connectionRecovery(mcp: *const mcp_state.McpProductState, server: mcp_configuration.ServerWire, status: McpRuntimeStatus) []const u8 {
     if (status != .disconnected) return "null";
     const loss = mcp.connectionLoss(server.id, &mcp_configuration.runtimeDescriptorFingerprint(server)).?;
+    if (loss.recovery_generation != null) return "\"reconnecting\"";
     // A paused catalog refreshes nothing until a refresh or an apply lifts it.
     return if (loss.exhausted or mcp.refresh_paused) "\"stopped\"" else "\"reconnecting\"";
 }
@@ -396,6 +399,7 @@ fn processFactDiagnostic(fact: mcp_configuration.ProcessFact) ?Diagnostic {
         .spawn_failed => .process_spawn_failed,
         .host_resource_unavailable => .host_resources_unavailable,
         .stdio_closed => .process_stdio_closed,
+        .close_timed_out => .process_close_timed_out,
     };
 }
 
@@ -865,7 +869,13 @@ pub fn writeProjection(
         };
         writer.print("],\"taskReferenceCount\":{d},\"applyStatus\":\"{s}\"}}", .{ taskReferenceCount(mcp, server.id), @tagName(apply_status) }) catch return error.SnapshotTooLarge;
     }
-    writer.print("],\"retainedMemberCount\":{d},\"applyFailureCount\":{d},\"runtimeUncertain\":{},\"runtimeTimeoutLimitMs\":{d}}}", .{ if (trusted) retainedMemberCount(mcp) else 0, if (trusted) applyFailureCount(mcp) else 0, trusted and mcp.runtime_uncertain, mcp_configuration.max_management_timeout_ms }) catch return error.SnapshotTooLarge;
+    writer.print("],\"retainedMemberCount\":{d},\"applyFailureCount\":{d},\"runtimeUncertain\":{},\"runtimeTimeoutLimitMs\":{d},\"closeWarning\":", .{ if (trusted) retainedMemberCount(mcp) else 0, if (trusted) applyFailureCount(mcp) else 0, trusted and mcp.runtime_uncertain, mcp_configuration.max_management_timeout_ms }) catch return error.SnapshotTooLarge;
+    if (if (trusted) mcp.close_warning_server_id else null) |id| {
+        writer.writeAll("{\"serverId\":") catch return error.SnapshotTooLarge;
+        try input.text.writeJson(writer, id);
+        writer.print(",\"serial\":\"{d}\"}}", .{mcp.close_warning_serial}) catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
 /// ManageMcp's list for the model: each server's public facts, derived as
@@ -969,7 +979,7 @@ fn writeModelServer(
 }
 
 const unavailable_projection =
-    "{\"availability\":\"unavailable\",\"managementHealth\":\"unavailable\",\"operation\":\"idle\",\"configurationApply\":\"idle\",\"authorizationOperation\":{\"kind\":\"idle\"},\"desiredGeneration\":null,\"runtimeAlignment\":\"unknown\",\"redacted\":false,\"servers\":[],\"retainedMemberCount\":0,\"applyFailureCount\":0,\"runtimeUncertain\":false,\"runtimeTimeoutLimitMs\":" ++ std.fmt.comptimePrint("{d}", .{mcp_configuration.max_management_timeout_ms}) ++ "}";
+    "{\"availability\":\"unavailable\",\"managementHealth\":\"unavailable\",\"operation\":\"idle\",\"configurationApply\":\"idle\",\"authorizationOperation\":{\"kind\":\"idle\"},\"desiredGeneration\":null,\"runtimeAlignment\":\"unknown\",\"redacted\":false,\"servers\":[],\"retainedMemberCount\":0,\"applyFailureCount\":0,\"runtimeUncertain\":false,\"runtimeTimeoutLimitMs\":" ++ std.fmt.comptimePrint("{d}", .{mcp_configuration.max_management_timeout_ms}) ++ ",\"closeWarning\":null}";
 
 test "Product MCP View preserves the unavailable snapshot bytes" {
     const Text = struct {

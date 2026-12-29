@@ -1,6 +1,7 @@
 import type {
   ConversationOutputView,
   LeftMediaCounts,
+  OutputView,
   ProjectPinResult,
   SearchCursor,
   TaskPinnedResult,
@@ -14,6 +15,8 @@ import {
   fileOpenKinds,
   outputKinds,
   audioMediaTypes,
+  documentFormats,
+  maxPreviewDocumentBytes,
   maxPreviewPlaybackBytes,
   maxPreviewImageBytes,
   maxDerivedSourceSide,
@@ -113,6 +116,8 @@ import {
   type InterruptInputResult,
   type WithdrawInputResult,
   type StopInputResult,
+  type TurnStartAnswerResult,
+  type TurnStartView,
   type AdditionalInputView,
 } from "./contracts.ts";
 import {
@@ -249,7 +254,9 @@ import {
   type TaskReasoningEffortResult,
   type ToolView,
   type FileReferenceView,
+  type RunFileLink,
   type FileDescriptionResult,
+  type DocumentMediaType,
   type FilePreviewResponse,
   type FileChangeDiffResult,
   type FileChangesPage,
@@ -502,6 +509,7 @@ const workspaceAuthorizations = [
   "available",
   "removing",
   "reauthorization_required",
+  "checking",
 ] as const;
 const workspaceKinds = ["manual", "automatic"] as const;
 const bindingAvailabilities = ["available", "unavailable"] as const;
@@ -776,7 +784,7 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
         );
         for (const key of flags)
           if (candidate[key] !== true)
-            fail(attachmentPath, "expected true for " + key);
+            fail(attachmentPath, `expected true for ${key}`);
         const common = {
           ...(candidate.referenced === true
             ? { referenced: true as const }
@@ -2186,12 +2194,22 @@ function decodePresentationAnchor(value: unknown, path: string) {
     ),
   };
 }
+const fileReferenceFields = ["id", "title", "displayPath"];
 function decodeFileReference(value: unknown, path: string): FileReferenceView {
-  const item = object(value, path, ["id", "title", "displayPath"]);
+  return fileReference(object(value, path, fileReferenceFields), path);
+}
+function fileReference(item: JsonObject, path: string): FileReferenceView {
   return {
     id: stringValue(item.id, `${path}.id`),
     title: stringValue(item.title, `${path}.title`),
     displayPath: stringValue(item.displayPath, `${path}.displayPath`),
+  };
+}
+function decodeRunFileLink(value: unknown, path: string): RunFileLink {
+  const item = object(value, path, [...fileReferenceFields, "path"]);
+  return {
+    ...fileReference(item, path),
+    path: stringValue(item.path, `${path}.path`),
   };
 }
 export function decodeWorkspaceDirectory(
@@ -2365,16 +2383,18 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const hasImage = Object.hasOwn(raw, "image");
   const hasVideo = Object.hasOwn(raw, "video");
   const hasAudio = Object.hasOwn(raw, "audio");
+  const hasDocument = Object.hasOwn(raw, "document");
   const hasReason = Object.hasOwn(raw, "reason");
   if (
-    [hasImage, hasVideo, hasAudio].filter(Boolean).length > 1 ||
-    ((hasVideo || hasAudio) && hasReason)
+    [hasImage, hasVideo, hasAudio, hasDocument].filter(Boolean).length > 1 ||
+    ((hasVideo || hasAudio || hasDocument) && hasReason)
   )
     fail("$", "unexpected preview media");
   const item = object(value, "$", [
     ...(hasImage ? ["image"] : []),
     ...(hasVideo ? ["video"] : []),
     ...(hasAudio ? ["audio"] : []),
+    ...(hasDocument ? ["document"] : []),
     ...(hasReason ? ["reason"] : []),
     "state",
     "content",
@@ -2396,6 +2416,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
         "capacity",
         "image_limit",
         "animated_image",
+        "document_limit",
       ] as const)
     : undefined;
   if (reason && state !== (reason === "capacity" ? "error" : "unsupported"))
@@ -2403,9 +2424,11 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const content = stringValue(item.content, "$.content");
   const truncated = booleanValue(item.truncated, "$.truncated");
   const redacted = booleanValue(item.redacted, "$.redacted");
-  function playback<MediaType extends string>(
-    kind: "video" | "audio",
+  function whole<MediaType extends string>(
+    kind: "video" | "audio" | "document",
     mediaTypes: readonly MediaType[],
+    minimumBytes: number,
+    maximumBytes: number,
   ) {
     const path = `$.${kind}`;
     const entry = object(item[kind], path, [
@@ -2431,8 +2454,8 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       content !== "" ||
       truncated ||
       redacted ||
-      sizeBytes < (kind === "video" ? 16 : 12) ||
-      sizeBytes > maxPreviewPlaybackBytes
+      sizeBytes < minimumBytes ||
+      sizeBytes > maximumBytes
     )
       fail(path, `invalid ${kind} preview descriptor`);
     return {
@@ -2443,9 +2466,19 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     };
   }
   const video = hasVideo
-    ? playback("video", ["video/mp4"] as const)
+    ? whole("video", ["video/mp4"] as const, 16, maxPreviewPlaybackBytes)
     : undefined;
-  const audio = hasAudio ? playback("audio", audioMediaTypes) : undefined;
+  const audio = hasAudio
+    ? whole("audio", audioMediaTypes, 12, maxPreviewPlaybackBytes)
+    : undefined;
+  const document = hasDocument
+    ? whole(
+        "document",
+        Object.keys(documentFormats) as DocumentMediaType[],
+        4,
+        maxPreviewDocumentBytes,
+      )
+    : undefined;
   let image: FilePreviewResponse["image"];
   if (hasImage) {
     const entry = object(item.image, "$.image", [
@@ -2518,6 +2551,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     (hasImage ||
       hasVideo ||
       hasAudio ||
+      hasDocument ||
       content !== "" ||
       truncated ||
       redacted)
@@ -2531,6 +2565,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     ...(image ? { image } : {}),
     ...(video ? { video } : {}),
     ...(audio ? { audio } : {}),
+    ...(document ? { document } : {}),
     ...(reason ? { reason } : {}),
   };
 }
@@ -2822,6 +2857,8 @@ function toolPresentationKind(name: unknown) {
       return "web_search";
     case "WebFetch":
       return "web_fetch";
+    case "Skill":
+      return "skill";
     case "ManageScheduledTasks":
       return "scheduled_tasks";
     case "ManageMemory":
@@ -2846,6 +2883,7 @@ function decodeToolPresentation(
     "kill_shell",
     "web_search",
     "web_fetch",
+    "skill",
     "scheduled_tasks",
     "memory",
   ] as const);
@@ -2864,6 +2902,7 @@ function decodeToolPresentation(
         limit: item.limit === null ? null : wireId(item.limit, `${path}.limit`),
       };
     }
+    case "skill":
     case "write":
     case "edit": {
       if (
@@ -3504,7 +3543,6 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
     if (
       failed + unfinished > toolCount ||
       (!thinking && (thinkingElapsedMs !== "0" || !toolCount)) ||
-      toolCount > 20 ||
       (lastTool === null) !== (toolCount === 0) ||
       (lastTool &&
         (!belongs(lastTool) || (lastTool.state === "failed" && !failed)))
@@ -3627,7 +3665,7 @@ function decodeRunFileReferences(
   path: string,
 ): RunFileReferences {
   const item = object(value, path, ["links", "linksComplete"]);
-  const links = arrayValue(item.links, `${path}.links`, decodeFileReference);
+  const links = arrayValue(item.links, `${path}.links`, decodeRunFileLink);
   const paths = new Set<string>();
   for (const reference of links) {
     if (reference.displayPath === "")
@@ -4197,10 +4235,23 @@ function decodeRun(value: unknown, path: string): RunView {
 function decodeMediaJobs(value: unknown, path: string) {
   const item = object(value, path, ["video", "audio"]);
   const counts = (kind: "video" | "audio"): LeftMediaCounts => {
-    const left = object(item[kind], `${path}.${kind}`, ["making", "lost"]);
+    const left = object(item[kind], `${path}.${kind}`, [
+      "making",
+      "lost",
+      "waitingForWorkspace",
+      "savedWaitingForWorkspace",
+    ]);
     return {
       making: countValue(left.making, `${path}.${kind}.making`),
       lost: countValue(left.lost, `${path}.${kind}.lost`),
+      waitingForWorkspace: countValue(
+        left.waitingForWorkspace,
+        `${path}.${kind}.waitingForWorkspace`,
+      ),
+      savedWaitingForWorkspace: countValue(
+        left.savedWaitingForWorkspace,
+        `${path}.${kind}.savedWaitingForWorkspace`,
+      ),
     };
   };
   return { video: counts("video"), audio: counts("audio") };
@@ -4218,16 +4269,24 @@ function decodeRunOutputs(value: unknown, path: string): RunView["outputs"] {
   return value.map((raw, index) => {
     const itemPath = `${path}[${index}]`;
     const updated = Object.hasOwn(record(raw, itemPath), "updated");
-    const item = object(
-      raw,
-      itemPath,
-      updated
-        ? [...presentOutputFields(raw, itemPath), "updated"]
-        : presentOutputFields(raw, itemPath),
-    );
+    const renamed = Object.hasOwn(record(raw, itemPath), "replyPath");
+    const item = object(raw, itemPath, [
+      ...presentOutputFields(raw, itemPath),
+      ...(updated ? ["updated"] : []),
+      ...(renamed ? ["replyPath"] : []),
+    ]);
     if (updated && item.updated !== true)
       fail(itemPath, "invalid output update flag");
-    const output = decodeOutputFields(item, itemPath);
+    const output: OutputView = decodeOutputFields(item, itemPath);
+    if (renamed) {
+      output.replyPath = stringValue(item.replyPath, `${itemPath}.replyPath`);
+      if (
+        output.redacted ||
+        output.replyPath === output.displayPath ||
+        !outputPathValid(output.replyPath)
+      )
+        fail(itemPath, "invalid output reply path");
+    }
     if (!updated && ++own > maxOutputsPerRun) fail(path, "too many outputs");
     if (ids.has(output.id))
       fail(itemPath, "invalid or repeated output identity");
@@ -4294,23 +4353,23 @@ function decodeOutputFields(item: Record<string, unknown>, itemPath: string) {
     ...open,
   };
 }
+function outputPathValid(path: string): boolean {
+  return (
+    path.length > 0 &&
+    new TextEncoder().encode(path).length <= 512 &&
+    !/[\u0000-\u001f\u007f\\:<>"|?*]/.test(path) &&
+    !path
+      .split("/")
+      .some(
+        (part) => !part || part === "." || part === ".." || /[. ]$/.test(part),
+      )
+  );
+}
 /// Where an output is and whether the Host opens it.
 function decodeOutputPath(item: Record<string, unknown>, itemPath: string) {
   const displayPath = stringValue(item.displayPath, `${itemPath}.displayPath`);
   const redacted = booleanValue(item.redacted, `${itemPath}.redacted`);
-  if (
-    redacted
-      ? displayPath !== ""
-      : displayPath.length === 0 ||
-        new TextEncoder().encode(displayPath).length > 512 ||
-        /[\u0000-\u001f\u007f\\:<>"|?*]/.test(displayPath) ||
-        displayPath
-          .split("/")
-          .some(
-            (part) =>
-              !part || part === "." || part === ".." || /[. ]$/.test(part),
-          )
-  )
+  if (redacted ? displayPath !== "" : !outputPathValid(displayPath))
     fail(itemPath, "invalid output display path");
   if (redacted && Object.hasOwn(item, "open"))
     fail(itemPath, "a hidden output cannot be opened");
@@ -5263,6 +5322,74 @@ function inputOperationId(value: unknown, path: string): string {
     fail(path, "expected bounded printable operation identity");
   return id;
 }
+const turnStartReasons = [
+  "access_denied",
+  "not_regular_file",
+  "outside_workspace",
+  "not_utf8",
+  "invalid_path",
+  "io_error",
+] as const;
+function decodeTurnStart(value: unknown, path: string): TurnStartView | null {
+  if (value === null) return null;
+  const item = object(value, path, [
+    "state",
+    "operationId",
+    "revision",
+    "projectUnreadable",
+    "referencesUnresolved",
+    "previousUnreturned",
+    "projectReason",
+    "globalReason",
+    "skillSkipped",
+  ]);
+  const state = enumValue(item.state, `${path}.state`, [
+    "reading",
+    "question",
+    "returned",
+    "notice",
+  ] as const);
+  const operationId =
+    item.operationId === null
+      ? null
+      : inputOperationId(item.operationId, `${path}.operationId`);
+  if ((state === "question" || state === "returned") && operationId === null)
+    fail(path, "turn-start message identity missing");
+  return {
+    state,
+    operationId,
+    revision: positiveWireId(item.revision, `${path}.revision`),
+    projectUnreadable: booleanValue(
+      item.projectUnreadable,
+      `${path}.projectUnreadable`,
+    ),
+    referencesUnresolved: booleanValue(
+      item.referencesUnresolved,
+      `${path}.referencesUnresolved`,
+    ),
+    previousUnreturned: booleanValue(
+      item.previousUnreturned,
+      `${path}.previousUnreturned`,
+    ),
+    projectReason:
+      item.projectReason === null
+        ? null
+        : enumValue(
+            item.projectReason,
+            `${path}.projectReason`,
+            turnStartReasons,
+          ),
+    globalReason:
+      item.globalReason === null
+        ? null
+        : enumValue(
+            item.globalReason,
+            `${path}.globalReason`,
+            turnStartReasons,
+          ),
+    skillSkipped: booleanValue(item.skillSkipped, `${path}.skillSkipped`),
+  };
+}
 function countValue(value: unknown, path: string) {
   const count = numberValue(value, path);
   if (count < 0) fail(path, "expected non-negative safe integer");
@@ -5604,10 +5731,10 @@ function decodeTask(
     for (const input of run.additionalInputs) {
       if (
         input.transferredToRunId !== null &&
-        (BigInt(input.transferredToRunId) <= BigInt(run.id) ||
-          !manifest.some((target) => target.id === input.transferredToRunId))
+        BigInt(input.transferredToRunId) <= BigInt(run.id)
       )
-        fail(path, "input transfer must target a later Run in the same Task");
+        // An edited message may have replaced that Run: then no page has it.
+        fail(path, "input transfer must target a later Run");
       if (
         (input.state === "continuing" || input.state === "transferred") &&
         run.terminal?.outcome !== "completed"
@@ -6640,6 +6767,7 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
     "applyFailureCount",
     "runtimeUncertain",
     "runtimeTimeoutLimitMs",
+    "closeWarning",
   ]);
   const count = (value: unknown, path: string) => {
     const result = nonNegativeNumber(value, path);
@@ -6668,6 +6796,25 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
     item.runtimeUncertain,
     `${path}.runtimeUncertain`,
   );
+  const closeWarning =
+    item.closeWarning === null
+      ? null
+      : (() => {
+          const warning = object(item.closeWarning, `${path}.closeWarning`, [
+            "serverId",
+            "serial",
+          ]);
+          return {
+            serverId: stringValue(
+              warning.serverId,
+              `${path}.closeWarning.serverId`,
+            ),
+            serial: decimalString(
+              warning.serial,
+              `${path}.closeWarning.serial`,
+            ),
+          };
+        })();
   const availability = enumValue(
     item.availability,
     `${path}.availability`,
@@ -7229,6 +7376,7 @@ function decodeMcpManagement(value: unknown, path: string): McpManagementView {
     applyFailureCount,
     runtimeUncertain,
     runtimeTimeoutLimitMs,
+    closeWarning,
   };
 }
 export function decodeSearchCursor(
@@ -7646,7 +7794,11 @@ export function decodeInboxConversationPage(value: unknown) {
   for (const message of result.messages) checkInboxMessage(path, message);
   return result;
 }
-function uniqueKeys(path: string, keys: readonly string[], what: string) {
+function uniqueKeys(
+  path: string,
+  keys: readonly string[],
+  what: "message" | "sub-task" | "project file" | "file category" | "member",
+) {
   if (new Set(keys).size !== keys.length) fail(path, `duplicate ${what}`);
 }
 /** A ready detail is exactly one of a task, a shared file or a project. */
@@ -7718,7 +7870,8 @@ function bindRunPage(
   value: unknown,
   path: string,
   expected: ManifestEntry[],
-  mismatch: string,
+  mismatch:
+    "Run page disagrees with its manifest" | "history Run manifest mismatch",
 ) {
   if (!Array.isArray(value) || value.length !== expected.length)
     fail(path, "missing or unexpected Run page");
@@ -8514,6 +8667,7 @@ export function decodeAppSnapshot(
       "nextBeforeRunId",
       "runManifest",
       "task",
+      "turnStart",
       "officeRequest",
     ]);
     const beforeRunId =
@@ -8610,7 +8764,15 @@ export function decodeAppSnapshot(
         page.officeRequest === null
           ? null
           : decodeOfficeRequest(page.officeRequest, "$.taskPage.officeRequest");
-      return { beforeRunId, nextBeforeRunId, runManifest, task, officeRequest };
+      const turnStart = decodeTurnStart(page.turnStart, "$.taskPage.turnStart");
+      return {
+        beforeRunId,
+        nextBeforeRunId,
+        runManifest,
+        task,
+        turnStart,
+        officeRequest,
+      };
     };
     taskPage = headerMatches ? taskContent(decode) : decode();
     if (!headerMatches) fail("$.taskPage", "Task header disagrees with index");
@@ -10753,6 +10915,31 @@ export function decodeStopInputResult(
     stopped: false,
     reason: enumValue(item.reason, "$.reason", stopInputReasons),
   };
+}
+
+export function decodeTurnStartAnswerResult(
+  value: unknown,
+  expectedTaskId: string,
+  expectedOperationId: string,
+): TurnStartAnswerResult {
+  const item = object(value, "$", [
+    "taskId",
+    "operationId",
+    "answered",
+    "reason",
+  ]);
+  const identity = queuedInputIdentity(
+    item,
+    expectedTaskId,
+    expectedOperationId,
+  );
+  if (booleanValue(item.answered, "$.answered")) {
+    if (item.reason !== null)
+      fail("$.reason", "an answered question has no reason");
+    return { ...identity, answered: true, reason: null };
+  }
+  if (item.reason !== "stale") fail("$.reason", "expected stale question");
+  return { ...identity, answered: false, reason: "stale" };
 }
 
 /** `{ taskId, operationId, deleted, reason }` of `tasks.deleteInput`. */

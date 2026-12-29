@@ -10,7 +10,6 @@ import {
 import type {
   ConversationOutputView,
   FileDescription,
-  FileTarget,
 } from "../../contracts/contracts.ts";
 import {
   FileMenuScope,
@@ -38,14 +37,7 @@ import {
 import { ReplyImage } from "./ReplyImage.tsx";
 import { ReplyVideo } from "./ReplyVideo.tsx";
 
-type OutputPreview = (
-  taskId: string,
-  path: string,
-  opener: HTMLButtonElement,
-  videoTarget?: Extract<FileTarget, { kind: "output" }>,
-) => void;
-/** Shows the source of a file that a click shows as something else. */
-type OutputSource = (
+type OpenOutput = (
   taskId: string,
   path: string,
   opener: HTMLButtonElement,
@@ -174,8 +166,9 @@ export function RunOutputs({
   outputs: readonly ConversationOutputView[];
   taskId: string;
   disabled?: boolean;
-  onPreview?: OutputPreview;
-  onViewSource?: OutputSource;
+  onPreview?: OpenOutput;
+  /** Shows the source of a file that a click shows as something else. */
+  onViewSource?: OpenOutput;
   /** Asks the Host what each file holds now before enabling its row. */
   describe?: FileDescriber;
   loadPreview?: FilePreviewLoader;
@@ -276,13 +269,10 @@ export function RunOutputs({
               runId: output.runId,
               outputId: output.id,
             };
-            // An MP4 is playable under its output identity, never by path alone.
             const open =
               kind && reachable && onPreview
                 ? (opener: HTMLButtonElement) =>
-                    kind === "video"
-                      ? onPreview(taskId, output.displayPath, opener, target)
-                      : onPreview(taskId, output.displayPath, opener)
+                    onPreview(taskId, output.displayPath, opener)
                 : undefined;
             return (
               <li
@@ -411,13 +401,16 @@ function OutputRow({
           : {
               delivery: {
                 opensInBrowser: output.open === "browser",
-                viewSource:
-                  output.open === "browser" && onViewSource
-                    ? () => {
-                        if (opener.current) onViewSource(opener.current);
-                      }
-                    : undefined,
               },
+              viewHtml:
+                output.open === "browser" && onViewSource
+                  ? {
+                      mode: "source",
+                      open: () => {
+                        if (opener.current) onViewSource(opener.current);
+                      },
+                    }
+                  : undefined,
             }),
       };
   return (

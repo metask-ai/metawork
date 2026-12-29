@@ -1,3 +1,4 @@
+import { startingInput } from "../../stores/selectors.ts";
 import { sameSnapshotValue } from "../../stores/snapshot-value.ts";
 import type {
   AdditionalInputView,
@@ -300,7 +301,12 @@ function runMedia(run: RunView, active: boolean) {
     const left = media === "image" ? undefined : run.mediaJobs?.[media];
     return outputs.length > 0 ||
       generating ||
-      (left && left.making + left.lost > 0)
+      (left &&
+        left.making +
+          left.lost +
+          left.waitingForWorkspace +
+          left.savedWaitingForWorkspace >
+          0)
       ? [
           {
             kind: "media",
@@ -564,6 +570,24 @@ function handledOperation(record: UiRecord): HandledOperation | null {
     toolName: record.permission?.toolName || null,
   };
 }
+/**
+ * Where a queued message reads once nothing is ahead of it, which is where
+ * the Host will place it as its Run begins: after all of the last turn, not
+ * where that turn, or one before it, was when the message was sent.
+ */
+function afterLastTurn(
+  input: WaitingInputView,
+  last: RunView | undefined,
+): WaitingInputView {
+  return {
+    ...input,
+    submission: {
+      ...input.submission,
+      anchorRunId: last?.id ?? null,
+      afterOutputCount: Number.MAX_SAFE_INTEGER,
+    },
+  };
+}
 const noSubmissions: readonly ReadingSubmission[] = [];
 const noLocal: readonly LocalReadingInput[] = [];
 
@@ -591,19 +615,27 @@ export function deriveTaskReadingPlan(
   const failedRetry = task.inputSubmissions
     .filter((input) => input.input.kind === "retry")
     .at(-1);
+  // A message that waits behind something is not in the conversation: the
+  // queue above the composer shows it meanwhile. The one about to begin is.
+  const starting = startingInput(task);
   const submissions: ReadingSubmission[] = [
-    // A queued message is not in the conversation until it leaves the
-    // queue: the queue above the composer shows it meanwhile.
-    ...task.inputSubmissions.filter(
-      (input) =>
-        !input.queue &&
-        (input.input.kind !== "retry" ||
-          (input === failedRetry &&
-            input.state === "failed" &&
-            input.submission.anchorRunId === task.runs.at(-1)?.id)) &&
-        !rootOperations.has(input.submission.operationId) &&
-        !additional.has(input.submission.operationId),
-    ),
+    ...task.inputSubmissions
+      .filter(
+        (input) =>
+          (input === starting ||
+            (!input.queue &&
+              (input.input.kind !== "retry" ||
+                (input === failedRetry &&
+                  input.state === "failed" &&
+                  input.submission.anchorRunId === task.runs.at(-1)?.id)))) &&
+          !rootOperations.has(input.submission.operationId) &&
+          !additional.has(input.submission.operationId),
+      )
+      .map((input) =>
+        input === starting && input.queue
+          ? afterLastTurn(input, task.runs.at(-1))
+          : input,
+      ),
     ...task.runs.flatMap((run) =>
       run.input.kind !== "retry" &&
       run.submission?.anchorRunId &&

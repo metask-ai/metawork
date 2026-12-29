@@ -260,6 +260,8 @@ pub fn prepareRun(
     job.* = .{
         .run = run_record,
         .task_id = task.durable.id,
+        .workspace_id = task.durable.workspace_id,
+        .log_sink = self.log_sink,
         .run_trace = effects.worker.run_trace,
         .lease = run_lease.take(),
         .checkpoint_lease = checkpoint_lease.take(),
@@ -343,6 +345,7 @@ fn rewindFor(self: *Runtime, task: *task_state.Task, access: *task_agent_session
         if (err == error.SessionNotIdle) return error.TaskBusy;
         // Core may have done it all the same.
         task.shared_tail = null;
+        task.shared_unconfirmed = null;
         if (task.runtime.attached()) |attached| attached.health = .session_poisoned;
         return err;
     };
@@ -954,6 +957,7 @@ pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edit
     // What is still read of the shared copy is of before. The binding cannot
     // tell: a turn that was never counted there leaves it as it is.
     task.shared_tail = null;
+    task.shared_unconfirmed = null;
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
         if (run.id == by_run_id or task_policy.runSuperseded(task, run)) continue;
@@ -962,6 +966,13 @@ pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edit
         if (recorded == position and run.id < edited_run_id and (run.coverage == .excluded or !task_policy.turnTakenIn(run))) continue;
         run.superseded_by_run_id = by_run_id;
         run.noteProjectionChange();
+        // Its outputs leave the visible conversation. Their process-local
+        // negative rename markers no longer have a record to describe.
+        for (run.outputs.items) |output| {
+            const id = std.fmt.bytesToHex(output.id, .lower);
+            if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id)) |index|
+                _ = task.settled_missing_output_ids.swapRemove(index);
+        }
         // The one explicit resend a retired message gets is offered in its own
         // turn's card, and this turn no longer has one. Nothing can reach that
         // text again, so it is released here instead of being held for a
@@ -1235,6 +1246,16 @@ pub fn applyInstructions(
             // That profile carries other memory than this turn's, or memory
             // this turn has none of: the Run does not start with it.
             if (memory_changes) return err;
+            // The user chose to send without a temporarily unreadable
+            // project file. Falling back to an older installed project
+            // section would break that choice, so this Run cannot start.
+            if (preparation.must_omit_project) {
+                if (attached.instructions) |installed| {
+                    if (installed.use.project) |previous| {
+                        if (previous.state == .applied) return err;
+                    }
+                }
+            }
             return memoryKept(.{ .instructions = candidate.useKept(if (attached.instructions) |installed| installed.use else null), .memory = .off }, memory, false);
         },
     };
@@ -1394,6 +1415,7 @@ pub const Stage = enum {
     /// A continuation's own preparation, before its batch is merged.
     continuation_binding,
     continuation_rebind,
+    continuation_turn_start,
     continuation_skills,
     continuation_mcp,
     continuation_merge,
@@ -1402,6 +1424,7 @@ pub const Stage = enum {
     binding,
     rebind,
     gate,
+    turn_start,
     skills,
     mcp,
     resources,
@@ -1566,7 +1589,7 @@ fn refuse(self: *Runtime, admission: *Admission, err: anyerror, out: *Out) void 
         .continuation => |source_id| {
             const unit: task_policy.InputUnit = switch (admission.stage) {
                 .continuation_binding, .continuation_rebind => .continuation_binding,
-                .continuation_skills, .continuation_mcp => .continuation_preparation,
+                .continuation_turn_start, .continuation_skills, .continuation_mcp => .continuation_preparation,
                 else => .continuation_run,
             };
             switch (task_policy.dispose(unit, refusal)) {
@@ -1603,7 +1626,6 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
                 break :rebind .{ .rebind = .{
                     .candidate = candidate,
                     .continuation_source_id = if (admission.stage == .continuation_rebind) admission.origin.continuation else null,
-                    .asks_mcp = admission.stage == .rebind,
                 } };
             });
             var published = false;
@@ -1629,7 +1651,7 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
                     }, out);
                     return null;
                 },
-                .keep => admission.stage = if (admission.stage == .binding) .gate else .continuation_skills,
+                .keep => admission.stage = if (admission.stage == .binding) .gate else .continuation_turn_start,
                 .rebind => if (restoreFailedFor(self, admission)) {
                     // This message waited through a rebind to this intent
                     // that failed before its target was confirmed. It fails
@@ -1641,6 +1663,38 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
                 } else return need(self, admission, .{ .resolve_binding = .{} }),
                 .renew, .set_model, .restore => return need(self, admission, .{ .resolve_binding = .{} }),
             }
+        },
+        .continuation_turn_start, .turn_start => {
+            const task = find(self, task_id) orelse return refused(self, admission, error.UnknownTask, out);
+            // Scheduled occurrences have no person to answer and already
+            // carry only the global instruction file through their existing
+            // noninteractive preparation. They do not scan a working folder.
+            if (task.durable.permission_interaction != .interactive) {
+                admission.stage = if (admission.stage == .turn_start) .skills else .continuation_skills;
+                continue;
+            }
+            var request: protocol.TurnStartRequest = .{
+                .workspace_id = task.durable.workspace_id,
+                .workspace_epoch = task.durable.workspace_epoch,
+                .binding_epoch = admission.binding_epoch,
+                .unattended = task.durable.permission_interaction == .noninteractive,
+                .identity = switch (admission.origin) {
+                    .queued => |key| .{ .queued = .{ .bytes = key.bytes, .len = key.len } },
+                    .continuation => |id| .{ .continuation = id },
+                    .command, .mcp_step => .command,
+                },
+            };
+            if (admission.origin == .queued) {
+                const index = queuedIndex(self, admission) orelse return refused(self, admission, error.InvalidInput, out);
+                const record = &task.input_submissions.items[index];
+                if (record.payload) |payload| if (payload.input == .multimodal) {
+                    for (payload.input.multimodal.attachments) |part| if (part.referenced) {
+                        request.references[request.reference_count] = part.resource_id;
+                        request.reference_count += 1;
+                    };
+                };
+            }
+            return need(self, admission, .{ .prepare_turn_start = request });
         },
         .continuation_skills, .skills => {
             if (admission.stage == .skills and admission.continuation_skills_epoch == admission.binding_epoch) {
@@ -1706,7 +1760,7 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
                 };
                 admission.command_selection = selectSkillReference(reference, catalog) catch |err| return refused(self, admission, err, out);
             }
-            admission.stage = .skills;
+            admission.stage = .turn_start;
         },
         .resources => {
             const task = find(self, task_id) orelse return refused(self, admission, error.UnknownTask, out);
@@ -1777,6 +1831,19 @@ pub fn admissionSettle(self: *Runtime, admission: *Admission, outcome: protocol.
                 admission.candidate = result.value;
                 settleBinding(self, admission, leaves, out);
             },
+        },
+        .continuation_turn_start, .turn_start => switch (outcome.turn_start) {
+            .ready => admission.stage = if (admission.stage == .turn_start) .skills else .continuation_skills,
+            .pending => refuse(self, admission, error.CatalogLoading, out),
+            .missing_reference => {
+                if (admission.origin == .queued) {
+                    _ = input_queue.stopQueuedInput(self, task_id, admission.origin.queued.slice());
+                    out.published = true;
+                    out.ended = true;
+                    finishEnding(self, admission, .{ .published = true, .pass_done = true }, out);
+                } else refuse(self, admission, error.UnknownAttachment, out);
+            },
+            .refused => |err| refuse(self, admission, err, out),
         },
         .continuation_skills, .skills => settleSkills(self, admission, outcome.skills, out),
         .continuation_mcp, .mcp => settleMcp(self, admission, outcome.mcp, out),
@@ -1851,7 +1918,7 @@ fn settleBinding(self: *Runtime, admission: *Admission, leaves: Leaves, out: *Ou
         admission.stage = if (continuation) .continuation_rebind else .rebind;
         return;
     }
-    admission.stage = if (continuation) .continuation_skills else .gate;
+    admission.stage = if (continuation) .continuation_turn_start else .gate;
 }
 
 fn settleSkills(self: *Runtime, admission: *Admission, result: protocol.SkillStepResult, out: *Out) void {
@@ -1904,18 +1971,15 @@ fn settleMcp(self: *Runtime, admission: *Admission, result: protocol.McpReferenc
             self.updateTaskMcp(task_id, epoch, replacement.selection, replacement.digest, replacement.authority) catch |err| {
                 out.effect(.discard_mcp_reference);
                 switch (err) {
-                    // A refresh or apply is in flight, or published a
-                    // generation this admission has not installed yet.
-                    error.McpRefreshInProgress, error.StaleMcpSelection => {
-                        if (replacement.removes) return refuse(self, admission, error.CatalogLoading, out);
-                    },
-                    // Core refused this selection and kept the previous one.
-                    error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => {
+                    // The Session keeps the selection it had, and the Run goes
+                    // with that: it never waits for the connectors. Where that
+                    // one has, or may have, what the user took away, the Run
+                    // goes without any.
+                    error.StaleMcpSelection, error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => {
                         if (err == error.InvalidMcpSelection or err == error.McpNotRefreshed)
                             out.effect(.recover_expired_mcp_catalog);
                         if (replacement.removes) {
                             self.updateTaskMcp(task_id, epoch, null, replacement.empty_digest, .unavailable) catch |fallback| return refuse(self, admission, switch (fallback) {
-                                error.McpRefreshInProgress, error.StaleMcpSelection => error.CatalogLoading,
                                 error.InvalidMcpSelection, error.McpNotRefreshed, error.McpCheckpointBudgetRequired, error.McpSelectionUpdateFailed => error.McpSelectionUpdateFailed,
                                 error.SessionNotIdle => error.TaskBusy,
                                 else => fallback,
@@ -2035,6 +2099,6 @@ pub fn releaseOutcome(outcome: protocol.Outcome, port: ?agent.RuntimePort, out: 
         .restore_inputs => |result| recovery_runtime.releaseRestoreInputs(result, port),
         .persist => |result| if (result == .capture) recovery_runtime.releaseAttemptOutcome(outcome, port),
         // None holds anything to release: a catalog offer is lent.
-        .skills, .removal, .deletion_mark, .retirement, .initial_catalog => {},
+        .turn_start, .skills, .removal, .deletion_mark, .retirement, .initial_catalog => {},
     }
 }

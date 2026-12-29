@@ -54,6 +54,7 @@ comptime {
 pub const min_video_bytes: u64 = 16;
 pub const max_video_bytes: u64 = 64 * 1024 * 1024;
 pub const max_audio_bytes: u64 = 64 * 1024 * 1024;
+pub const max_document_bytes: u64 = 64 * 1024 * 1024;
 /// Video and audio files handed over to be played at once.
 pub const max_playbacks: usize = 4;
 pub const max_media_slots: usize = max_image_slots + 1 + max_playbacks;
@@ -62,7 +63,7 @@ const max_jobs: usize = max_in_flight + max_playbacks;
 
 /// Where the content a preview hands over is written for the interface to load:
 /// a private directory of MetaWork's own. A copy is of the bytes that were
-/// checked, whatever becomes of the file, and lives until its preview is
+/// read, whatever becomes of the file, and lives until its preview is
 /// released.
 pub const Copies = struct {
     files: fs.Files,
@@ -97,16 +98,6 @@ pub const Subject = union(enum) {
     /// still be the image staging classified.
     fn storeOwned(self: Subject) bool {
         return self == .draft_attachment or self == .task_attachment;
-    }
-
-    /// Only an identity the reply plays in place is read as a video. A path
-    /// in the file tree or a plain link shows one the way it shows any file it
-    /// cannot show.
-    fn video(self: Subject, _: file_target.Location) VideoRule {
-        return switch (self) {
-            .file => |target| if (target == .output) .recognized else .none,
-            .directory, .draft_attachment, .task_attachment => .none,
-        };
     }
 
     fn clone(self: Subject, allocator: std.mem.Allocator) std.mem.Allocator.Error!Subject {
@@ -175,6 +166,8 @@ pub const State = enum {
     unsupported,
     image_limit,
     animated_image,
+    /// An Office document larger than is handed over.
+    document_limit,
     changing,
     /// As many files are handed over to be played as may be at once.
     capacity,
@@ -198,7 +191,8 @@ pub const Mode = enum { deliver, describe, thumbnail };
 
 /// What a file is, by the content it holds right now. `previewable` is whether
 /// a Workspace preview of it would show anything; an image and audio always do,
-/// and a video is played where it is.
+/// and a video is played where it is. An Office document that is not too large
+/// counts as one that would: only drawing it tells whether it is damaged.
 pub const Description = struct {
     size_bytes: u64,
     kind: union(enum) {
@@ -230,6 +224,8 @@ pub const Completion = struct {
     video: bool = false,
     /// The content is audio of this format to be played.
     audio: ?audio_format.Format = null,
+    /// The content is an Office document the interface draws.
+    document: ?Document = null,
     entries: []const DirectoryEntry = &.{},
     completion_id: u64,
     state: State,
@@ -286,9 +282,6 @@ pub const Executor = struct {
     }
 };
 
-/// How an MP4 is recognized for a subject: by its content, for an output.
-const VideoRule = enum { none, recognized };
-
 /// The major brands of an MP4 a video element plays. HEIC, AVIF, QuickTime and
 /// M4A open with the same box, so the box alone says nothing.
 const video_brands = [_]*const [4]u8{ "isom", "iso2", "iso4", "iso5", "iso6", "mp41", "mp42", "avc1", "M4V ", "dash", "MSNV" };
@@ -297,18 +290,11 @@ const HeaderKind = enum { image, image_limit, animated_image, video, audio, unsu
 
 /// The one decision about which way a file is read, from its first bytes and
 /// its size. What those bytes promise is checked when the whole file is read.
-fn classifyHeader(header: []const u8, size: u64, video: VideoRule) HeaderKind {
-    const boxed = header.len >= min_video_bytes and size <= max_video_bytes and std.mem.eql(u8, header[4..8], "ftyp");
-    switch (video) {
-        .none => {},
-        .recognized => if (boxed) for (video_brands) |brand| {
-            if (std.mem.eql(u8, header[8..12], brand)) return .video;
-        },
-    }
+fn classifyHeader(header: []const u8, size: u64) HeaderKind {
+    if (header.len >= min_video_bytes and size <= max_video_bytes and std.mem.eql(u8, header[4..8], "ftyp"))
+        for (video_brands) |brand| if (std.mem.eql(u8, header[8..12], brand)) return .video;
     if (header.len >= 21 and std.mem.eql(u8, header[0..4], "RIFF") and std.mem.eql(u8, header[8..16], "WEBPVP8X") and header[20] & 2 != 0)
         return .animated_image;
-    // Every identity plays audio in place; unlike a video, it needs no more
-    // room than a line.
     if (size <= max_audio_bytes and audio_format.recognize(header) != null) return .audio;
     if (isImage(header)) return if (size > max_derive_source_bytes) .image_limit else .image;
     return .text;
@@ -320,7 +306,7 @@ fn classifyHeader(header: []const u8, size: u64, video: VideoRule) HeaderKind {
 pub const OutputKind = enum { image, video, audio, file };
 
 pub fn outputKind(header: []const u8, size: u64) OutputKind {
-    return switch (classifyHeader(header, size, .recognized)) {
+    return switch (classifyHeader(header, size)) {
         .image, .image_limit => .image,
         .video => .video,
         .audio => .audio,
@@ -351,6 +337,37 @@ const test_wav = "RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00 and the rest";
 const test_m4a = "\x00\x00\x00\x20ftypM4A \x00\x00\x02\x00M4A mp42 and the rest";
 const test_flac = "fLaC\x00\x00\x00\x22\x10\x00\x10\x00 and the rest";
 
+/// An Office document the interface draws, macro-enabled ones included: no
+/// macro ever runs.
+pub const Document = enum {
+    word,
+    excel,
+    powerpoint,
+
+    /// Named as one, and either a ZIP package or the compound file an
+    /// encrypted one comes in. Whether it holds what it is named after is for
+    /// the interface to find out: nothing is unpacked here.
+    pub fn recognize(path: []const u8, header: []const u8) ?Document {
+        if (!std.mem.startsWith(u8, header, "PK\x03\x04") and
+            !std.mem.startsWith(u8, header, "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")) return null;
+        const extension = std.fs.path.extension(path);
+        for ([_]struct { []const u8, Document }{
+            .{ ".docx", .word },       .{ ".docm", .word },
+            .{ ".xlsx", .excel },      .{ ".xlsm", .excel },
+            .{ ".pptx", .powerpoint }, .{ ".pptm", .powerpoint },
+        }) |entry| if (std.ascii.eqlIgnoreCase(extension, entry[0])) return entry[1];
+        return null;
+    }
+
+    pub fn mediaType(self: Document) []const u8 {
+        return switch (self) {
+            .word => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            .excel => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            .powerpoint => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        };
+    }
+};
+
 fn isImage(bytes: []const u8) bool {
     return std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n") or std.mem.startsWith(u8, bytes, "\xff\xd8\xff") or
         (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP"));
@@ -375,9 +392,10 @@ const Job = struct {
     /// Held under the derivation budget: a source read only to judge it or
     /// derive from it.
     reserved_source_bytes: usize = 0,
-    reserved_playback: bool = false,
+    reserved_whole: bool = false,
     video: bool = false,
     audio: ?audio_format.Format = null,
+    document: ?Document = null,
     size_bytes: u64 = 0,
     description: ?Description = null,
     copying: bool = false,
@@ -434,7 +452,7 @@ const Job = struct {
                 .{ .image = .{ .width = info.size.width, .height = info.size.height } }
             else
                 .{ .file = .{ .previewable = true } } },
-            .unsupported, .image_limit, .animated_image => .{ .size_bytes = self.size_bytes, .kind = .{ .file = .{ .previewable = false } } },
+            .unsupported, .image_limit, .animated_image, .document_limit => .{ .size_bytes = self.size_bytes, .kind = .{ .file = .{ .previewable = false } } },
             .busy, .stale_security, .missing, .restricted, .changing, .capacity, .failed => null,
         };
         if (self.description != null) self.state = .ready;
@@ -442,7 +460,8 @@ const Job = struct {
     }
 
     /// Writes the content it holds as a copy and gives the content up. The
-    /// place it takes among the originals, or the played, stays its own.
+    /// place it takes among the originals, or the played, stays its own; a
+    /// document has none but the one it was read in, and keeps that.
     fn writeCopy(self: *Job) void {
         self.state = .failed;
         self.failure = null;
@@ -456,8 +475,10 @@ const Job = struct {
         if (self.buffer.len != 0) wipe(self.lane.allocator, self.buffer);
         self.buffer = &.{};
         self.content = &.{};
-        if (self.reserved_playback) self.lane.releasePlayback();
-        self.reserved_playback = false;
+        if (self.reserved_whole and self.document == null) {
+            self.lane.releaseWhole();
+            self.reserved_whole = false;
+        }
     }
 
     fn stageCopy(self: *Job, copies: Copies) !fs.Staged {
@@ -557,7 +578,7 @@ const Job = struct {
         const header_len: usize = @intCast(@min(before.size, header.len));
         const header_read = file.readPositionalAll(self.lane.io, header[0..header_len], 0) catch |err|
             return self.fail(.failed, .read, err);
-        const kind = classifyHeader(header[0..header_read], before.size, self.subject.video(self.location));
+        const kind = classifyHeader(header[0..header_read], before.size);
         // A thumbnail is only ever of an image; any other file has none.
         if (self.mode == .thumbnail and kind != .image and kind != .image_limit and kind != .animated_image) {
             self.state = .unsupported;
@@ -565,7 +586,7 @@ const Job = struct {
         }
         switch (kind) {
             .image => {},
-            .text, .audio => if (self.subject.storeOwned()) {
+            .text, .audio, .video => if (self.subject.storeOwned()) {
                 // An attachment original was classified as an image when it was
                 // staged. If it no longer looks like one it has changed
                 // underneath us, and this source must never fall through to
@@ -574,8 +595,9 @@ const Job = struct {
                 return .completed;
             } else if (kind == .audio) {
                 self.audio = audio_format.recognize(header[0..header_read]).?;
+            } else {
+                self.video = kind == .video;
             },
-            .video => self.video = true,
             .unsupported => {
                 self.state = .unsupported;
                 return .completed;
@@ -589,22 +611,29 @@ const Job = struct {
                 return .completed;
             },
         }
+        // An attachment is only ever an image here.
+        if (kind == .text and self.subject == .file) self.document = Document.recognize(path, header[0..header_read]);
+        if (self.document != null and before.size > max_document_bytes) {
+            self.state = .document_limit;
+            return .completed;
+        }
         const played = self.video or self.audio != null;
-        if (played) {
-            // The header is all there is to say about a video or audio without
-            // playing it, so describing one takes no slot and reads none.
+        const whole = played or self.document != null;
+        if (whole) {
+            // The header is all there is to say about one without playing or
+            // drawing it, so describing one takes no slot and reads none.
             if (self.mode == .describe) {
                 self.state = .ready;
                 return .completed;
             }
-            if (!self.lane.reservePlayback()) {
+            if (!self.lane.reserveWhole()) {
                 self.state = .busy;
                 return .completed;
             }
-            self.reserved_playback = true;
+            self.reserved_whole = true;
         }
         const image = kind == .image;
-        const wanted: usize = @intCast(if (image or played) before.size else @min(before.size, self.max_bytes));
+        const wanted: usize = @intCast(if (image or whole) before.size else @min(before.size, self.max_bytes));
         if (image) {
             // A delivery that may hand this very original over holds it under
             // the original budget from the start. Any other read of an image
@@ -650,6 +679,11 @@ const Job = struct {
 
         if (played) {
             if (if (self.video) !std.mem.eql(u8, bytes[4..8], "ftyp") else audio_format.recognize(bytes) != self.audio) return .changed;
+            self.state = .ready;
+            return .completed;
+        }
+        if (self.document) |document| {
+            if (Document.recognize(path, bytes) != document) return .changed;
             self.state = .ready;
             return .completed;
         }
@@ -821,8 +855,9 @@ const Job = struct {
         self.derived = null;
         self.video = false;
         self.audio = null;
-        if (self.reserved_playback) self.lane.releasePlayback();
-        self.reserved_playback = false;
+        self.document = null;
+        if (self.reserved_whole) self.lane.releaseWhole();
+        self.reserved_whole = false;
     }
 
     fn deinit(self: *Job) void {
@@ -852,8 +887,10 @@ pub const Lane = struct {
     jobs: [max_jobs]?*Job = @splat(null),
     image_count: usize = 0,
     image_bytes: usize = 0,
-    /// One video or audio file is held whole at a time.
-    playback_reserved: bool = false,
+    /// One video, audio file or document is held whole at a time. A document's
+    /// place is kept until its preview is released, so that those handed over
+    /// never outnumber the slots there are for them.
+    whole_reserved: bool = false,
     held_playbacks: usize = 0,
     /// Null where it could not be opened: no image, video or audio is handed
     /// over then.
@@ -954,7 +991,7 @@ pub const Lane = struct {
         std.debug.assert(self.completion_count == 0);
         std.debug.assert(self.image_count == 0 and self.image_bytes == 0);
         std.debug.assert(self.source_bytes == 0 and self.buffer_bytes == 0);
-        std.debug.assert(!self.playback_reserved);
+        std.debug.assert(!self.whole_reserved);
         std.debug.assert(self.held_playbacks == 0 and self.settled_count == 0);
         const allocator = self.allocator;
         allocator.destroy(self);
@@ -980,6 +1017,7 @@ pub const Lane = struct {
                 .description = job.description,
                 .video = job.video,
                 .audio = job.audio,
+                .document = job.document,
                 .entries = job.entries[0..job.entry_count],
                 .completion_id = job.completion_id,
                 .state = job.state,
@@ -1008,7 +1046,7 @@ pub const Lane = struct {
         job.deinit();
     }
 
-    /// Has the content of a finished read, which its owner has checked,
+    /// Has the content of a finished read, which its owner lets go out,
     /// written as a copy. The same job comes back through `take`, and is
     /// released like any other. Until then it belongs to a worker: cancelling
     /// it is all its owner may do.
@@ -1117,19 +1155,19 @@ pub const Lane = struct {
         self.buffer_bytes -= bytes;
     }
 
-    fn reservePlayback(self: *Lane) bool {
+    fn reserveWhole(self: *Lane) bool {
         self.lock();
         defer self.unlock();
-        if (!self.accepting or self.playback_reserved) return false;
-        self.playback_reserved = true;
+        if (!self.accepting or self.whole_reserved) return false;
+        self.whole_reserved = true;
         return true;
     }
 
-    fn releasePlayback(self: *Lane) void {
+    fn releaseWhole(self: *Lane) void {
         self.lock();
         defer self.unlock();
-        std.debug.assert(self.playback_reserved);
-        self.playback_reserved = false;
+        std.debug.assert(self.whole_reserved);
+        self.whole_reserved = false;
     }
 
     fn releaseHeldPlayback(self: *Lane) void {
@@ -1523,6 +1561,7 @@ const TestLane = struct {
         image: bool,
         video: bool,
         audio: ?audio_format.Format,
+        document: ?Document,
         description: ?Description,
         content_len: usize,
         derived: ?Derived = null,
@@ -1549,6 +1588,7 @@ const TestLane = struct {
             .image = taken.completion.image_info != null,
             .video = taken.completion.video,
             .audio = taken.completion.audio,
+            .document = taken.completion.document,
             .description = taken.completion.description,
             .content_len = taken.completion.content.len,
             .derived = taken.completion.derived,
@@ -1749,7 +1789,7 @@ test "file preview copies what it read, gives the bytes up and deletes the copy 
         try std.testing.expect(copied.job == read.job and copied.completion.copied);
         try std.testing.expectEqual(State.ready, copied.completion.state);
         try std.testing.expectEqual(@as(usize, 0), copied.completion.content.len);
-        try std.testing.expect(!lane.playback_reserved);
+        try std.testing.expect(!lane.whole_reserved);
         const made = copied.completion.copy.?;
         try std.testing.expectEqual(bytes.len, made.size_bytes);
         versions[index] = made.version;
@@ -1864,7 +1904,7 @@ test "file preview leaves nothing of a copy that failed, was cancelled or was ne
         harness.refuse = false;
         lane.release(refused);
         try std.testing.expectEqual(@as(usize, 0), try directory.count());
-        try std.testing.expect(!lane.hasActive() and !lane.playback_reserved);
+        try std.testing.expect(!lane.hasActive() and !lane.whole_reserved);
         try std.testing.expectEqual(@as(usize, 0), lane.held_playbacks);
     }
 }
@@ -1950,7 +1990,7 @@ test "file preview describes every file as previewing it would turn out" {
         .{ .name = "nul.txt", .bytes = "text\x00more", .kind = .opaque_file },
         .{ .name = "gbk.txt", .bytes = "\xd6\xd0\xce\xc4", .kind = .opaque_file },
         .{ .name = "utf16.txt", .bytes = "\xff\xfea\x00b\x00", .kind = .opaque_file },
-        .{ .name = "a.docx", .bytes = "PK\x03\x04\x14\x00\x00\x00", .kind = .opaque_file },
+        .{ .name = "a.zip", .bytes = "PK\x03\x04\x14\x00\x00\x00", .kind = .opaque_file },
         .{ .name = "a.pdf", .bytes = "%PDF-1.7\n%\xe2\xe3\xcf\xd3\n", .kind = .opaque_file },
         .{ .name = "image.txt", .bytes = png, .kind = .image },
         .{ .name = "text.png", .bytes = "not an image", .kind = .text },
@@ -1979,28 +2019,118 @@ test "file preview describes every file as previewing it would turn out" {
             .file => |value| if (value.previewable) .text else .opaque_file,
         }));
 
-        // A card that is not played or shown in place opens the Workspace tab
-        // of the same file. Whether it may be clicked is whether that tab
-        // would show anything.
+        // Its tab reads the same file by its path, and shows the same.
         const tab = try lane.read(.deliver, test_workspace, root, sample.name);
-        if (description.kind == .file)
-            try std.testing.expectEqual(tab.state == .ready, description.kind.file.previewable);
-        try std.testing.expectEqual(tab.state == .ready, sample.kind == .image or sample.kind == .audio or sample.kind == .text);
-        // Only an identity played in place is read as a video at all. Audio
-        // plays under any.
-        try std.testing.expect(!tab.video);
+        try std.testing.expectEqual(sample.kind != .opaque_file, tab.state == .ready);
+        try std.testing.expectEqual(sample.kind == .video, tab.video);
         try std.testing.expectEqual(sample.kind == .audio, tab.audio != null);
         const listed = try lane.read(.describe, test_workspace, root, sample.name);
-        const shown: bool = switch (listed.description.?.kind) {
-            .image, .audio => true,
-            .video => return error.TestUnexpectedResult,
-            .file => |value| value.previewable,
-        };
-        try std.testing.expectEqual(tab.state == .ready, shown);
+        try std.testing.expectEqualDeep(description, listed.description.?);
     }
     try std.testing.expectEqual(@as(usize, 0), lane.lane.image_count);
     try std.testing.expectEqual(@as(usize, 0), lane.lane.source_bytes);
-    try std.testing.expect(!lane.lane.playback_reserved);
+    try std.testing.expect(!lane.lane.whole_reserved);
+}
+
+test "file preview hands an Office document over by its name and its container" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const lane = try TestLane.init();
+    defer lane.deinit();
+    const package = "PK\x03\x04\x14\x00\x00\x00 and the parts";
+    const compound = "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 and the streams";
+    const Sample = struct { name: []const u8, bytes: []const u8 = package, size: u64 = 0, state: State = .ready, document: ?Document = null };
+    for ([_]Sample{
+        .{ .name = "a.docx", .document = .word },
+        .{ .name = "macros.DOCM", .document = .word },
+        .{ .name = "a.xlsx", .document = .excel },
+        .{ .name = "a.xlsm", .document = .excel },
+        .{ .name = "a.pptx", .document = .powerpoint },
+        .{ .name = "a.pptm", .document = .powerpoint },
+        // An encrypted one comes in a compound file, as the old formats do.
+        .{ .name = "locked.docx", .bytes = compound, .document = .word },
+        .{ .name = "old.doc", .bytes = compound, .state = .unsupported },
+        .{ .name = "a.zip", .state = .unsupported },
+        .{ .name = "docx", .state = .unsupported },
+        // The content decides first: a name alone makes no document.
+        .{ .name = "notes.docx", .bytes = "plain words" },
+        .{ .name = "picture.docx", .bytes = test_jpeg },
+        .{ .name = "limit.xlsx", .size = max_document_bytes, .document = .excel },
+        .{ .name = "large.xlsx", .size = max_document_bytes + 1, .state = .document_limit },
+    }) |sample| for ([_]file_target.Target{ test_output, test_workspace }) |target| {
+        errdefer std.debug.print("sample {s}\n", .{sample.name});
+        const file = try tmp.dir.createFile(io, sample.name, .{});
+        try file.writeStreamingAll(io, sample.bytes);
+        if (sample.size != 0) try file.setLength(io, sample.size);
+        file.close(io);
+        const size = if (sample.size != 0) sample.size else sample.bytes.len;
+        const read = try lane.read(.deliver, target, root, sample.name);
+        try std.testing.expectEqual(sample.state, read.state);
+        if (sample.state == .ready) {
+            try std.testing.expectEqual(sample.document, read.document);
+            // All of it, however long: text alone is cut.
+            try std.testing.expectEqual(size, read.content_len);
+        }
+        // Whether a card says it can be shown is whether it is.
+        const described = try lane.read(.describe, target, root, sample.name);
+        try std.testing.expectEqual(State.ready, described.state);
+        try std.testing.expectEqual(size, described.description.?.size_bytes);
+        if (described.description.?.kind == .file)
+            try std.testing.expectEqual(sample.state == .ready, described.description.?.kind.file.previewable);
+        try std.testing.expectEqual(State.unsupported, (try lane.read(.thumbnail, target, root, if (sample.document != null) sample.name else "a.docx")).state);
+        try std.testing.expect(!lane.lane.whole_reserved);
+    };
+}
+
+test "file preview holds one document at a time until its preview is released" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.docx", .data = "PK\x03\x04 first" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.xlsx", .data = "PK\x03\x04 second" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "clip.mp4", .data = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00" });
+    var directory: testing.CopyDirectory = undefined;
+    try directory.init();
+    defer directory.deinit();
+    var harness: CopyHarness = .{};
+    const lane = try harness.lane(&directory);
+    defer {
+        lane.stopAdmission();
+        lane.deinit();
+    }
+    try lane.copy(try CopyHarness.read(lane, root, "a.docx", 1));
+    const first = lane.take().?;
+    try std.testing.expectEqual(State.ready, first.completion.state);
+    try std.testing.expectEqual(Document.word, first.completion.document.?);
+    try std.testing.expectEqual(@as(usize, 1), try directory.count());
+    // Written and waiting to be fetched, it still has the one place there is.
+    for ([_][]const u8{ "b.xlsx", "clip.mp4" }, 2..) |name, id| {
+        const refused = try CopyHarness.read(lane, root, name, id);
+        try std.testing.expectEqual(State.busy, refused.completion.state);
+        lane.release(refused);
+    }
+    // It is in flight like an image, so the deadline ends one nobody fetches.
+    try std.testing.expect(lane.hasActive());
+    const job: *Job = @ptrCast(@alignCast(first.job));
+    job.created_at = job.created_at.subDuration(.fromMilliseconds(31_000));
+    lane.expireRequests();
+    try std.testing.expect(lane.wasCancelled(first));
+    lane.release(first);
+    try std.testing.expectEqual(@as(usize, 0), try directory.count());
+    const second = try CopyHarness.read(lane, root, "b.xlsx", 4);
+    try std.testing.expectEqual(Document.excel, second.completion.document.?);
+    // One whose copy could not be written gives the place back too.
+    directory.fail = .stage;
+    try lane.copy(second);
+    const failed = lane.take().?;
+    try std.testing.expectEqual(State.failed, failed.completion.state);
+    lane.release(failed);
+    try std.testing.expect(!lane.whole_reserved and !lane.hasActive());
 }
 
 test "file preview descriptions say nothing of a file that was not reached" {

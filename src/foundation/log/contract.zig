@@ -80,6 +80,8 @@ pub const Event = enum {
     @"mcp.authorization_finished",
     @"mcp.apply_finished",
     @"mcp.process_failed",
+    @"mcp.process_close_timed_out",
+    @"mcp.process_close_wait_failed",
     @"mcp.process_observation_unavailable",
     @"mcp.connection_lost",
     @"mcp.connection_restored",
@@ -93,7 +95,10 @@ pub const Event = enum {
     @"run.started",
     @"run.context_compacted",
     @"run.stop_requested",
+    @"run.output_rename_capacity_timeout",
+    @"run.background_commands_stopped",
     @"task.runs_interrupted_on_load",
+    @"task.history_restored",
     @"task.rewind_position_rejected",
     @"task.instructions_update_failed",
     @"instructions.operation_failed",
@@ -342,7 +347,7 @@ pub const BuildCommit = struct {
 // The logical bundle filename omits its content hash. A wire value can only
 // identify a shipped chunk or a known development entry point.
 pub const RendererLocation = struct {
-    file: enum { main, index, @"index.dom", @"react-dom", @"syntax-highlight", @"server.browser", @"bootstrap.ts", @"main.tsx", @"App.tsx" },
+    file: enum { main, index, @"index.dom", @"react-dom", @"syntax-highlight", @"server.browser", @"office-preview", @"rolldown-runtime", @"bootstrap.ts", @"main.tsx", @"App.tsx" },
     line: u32,
     column: u32,
 };

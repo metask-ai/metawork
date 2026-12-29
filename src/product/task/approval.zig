@@ -554,9 +554,8 @@ pub const DetachedRecovery = enum {
 };
 
 /// Whether a detached Task's approval change waits on what held its restore
-/// back, ends, or asks for its restore now. `mcp_applying`: MCP is applying
-/// its configuration.
-pub fn detachedRecovery(self: *Runtime, task_id: u64, mcp_applying: bool) DetachedRecovery {
+/// back, ends, or asks for its restore now.
+pub fn detachedRecovery(self: *Runtime, task_id: u64) DetachedRecovery {
     const task = find(self, task_id) orelse return .unchanged;
     const change = if (task.approval_change) |*value| value else return .unchanged;
     if (change.phase != .waiting and change.phase != .recovering) return .unchanged;
@@ -583,7 +582,6 @@ pub fn detachedRecovery(self: *Runtime, task_id: u64, mcp_applying: bool) Detach
                 },
                 .none, .live => {},
             },
-            .mcp_apply => if (mcp_applying) return .unchanged,
         }
     }
     change.recovery_wait = null;
@@ -1072,7 +1070,7 @@ fn releaseOutcome(outcome: protocol.Outcome) protocol.Settled {
             },
             .committed, .failed, .writer_busy => {},
         },
-        .skills, .mcp, .binding, .run_resources, .restore_inputs, .removal, .deletion_mark, .retirement, .initial_catalog => unreachable,
+        .turn_start, .skills, .mcp, .binding, .run_resources, .restore_inputs, .removal, .deletion_mark, .retirement, .initial_catalog => unreachable,
     }
     return .{};
 }
@@ -1126,7 +1124,7 @@ pub fn advanceApprovalChange(self: *Runtime, task: *task_state.Task, facts: *con
             .wait => return .unchanged,
             // A mode to commit or a recovery to take is the next step's.
             .changed => return approvalStepAfterChange(task),
-            .detached => return switch (detachedRecovery(self, task.durable.id, facts.mcp_applying)) {
+            .detached => return switch (detachedRecovery(self, task.durable.id)) {
                 .unchanged => .unchanged,
                 .changed => .waits,
                 .start => .restore,

@@ -4,18 +4,21 @@
 // `steps <count> <at> <tokens>` the next turn first makes that many Bash
 // calls, and only the call numbered <at> reports <tokens>. After
 // `write <path>` the next turn first makes one Write call for that path, and
-// after `call <tool> <input>` one of the tool whose name is or begins with that.
+// after `call <tool> <input>` one of the tool whose name is or begins with that,
+// followed by one for each `then <tool> <input>` said after it.
 // Between `cut` and `mend` the connection breaks in the middle of every answer
 // that is no tool call. After `half` the next such answer stops in its middle,
 // and no more of it comes. After `refuse summaries` a summary is answered with an
 // error, and between `fail` and `answer` so is every turn. After `hold` a turn
-// is reported at once and answered only by `release`.
+// is reported at once and answered only by `release`; after `hold <count>` that
+// many are answered first.
 // Each line on stdin is answered with one line: the turns the last turn
 // request carried, in order, and how many summaries were asked for so far.
 // `request` is also told which turns the summary in that request was made of.
 // A summary names them as #01, which is not the way a turn is said. `carried
 // <text>` is answered with whether the last turn request held it, and whether
-// the result of a tool did.
+// the result of a tool did, and `offered <tool>` with whether it could call one
+// whose name begins with that.
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
@@ -30,13 +33,14 @@ let steps = { count: 0, at: 0, tokens: 0 };
 let step = 0;
 let calls = 0;
 let writing = null;
-let calling = null;
+let calling = [];
 let cutting = false;
 let halving = false;
 let turns = [];
 let summaries = 0;
 let summarized = [];
 let held = null;
+let free = 0;
 let refuseSummaries = false;
 let failing = false;
 let last = {};
@@ -67,11 +71,12 @@ const server = createServer((request, response) => {
       response.end('{"error":{"message":"no answer today"}}');
       return;
     }
+    const next = calling[0];
     const tool =
-      calling &&
-      (tools.find(({ name }) => name === calling.tool) ??
-        tools.find(({ name }) => name.startsWith(calling.tool)));
-    if (tools.length !== 0 && calling && !tool) {
+      next &&
+      (tools.find(({ name }) => name === next.tool) ??
+        tools.find(({ name }) => name.startsWith(next.tool)));
+    if (tools.length !== 0 && next && !tool) {
       response.writeHead(400, { "content-type": "application/json" });
       response.end('{"error":{"message":"that tool was not offered"}}');
       return;
@@ -95,9 +100,8 @@ const server = createServer((request, response) => {
     const reported = working && (step += 1) === steps.at;
     const file_path = working ? null : writing;
     if (file_path !== null) writing = null;
-    const called = working || file_path !== null ? null : calling;
-    if (called !== null) calling = null;
-    if (working || file_path !== null || called !== null) calls += 1;
+    const called = working || file_path !== null ? undefined : calling.shift();
+    if (working || file_path !== null || called) calls += 1;
     else if (cutting || halving) {
       const partly = protocolTextSse("anthropic", "Partly answered");
       response.write(
@@ -116,7 +120,7 @@ const server = createServer((request, response) => {
             file_path,
             content: `step ${calls}`,
           })
-        : called !== null
+        : called
           ? protocolToolSse("anthropic", calls, tool.name, called.input)
           : protocolTextSse("anthropic", "Answered.");
     const answer = () =>
@@ -126,8 +130,11 @@ const server = createServer((request, response) => {
           `"input_tokens":${reported ? steps.tokens : inputTokens}`,
         ),
       );
-    if (held) held.push(answer);
-    else answer();
+    if (held && free === 0) held.push(answer);
+    else {
+      if (held) free -= 1;
+      answer();
+    }
   });
 });
 
@@ -135,18 +142,22 @@ const commands = createInterface({ input: process.stdin });
 commands.on("line", (line) => {
   const [command, ...values] = line.split(" ");
   if (command === "usage") inputTokens = Number(values[0]);
-  if (command === "hold") held = [];
+  if (command === "hold") {
+    held = [];
+    free = Number(values[0] ?? 0);
+  }
   if (command === "release") {
     for (const answer of held ?? []) answer();
     held = null;
   }
   if (command === "refuse") refuseSummaries = true;
   if (command === "write") writing = line.slice("write ".length);
-  if (command === "call")
-    calling = {
+  if (command === "call") calling = [];
+  if (command === "call" || command === "then")
+    calling.push({
       tool: values[0],
-      input: JSON.parse(line.slice(`call ${values[0]} `.length)),
-    };
+      input: JSON.parse(line.slice(`${command} ${values[0]} `.length)),
+    });
   if (command === "cut") cutting = true;
   if (command === "mend") cutting = false;
   if (command === "half") halving = true;
@@ -159,6 +170,12 @@ commands.on("line", (line) => {
         ),
         result: resultsOf(last).some((result) => result.includes(text)),
       }) + "\n",
+    );
+    return;
+  }
+  if (command === "offered") {
+    process.stdout.write(
+      `${(last.tools ?? []).some(({ name }) => name.startsWith(values[0]))}\n`,
     );
     return;
   }

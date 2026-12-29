@@ -1,11 +1,11 @@
 //! The rules one request to a local web site is held to, and the response
-//! heads it gets (docs/architecture.md, HTML 成果). Pure: the bytes of a
-//! request head go in, a decision comes out; `web_site.zig` acts on it.
+//! heads it gets. Pure: the bytes of a request head go in, a decision comes
+//! out; `web_site.zig` acts on it.
 //!
-//! The site serves one folder, or one HTML file, on `127.0.0.1` to the
+//! The site serves one folder, or one file, on `127.0.0.1` to the
 //! default browser and the Task panel's web pages, and guards it only
-//! against other web pages (docs/product-architecture.md,
-//! 工作区文件打开): the Host must be this listener, a request another site
+//! against other web pages (docs/product-architecture.md §4.3,
+//! 打开文件和网页): the Host must be this listener, a request another site
 //! starts is refused unless it is a top-level navigation, nothing answers
 //! with CORS, and only the listed static types are served.
 const std = @import("std");
@@ -435,6 +435,9 @@ pub const ResponseHead = struct {
     content_length: u64,
     /// Whether the body is an HTML page, which only this site may frame.
     html: bool = false,
+    /// Whether the browser may keep a copy, which it asks about each time.
+    /// What a passing address served is never asked for there again.
+    stored: bool = true,
     content_range: ?struct { first: u64, last: u64, size: u64 } = null,
     /// The size of the file a range could not be served from.
     unsatisfied_size: ?u64 = null,
@@ -447,7 +450,7 @@ pub fn writeHead(writer: *std.Io.Writer, head: ResponseHead) std.Io.Writer.Error
     try writer.print("Content-Type: {s}\r\nContent-Length: {d}\r\n", .{ head.content_type, head.content_length });
     try writer.writeAll("X-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\n");
     const success = head.status == .ok or head.status == .partial_content;
-    try writer.writeAll(if (success) "Cache-Control: no-cache\r\n" else "Cache-Control: no-store\r\n");
+    try writer.writeAll(if (success and head.stored) "Cache-Control: no-cache\r\n" else "Cache-Control: no-store\r\n");
     if (head.html) try writer.writeAll("Content-Security-Policy: frame-ancestors 'self'\r\n");
     if (head.accept_ranges) try writer.writeAll("Accept-Ranges: bytes\r\n");
     if (head.status == .method_not_allowed) try writer.writeAll("Allow: GET, HEAD\r\n");
@@ -766,6 +769,12 @@ test "web site request: response heads carry the fixed protections and no CORS" 
     try writeHead(&writer, .{ .status = .ok, .content_type = mimeType("a.js").?, .content_length = 1 });
     try testing.expect(std.mem.indexOf(u8, writer.buffered(), "Content-Security-Policy") == null);
     try testing.expect(std.mem.indexOf(u8, writer.buffered(), "Content-Type: text/javascript\r\n") != null);
+
+    // What a passing address serves is not kept behind it.
+    writer = std.Io.Writer.fixed(&buffer);
+    try writeHead(&writer, .{ .status = .ok, .content_type = mimeType("a.pdf").?, .content_length = 1, .stored = false });
+    try testing.expect(std.mem.indexOf(u8, writer.buffered(), "Content-Type: application/pdf\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, writer.buffered(), "Cache-Control: no-store\r\n") != null);
 
     writer = std.Io.Writer.fixed(&buffer);
     try writeHead(&writer, errorHead(.method_not_allowed));

@@ -207,13 +207,13 @@ pub fn captureTrackedOutputs(allocator: std.mem.Allocator, task: *const task_sta
         if (!task_policy.runProjected(task, run)) continue;
         for (run.outputs.items) |*output| {
             if (output.redacted or output.locator.len == 0 or task_policy.conversationOutput(task, output) != output) continue;
+            const id = std.fmt.bytesToHex(output.id, .lower);
+            const rename_settled = for (task.settled_missing_output_ids.items) |settled| {
+                if (std.mem.eql(u8, &settled, &id)) break true;
+            } else false;
             const locator = try allocator.dupe(u8, output.locator);
             errdefer allocator.free(locator);
-            try tracked.append(allocator, .{
-                .id = std.fmt.bytesToHex(output.id, .lower),
-                .locator = locator,
-                .recorded = task_policy.latestOutputContent(task, output, null),
-            });
+            try tracked.append(allocator, .{ .id = id, .locator = locator, .rename_settled = rename_settled });
         }
     };
     return tracked.toOwnedSlice(allocator);
@@ -281,6 +281,7 @@ fn recordOutput(
         existing.anchor = try outputPlace(task, run);
         existing.kind = receipt.kind;
         existing.digest = digest;
+        forgetSettledAt(task, path.value);
         return;
     };
     if (run.outputs.items.len >= agent.max_outputs_per_run) return error.ToolCapacity;
@@ -295,6 +296,18 @@ fn recordOutput(
         .redacted = redacted,
     });
     owned = false;
+    if (!redacted) forgetSettledAt(task, path.value);
+}
+
+/// Showing a new file at a previously absent path gives that old identity a
+/// new content baseline. A later disappearance must be eligible for search.
+fn forgetSettledAt(task: *task_state.Task, path: []const u8) void {
+    for (task.durable.runs) |*slot| if (slot.*) |*run| for (run.outputs.items) |*output| {
+        if (output.redacted or !std.mem.eql(u8, output.locator, path)) continue;
+        const id = std.fmt.bytesToHex(output.id, .lower);
+        if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id)) |index|
+            _ = task.settled_missing_output_ids.swapRemove(index);
+    };
 }
 
 /// A file the Run showed, as the worker read it again when the Run ended:
@@ -315,33 +328,42 @@ pub fn refreshOutput(run: *task_state.RunRecord, receipt: *const agent.OutputRec
 
 /// Follows the outputs whose files were gone from their paths as the Run
 /// ended. Every record of such a path, in whichever Run, names the place its
-/// content is at now; an output of the Run that ended whose content is
-/// nowhere is taken out of it. A new path there is no room for, or that holds
-/// a credential, leaves its record as it was.
+/// file is at now; an output of the Run that ended whose file is nowhere is
+/// taken out of it. A new path there is no room for, or that holds a
+/// credential, leaves its record as it was. An earlier Run's record keeps the
+/// first name it is taken from, for the text of the replies before this one.
 pub fn adoptMissingOutputs(context: *EventContext, task: *task_state.Task, run: *task_state.RunRecord, missing: []const task_state.MissingOutputs.Entry) bool {
     var changed = false;
     for (missing) |*entry| {
-        if (dropMissingOutput(context, run, entry)) changed = true;
+        if (entry.of != .earlier_runs and dropMissingOutput(context, run, entry)) changed = true;
         const now = entry.now orelse continue;
         for (task.durable.runs) |*slot| if (slot.*) |*owner| for (owner.outputs.items) |*output| {
+            if (entry.of != .every_run and (owner == run) != (entry.of == .ended_run)) continue;
             if (output.redacted or !std.mem.eql(u8, output.locator, entry.path)) continue;
             const path = context.effects.text.project(now, agent.OutputReceipt.max_path_bytes, run.redactionSecrets(), 0) catch continue;
             if (path.redacted or path.truncated) {
                 context.effects.text.discardCandidate(path.value);
                 continue;
             }
-            context.effects.text.discardCandidate(output.locator);
+            if (owner != run and output.renamed == null)
+                output.renamed = .{ .from = output.locator, .run_id = run.id }
+            else
+                context.effects.text.discardCandidate(output.locator);
             output.locator = path.value;
             owner.noteProjectionChange();
             changed = true;
         };
     }
+    // A Run that only updated an earlier output shows it as well.
+    if (changed) for (task.durable.runs) |*slot| if (slot.*) |*owner| {
+        if (owner.updated_outputs.len != 0) owner.noteProjectionChange();
+    };
     return changed;
 }
 
-/// Takes the record of a missing file out of the Run that ended, when its
-/// content is nowhere or the Run shows it at its new path too. Those two are
-/// one output: the first of them keeps its identity and place, with what the
+/// Takes the record of a missing file out of the Run that ended, when the
+/// file is nowhere or the Run shows it at its new path too. Those two are one
+/// output: the first of them keeps its identity and place, with what the
 /// file at the new path is.
 fn dropMissingOutput(context: *EventContext, run: *task_state.RunRecord, entry: *const task_state.MissingOutputs.Entry) bool {
     const outputs = run.outputs.items;

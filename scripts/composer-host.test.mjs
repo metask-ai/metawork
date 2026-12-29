@@ -136,6 +136,7 @@ const command = {
   stop: "metawork.tasks.stop",
   recover: "metawork.tasks.recover",
   compact: "metawork.tasks.compact",
+  sendInput: "metawork.tasks.sendInput",
 };
 /** What drafts and files send, which only a test that asks for it answers. */
 const fileCommand = {
@@ -1352,6 +1353,284 @@ test("a message that was too long waits for a Skill draft to go, then comes back
     () => composerInput().value.startsWith("far too long"),
     "the text once the Skill is gone",
   );
+});
+
+const returnedTurnStart = (operationId) => ({
+  state: "returned",
+  operationId,
+  revision: "2",
+  projectUnreadable: false,
+  referencesUnresolved: false,
+  previousUnreturned: false,
+  projectReason: null,
+  globalReason: null,
+  skillSkipped: false,
+});
+
+test("a sent message returned for a missing file marks deleteInput as returnedToDraft and keeps one notice without repeating the restore", async (ctx) => {
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (_task, snapshot) => {
+      snapshot.capabilities.attachments.enabled = true;
+    },
+  });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: t("composer.add") }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: t("attachment.add") }),
+  );
+  await app.sent(fileCommand.beginAdd);
+  await app.answer(fileCommand.beginAdd, {
+    status: "ready",
+    attachments: [
+      {
+        token: "a".repeat(48),
+        kind: "file",
+        displayName: "note.txt",
+        sizeBytes: "12",
+      },
+    ],
+  });
+  await until(
+    () =>
+      screen.queryByRole("button", {
+        name: t("attachment.remove", { name: "note.txt" }),
+      }) !== null,
+    "the staged file",
+  );
+  fireEvent.change(composerInput(), { target: { value: "read this note" } });
+  fireEvent.click(screen.getByRole("button", { name: t("run.submit") }));
+  await app.sent(command.sendInput, 1);
+  const operationId = app.named(command.sendInput)[0][1].operationId;
+  await app.answer(command.sendInput, {
+    taskId: "3",
+    operationId,
+    outcome: "accepted",
+    reason: null,
+  });
+  await app.viewsRead();
+  if (app.named(fileCommand.draftsWrite).length > 0) {
+    const cleared = app.named(fileCommand.draftsWrite).at(-1)[1];
+    await app.answer(fileCommand.draftsWrite, {
+      requestId: cleared.requestId,
+      outcome: "saved",
+    });
+  }
+
+  // Host turn-start check discovers the referenced file is missing and returns the message.
+  const writesBeforeReturn = app.named(fileCommand.draftsWrite).length;
+  app.task.inputSubmissions = [
+    {
+      submission: {
+        operationId,
+        receivedAtUnixMs: null,
+        presentationOrder: null,
+        anchorRunId: null,
+        afterOutputCount: 0,
+      },
+      input: {
+        kind: "multimodal",
+        text: "read this note",
+        redacted: false,
+        skill: null,
+        attachments: [
+          {
+            kind: "file",
+            displayName: "note.txt",
+            sizeBytes: "12",
+            redacted: false,
+            canReference: false,
+          },
+        ],
+      },
+      state: "cancelled",
+      reason: null,
+      retryAvailable: false,
+    },
+  ];
+  app.snapshot.turnStart = returnedTurnStart(operationId);
+  await app.publish();
+
+  await until(() => composerInput().value === "read this note", "its text");
+  await app.sent(fileCommand.draftsWrite, writesBeforeReturn + 1);
+  const write = app.named(fileCommand.draftsWrite).at(-1)[1];
+  assert.equal(write.value.draft.attachmentsReloadRequired, true);
+  await app.answer(fileCommand.draftsWrite, {
+    requestId: write.requestId,
+    outcome: "saved",
+  });
+  await app.sent(fileCommand.deleteInput, 1);
+  assert.deepEqual(app.named(fileCommand.deleteInput)[0][1], {
+    taskId: "3",
+    operationId,
+    returnedToDraft: true,
+  });
+  const refreshesBefore = app.refreshes.length;
+  await app.answer(fileCommand.deleteInput, {
+    taskId: "3",
+    operationId,
+    deleted: true,
+    reason: null,
+  });
+  await until(
+    () => app.refreshes.length > refreshesBefore,
+    "refresh after deleteInput",
+  );
+
+  // Host removes the stopped record but keeps turnStart=returned.
+  app.task.inputSubmissions = [];
+  await app.publish();
+  await app.viewsRead();
+  const missingNoticeText = t("turn_start.file_missing");
+  assert.equal(screen.queryAllByText(missingNoticeText).length, 1);
+  assert.equal(notices(missingNoticeText), 0);
+  assert.equal(composerInput().value, "read this note");
+  assert.equal(app.named(fileCommand.deleteInput).length, 1);
+
+  // Additional snapshots do not restore the draft again or resend deleteInput.
+  await app.publish();
+  assert.equal(screen.queryAllByText(missingNoticeText).length, 1);
+  assert.equal(composerInput().value, "read this note");
+  assert.equal(app.named(fileCommand.deleteInput).length, 1);
+});
+
+test("model_not_changed return omits returnedToDraft on deleteInput", async (ctx) => {
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (task) => {
+      task.inputSubmissions = [
+        {
+          submission: {
+            operationId: "model-back",
+            receivedAtUnixMs: null,
+            presentationOrder: null,
+            anchorRunId: null,
+            afterOutputCount: 0,
+          },
+          input: { kind: "text", text: "after model", redacted: false },
+          state: "failed",
+          reason: "model_not_changed",
+          retryAvailable: true,
+        },
+      ];
+    },
+  });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  await until(() => composerInput().value === "after model", "its text");
+  await app.sent(fileCommand.draftsWrite);
+  const write = app.named(fileCommand.draftsWrite)[0][1];
+  await app.answer(fileCommand.draftsWrite, {
+    requestId: write.requestId,
+    outcome: "saved",
+  });
+  await app.sent(fileCommand.deleteInput, 1);
+  const payload = app.named(fileCommand.deleteInput)[0][1];
+  assert.deepEqual(payload, { taskId: "3", operationId: "model-back" });
+  assert.equal("returnedToDraft" in payload, false);
+});
+
+test("mixed batch with model_not_changed and missing-file marks returnedToDraft only on the missing-file deleteInput", async (ctx) => {
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (task, snapshot) => {
+      task.inputSubmissions = [
+        {
+          submission: {
+            operationId: "model-back",
+            receivedAtUnixMs: null,
+            presentationOrder: null,
+            anchorRunId: null,
+            afterOutputCount: 0,
+          },
+          input: { kind: "text", text: "after model", redacted: false },
+          state: "failed",
+          reason: "model_not_changed",
+          retryAvailable: true,
+        },
+        {
+          submission: {
+            operationId: "missing-file",
+            receivedAtUnixMs: null,
+            presentationOrder: null,
+            anchorRunId: null,
+            afterOutputCount: 0,
+          },
+          input: {
+            kind: "multimodal",
+            text: "with missing file",
+            redacted: false,
+            skill: null,
+            attachments: [
+              {
+                kind: "file",
+                displayName: "note.txt",
+                sizeBytes: "12",
+                redacted: false,
+                canReference: false,
+              },
+            ],
+          },
+          state: "cancelled",
+          reason: null,
+          retryAvailable: false,
+        },
+      ];
+      snapshot.turnStart = returnedTurnStart("missing-file");
+    },
+  });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  await until(
+    () => composerInput().value === "after model\n\nwith missing file",
+    "both returned texts",
+  );
+  await app.sent(fileCommand.draftsWrite, 1);
+  const write = app.named(fileCommand.draftsWrite)[0][1];
+  await app.answer(fileCommand.draftsWrite, {
+    requestId: write.requestId,
+    outcome: "saved",
+  });
+  await app.sent(fileCommand.deleteInput, 1);
+  const firstPayload = app.named(fileCommand.deleteInput)[0][1];
+  assert.deepEqual(firstPayload, { taskId: "3", operationId: "model-back" });
+  assert.equal("returnedToDraft" in firstPayload, false);
+  await app.answer(fileCommand.deleteInput, {
+    taskId: "3",
+    operationId: "model-back",
+    deleted: true,
+    reason: null,
+  });
+  await app.sent(fileCommand.deleteInput, 2);
+  const secondPayload = app.named(fileCommand.deleteInput)[1][1];
+  assert.deepEqual(secondPayload, {
+    taskId: "3",
+    operationId: "missing-file",
+    returnedToDraft: true,
+  });
+  await app.answer(fileCommand.deleteInput, {
+    taskId: "3",
+    operationId: "missing-file",
+    deleted: true,
+    reason: null,
+  });
 });
 
 test("the ring opens a panel that compacts, holds it back for the reason `/compact` gives, and gives the focus back", async (ctx) => {

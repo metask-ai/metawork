@@ -199,6 +199,25 @@ const Faults = struct {
         changed();
     }
 
+    /// `duration` passing inside a transfer: moves the frozen clock on, then
+    /// waits until the progress watch has looked at it. It sleeps again, or it
+    /// has ended the call, which cancels this wait.
+    fn pass(duration: Io.Duration) Io.Cancelable!void {
+        advanceBy(duration);
+        while (true) {
+            const seen = changes.load(.acquire);
+            if (hasLaterSleeper()) return;
+            try original.futexWait(u32, &changes.raw, seen);
+        }
+    }
+
+    fn hasLaterSleeper() bool {
+        sleeper_lock.lockUncancelable(original);
+        defer sleeper_lock.unlock(original);
+        for (sleepers) |target| if (target) |end| if (end > frozen_ns.load(.acquire)) return true;
+        return false;
+    }
+
     fn changed() void {
         _ = changes.fetchAdd(1, .release);
         original.futexWake(u32, &changes.raw, std.math.maxInt(u32));
@@ -946,6 +965,9 @@ const Pool = struct {
         return .respond;
     }
 
+    /// All a `.stall` peer ever sends.
+    const stalled_answer = "HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\npartial";
+
     /// Set by a test so the peer cancels the client as it drops a request.
     var cancel_on_drop: ?*Io.Event = null;
 
@@ -1019,7 +1041,7 @@ const Pool = struct {
                     return;
                 },
                 .stall => {
-                    writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\npartial") catch return;
+                    writer.interface.writeAll(stalled_answer) catch return;
                     writer.interface.flush() catch return;
                     if (cancel_on_drop) |state| {
                         state.set(std.testing.io);
@@ -1033,6 +1055,9 @@ const Pool = struct {
                 writer.interface.flush() catch return;
                 continue;
             };
+            // A client that leaves in the middle of its body gets no answer: std
+            // asserts that an answered body was all there.
+            if (request.head.content_length) |length| request.readerExpectNone(&.{}).discardAll64(length) catch return;
             const keep_alive: []const std.http.Header = if (self.options.keep_alive) |value| &.{.{ .name = "Keep-Alive", .value = value }} else &.{};
             request.respond(self.options.body, .{ .keep_alive = true, .extra_headers = keep_alive }) catch return;
             if (index == 0 and self.options.close_first) return;
@@ -2258,29 +2283,53 @@ test "connect budget alone refuses admission and boot time expires connections a
 }
 
 test "progress budget ends a blocked upload or body read in the stalled phase" {
+    const idle = comptime Io.Duration.fromMilliseconds(150);
     const Stall = struct {
+        var received: usize = 0;
+
+        /// The one transfer that stalls: exactly the idle budget passes on a
+        /// frozen clock, once the progress watch sleeps on it, and nothing else
+        /// moves it. A call not ended by that gets another error in the end.
+        fn stalled() Io.Cancelable!void {
+            try Faults.pass(.zero);
+            Faults.advanceBy(idle);
+            try Io.sleep(Faults.original, .fromSeconds(5), .awake);
+        }
         fn write(_: ?*anyopaque, _: Io.net.Socket.Handle, _: []const u8, _: []const []const u8, _: usize) Io.net.Stream.Writer.Error!usize {
-            try Io.sleep(std.testing.io, .fromSeconds(5), .boot);
+            try stalled();
             return error.NetworkDown;
+        }
+        fn read(userdata: ?*anyopaque, handle: Io.net.Socket.Handle, data: [][]u8) Io.net.Stream.Reader.Error!usize {
+            if (received == Pool.stalled_answer.len) {
+                try stalled();
+                return error.NetworkDown;
+            }
+            const count = try Faults.original.vtable.netRead(userdata, handle, data);
+            received += count;
+            return count;
         }
     };
     inline for (.{ false, true }) |upload| {
         const pool = try Pool.create(.{ .connections = 1, .action = stallAlways });
         defer pool.destroy();
+        var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+        defer threaded.deinit();
+        var vtable: Io.VTable = undefined;
+        const io = faultIo(&threaded, &vtable, .direct);
+        Faults.freeze();
+        Stall.received = 0;
         var engine: http.Engine = undefined;
-        engine.init(std.testing.allocator, std.testing.io);
+        engine.init(std.testing.allocator, io);
         defer engine.deinit();
-        if (upload) engine.socket_vtable.netWrite = Stall.write;
+        if (upload) engine.socket_vtable.netWrite = Stall.write else engine.socket_vtable.netRead = Stall.read;
         var output: [64]u8 = undefined;
         var url_buffer: [64]u8 = undefined;
-        const started = Io.Clock.boot.now(std.testing.io);
         const result = engine.run(.{ .consumer = .feedback, .isolation = .public, .budget = .{ .progress = .{
             .connect = .fromSeconds(3),
-            .idle = .fromMilliseconds(150),
+            .idle = idle,
         } } }, fetch, .{ pool.url(&url_buffer), @as(?[]const u8, if (upload) "upload" else null), &output });
         try std.testing.expectEqual(error.DeadlineExceeded, result.outcome.failed);
         try std.testing.expectEqual(if (upload) contract.Phase.send else contract.Phase.body, result.diagnostic.?.phase);
-        try std.testing.expect(started.durationTo(Io.Clock.boot.now(std.testing.io)).toMilliseconds() < 2500);
     }
 }
 
@@ -2309,49 +2358,54 @@ test "DNS on a fresh retry is bounded after the original connect timer released 
     const control: http.Control = .{ .consumer = .completion, .isolation = .public, .cancellation = .event(&source), .budget = .{ .connect = .fromMilliseconds(500) } };
     var body: [64]u8 = undefined;
     _ = try engine.run(control, plainGet, .{ url, &body }).outcome.completed;
-    const started = Io.Clock.boot.now(std.testing.io);
+    // The lookup is let go only once the call has returned: it did not wait for it.
     const result = engine.run(control, plainGet, .{ url, &body });
     Dns.release.set(std.testing.io);
     try Dns.exited.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .boot, .raw = .fromSeconds(3) } });
     try std.testing.expect(result.retried);
-    try std.testing.expectError(error.DnsFailed, result.outcome.completed);
-    try std.testing.expect(started.durationTo(Io.Clock.boot.now(std.testing.io)).toMilliseconds() < 2500);
+    try std.testing.expectError(error.DnsFailed, completedReply(result));
 }
 
 test "a slow upload and download outlive the idle budget while socket bytes advance" {
+    // Each transfer takes 30 ms on a frozen clock, so a runner that stalls
+    // between two of them uses up none of the idle budget.
     const Slow = struct {
-        fn write(_: ?*anyopaque, handle: Io.net.Socket.Handle, header: []const u8, data: []const []const u8, splat: usize) Io.net.Stream.Writer.Error!usize {
-            try Io.sleep(std.testing.io, .fromMilliseconds(30), .boot);
+        fn write(userdata: ?*anyopaque, handle: Io.net.Socket.Handle, header: []const u8, data: []const []const u8, splat: usize) Io.net.Stream.Writer.Error!usize {
+            try Faults.pass(.fromMilliseconds(30));
             const piece = if (header.len > 0) header else piece: {
                 for (data, 0..) |part, i| {
                     if (part.len > 0 and (i + 1 < data.len or splat > 0)) break :piece part;
                 }
                 return 0;
             };
-            return std.testing.io.vtable.netWrite(std.testing.io.userdata, handle, piece[0..@min(32, piece.len)], &.{""}, 1);
+            return Faults.original.vtable.netWrite(userdata, handle, piece[0..@min(32, piece.len)], &.{""}, 1);
         }
-        fn read(_: ?*anyopaque, handle: Io.net.Socket.Handle, data: [][]u8) Io.net.Stream.Reader.Error!usize {
-            try Io.sleep(std.testing.io, .fromMilliseconds(30), .boot);
+        fn read(userdata: ?*anyopaque, handle: Io.net.Socket.Handle, data: [][]u8) Io.net.Stream.Reader.Error!usize {
+            try Faults.pass(.fromMilliseconds(30));
             var short = [_][]u8{data[0][0..@min(16, data[0].len)]};
-            return std.testing.io.vtable.netRead(std.testing.io.userdata, handle, &short);
+            return Faults.original.vtable.netRead(userdata, handle, &short);
         }
     };
     const bytes = "0123456789abcdef" ** 40;
     const pool = try Pool.create(.{ .connections = 1, .body = bytes });
     defer pool.destroy();
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var vtable: Io.VTable = undefined;
+    const io = faultIo(&threaded, &vtable, .direct);
+    Faults.freeze();
     var engine: http.Engine = undefined;
-    engine.init(std.testing.allocator, std.testing.io);
+    engine.init(std.testing.allocator, io);
     defer engine.deinit();
     engine.socket_vtable.netRead = Slow.read;
     engine.socket_vtable.netWrite = Slow.write;
     var url_buffer: [64]u8 = undefined;
     var output: [bytes.len]u8 = undefined;
     const control: http.Control = .{ .consumer = .feedback, .isolation = .public, .budget = .{ .progress = .{ .connect = .fromSeconds(5), .idle = .fromMilliseconds(350) } } };
-    const start = Io.Clock.boot.now(std.testing.io);
-    const result = engine.run(control, fetch, .{ pool.url(&url_buffer), @as(?[]const u8, bytes), &output });
-    try std.testing.expectEqual(bytes.len, (try result.outcome.completed).length);
+    const reply = try completedReply(engine.run(control, fetch, .{ pool.url(&url_buffer), @as(?[]const u8, bytes), &output }));
+    try std.testing.expectEqual(bytes.len, reply.length);
     try std.testing.expectEqualStrings(bytes, &output);
-    try std.testing.expect(start.durationTo(Io.Clock.boot.now(std.testing.io)).toMilliseconds() > 350);
+    try std.testing.expect(Faults.frozen_ns.load(.acquire) > 350 * std.time.ns_per_ms);
 }
 
 test "equal-sized chunks keep a buffered socket read alive past its idle budget" {
@@ -2370,29 +2424,35 @@ test "equal-sized chunks keep a buffered socket read alive past its idle budget"
     defer server.listener.deinit(io);
     var serving = try io.concurrent(OneAnswer.serve, .{&server});
     defer serving.cancel(io) catch {};
+    // No read brings more than one piece, and each takes 30 ms on a frozen
+    // clock: a runner that stalls uses up none of the idle budget.
+    const Slow = struct {
+        fn read(userdata: ?*anyopaque, handle: Io.net.Socket.Handle, data: [][]u8) Io.net.Stream.Reader.Error!usize {
+            try Faults.pass(.fromMilliseconds(30));
+            var short = [_][]u8{data[0][0..@min(pieces[0].len, data[0].len)]};
+            return Faults.original.vtable.netRead(userdata, handle, &short);
+        }
+    };
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var vtable: Io.VTable = undefined;
+    const engine_io = faultIo(&threaded, &vtable, .direct);
+    Faults.freeze();
     var engine: http.Engine = undefined;
-    engine.init(std.testing.allocator, io);
+    engine.init(std.testing.allocator, engine_io);
     defer engine.deinit();
+    engine.socket_vtable.netRead = Slow.read;
     var url_buffer: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/", .{server.listener.socket.address.getPort()});
     var output: [count * payload.len]u8 = undefined;
     const idle: Io.Duration = .fromMilliseconds(500);
-    const start = Io.Clock.boot.now(io);
-    const result = engine.run(.{ .consumer = .completion, .isolation = .public, .budget = .{ .progress = .{
+    const reply = try completedReply(engine.run(.{ .consumer = .completion, .isolation = .public, .budget = .{ .progress = .{
         .connect = .fromSeconds(5),
         .idle = idle,
-    } } }, plainGet, .{ url, &output });
-    const elapsed = start.durationTo(Io.Clock.boot.now(io));
-    const reply = switch (result.outcome) {
-        .completed => |value| try value,
-        .failed => |err| {
-            std.debug.print("equal-sized chunks stopped after {d} ms with {s}\n", .{ elapsed.toMilliseconds(), @errorName(err) });
-            return err;
-        },
-    };
+    } } }, plainGet, .{ url, &output }));
     try std.testing.expectEqual(@as(u16, 200), reply.status);
     try std.testing.expectEqualStrings(payload ** count, output[0..reply.length]);
-    try std.testing.expect(elapsed.nanoseconds > idle.nanoseconds);
+    try std.testing.expect(Faults.frozen_ns.load(.acquire) > idle.nanoseconds);
     try serving.await(io);
 }
 
@@ -2405,7 +2465,9 @@ test "a suspend jump expires a blocked network read on the next boot clock check
         }
         fn read(_: ?*anyopaque, _: Io.net.Socket.Handle, _: [][]u8) Io.net.Stream.Reader.Error!usize {
             jumped.store(true, .release);
-            try Io.sleep(std.testing.io, .fromSeconds(5), .boot);
+            // Far longer than the next check takes, and a different failure if
+            // that does not come: the idle budget alone is a minute.
+            try Io.sleep(std.testing.io, .fromSeconds(30), .awake);
             return 0;
         }
     };
@@ -2419,12 +2481,10 @@ test "a suspend jump expires a blocked network read on the next boot clock check
     defer engine.deinit();
     var output: [16]u8 = undefined;
     var url_buffer: [64]u8 = undefined;
-    const start = Io.Clock.boot.now(std.testing.io);
     const result = engine.run(.{ .consumer = .office_component, .isolation = .public, .budget = .{ .progress = .{
         .connect = .fromSeconds(30),
         .idle = .fromSeconds(60),
     } } }, plainGet, .{ pool.url(&url_buffer), &output });
     try std.testing.expectEqual(error.DeadlineExceeded, result.outcome.failed);
     try std.testing.expectEqual(contract.Phase.head, result.diagnostic.?.phase);
-    try std.testing.expect(start.durationTo(Io.Clock.boot.now(std.testing.io)).toMilliseconds() < 2000);
 }

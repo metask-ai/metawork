@@ -35,14 +35,16 @@ export type MarkdownReference = {
   onMenu?: (event: ContextMenuEvent) => void;
 };
 
+/** An already-localized reason a file the text names cannot be opened. */
+export type UnavailableReference = { unavailable: string };
+type MarkdownFileLink = MarkdownReference | UnavailableReference;
+
 // Product features resolve an explicit local Markdown destination (path or
-// file URL) to an opener, or to an already-localized reason it cannot open.
-export type MarkdownLocalLinks = (
-  destination: string,
-) => MarkdownReference | { unavailable: string };
+// file URL) to an opener, or to the reason it cannot open.
+export type MarkdownLocalLinks = (destination: string) => MarkdownFileLink;
 
 const ReferenceContext = createContext<
-  ReadonlyMap<string, MarkdownReference> | undefined
+  ReadonlyMap<string, MarkdownFileLink> | undefined
 >(undefined);
 const LocalLinkContext = createContext<MarkdownLocalLinks | undefined>(
   undefined,
@@ -426,8 +428,8 @@ export function WebLink({
   );
 }
 
-// Keeps an explicit link target perceivable without presenting an action.
-function UnavailableLocalLink({
+// Keeps a file link's target perceivable without presenting an action.
+function UnavailableFileLink({
   reason,
   target,
   children,
@@ -502,19 +504,25 @@ const components: Components = {
     if (!interactive) return <span>{content}</span>;
     const alias = node?.properties["data-inline-reference"];
     const destination = node?.properties["data-local-link"];
-    const local =
-      typeof destination === "string" ? localLinks?.(destination) : undefined;
-    if (local && "unavailable" in local)
+    const reference =
+      typeof alias === "string"
+        ? references?.get(alias)
+        : typeof destination === "string"
+          ? localLinks?.(destination)
+          : undefined;
+    if (reference && "unavailable" in reference)
       return (
-        <UnavailableLocalLink
-          reason={local.unavailable}
-          target={decodeDestination(String(destination))}
+        <UnavailableFileLink
+          reason={reference.unavailable}
+          target={
+            typeof alias === "string"
+              ? alias
+              : decodeDestination(String(destination))
+          }
         >
           {content}
-        </UnavailableLocalLink>
+        </UnavailableFileLink>
       );
-    const reference =
-      typeof alias === "string" ? references?.get(alias) : local;
     if (reference)
       return (
         <Button
@@ -595,14 +603,14 @@ const textResourceComponents: Components = {
 
 type MarkdownBodyProps = {
   children: string;
-  references?: ReadonlyMap<string, MarkdownReference>;
+  references?: ReadonlyMap<string, MarkdownFileLink>;
   recordBlocks?: () => (tree: Root, file: Source) => void;
   referenceFingerprint: string;
   localLinks: boolean;
   textResourcesOnly: boolean;
 };
 
-const noReferences: ReadonlyMap<string, MarkdownReference> = new Map();
+const noReferences: ReadonlyMap<string, MarkdownFileLink> = new Map();
 
 const MarkdownBody = memo(
   function MarkdownBody({
@@ -712,7 +720,7 @@ export type MarkdownProps = Omit<
   "children"
 > & {
   children: string;
-  references?: ReadonlyMap<string, MarkdownReference>;
+  references?: ReadonlyMap<string, MarkdownFileLink>;
   localLinks?: MarkdownLocalLinks;
   textResourcesOnly?: boolean;
   codeCopy?: MarkdownCodeCopy;

@@ -5866,6 +5866,7 @@ test("Workspace menu separates the folder picker and mutes directory status hint
       { id: "automatic", label: "Default", authorization: "available" },
       { id: "saved", label: "/repo/saved", authorization: "available" },
       { id: "leaving", label: "/repo/leaving", authorization: "removing" },
+      { id: "asked", label: "/repo/asked", authorization: "checking" },
       {
         id: "moved",
         label: "/repo/moved",
@@ -5891,13 +5892,14 @@ test("Workspace menu separates the folder picker and mutes directory status hint
   assert.deepEqual(rows, [
     { name: "/repo/saved", picker: 0, trailing: [] },
     { name: "/repo/leaving", picker: 0, trailing: ["Removing"] },
+    { name: "/repo/asked", picker: 0, trailing: ["Loading…"] },
     { name: "/repo/moved", picker: 0, trailing: ["Directory unavailable"] },
     { name: "Open local folder", picker: 1, trailing: [] },
     { name: "Default", picker: 0, trailing: [] },
   ]);
-  const footer = options[3].closest(".composer-workspace-actions");
+  const footer = options[4].closest(".composer-workspace-actions");
   assert.ok(footer);
-  assert.equal(options[4].parentElement, footer);
+  assert.equal(options[5].parentElement, footer);
   assert.equal(
     options[0].parentElement.className,
     "composer-workspace-directories",

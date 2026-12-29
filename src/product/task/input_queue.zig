@@ -56,7 +56,7 @@ pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []
     if (operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
     for (operation_id) |byte| if (byte < 0x21 or byte > 0x7e) return error.InvalidInput;
     for (task.input_submissions.items) |record| if (std.mem.eql(u8, operation_id, record.submission.operationId())) return error.InvalidInput;
-    for (task.durable.runs) |entry| if (entry) |run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (run.submission) |submission| if (std.mem.eql(u8, operation_id, submission.operationId())) return error.InvalidInput;
         for (run.additional_inputs) |additional| if (additional) |record| {
             if (std.mem.eql(u8, operation_id, record.operationId())) return error.InvalidInput;
@@ -114,7 +114,7 @@ pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []
     errdefer effects.text.releaseBytes(task_state.additional_input_projection_bytes);
     var submission: Submission = .{ .operation_id_len = @intCast(operation_id.len), .received_at_unix_ms = effects.run_clock.nowUnixMs(), .presentation_order = null };
     @memcpy(submission.operation_id[0..operation_id.len], operation_id);
-    for (task.durable.runs) |entry| if (entry) |run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (run.id > (submission.anchor_run_id orelse 0)) {
             submission.anchor_run_id = run.id;
             submission.after_output_count = run.outputPartCount();
@@ -465,6 +465,7 @@ fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const p
     if (task.model_intent_prepared or task.model_choice_waits) return waitStep(self, task_id, index, .model_selection_preparing);
     if (task.approval_change != null) return waitStep(self, task_id, index, .approval_mode_change);
     if (facts.history_blocked) return waitStep(self, task_id, index, .history_blocked);
+    if (facts.workspace_checking) return waitStep(self, task_id, index, .workspace_checking);
     // `sharing` opens the conversation and gives the message back if it has to.
     if (task_policy.sharedInputWaits(task)) return waitStep(self, task_id, index, .session_recovering);
     if (task.input_submissions.items[index].edited_run_id != null and self.editWaitsForSharedTail(task)) return waitStep(self, task_id, index, .session_recovering);
@@ -503,10 +504,6 @@ fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const p
     {
         if (continuation == .unavailable) switch (continuation.unavailable) {
             .session_recovery_required, .session_recovery_failed, .runtime_unavailable => {
-                // D3 (§7 Q1): while MCP applies its configuration the
-                // Agent admits no restore. The message waits; MCP's apply
-                // ends with a wake, and the next pass restores.
-                if (runtime.runtimeAdmission(authority) == .busy) return waitStep(self, task_id, index, .session_recovering);
                 // A message that waited through a restore that failed for
                 // this intent fails as a capped preparation does.
                 if (!restoreFailedFor(task, &task.input_submissions.items[index]) and beginInputPreparation(self, task_id, index)) {
@@ -1049,7 +1046,7 @@ pub fn withdrawInput(self: *Runtime, task_id: u64, operation_id: []const u8, eff
 /// The next presentation order after everything the Conversation shows
 /// now, in the Task's clock and every Run's.
 fn takeTailPresentationOrder(task: *task_state.Task) error{ProjectionCapacity}!u64 {
-    for (task.durable.runs) |entry| if (entry) |run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         task.durable.next_presentation_order = @max(task.durable.next_presentation_order, run.next_activity_order);
     };
     return task.durable.takePresentationOrder();
@@ -1079,8 +1076,8 @@ fn anchorAtTail(task: *task_state.Task, submission: *Submission) void {
 fn admissionFailedLog(cause: ?anyerror) ?struct { level: log.Level, origin: log.Origin } {
     const err = cause orelse return null;
     return switch (task_policy.admissionError(err)) {
-        // A restore under way, or held back while MCP applies.
-        error.RestoreBusy, error.McpRestoreBusy => .{ .level = .info, .origin = .internal },
+        // A restore under way.
+        error.RestoreBusy => .{ .level = .info, .origin = .internal },
         // The history store could not take the write, or its outcome is
         // not known yet.
         error.TaskPersistenceOutcomeUnknown, error.TaskPersistenceUnavailable => .{ .level = .warn, .origin = .environment },
@@ -1450,8 +1447,9 @@ pub fn discardInputPayloads(self: *Runtime, run: *task_state.RunRecord) void {
     };
 }
 
-pub fn hasInputContinuation(self: *Runtime, task_id: u64) bool {
-    return inputContinuation(self, task_id) != null;
+pub fn hasInputContinuation(self: *const Runtime, task_id: u64) bool {
+    const task = findConst(self, task_id) orelse return false;
+    return inputContinuationSlot(task) != null;
 }
 
 pub fn inputContinuation(self: *Runtime, task_id: u64) ?*task_state.RunRecord {
@@ -1813,10 +1811,10 @@ pub fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, s
         if ((record.input == .retry) != (request == .retry)) return error.RunRecoveryUnavailable;
         return .{ .existing = record.submission };
     };
-    for (task.durable.runs) |entry| if (entry) |run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (run.recovery_source_run_id != target.id) continue;
         // One Core never took in stands for the turn again.
-        if (task_state.terminalPayload(&run) != null and !task_policy.turnTakenIn(&run)) continue;
+        if (task_state.terminalPayload(run) != null and !task_policy.turnTakenIn(run)) continue;
         if ((run.input == .retry) != (request == .retry)) return error.RunRecoveryUnavailable;
         if (run.submission) |submission| return .{ .existing = submission };
     };

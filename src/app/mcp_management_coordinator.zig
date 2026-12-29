@@ -95,6 +95,53 @@ fn platformNotify(context: *anyopaque) void {
 
 pub const Outcome = control_ports.McpHostOutcome;
 
+fn retainReplacedProcessSlots(
+    allocator: std.mem.Allocator,
+    retired: *std.ArrayList(*mcp_platform.StdioObservationSlot),
+    old: mcp_platform.StdioObservations,
+    next: mcp_platform.StdioObservations,
+    sink: ?log.Sink,
+) void {
+    for (old.slots) |slot| {
+        var still_active = false;
+        for (next.slots) |candidate| if (candidate == slot) {
+            still_active = true;
+            break;
+        };
+        if (still_active) continue;
+        slot.retain();
+        retired.append(allocator, slot) catch {
+            slot.notifications.store(false, .release);
+            slot.release();
+            if (sink) |writer| writer.record(.warn, .@"mcp.process_observation_unavailable", .{ .@"error" = error.OutOfMemory, .origin = log.Origin.internal });
+        };
+    }
+}
+
+test "MCP replacement retains a close warning written between old read and new install" {
+    const Notifier = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var marker: u8 = 0;
+    const server: mcp_configuration.ServerWire = .{ .id = "local", .namespace = "local", .display_name = "Local", .enabled = true, .negotiation = "modern_only", .timeout_ms = 5000, .transport = .{ .kind = "stdio", .command = "node" }, .auth = .{ .kind = "none", .oauth = null }, .connection_approval = null, .tools = &.{} };
+    const slot = try mcp_platform.StdioObservationSlot.init(std.testing.allocator, server, 1, .{ .context = &marker, .notify_fn = Notifier.notify });
+    const slots = try std.testing.allocator.alloc(*mcp_platform.StdioObservationSlot, 1);
+    slots[0] = slot;
+    var old: mcp_platform.StdioObservations = .{ .allocator = std.testing.allocator, .slots = slots };
+    var retired: std.ArrayList(*mcp_platform.StdioObservationSlot) = .empty;
+    defer retired.deinit(std.testing.allocator);
+    slot.retain(); // The transport still owns the writer during the old read.
+    slot.record(.spawned);
+    try std.testing.expectEqual(mcp_configuration.ProcessFact.spawned, slot.snapshot().fact);
+    slot.record(.close_timed_out); // Between old read and new collection install.
+    slot.release(); // The close finishes before the coordinator checks refs.
+    retainReplacedProcessSlots(std.testing.allocator, &retired, old, .{ .allocator = std.testing.allocator }, null);
+    old.deinit();
+    try std.testing.expectEqual(@as(usize, 1), retired.items.len);
+    try std.testing.expectEqual(mcp_configuration.ProcessFact.close_timed_out, retired.items[0].snapshot().fact);
+    for (retired.items) |owned| owned.release();
+}
+
 pub const AuthorizationStartOutcome = union(enum) {
     started: []const u8,
     rejected,
@@ -861,6 +908,7 @@ pub const Coordinator = struct {
     installation_elapsed: u32 = 0,
     connection_test_job: ?*ConnectionTestJob = null,
     active_processes: ?mcp_platform.StdioObservations = null,
+    retired_processes: std.ArrayList(*mcp_platform.StdioObservationSlot) = .empty,
     active_connections: ?mcp_platform.ConnectionObservations = null,
     process_attempt: u64 = 0,
     configuration_apply_job: ?*ConfigurationApplyJob = null,
@@ -1364,6 +1412,20 @@ pub const Coordinator = struct {
         if (!self.stopping) if (self.active_processes) |processes| for (processes.slots) |slot| {
             changed = (self.observeProcess(slot.snapshot()) catch false) or changed;
         };
+        if (!self.stopping) {
+            var index: usize = 0;
+            while (index < self.retired_processes.items.len) {
+                const slot = self.retired_processes.items[index];
+                changed = (self.observeProcess(slot.snapshot()) catch false) or changed;
+                if (slot.refs.load(.acquire) == 1) {
+                    // Once only this owner remains, no writer can change the
+                    // slot. Read again after that fact, not before it.
+                    changed = (self.observeProcess(slot.snapshot()) catch false) or changed;
+                    slot.release();
+                    _ = self.retired_processes.swapRemove(index);
+                } else index += 1;
+            }
+        }
         // After the process facts: a crash both ends the process and retires
         // its connection, and Product shows the process diagnostic for it.
         if (!self.stopping) if (self.active_connections) |connections| for (connections.slots) |slot| {
@@ -1393,7 +1455,10 @@ pub const Coordinator = struct {
                             applied.activation_failed,
                         );
                         if (installed) {
-                            if (self.active_processes) |*old| old.deinit();
+                            if (self.active_processes) |*old| {
+                                retainReplacedProcessSlots(self.allocator, &self.retired_processes, old.*, apply_job.processes, self.log_sink);
+                                old.deinit();
+                            }
                             self.active_processes = apply_job.processes;
                             apply_job.processes = .{ .allocator = self.allocator };
                             if (self.active_connections) |*old| old.deinit();
@@ -1481,6 +1546,7 @@ pub const Coordinator = struct {
         if (self.stopping) return;
         self.stopping = true;
         if (self.active_processes) |*processes| processes.stopNotifications();
+        for (self.retired_processes.items) |slot| slot.notifications.store(false, .release);
         if (self.configuration_apply_job) |job| job.processes.stopNotifications();
         if (self.active_connections) |*connections| connections.stopNotifications();
         if (self.configuration_apply_job) |job| job.connections.stopNotifications();
@@ -1517,6 +1583,8 @@ pub const Coordinator = struct {
         self.shutdown();
         std.debug.assert(self.flow == null);
         if (self.active_processes) |*processes| processes.deinit();
+        for (self.retired_processes.items) |slot| slot.release();
+        self.retired_processes.deinit(self.allocator);
         if (self.active_connections) |*connections| connections.deinit();
         self.* = undefined;
     }

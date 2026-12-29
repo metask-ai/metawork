@@ -1,26 +1,23 @@
 # MetaWork
 
-MetaWork 是一款面向本地工作区的桌面 Agent 应用。用户可以围绕 Workspace 和 Task 配置执行环境、运行 Agent、观察工具活动、处理必要决策并保留结果；产品不把终端模拟器或 IDE 作为主要交互模型。
+MetaWork 是一款桌面 AI 助手，直接在你电脑的文件夹里干活：读写文件、运行命令、处理 Word、Excel 和 PPT，也能生成图片、视频和音频。它做了什么都看得到，需要时由你批准。
 
-## 当前状态
+支持 Windows 和 macOS，[到官网下载](https://metawork.metask-ai.com/)。每个版本的变化见[更新记录](CHANGELOG.md)。
 
-桌面应用支持 Account 登录、Workspace 与 Task 管理、Agent 执行、工具审批、取消与会话历史恢复。窗口和 AgentCore 分属两个进程；应用按需以 `--execution-host` 启动同一可执行文件的执行实例。执行进程中断后，后续对话可以从最近的 checkpoint 继续，正在执行的 Run 会中断。
+用着有问题或有建议，欢迎提 GitHub Issue，也欢迎提 PR，怎么写见[贡献指南](CONTRIBUTING.md)。
 
-产品范围见[产品需求](docs/requirements.md)，进程生命周期见[高层架构](docs/architecture.md#5-部署状态与故障域)，已验收的平台与待验证能力见[验证规范](docs/validation.md#未闭合验证缺口)。
+## 从源码运行
 
-## 参与贡献
+需要 Node.js 24 以上和 Zig 0.16.0。第一次安装依赖要能访问 npm 和 GitHub。
 
-遇到使用问题或有功能建议，欢迎通过 GitHub Issues 反馈。具体说明见[贡献指南](CONTRIBUTING.md)。
+Windows：
 
-## 快速开始
+```powershell
+npm ci
+npm run dev
+```
 
-需要 Node.js 24+、Zig 0.16.0。
-
-桌面框架使用 [zogien/native](https://github.com/zogien/native) 发布的 [`@zogien/native-sdk`](https://www.npmjs.com/package/@zogien/native-sdk)，由依赖清单和 lockfile 固定版本。`npm ci` 同时安装 SDK，并通过其安装脚本下载、校验 SDK 固定的 ScriptC 工具链，无需另行全局安装 ScriptC；首次准备工具链需要访问 npm registry 和 GitHub Releases。依赖来源与接受规则见[高层架构](docs/architecture.md#35-native-sdk)。
-
-### macOS
-
-以下以 Apple Silicon 为例；Intel Mac 使用对应的 x86_64 macOS bundle。首次在当前 checkout 开发前需要选择 Apple Development identity：
+macOS 第一次要先选好本地签名用的证书：
 
 ```bash
 npm ci
@@ -28,89 +25,24 @@ node scripts/setup-macos-local-signing.mjs setup
 npm run dev
 ```
 
-本地签名、Developer ID、DMG 和公证要求见 [macOS 分发](docs/macos-distribution.md)。
+启动后，改 React、TypeScript 和 CSS 会自动刷新；改 Zig、Bridge 合同或构建配置，要退出应用重新运行。
 
-### Windows
+处理压缩包附件会用到 Python，默认自动查找。想固定用某一个，运行 `npm run archive:setup -- --python <Python 的完整路径>`。
 
-```powershell
-npm ci
-npm run dev
-```
+## 常用命令
 
-安装器与 Authenticode 要求见 [Windows 分发](docs/windows-distribution.md)。
+| 命令 | 用途 |
+| --- | --- |
+| `npm run check` | 检查依赖包、界面类型和 SDK 用法 |
+| `npm test` | 运行全部测试 |
+| `npm run format` | 整理代码格式 |
+| `npm run build:release` | 构建正式版本 |
+| `npm run package:windows`、`npm run package:macos` | 打安装包，只能在对应系统上运行 |
 
-### 本地开发 Office Skill
+## 想改代码
 
-主包带一个内置 `office` Skill（`src/product/skill/builtin/office/SKILL.md`），构建时装到可执行文件旁的 `resources/skills`（macOS 为 `Resources/skills`），安装包里的位置相同。读取 DOCX、XLSX、PPTX 用原生 `ReadOffice`，不需要 Skill 或 Python；新建、修改和整表计算由 `office` Skill 指导，用产品管理的 Office Python 组件运行脚本，组件见[发布流程](docs/release.md#office-python-组件)。当前能力限于读取、新建、针对性修改与回读检查，不提供重算、渲染或 PDF 导出；合同见 [Product Skill](docs/product-architecture.md#内置-office-skill)，验证见 [Office 验证](docs/validation.md#office-验证)。
-
-```bash
-npm run dev
-```
-
-创建普通 Task 后直接添加 Office 文件并输入处理要求，由 Agent 在普通 Run 中选择 `office`。首次发送会等待 Automatic Task 的初始 Skill 准备；也可在 Manual Workspace 中使用 Skill 选择器显式调用。附件保留本地原件，只向模型提供文件引用。ZIP 附件通过既有 Bash 调用归档 helper 查看目录并按需解压；本地开发启动自动提供 helper 位置和依赖说明，由 Agent 查找可用的 Python 并依据工具结果反馈失败，无需先配置解释器。需要固定开发解释器时，可选执行 `npm run archive:setup -- --python /absolute/path/to/python3.9-or-newer`，再通过 `npm run archive:check` 验证；它只需要 Python 标准库，无需安装 Office 依赖。安装包的归档资源交付尚未完成，解释器发现与调用合同见 [Product 附件合同](docs/product-architecture.md#26-文件-attachment-staging)，来源 authority 见 [Product 架构](docs/product-architecture.md#24-skill-authority-与本地资产)，验证边界见 [验证规范](docs/validation.md#标准入口)。
-
-## 工程入口
-
-`package.json` 提供以下正式入口：
-
-```bash
-npm run dev
-npm run check
-npm test
-npm run format
-npm run format:check
-npm run build:debug
-npm run build:release
-npm run package:macos
-npm run package:windows
-```
-
-平台打包入口只在对应平台运行。一次性准备、平台验收 harness 和 probe 直接使用 `node scripts/<name>.mjs`；验证范围和命令选择见[验证规范](docs/validation.md)。
-
-`npm run dev` 首次构建并启动 Host 后，React、TypeScript 和 CSS 界面修改会通过 Vite 热更新。修改 Zig、Bridge 合同或构建配置后需退出应用并重新运行；开发入口的验证与清理规则见[标准入口](docs/validation.md#标准入口)。
-
-## AgentCore bundle
-
-宿主平台包随 `npm ci` 安装。交叉构建前另执行 `npm run deps:target -- <target-id>`，例如在 Apple Silicon 上构建 Intel 版本时指定 `x86_64-macos`。旧版留下的 AgentCore 隐藏暂存目录可以手动删除。升级流程见[官方发布来源与手动更新](docs/agentcore-abi-v1.md#11-官方发布来源与手动更新)。
-
-运行本机恢复探针：
-
-```bash
-node scripts/run-agentcore-restore-probe.mjs
-```
-
-产品集成规则见 [AgentCore 集成契约](docs/agentcore-integration.md)。
-
-## 文档入口
-
-### 产品与界面
-
-- [产品需求](docs/requirements.md)：产品对象、行为与范围
-- [UI 设计规范](docs/ui-design.md)：信息架构、交互、视觉与 capability gate
-
-### 系统与 owner
-
-- [高层架构](docs/architecture.md)：技术选型、系统职责与安全边界
-- [Product 架构](docs/product-architecture.md)：Product owner、事务、并发与恢复
-- [Account 架构](docs/account-architecture.md)：Account 状态、事务、Metask 合同与持久化
-- [工程结构与所有权](docs/project-structure.md)：稳定 module root、目录 owner 与依赖方向
-- [Completion 架构](docs/completion-architecture.md)：Agent-owned 无 Tool Completion
-- [Storage 架构](docs/storage-architecture.md)：SQL contract、backend、limits 与 lifecycle
-
-### 集成与验证
-
-- [Renderer Bridge 合同](docs/renderer-bridge-contract.md)：command、event、Snapshot 与 transport
-- [AgentCore 集成契约](docs/agentcore-integration.md)：Session、工具、Skill、Permission 与生命周期
-- [AgentCore ABI v1 合同](docs/agentcore-abi-v1.md)：bundle 接受、ABI surface 与 Host 安全消费
-- [验证规范](docs/validation.md)：测试归属、持续回归、平台证据与能力缺口
-
-### 平台与执行规则
-
-- [发布流程](docs/release.md)：版本标签、正式产物与更新清单发布
-- [macOS 分发](docs/macos-distribution.md)：本地签名、Developer ID、DMG 与公证
-- [Windows 分发](docs/windows-distribution.md)：NSIS、Authenticode 与安装验证
-- [Agent 工作约束](AGENTS.md)：仓库内执行规则和不可绕过的 Gate
+先看 [AGENTS.md](AGENTS.md) 里的规则，再按[功能索引](docs/index.md)找到要读的文档。
 
 ## 许可证
 
-MetaWork 自有代码采用 [MIT 许可证](LICENSE)。第三方代码及资源适用各自的许可条款。
+MetaWork 自有代码采用 [MIT 许可证](LICENSE)，第三方代码和资源适用各自的许可条款。

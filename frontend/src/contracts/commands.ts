@@ -144,6 +144,7 @@ export const commands = {
   interruptWithInput: "metawork.tasks.interruptWithInput",
   withdrawInput: "metawork.tasks.withdrawInput",
   stopInput: "metawork.tasks.stopInput",
+  answerTurnStart: "metawork.tasks.answerTurnStart",
   deleteInput: "metawork.tasks.deleteInput",
   recoverRun: "metawork.tasks.recover",
   restartExecution: "metawork.execution.restart",

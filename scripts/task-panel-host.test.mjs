@@ -115,6 +115,7 @@ const command = {
   closePage: "metawork.host.webPages.close",
   preview: "metawork.files.preview",
   describe: "metawork.files.describe",
+  listDirectory: "metawork.files.listDirectory",
   fileAction: "metawork.files.action",
 };
 
@@ -173,7 +174,8 @@ const change = {
  * with Task 3 ("Review target") open: its Run 7 records one applied change
  * the Host admits as an output. The client is connected at its bridge, as
  * a Host connection makes it. `sent` records the panel's commands; each is
- * answered by a deferred the test settles. The Task's turn has ended, as only
+ * answered by a deferred the test settles, or at once by `answering`. The
+ * Task's turn has ended, as only
  * then it offers its changes for review; with no `response` it still works.
  */
 async function renderApp(
@@ -181,6 +183,8 @@ async function renderApp(
   recorded = change,
   response = "Changed.",
   outputs = null,
+  links = [],
+  answering = {},
 ) {
   const connections = [];
   ctx.mock.method(AppConnection.prototype, "start", function () {
@@ -218,6 +222,7 @@ async function renderApp(
       if (!Object.values(command).includes(name))
         return Promise.reject(new Error("Native Host bridge is unavailable"));
       sent.push([name, payload]);
+      if (answering[name]) return Promise.resolve(answering[name](payload));
       const answer = deferred();
       answers.push([name, answer]);
       return answer.promise;
@@ -236,6 +241,7 @@ async function renderApp(
   const task = snapshot.tasks[0];
   task.title = "Review target";
   task.runs[0].fileChanges = { observation: "complete", changes: [recorded] };
+  task.runs[0].fileReferences = { links, linksComplete: true };
   snapshot.capabilities.typedFileChanges = true;
   if (outputs) {
     snapshot.capabilities.typedOutputs = true;
@@ -304,6 +310,11 @@ async function renderApp(
     connect,
     openTask,
     named: (name) => sent.filter(([sentName]) => sentName === name),
+    /** The next snapshot, with what `edit` makes of the last one. */
+    update: (edit) => {
+      edit(snapshot);
+      return publish();
+    },
     /** The Host reports a page. */
     page: (event) =>
       act(async () => {
@@ -663,34 +674,15 @@ const htmlTabs = () =>
   [
     ...document.querySelectorAll("#task-panel button[data-task-panel-tab-id]"),
   ].map((tab) => tab.textContent.trim());
-const views = () =>
-  Object.fromEntries(
-    [
-      ...document.querySelectorAll(
-        "#task-panel .task-panel-resource-view [role=tab]",
-      ),
-    ].map((tab) => [tab.textContent, tab.getAttribute("aria-selected")]),
-  );
-const view = (name) =>
-  act(async () =>
-    fireEvent.click(
-      [
-        ...document.querySelectorAll(
-          "#task-panel .task-panel-resource-view [role=tab]",
-        ),
-      ].find((tab) => tab.textContent === name),
-    ),
-  );
-const pageField = () =>
-  document.querySelector("#task-panel .web-page-address input");
+const pageFile = () => document.querySelector("#task-panel .web-page-file");
 
-/** The App with the outputs list open and its HTML file described. */
-async function renderOutputs(ctx) {
+/** The App with the outputs list open and its one file described. */
+async function renderOutputs(ctx, output = page, previewable = true) {
   const app = await renderApp(
     ctx,
     change,
-    "See [the report](site/report.html).",
-    [page],
+    `See [the report](${output.displayPath}).`,
+    [output],
   );
   layOutPage(ctx);
   await act(async () =>
@@ -704,7 +696,7 @@ async function renderOutputs(ctx) {
       command.describe,
       {
         state: "ready",
-        file: { kind: "file", sizeBytes: "42", previewable: true },
+        file: { kind: "file", sizeBytes: "42", previewable },
       },
       index,
     );
@@ -713,7 +705,7 @@ async function renderOutputs(ctx) {
       const found = document.querySelector(
         "#task-panel button.run-output-file",
       );
-      assert.ok(found, "the HTML file can be opened");
+      assert.ok(found, "the file can be opened");
       return found;
     });
   return { app, row };
@@ -735,10 +727,10 @@ test("an HTML output opens as the web page it is, by its identity, and its tab f
   assert.equal("url" in request, false);
   // Nothing reads the source to show the page.
   assert.equal(app.named(command.preview).length, 0);
-  assert.deepEqual(views(), {
-    [t("web_page.title")]: "true",
-    [t("file_preview.source")]: "false",
-  });
+  assert.equal(
+    document.querySelector("#task-panel .task-panel-preview-modes") !== null,
+    false,
+  );
   await app.answer(command.openFilePage, {
     generation: "1",
     operationId: request.operationId,
@@ -759,8 +751,10 @@ test("an HTML output opens as the web page it is, by its identity, and its tab f
     problem: null,
   };
   await app.page(state);
-  assert.equal(pageField().value, "report.html");
-  assert.equal(pageField().readOnly, true);
+  assert.equal(pageFile()?.tagName, "SPAN");
+  assert.equal(pageFile()?.textContent, "report.html");
+  assert.equal(pageFile()?.title, "site/report.html");
+  assert.equal(addressField() !== null, false);
   assert.ok(htmlTabs().includes("report.html"));
 
   // The system browser gets the file by its identity, not an address.
@@ -783,8 +777,9 @@ test("an HTML output opens as the web page it is, by its identity, and its tab f
     file: null,
     title: "Sign in",
   });
-  assert.equal(pageField().value, "https://example.com/login");
-  assert.equal(pageField().readOnly, false);
+  assert.equal(pageFile() !== null, false);
+  assert.equal(addressField()?.value, "https://example.com/login");
+  assert.equal(addressField()?.readOnly, false);
   assert.ok(htmlTabs().includes("Sign in"));
   assert.ok(!htmlTabs().includes("report.html"));
 
@@ -792,7 +787,8 @@ test("an HTML output opens as the web page it is, by its identity, and its tab f
   await act(async () => fireEvent.click(await fileLink("the report")));
   await waitFor(() => assert.equal(app.named(command.openFilePage).length, 2));
   assert.equal(app.named(command.openFilePage)[1][1].pageId, request.pageId);
-  assert.equal(pageField().value, "report.html");
+  assert.equal(pageFile()?.textContent, "report.html");
+  assert.equal(addressField() !== null, false);
 
   // A window the page asks for on another file is that file's own tab.
   await app.answer(command.openFilePage, {
@@ -905,23 +901,35 @@ test("the source of an HTML output is read without opening its page", async (ctx
   await act(async () =>
     fireEvent.click(document.querySelector("#task-panel .run-output-more")),
   );
-  const source = await waitFor(() => {
-    const item = [...document.querySelectorAll('[role="menuitem"]')].find(
-      (entry) => entry.textContent === t("outputs.view_source"),
+  async function chooseMenuItem(label) {
+    const item = await waitFor(() => {
+      const found = [...document.querySelectorAll('[role="menuitem"]')].find(
+        (entry) => entry.textContent === t(label),
+      );
+      assert.ok(found);
+      return found;
+    });
+    await act(async () => fireEvent.click(item));
+  }
+  async function chooseTabMenuItem(label) {
+    const tab = document.querySelector(
+      '#task-panel [role="tab"][aria-selected="true"]',
     );
-    assert.ok(item);
-    return item;
-  });
-  await act(async () => fireEvent.click(source));
+    await act(async () =>
+      fireEvent.contextMenu(tab, { clientX: 5, clientY: 5 }),
+    );
+    await chooseMenuItem(label);
+  }
+  await chooseMenuItem("outputs.view_source");
   await waitFor(() => assert.equal(app.named(command.preview).length, 1));
-  assert.deepEqual(views(), {
-    [t("web_page.title")]: "false",
-    [t("file_preview.source")]: "true",
-  });
+  assert.equal(
+    document.querySelector("#task-panel .task-panel-preview-modes") !== null,
+    false,
+  );
   assert.equal(app.named(command.openFilePage).length, 0);
   // Asked for, the page opens; back at the source, the page stays as it is
   // and the source is read again.
-  await view(t("web_page.title"));
+  await chooseTabMenuItem("web_page.view");
   await waitFor(() => assert.equal(app.named(command.openFilePage).length, 1));
   const [, request] = app.named(command.openFilePage)[0];
   await app.answer(command.openFilePage, {
@@ -929,13 +937,196 @@ test("the source of an HTML output is read without opening its page", async (ctx
     operationId: request.operationId,
     state: "opened",
   });
-  await view(t("file_preview.source"));
-  assert.ok(pageField() === null);
+  await chooseTabMenuItem("outputs.view_source");
+  await waitFor(() => assert.equal(app.named(command.preview).length, 2));
+  assert.ok(pageFile() === null);
   assert.deepEqual(app.named(command.placePage).at(-1)[1].bounds, null);
-  await view(t("web_page.title"));
-  assert.ok(pageField() !== null);
+  await chooseTabMenuItem("web_page.view");
+  assert.equal(pageFile()?.textContent, "report.html");
   assert.equal(app.named(command.openFilePage).length, 1);
   assert.equal(app.named(command.closePage).length, 0);
+});
+
+/** The App with a delivered PDF open in its page, and what the page reports. */
+async function openPdf(ctx) {
+  const { app, row } = await renderOutputs(
+    ctx,
+    { ...page, displayPath: "papers/季报.PDF", open: "default_app" },
+    false,
+  );
+  await act(async () => fireEvent.click(await row()));
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 1));
+  const [, request] = app.named(command.openFilePage)[0];
+  assert.equal(request.target.path, "papers/季报.PDF");
+  // Its bytes never come to the interface.
+  assert.equal(app.named(command.preview).length, 0);
+  await app.answer(command.openFilePage, {
+    generation: "1",
+    operationId: request.operationId,
+    state: "opened",
+  });
+  const state = {
+    generation: "1",
+    pageId: request.pageId,
+    kind: "state",
+    address: null,
+    file: "papers/季报.PDF",
+    incomplete: false,
+    title: "",
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+    problem: null,
+  };
+  await app.page(state);
+  const control = (label) =>
+    document.querySelector(`#task-panel button[aria-label="${t(label)}"]`);
+  /** The items of the PDF tab's own menu. */
+  const tabMenu = async () => {
+    await act(async () =>
+      fireEvent.contextMenu(
+        document.querySelector(
+          '#task-panel [role="tab"][aria-selected="true"]',
+        ),
+        { clientX: 5, clientY: 5 },
+      ),
+    );
+    return waitFor(() => {
+      const found = [...document.querySelectorAll('[role="menuitem"]')];
+      assert.ok(found.length > 0, "the tab has a menu");
+      return found;
+    });
+  };
+  return { app, request, state, control, tabMenu };
+}
+
+test("a PDF opens in a page, goes to the default app, and has no source", async (ctx) => {
+  const { app, request, state, control, tabMenu } = await openPdf(ctx);
+  assert.equal(pageFile()?.textContent, "季报.PDF");
+  assert.equal(pageFile()?.title, "papers/季报.PDF");
+  assert.ok(htmlTabs().includes("季报.PDF"));
+
+  const said = () =>
+    document.querySelector("#task-panel .web-page-notice")?.textContent ?? null;
+  const refused = {
+    generation: "1",
+    pageId: request.pageId,
+    kind: "download_refused",
+  };
+  assert.ok(control("web_page.open_in_browser") === null);
+  await act(async () => fireEvent.click(control("outputs.open")));
+  const [, opened] = app.named(command.fileAction)[0];
+  assert.equal(opened.action, "open");
+  assert.equal(opened.target.path, "papers/季报.PDF");
+  await app.answer(command.fileAction, {
+    generation: "1",
+    operationId: opened.operationId,
+    state: "open_unsupported",
+  });
+  assert.equal(said(), t("outputs.state.open_unsupported"));
+  await app.page({ ...state, loading: true });
+  await app.page(state);
+
+  // The tab's menu keeps the file's own actions, and offers no source.
+  const items = (await tabMenu()).map((item) => item.textContent);
+  assert.ok(items.includes(t("outputs.save")));
+  assert.ok(!items.includes(t("outputs.view_source")));
+  assert.ok(!items.includes(t("web_page.view")));
+
+  // A link in it leads to the web, in the same tab: the browser's from there.
+  await app.page({
+    ...state,
+    address: "https://example.com/",
+    file: null,
+    canGoBack: true,
+  });
+  assert.ok(control("outputs.open") === null);
+  await act(async () => fireEvent.click(control("web_page.open_in_browser")));
+  assert.equal(app.named(command.openLink).length, 1);
+  await app.page(refused);
+  assert.equal(said(), t("web_page.download_refused"));
+  await app.page({ ...state, loading: true });
+  await app.page(state);
+  assert.equal(said(), null);
+  // A document uses no files beside it, whatever a link in it asked for.
+  await app.page({ ...state, incomplete: true });
+  assert.equal(said(), null);
+  // The save the page itself offers is refused after the user chose where to.
+  await app.page(refused);
+  assert.equal(said(), t("web_page.pdf.not_saved"));
+
+  const problem = () =>
+    document.querySelector("#task-panel .web-page-problem p")?.textContent;
+  for (const [reason, message] of [
+    ["network", "web_page.pdf.failed"],
+    ["other", "web_page.pdf.failed"],
+    ["ended", "web_page.pdf.ended"],
+  ]) {
+    await app.page({ ...state, problem: reason });
+    assert.equal(problem(), t(message));
+  }
+  // Closing the tab closes the page, and the Host stops serving the file.
+  await act(async () =>
+    fireEvent.click(
+      document.querySelector(
+        '#task-panel [data-active="true"] .task-panel-tab-close',
+      ),
+    ),
+  );
+  assert.deepEqual(
+    app.named(command.closePage).map(([, payload]) => payload.pageId),
+    [request.pageId],
+  );
+});
+
+test("on macOS, which opens no file in its default app, a PDF's page offers the folder instead", async (ctx) => {
+  Object.defineProperty(navigator, "platform", {
+    configurable: true,
+    value: "MacIntel",
+  });
+  ctx.after(() => delete navigator.platform);
+  const { app, state, control, tabMenu } = await openPdf(ctx);
+  const actions = () =>
+    app
+      .named(command.fileAction)
+      .map(([, { action, target }]) => [action, target.path]);
+  assert.ok(control("outputs.open") === null);
+  assert.ok(control("web_page.open_in_browser") === null);
+  const picture = (element) => element.querySelector("svg").innerHTML;
+  const toolbarPicture = picture(control("outputs.reveal"));
+  await act(async () => fireEvent.click(control("outputs.reveal")));
+  assert.deepEqual(actions(), [["reveal", "papers/季报.PDF"]]);
+  await app.answer(command.fileAction, {
+    generation: "1",
+    operationId: app.named(command.fileAction)[0][1].operationId,
+    state: "revealed",
+  });
+  assert.ok(document.querySelector("#task-panel .web-page-notice") === null);
+
+  // Where the page would be, the button beside the reason does the same.
+  await app.page({ ...state, problem: "other" });
+  const [again, folder, ...more] = document.querySelectorAll(
+    "#task-panel .web-page-problem-actions button",
+  );
+  assert.equal(more.length, 0);
+  assert.equal(again.textContent, t("web_page.retry"));
+  assert.equal(folder.textContent, t("outputs.reveal"));
+  await act(async () => fireEvent.click(folder));
+  assert.deepEqual(actions().at(-1), ["reveal", "papers/季报.PDF"]);
+  assert.equal(actions().length, 2);
+
+  // The tab's menu stays as every file's, down to the picture.
+  await app.page(state);
+  const items = await tabMenu();
+  assert.ok(items.some((item) => item.textContent === t("outputs.open")));
+  assert.equal(
+    toolbarPicture,
+    picture(items.find((item) => item.textContent === t("outputs.reveal"))),
+  );
+  // On the web the page is the browser's, as on Windows.
+  await app.page({ ...state, address: "https://example.com/", file: null });
+  assert.ok(control("outputs.reveal") === null);
+  assert.ok(control("web_page.open_in_browser") !== null);
 });
 
 test("a closed tab gives up its page before the next tab asks for one", async (ctx) => {
@@ -1009,3 +1200,214 @@ test("the panel's button opens an empty page tab in its address field", async (c
   await act(async () => window.dispatchEvent(new dom.window.Event("blur")));
   await waitFor(() => assert.ok(!menu()));
 });
+
+/** Three files of the Workspace, and what the reply calls them. */
+const namedFiles = {
+  "index.html": "index.html",
+  "demo.mp4": "demo.mp4",
+  "docs/报告#2 100%25.md": "报告#2 100%25.md",
+};
+const changedPath = "docs/报告#2 100%25.md";
+const delivered = Object.keys(namedFiles).map((displayPath, index) => ({
+  ...page,
+  id: `0${index + 4}`.repeat(16),
+  displayPath,
+  kind: displayPath === "demo.mp4" ? "video" : "file",
+  open: displayPath === "index.html" ? "browser" : "default_app",
+}));
+
+/** The App whose reply names the three, and a file outside the Workspace. */
+async function renderNamedFiles(ctx) {
+  const link = (displayPath, path, index) => ({
+    id: `file-3-1-1-${index}`,
+    title: displayPath,
+    displayPath,
+    path,
+  });
+  const app = await renderApp(
+    ctx,
+    { ...change, displayPath: changedPath },
+    "See `index.html`, demo.mp4, `报告#2 100%25.md` and 外部.md.",
+    delivered,
+    [
+      ...Object.entries(namedFiles).map(([path, name], index) =>
+        link(name, path, index),
+      ),
+      link("外部.md", "", 9),
+    ],
+    {
+      [command.preview]: () => ({
+        state: "missing",
+        content: "",
+        truncated: false,
+        redacted: false,
+      }),
+      [command.openFilePage]: ({ operationId }) => ({
+        generation: "1",
+        operationId,
+        state: "opened",
+      }),
+      [command.describe]: () => ({
+        state: "ready",
+        file: { kind: "file", sizeBytes: "42", previewable: true },
+      }),
+      [command.listDirectory]: ({ path }) => ({
+        state: "ready",
+        entries: path
+          ? [{ name: namedFiles[changedPath], kind: "file" }]
+          : [
+              { name: "docs", kind: "directory" },
+              { name: "demo.mp4", kind: "file" },
+              { name: "index.html", kind: "file" },
+            ],
+        truncated: false,
+        redacted: false,
+      }),
+    },
+  );
+  layOutPage(ctx);
+  return app;
+}
+
+const click = (element) => act(async () => fireEvent.click(element));
+const shownElement = (selector, what) =>
+  waitFor(() => {
+    const found = document.querySelector(selector);
+    assert.ok(found, `${what} is shown`);
+    return found;
+  });
+/** Each place a file is opened from, and how. */
+const openers = {
+  async reply(path) {
+    await click(await fileLink(namedFiles[path]));
+  },
+  async outputs(path) {
+    await click(await shownElement(".run-outputs-link", "the link to outputs"));
+    const { id } = delivered.find((output) => output.displayPath === path);
+    await click(
+      await shownElement(
+        `#task-panel [data-output-id="${id}"] button.run-output-file`,
+        "the output's row",
+      ),
+    );
+  },
+  async tree(path) {
+    const item = (name) => `[role="treeitem"][data-path="${name}"]`;
+    if (!document.querySelector(item("docs"))) {
+      if (!document.querySelector(`#task-panel[aria-hidden="false"]`))
+        await click(
+          document.querySelector(
+            `button[aria-label="${t("task_panel.open")}"]`,
+          ),
+        );
+      await click(
+        document.querySelector(
+          `button[aria-label="${t("task_panel.show_file_tree")}"]`,
+        ),
+      );
+      await click(await shownElement(item("docs"), "the folder"));
+    }
+    await click(await shownElement(item(path), "the file"));
+  },
+  async review(path) {
+    if (path !== changedPath) return;
+    await openReview();
+    await click(
+      await shownElement("#task-panel .file-change-open", "the file"),
+    );
+  },
+};
+/** The files that have a tab, in its order, by the names on the tabs. */
+const fileTabs = () =>
+  [
+    ...document.querySelectorAll(
+      '#task-panel [role="tab"][data-task-panel-tab-id*="workspace"]',
+    ),
+  ].map((tab) => tab.textContent.trim());
+/** What the Host was asked to read for a tab. */
+const tabReads = (app) =>
+  [...app.named(command.preview), ...app.named(command.openFilePage)]
+    .map(([, { target }]) => target)
+    .filter(({ kind }) => kind === "workspace");
+
+for (const order of [
+  ["reply", "outputs", "tree", "review"],
+  ["review", "tree", "outputs", "reply"],
+])
+  test(`a file has one tab wherever it is opened from: ${order.join(", ")}`, async (ctx) => {
+    const app = await renderNamedFiles(ctx);
+    for (const place of order)
+      for (const path of Object.keys(namedFiles)) {
+        const before = tabReads(app).length;
+        await openers[place](path);
+        if (place === "review" && path !== changedPath) continue;
+        await waitFor(() =>
+          assert.equal(
+            document.querySelector(
+              '#task-panel [role="tab"][aria-selected="true"]',
+            )?.textContent,
+            namedFiles[path],
+            `${path} from ${place}`,
+          ),
+        );
+        await waitFor(() => assert.equal(tabReads(app).length, before + 1));
+      }
+    assert.deepEqual(
+      fileTabs().toSorted(),
+      Object.values(namedFiles).toSorted(),
+    );
+    // Whatever opened it, the Host is asked for the file at its path.
+    const asked = new Set(
+      tabReads(app).map((target) => JSON.stringify(target)),
+    );
+    assert.deepEqual(
+      [...asked].map((target) => JSON.parse(target).path).toSorted(),
+      Object.keys(namedFiles).toSorted(),
+    );
+    // What lies outside the Workspace is text.
+    assert.ok(
+      ![...document.querySelectorAll(".task-stage button")].some(
+        (button) => button.textContent === "外部.md",
+      ),
+    );
+  });
+
+test("a file's tab stays while the Task's Session closes, and goes with the Workspace", async (ctx) => {
+  const app = await renderNamedFiles(ctx);
+  const name = namedFiles[changedPath];
+  await openers.reply(changedPath);
+  await waitFor(() => assert.deepEqual(fileTabs(), [name]));
+  // An idle Session is let go the same way: its Task and files stay.
+  await app.update((snapshot) => {
+    snapshot.tasks[0].lifecycle = "closing";
+  });
+  assert.deepEqual(fileTabs(), [name]);
+  const reads = tabReads(app).length;
+  await openers.reply(changedPath);
+  await waitFor(() => assert.equal(tabReads(app).length, reads + 1));
+
+  await app.update((snapshot) => {
+    snapshot.tasks[0].lifecycle = "open";
+    snapshot.workspaces[0].authorization = "removing";
+  });
+  assert.deepEqual(fileTabs(), []);
+  const gone = await fileLinkSpan(name);
+  assert.equal(gone.getAttribute("aria-disabled"), "true");
+  assert.equal(
+    document.getElementById(gone.getAttribute("aria-describedby")).textContent,
+    `${t("file_preview.link_unavailable.workspace_unavailable")} ${name}`,
+  );
+  await app.update((snapshot) => {
+    snapshot.workspaces[0].authorization = "available";
+  });
+  await openers.reply(changedPath);
+  await waitFor(() => assert.deepEqual(fileTabs(), [name]));
+});
+const fileLinkSpan = (name) =>
+  waitFor(() => {
+    const found = [
+      ...document.querySelectorAll('.task-stage span[role="link"]'),
+    ].find((candidate) => candidate.textContent === name);
+    assert.ok(found, `${name} says why it does not open`);
+    return found;
+  });

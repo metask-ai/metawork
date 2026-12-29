@@ -28,6 +28,8 @@ pub fn advance(self: *Runtime) void {
     if (self.shutting_down) return;
     var last: u64 = 0;
     while (self.task_runtime.nextSharedTask(last)) |task_id| : (last = task_id) {
+        // Opened now, it would fail, and give back the message that waits.
+        if (self.workspace.checking(self.task_runtime.taskWorkspaceId(task_id) orelse continue, self.task_runtime.taskWorkspaceEpoch(task_id) orelse continue)) continue;
         // Each answer leads to at most a few more that are known at once.
         for (0..max_immediate) |_| switch (self.task_runtime.takeSharingDue(task_id, nowMs(self))) {
             .none => break,
@@ -46,7 +48,18 @@ pub fn advance(self: *Runtime) void {
                 .stays => {},
             },
         };
+        closeOffscreenViewer(self, task_id);
     }
+}
+
+/// The only reconciliation point for a viewer that has finished its work
+/// while nobody has its Task on screen. Sending unviewed changes the role to
+/// closed, so the nested send cannot meet this condition again.
+fn closeOffscreenViewer(self: *Runtime, task_id: u64) void {
+    const entry = self.shared_watch.entries.getPtr(task_id);
+    const observing = if (entry) |watching| watching.looking or watching.settling_look or watching.look_again else false;
+    if (self.shared_watch.screen != task_id and !observing and self.task_runtime.sharedViewerMayClose(task_id))
+        shared_watch.leave(self, task_id);
 }
 
 /// Opens the conversation through the Task's ordinary restore. Task policy
@@ -125,7 +138,10 @@ pub fn send(self: *Runtime, task_id: u64, event: Event) bool {
     var len: usize = 1;
     var next: usize = 0;
     while (next < len) : (next += 1) {
-        const actions = self.task_runtime.stepSharing(task_id, queue[next], nowMs(self)) orelse return next != 0;
+        const actions = self.task_runtime.stepSharing(task_id, queue[next], nowMs(self)) orelse {
+            shared_watch.arm(self);
+            return next != 0;
+        };
         const opened: ?sharing.facts.Answer = if (queue[next] == .open_answered) queue[next].open_answered else null;
         if (opened == .done) shared_watch.noteOpened(self, true);
         for (actions.slice()) |action| {
@@ -139,6 +155,7 @@ pub fn send(self: *Runtime, task_id: u64, event: Event) bool {
             len += 1;
         }
     }
+    closeOffscreenViewer(self, task_id);
     shared_watch.publish(self, task_id);
     shared_watch.arm(self);
     return true;

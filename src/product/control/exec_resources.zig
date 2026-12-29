@@ -31,6 +31,24 @@ fn controlOf(h: Handle) *Runtime {
 }
 
 // guard: exec-table
+pub fn prepareTurnStart(h: Handle, task_id: u64, request: protocol.TurnStartRequest) protocol.TurnStartResult {
+    const self = controlOf(h);
+    return self.prepareTurnStart(task_id, request);
+}
+
+// guard: exec-table
+pub fn prepareTurnSkillStart(h: Handle, task_id: u64, scope: protocol.CatalogScope, restart: bool) protocol.SkillStepResult {
+    const self = controlOf(h);
+    return self.prepareTurnSkillStart(task_id, scope, restart);
+}
+
+// guard: exec-table
+pub fn pollTurnSkill(h: Handle, task_id: u64, scope: protocol.CatalogScope, generation: u64) protocol.SkillStepResult {
+    const self = controlOf(h);
+    return self.pollTurnSkill(task_id, scope, generation);
+}
+
+// guard: exec-table
 pub fn bindSkillWorkspace(h: Handle, workspace_id: u64) Error!void {
     const self = controlOf(h);
     return self.bindSkillWorkspace(workspace_id);

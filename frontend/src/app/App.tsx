@@ -144,6 +144,8 @@ import { LocalSubmissionMessage } from "../features/tasks/LocalSubmissionMessage
 import { useTaskRun } from "../features/tasks/hooks/task-run.ts";
 import { useComposerDrafts } from "../features/composer/hooks/drafts.ts";
 import { useComposer } from "../features/composer/hooks/composer.ts";
+import { isQueuedMessage } from "../features/composer/message-queue.ts";
+import { TakeBackActions } from "../features/composer/MessageQueue.tsx";
 import { TaskComposer } from "../features/composer/TaskComposer.tsx";
 import { composerDraftHasContent } from "../features/composer/slash.ts";
 import {
@@ -404,7 +406,6 @@ function AppContent() {
     snapshot,
     activeTask,
     activeTaskId: appState.activeTaskId,
-    retainHistory: run.retainHistory,
   });
   const runFileAction = useCallback<
     import("../contracts/contracts.ts").FileActionHandler
@@ -985,9 +986,8 @@ function AppContent() {
       />
     ),
   }));
-  const pendingMessages = localReadingInputs.length ? (
-    <>{localReadingInputs.map((item) => item.content)}</>
-  ) : null;
+  // A message sent for a new Task is that Task's conversation already.
+  const newTaskPage = newTaskDraftActive && localReadingInputs.length === 0;
   const currentStopFeedback = composerState.submission.stopFeedback;
   const taskOperationFeedback = Object.values(statuses.entries).filter(
     (entry) =>
@@ -1139,7 +1139,10 @@ function AppContent() {
                 : activeTaskTitle
       }
       contextVisible={
-        !settingsOpen && route === "workbench" && activeTask !== null
+        !settingsOpen &&
+        route === "workbench" &&
+        // A message sent for a new Task reads under it before its Task does.
+        (activeTask !== null || localReadingInputs.length > 0)
       }
       titlebarActions={
         !settingsOpen && route === "workbench" ? (
@@ -1457,7 +1460,7 @@ function AppContent() {
                   disabled={bridgeUnavailable}
                   onPreview={
                     taskPanel.workspaceFilesAvailable
-                      ? taskPanel.openOutputPreview
+                      ? taskPanel.openWorkspaceFile
                       : undefined
                   }
                   onViewSource={
@@ -1596,12 +1599,12 @@ function AppContent() {
       ) : (
         <div
           className="workbench-view"
-          data-view={newTaskDraftActive ? "new-task" : "task"}
+          data-view={newTaskPage ? "new-task" : "task"}
         >
           <TaskWorkspace
-            newTask={newTaskDraftActive}
+            newTask={newTaskPage}
             starterConfig={
-              newTaskDraftActive
+              newTaskPage
                 ? {
                     disabled: composerLocked,
                     contextBlocked:
@@ -1617,11 +1620,10 @@ function AppContent() {
                 : undefined
             }
             composer={composerFooter}
-            pendingContent={pendingMessages}
             taskContent={
               <TaskConversation
                 run={run}
-                task={activeTask}
+                task={newTaskDraftActive ? null : activeTask}
                 snapshot={snapshot}
                 activeTaskId={appState.activeTaskId}
                 covered={conversationCover}
@@ -1634,6 +1636,9 @@ function AppContent() {
                 webLink={conversationWebLink}
                 snapshotReceivedAt={appState.snapshotReceivedAt}
                 requestingStop={composerState.submission.requestingStop}
+                onCancelTurnStart={(operationId) =>
+                  void composerState.returnTurnStart(operationId)
+                }
                 onShowOutputs={taskPanel.showOutputs}
                 onInspectDraft={() => composer.current?.focus()}
                 quotesAvailable={quotesAvailable}
@@ -1649,7 +1654,6 @@ function AppContent() {
                   },
                   failedRunId: pageFailedRunId,
                 }}
-                onPreviewFile={taskPanel.openFilePreview}
                 workspaceRoot={
                   taskPanel.workspace && !taskPanel.workspace.redacted
                     ? taskPanel.workspace.canonicalRoot || null
@@ -1675,6 +1679,22 @@ function AppContent() {
                 onReviewFileChanges={taskPanel.openFileChanges}
                 onRespond={(payload) =>
                   void approvals.respond(activeTask, payload)
+                }
+                renderWaitingActions={(input) =>
+                  activeTask && isQueuedMessage(input) ? (
+                    <TakeBackActions
+                      message={input}
+                      draft={currentComposerDraft}
+                      draftOf={composerState.queuedMessageDraft}
+                      onAction={(action) =>
+                        void composerState.queueAction(
+                          activeTask,
+                          input,
+                          action,
+                        )
+                      }
+                    />
+                  ) : null
                 }
                 renderPendingUi={(props) => {
                   const { taskId, ...panelProps } = props;

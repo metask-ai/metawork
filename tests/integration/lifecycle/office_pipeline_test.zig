@@ -180,12 +180,17 @@ const SlowHistory = struct {
     inner: *f.TypedHistory,
     enabled: std.atomic.Value(bool) = .init(false),
     max_commit_ns: std.atomic.Value(u64) = .init(0),
+    /// How many commits were made slow.
+    slowed: std.atomic.Value(usize) = .init(0),
 
     fn commit(raw: ?*anyopaque, candidate: *task_api.history.Candidate) task_api.history.Commit {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
         const started = std.Io.Timestamp.now(std.testing.io, .awake);
         const slow = self.enabled.load(.acquire);
-        if (slow) std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch return .failed;
+        if (slow) {
+            _ = self.slowed.fetchAdd(1, .monotonic);
+            std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch return .failed;
+        }
         const result = self.inner.capability().commit(candidate);
         if (slow) _ = self.max_commit_ns.fetchMax(@intCast(started.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds), .monotonic);
         return result;
@@ -432,11 +437,15 @@ fn qualify(mode: []const u8) !void {
             const started = std.Io.Timestamp.now(std.testing.io, .awake);
             try control.drainAgentEvents();
             const elapsed = started.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds;
-            try std.testing.expect(elapsed < std.time.ns_per_s);
+            // One pass takes some of the events and leaves the rest, and what
+            // it took costs a few commits however slow each is, not one an event.
+            const commits = slow_history.slowed.load(.monotonic);
+            errdefer std.debug.print("slow-stop commits in one pass: {d}\n", .{commits});
+            try std.testing.expect(commits <= 4);
             try std.testing.expect(runtime.pendingEventCount(task.runtime.routeId()) != 0);
             stop_started = std.Io.Timestamp.now(std.testing.io, .awake);
             try control.cancel(task_id, id);
-            std.debug.print("slow-stop drain_ns={d} max_commit_ns={d} pending_after_stop={d}\n", .{ elapsed, slow_history.max_commit_ns.load(.monotonic), runtime.pendingEventCount(task.runtime.routeId()) });
+            std.debug.print("slow-stop drain_ns={d} commits={d} max_commit_ns={d} pending_after_stop={d}\n", .{ elapsed, commits, slow_history.max_commit_ns.load(.monotonic), runtime.pendingEventCount(task.runtime.routeId()) });
         }
         finish(&control, task_id, id, mode) catch |err| {
             const trace = temporary.dir.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(2 * 1024 * 1024)) catch return err;

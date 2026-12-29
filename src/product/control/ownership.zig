@@ -1,5 +1,5 @@
-//! Product ownership guards that are types (G1, G6, G7 of
-//! docs/product-architecture.md §1.1). The guards that read
+//! Product ownership guards that are types (G1, G6, G7). The rules they keep
+//! are in docs/product-architecture.md §1.1. The guards that read
 //! syntax trees are build_support/product_ownership.zig, run by
 //! scripts/product-ownership.test.mjs.
 //!
@@ -80,9 +80,16 @@ const control_fields = [_]Field{
     .{ .name = "checkpoint_store_health", .type_name = "atomic.Value(checkpoint_store.Health)", .category = .component },
     .{ .name = "schedule", .type_name = "runtime.Runtime", .category = .facade },
     .{ .name = "skill", .type_name = "runtime.Runtime", .category = .facade },
+    // A bounded, short-lived reader lane; its timer only arms while a turn waits.
+    .{ .name = "turn_start_reads", .type_name = "turn_start.Manager", .category = .lane },
+    .{ .name = "turn_start_timer", .type_name = "turn_start.Timer", .category = .component },
+    .{ .name = "turn_start_armed_at", .type_name = "?u64", .category = .component },
+    .{ .name = "turn_start_closed", .type_name = "bool", .category = .component },
+    .{ .name = "turn_start_detached", .type_name = "bool", .category = .component },
     .{ .name = "skill_readers", .type_name = "[2]?runtime.Runtime__struct_#", .category = .publication },
     .{ .name = "skill_reader_versions", .type_name = "[2]u64", .category = .publication },
     .{ .name = "change_notifier", .type_name = "runtime.ChangeNotifier", .category = .component },
+    .{ .name = "media_probe_notifier", .type_name = "runtime.ChangeNotifier", .category = .component },
     .{ .name = "run_notifier", .type_name = "runtime.RunNotifier", .category = .component },
     .{ .name = "system_time_zone", .type_name = "runtime.SystemTimeZone", .category = .component },
     .{ .name = "shared_holder", .type_name = "shared_holder.Holder", .category = .component },
@@ -133,6 +140,7 @@ const control_fields = [_]Field{
     .{ .name = "video_run_preparation", .type_name = "?ports.MediaJobPreparation", .category = .component },
     .{ .name = "audio_run_preparation", .type_name = "?ports.MediaJobPreparation", .category = .component },
     .{ .name = "media_fetch_preparation", .type_name = "?ports.MediaFetchPreparation", .category = .component },
+    .{ .name = "media_workspace_probe_preparation", .type_name = "?ports.MediaWorkspaceProbePreparation", .category = .component },
     .{ .name = "account_authorization", .type_name = "?contract.AuthorizationQuery", .category = .component },
     .{ .name = "account_avatar", .type_name = "?contract.AvatarSource", .category = .component },
     .{ .name = "account_unauthorized", .type_name = "?contract.UnauthorizedReport", .category = .component },
@@ -146,6 +154,7 @@ const control_fields = [_]Field{
     .{ .name = "automatic_title_jobs", .type_name = "completion.auxiliary.Jobs(title_job.Work,8)", .category = .lane },
     .{ .name = "shared_change_jobs", .type_name = "completion.auxiliary.Jobs(shared_change_job.Work,4)", .category = .lane },
     .{ .name = "media_fetch", .type_name = "media_fetch.Lane", .category = .lane },
+    .{ .name = "workspace_checks", .type_name = "workspace_checks.Lane", .category = .lane },
     .{ .name = "mcp", .type_name = "?runtime.Runtime", .category = .facade },
 };
 
@@ -178,6 +187,8 @@ pub const PortMethod = struct { name: []const u8, category: PortCategory };
 /// this list and fails on a call it does not name). A new call is added
 /// here, with its category, only after review.
 pub const task_port = [_]PortMethod{
+    // Shutdown asks Task whether its detached file scan still holds the Io backend.
+    .{ .name = "renameScanDetached", .category = .query },
     .{ .name = "admissionInFlight", .category = .protocol },
     .{ .name = "authorityQuery", .category = .protocol },
     .{ .name = "hasInputWork", .category = .protocol },
@@ -189,6 +200,8 @@ pub const task_port = [_]PortMethod{
     .{ .name = "takeSharingDue", .category = .command },
     .{ .name = "planSharedOpening", .category = .query },
     .{ .name = "sharedFoldersUsed", .category = .query },
+    .{ .name = "placeSharedRead", .category = .query },
+    .{ .name = "confirmUnconfirmedShared", .category = .command },
     .{ .name = "openSharedAt", .category = .command },
     .{ .name = "startSharedConfirm", .category = .command },
     .{ .name = "startSharedAdoption", .category = .command },
@@ -204,6 +217,8 @@ pub const task_port = [_]PortMethod{
     .{ .name = "sharedLastTurn", .category = .query },
     .{ .name = "sharedLeast", .category = .query },
     .{ .name = "sharedTarget", .category = .query },
+    // Task decides whether a viewer has any pending work before Control sends unviewed.
+    .{ .name = "sharedViewerMayClose", .category = .query },
     .{ .name = "nextSharedTask", .category = .query },
     .{ .name = "borrowShared", .category = .command },
     .{ .name = "sharedNews", .category = .command },
@@ -338,6 +353,8 @@ pub const task_port = [_]PortMethod{
     .{ .name = "unmadeSharedSessions", .category = .query },
     .{ .name = "taskApprovalMode", .category = .query },
     .{ .name = "taskBindingEpoch", .category = .query },
+    .{ .name = "hasInputContinuation", .category = .query },
+    .{ .name = "turnStartInputPending", .category = .query },
     .{ .name = "taskCount", .category = .query },
     .{ .name = "taskCountInWorkspace", .category = .query },
     .{ .name = "taskDeletionState", .category = .query },
@@ -386,6 +403,14 @@ pub const task_port = [_]PortMethod{
     .{ .name = "takeSharedTitle", .category = .command },
     .{ .name = "syncMediaJobs", .category = .other },
     .{ .name = "nextMediaJob", .category = .other },
+    .{ .name = "markMediaJobLooked", .category = .other },
+    .{ .name = "noteMediaJobTrouble", .category = .other },
+    .{ .name = "beginMediaJobFetch", .category = .other },
+    .{ .name = "mediaInspectionFailed", .category = .other },
+    .{ .name = "resolveMediaInspectionFailure", .category = .other },
+    .{ .name = "mediaWorkspaceMissing", .category = .other },
+    .{ .name = "mediaTaskWaitsForWorkspace", .category = .query },
+    .{ .name = "retryMissingMediaWorkspace", .category = .other },
     .{ .name = "settleMediaJob", .category = .other },
     .{ .name = "mediaJobWanted", .category = .query },
     .{ .name = "archiveWaitsForSession", .category = .query },
@@ -732,7 +757,7 @@ const synthetic = struct {
 
     /// Owners of the G7 example. Their public types are what they declare.
     const task_state = struct {
-        pub const InputWaitReason = enum { mcp_apply, history_blocked };
+        pub const InputWaitReason = enum { task_busy, history_blocked };
     };
     const models = struct {
         pub const Lookup = enum { present, missing };

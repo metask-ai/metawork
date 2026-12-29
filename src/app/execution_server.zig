@@ -88,8 +88,15 @@ pub const call_stack_bytes: usize = 4 * 1024 * 1024;
 pub const default_exit_deadline_ms: u64 = 3_000;
 
 /// How long a process ending for a fault of its own gives its last log
-/// lines and its report to the UI half to leave.
-const fail_report_ms: u64 = 50;
+/// lines to leave.
+const exit_log_ms: u64 = 50;
+
+/// The most such a process waits for its last frame to be written. It goes as
+/// soon as that is written, or cannot be: this bounds only a link whose other
+/// end takes nothing, for as long as the UI half may stop reading to wait out a
+/// shortage of its own. With what both halves may wait one out, it stays inside
+/// the UI half's heartbeat deadline.
+pub const default_last_frame_ms: u64 = (agent_link.shortage.Policy{}).budget_ms;
 
 /// How often a callback whose caller can withdraw it looks at whether it
 /// has. The answer itself wakes it at once; this only bounds how late a Stop
@@ -120,6 +127,7 @@ pub const Options = struct {
     factory: Factory,
     log_sink: ?@import("metawork_log_contract").Sink = null,
     exit_deadline_ms: u64 = default_exit_deadline_ms,
+    last_frame_ms: u64 = default_last_frame_ms,
     /// Tests only: wait this long before sending each event, so that a
     /// terminal not held behind its events would observably overtake them.
     event_delay_ms: u64 = 0,
@@ -169,6 +177,12 @@ pub fn callbackTableForTesting(notifier: contract.control.EventReadyNotifier) *a
     return &self.callbacks;
 }
 
+/// Fixture access during Factory.create, before anything else is sent.
+pub fn outboundForTesting(notifier: contract.control.EventReadyNotifier) *channel.Outbound {
+    const self: *Server = @ptrCast(@alignCast(notifier.context.?));
+    return &self.outbound;
+}
+
 fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
     const options: *const Options = @ptrCast(@alignCast(context.?));
     const self = link.allocator.create(Server) catch return .resource_unavailable;
@@ -180,6 +194,7 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
         .log_sink = options.log_sink,
         .registry = .{ .allocator = link.allocator, .io = link.io },
         .runtime = undefined,
+        .last_frame_ms = options.last_frame_ms,
         .event_delay_ms = options.event_delay_ms,
         .run_breadcrumbs = options.run_breadcrumbs,
         .shortage = .init(link.io, .{ .log_sink = &self.log_sink, .headroom = options.commit_headroom }),
@@ -255,6 +270,7 @@ const Server = struct {
     registry: Registry,
     runtime: Runtime,
     violated: std.atomic.Value(bool) = .init(false),
+    last_frame_ms: u64 = default_last_frame_ms,
     event_delay_ms: u64 = 0,
     run_breadcrumbs: ?RunBreadcrumbs = null,
     /// The process's allowance for a brief shortage, shared by every site.
@@ -284,47 +300,47 @@ const Server = struct {
     ///
     /// For want of memory or a thread it is told so first, with the
     /// machine's commit headroom read here, in a last frame that needs
-    /// neither: what the UI half may tell the user rests on that report. The
-    /// frame gets as long as the log does to leave and no longer, so a link
-    /// that cannot take it costs the report, never the exit.
+    /// neither: what the UI half may tell the user rests on that report.
     ///
     /// A machine out of memory fails several threads at once. Only the first
-    /// to get here reports and logs; the others give it that long before they
-    /// end the process themselves, rather than end it under its report.
+    /// to get here reports, logs and ends the process; the others would end it
+    /// under its report, so they do only when it has long had the time it may
+    /// take.
     fn fail(self: *Server, exit: Exit) noreturn {
         if (self.exiting.swap(true, .acq_rel)) {
-            std.Io.sleep(self.io, .fromMilliseconds(fail_report_ms * 2), .awake) catch {};
-        } else {
-            const until = logging.deadline(self.io, fail_report_ms);
-            const headroom = if (exit == .resource_unavailable) commit_headroom.system.read() else null;
-            const reported = exit == .resource_unavailable and reportResourceFailure(&self.outbound, headroom);
-            if (self.log_sink) |sink| {
-                sink.record(.@"error", .@"execution.exiting", .{
-                    .origin = .internal,
-                    .reason = exit,
-                    .commit_available_mib = if (headroom) |value| @as(?u64, value.available_bytes >> 20) else null,
-                    .commit_limit_mib = if (headroom) |value| @as(?u64, value.limit_bytes >> 20) else null,
-                });
-                _ = logging.flush(until);
-            }
-            if (reported) _ = self.outbound.awaitFinal(until);
+            std.Io.sleep(self.io, .fromMilliseconds(@intCast(exit_log_ms + 2 * self.last_frame_ms)), .awake) catch {};
+            hardExit(@intFromEnum(exit));
         }
-        hardExit(@intFromEnum(exit));
+        const headroom = if (exit == .resource_unavailable) commit_headroom.system.read() else null;
+        const reported = exit == .resource_unavailable and reportResourceFailure(&self.outbound, headroom);
+        if (self.log_sink) |sink| sink.record(.@"error", .@"execution.exiting", .{
+            .origin = .internal,
+            .reason = exit,
+            .commit_available_mib = if (headroom) |value| @as(?u64, value.available_bytes >> 20) else null,
+            .commit_limit_mib = if (headroom) |value| @as(?u64, value.limit_bytes >> 20) else null,
+        });
+        self.leave(exit, reported);
     }
 
     /// Ends the process because it will not run as it was started, telling the
     /// UI half so in a last frame: it starts none after this one on its own.
     fn refuse(self: *Server, why: rpc.StartRefusal) noreturn {
-        const until = logging.deadline(self.io, fail_report_ms);
         var bytes: [channel.max_control_payload_bytes]u8 = undefined;
         const written = payload.encode(rpc.Control, .{ .start_refused = why }, &bytes);
         const reported = self.outbound.queueFinal(bytes[0..written]);
-        if (self.log_sink) |sink| {
+        if (self.log_sink) |sink|
             sink.record(.@"error", .@"execution.start_refused", .{ .origin = .environment, .reason = why });
-            _ = logging.flush(until);
-        }
-        if (reported) _ = self.outbound.awaitFinal(until);
-        hardExit(@intFromEnum(Exit.start_refused));
+        self.leave(.start_refused, reported);
+    }
+
+    /// Ends the process once its last log lines and its last frame, if it put
+    /// one, have left. Each has a bound of its own, so neither a slow log nor a
+    /// writer slow to get its turn costs the frame, and a link that cannot take
+    /// it costs the frame, never the exit.
+    fn leave(self: *Server, exit: Exit, framed: bool) noreturn {
+        if (self.log_sink != null) _ = logging.flush(logging.deadline(self.io, exit_log_ms));
+        if (framed) _ = self.outbound.awaitFinal(logging.deadline(self.io, self.last_frame_ms));
+        hardExit(@intFromEnum(exit));
     }
 
     /// After a refusal at `site` that may pass: returns once it is worth

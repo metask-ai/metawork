@@ -36,6 +36,8 @@
 //!   * `--text-events` -- the first Session's Run streams a text event.
 //!   * `--slow-events` -- the execution half waits before sending each event,
 //!     so a terminal that did not wait for its events would overtake them.
+//!   * `--slow-last-frame` -- the writer is held inside a message from the start,
+//!     so a last frame leaves only once the window reads.
 //!   * `--checkpoint-bytes=<n>` -- the fake Core exports `n` patterned bytes.
 //!   * `--large-messages` -- request and response limits of 4 MiB.
 //!   * `--hang-shutdown` -- the Runtime's shutdown never returns, so only the
@@ -75,6 +77,8 @@
 //!     caller withdraws, a notification, a lost connection as the connector
 //!     reports a FATAL exchange, close. What this half saw is reported in
 //!     further exchanges, so the UI half can check both sides.
+//!   * `--hold-mcp-connection` -- open a member through the link and leave
+//!     its connection open until the execution process is shut down.
 
 const std = @import("std");
 
@@ -100,11 +104,13 @@ pub const starve_on_flag = "--starve-on=";
 pub const starve_refusals_flag = "--starve-refusals=";
 pub const text_events_flag = "--text-events";
 pub const slow_events_flag = "--slow-events";
+pub const slow_last_frame_flag = "--slow-last-frame";
 pub const checkpoint_bytes_flag = "--checkpoint-bytes=";
 pub const large_messages_flag = "--large-messages";
 pub const hang_shutdown_flag = "--hang-shutdown";
 pub const session_floor_flag = "--session-id-floor=";
 pub const exercise_mcp_flag = "--exercise-mcp";
+pub const hold_mcp_connection_flag = "--hold-mcp-connection";
 pub const no_runtime_flag = "--no-runtime";
 pub const exercise_effects_flag = "--exercise-effects";
 pub const data_root_flag = "--data-root=";
@@ -140,12 +146,14 @@ const Flags = struct {
     lose_mode_reply: bool = false,
     text_events: bool = false,
     slow_events: bool = false,
+    slow_last_frame: bool = false,
     checkpoint_bytes: ?usize = null,
     large_messages: bool = false,
     hang_shutdown: bool = false,
     expect_core_destroy: bool = false,
     fail_catalog_release: bool = false,
     exercise_mcp: bool = false,
+    hold_mcp_connection: bool = false,
     no_runtime: bool = false,
     exercise_effects: bool = false,
     crash_in_run: bool = false,
@@ -187,11 +195,13 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, "--repeated-approval")) flags.repeated_approval = true;
         if (std.mem.eql(u8, argument, text_events_flag)) flags.text_events = true;
         if (std.mem.eql(u8, argument, slow_events_flag)) flags.slow_events = true;
+        if (std.mem.eql(u8, argument, slow_last_frame_flag)) flags.slow_last_frame = true;
         if (std.mem.eql(u8, argument, large_messages_flag)) flags.large_messages = true;
         if (std.mem.eql(u8, argument, hang_shutdown_flag)) flags.hang_shutdown = true;
         if (std.mem.eql(u8, argument, "--expect-core-destroy")) flags.expect_core_destroy = true;
         if (std.mem.eql(u8, argument, "--fail-catalog-release")) flags.fail_catalog_release = true;
         if (std.mem.eql(u8, argument, exercise_mcp_flag)) flags.exercise_mcp = true;
+        if (std.mem.eql(u8, argument, hold_mcp_connection_flag)) flags.hold_mcp_connection = true;
         if (std.mem.eql(u8, argument, no_runtime_flag)) flags.no_runtime = true;
         if (std.mem.eql(u8, argument, exercise_effects_flag)) flags.exercise_effects = true;
         if (std.mem.eql(u8, argument, crash_in_run_flag)) flags.crash_in_run = true;
@@ -229,6 +239,23 @@ pub const large_message_limits: agent_link.MessageLimits = .{
     .ui_response = 1 << 16,
 };
 
+/// Has the writer send an answer nobody asked for, more than a pipe holds, and
+/// returns once it is at it: until the window reads, it writes nothing else.
+fn occupyWriter(outbound: *agent_link.channel.Outbound, io: std.Io) void {
+    const bytes = std.heap.c_allocator.alloc(u8, 512 * 1024) catch @panic("no room to occupy the writer");
+    defer std.heap.c_allocator.free(bytes);
+    @memset(bytes, 0);
+    const submitted = outbound.trySubmit(.response, std.math.maxInt(u64), bytes) catch @panic("no room to occupy the writer");
+    if (submitted != .queued) @panic("the link did not take what occupies the writer");
+    while (true) {
+        outbound.mutex.lockUncancelable(io);
+        const queued = outbound.data.queued;
+        outbound.mutex.unlock(io);
+        if (queued == 0) return;
+        std.Thread.yield() catch {};
+    }
+}
+
 /// The fake Core's Runtime, made the way the application makes the real one.
 const FakeRuntime = struct {
     flags: Flags,
@@ -249,6 +276,7 @@ const FakeRuntime = struct {
 
     fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
         const self: *FakeRuntime = @ptrCast(@alignCast(context.?));
+        if (self.flags.slow_last_frame) occupyWriter(execution_server.outboundForTesting(notifier), self.io);
         if (self.flags.no_runtime or self.refusal != null) return null;
         const callbacks = execution_server.callbackTableForTesting(notifier);
         switch (self.flags.callback_state) {
@@ -305,12 +333,13 @@ const FakeRuntime = struct {
         self.runtime = runtime;
         if (self.flags.fail_catalog_release) lifecycle_fixture.fake_core.catalog_release_failures = 1;
         var runtime_port = runtime.runtimePort();
-        if (self.flags.exercise_mcp or self.flags.exercise_effects or self.flags.crash_in_run or self.flags.hold_every_run or self.flags.refuse_memory_after_open) {
+        if (self.flags.exercise_mcp or self.flags.hold_mcp_connection or self.flags.exercise_effects or self.flags.crash_in_run or self.flags.hold_every_run or self.flags.refuse_memory_after_open) {
             exercising_vtable = runtime_port.vtable.*;
-            if (self.flags.exercise_mcp) exercising_vtable.apply_mcp_configuration = applyExercised;
+            if (self.flags.exercise_mcp or self.flags.hold_mcp_connection) exercising_vtable.apply_mcp_configuration = applyExercised;
             if (self.flags.exercise_effects or self.flags.crash_in_run or self.flags.hold_every_run) exercising_vtable.create_session_route = createExercised;
             if (self.flags.refuse_memory_after_open) exercising_vtable.create_session_route = createThenRefuse;
             exercise_effects = self.flags.exercise_effects;
+            hold_mcp_connection = self.flags.hold_mcp_connection;
             crash_in_run = self.flags.crash_in_run;
             hold_every_run = self.flags.hold_every_run;
             runtime_port.vtable = &exercising_vtable;
@@ -324,6 +353,7 @@ const FakeRuntime = struct {
     var original_cancel: @FieldType(agent.SessionPort.VTable, "cancel_prepared_run") = undefined;
     var original_begin: @FieldType(agent.SessionPort.VTable, "begin_run_outcome") = undefined;
     var exercise_effects: bool = false;
+    var hold_mcp_connection: bool = false;
     var crash_in_run: bool = false;
     var hold_every_run: bool = false;
     const RunVTable = @typeInfo(@FieldType(RunPort, "vtable")).pointer.child;
@@ -538,7 +568,12 @@ const FakeRuntime = struct {
 
     fn applyExercised(context: ?*anyopaque, input: *agent.McpRuntimeInput) (agent.Error || std.mem.Allocator.Error)!agent.McpConfigurationApplyOutcome {
         const runtime: *agent.Runtime = @ptrCast(@alignCast(context.?));
-        for (input.members()) |member| exercise(member.transport());
+        if (hold_mcp_connection) for (input.members()) |member| {
+            // Deliberately leave the remote handle open. The UI half must
+            // close it when this process loses its link during shutdown.
+            _ = member.transport().open_fn(member.transport().context, .actual, .modern_2026_07_28, 1_000);
+        };
+        if (!hold_mcp_connection) for (input.members()) |member| exercise(member.transport());
         return runtime.applyMcpConfiguration(input);
     }
 
@@ -741,6 +776,8 @@ pub fn main(init: std.process.Init) !void {
         .factory = fake.factory(),
         .log_sink = logging.sink(),
         .event_delay_ms = if (flags.slow_events) 200 else 0,
+        // How long the window takes to read is not what the test is about.
+        .last_frame_ms = if (flags.slow_last_frame) 30_000 else execution_server.default_last_frame_ms,
         .run_breadcrumbs = if (fault.isInstalled()) .{ .begin_fn = fault.beginRun, .finish_fn = fault.finishRun } else null,
         .refuse_call_thread = if (flags.starve_trigger != null) starvation.refuseThread else null,
     };

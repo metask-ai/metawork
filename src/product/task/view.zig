@@ -254,8 +254,19 @@ pub const Input = struct {
     run_start: usize = 0,
     run_end: usize = std.math.maxInt(usize),
     /// Set by range pages: each projected Run then carries its file
-    /// reference index, built with this scratch allocator.
-    file_references: ?std.mem.Allocator = null,
+    /// reference index.
+    file_references: ?FileReferences = null,
+};
+
+pub const FileReferences = struct {
+    scratch: std.mem.Allocator,
+    paths: FileReferencePaths,
+};
+/// Where in the Workspace a reference is read. One rule decides it for the
+/// projection and for the read.
+pub const FileReferencePaths = struct {
+    /// Null for a file outside `root`, and for any other no path reads.
+    path_fn: *const fn (root: []const u8, kind: task_state.FileReferenceLocatorKind, locator: []const u8, storage: []u8) ?[]const u8,
 };
 
 /// Navigation facts deliberately contain no Run text, Tool data, catalog,
@@ -286,7 +297,7 @@ pub fn writeSummary(writer: *std.Io.Writer, task: *const task_state.Task, text: 
     const active_compact = if (task.runtime.active_operation == .compact) task.runtime.active_operation.compact else null;
     var active_phase: ?task_state.CompactPhase = null;
     var last_phase: ?task_state.CompactPhase = null;
-    for (task.durable.compacts) |entry| if (entry) |*compact| {
+    for (task.durable.compacts) |*entry| if (entry.*) |*compact| {
         last_phase = task_state.compactProjectionFacts(compact).phase;
         if (active_compact == compact.id) active_phase = last_phase;
     };
@@ -1505,9 +1516,9 @@ pub fn writeRun(
     output_path_validator: ?*const fn ([]const u8) error{InvalidOutputPath}!void,
     file_open: ?FileOpen,
     scratch_allocator: std.mem.Allocator,
-    /// Range pages pass a scratch allocator and carry the Run's file
-    /// reference index; whole-history projections leave it out.
-    file_references: ?std.mem.Allocator,
+    /// Range pages carry the Run's file reference index; whole-history
+    /// projections leave it out.
+    file_references: ?FileReferences,
 ) Error!void {
     const terminal = projection.terminal;
     writer.print("{{\"id\":\"{d}\",\"conversationCoverage\":\"{s}\",\"phase\":\"{s}\",\"permissionProfile\":\"{s}\",\"permissionInteraction\":\"{s}\",\"editAdmitted\":{},\"execution\":{{\"generation\":\"{d}\",\"protocol\":\"{s}\",\"model\":", .{
@@ -1597,7 +1608,7 @@ pub fn writeRun(
         run.usage.cache_creation_input_tokens,
     }) catch return error.SnapshotTooLarge;
     try writeRunProcess(writer, text_projection, task, run, terminal == null, scratch_allocator);
-    if (file_references) |scratch| try writeRunFileReferences(writer, text_projection, run, scratch);
+    if (file_references) |references| try writeRunFileReferences(writer, text_projection, run, task.durable.workspace_root, references);
     writer.writeAll(",\"fileChanges\":") catch return error.SnapshotTooLarge;
     try writeFileChanges(writer, text_projection, task, run, output_path_validator);
     writer.writeAll(",\"outputs\":") catch return error.SnapshotTooLarge;
@@ -1613,10 +1624,16 @@ fn writeMediaJobs(writer: *std.Io.Writer, jobs: []const task_state.MediaJob) std
     for (std.enums.values(agent.MediaJobKind), 0..) |kind, index| {
         var making: usize = 0;
         var lost: usize = 0;
+        var waiting_for_workspace: usize = 0;
+        var saved_waiting_for_workspace: usize = 0;
         for (jobs) |*job| if (job.kind == kind) {
-            if (job.lost) lost += 1 else making += 1;
+            if (job.lost) {
+                lost += 1;
+            } else if (job.workspace_missing) {
+                if (job.saved == null) waiting_for_workspace += 1 else saved_waiting_for_workspace += 1;
+            } else making += 1;
         };
-        try writer.print("{s}\"{t}\":{{\"making\":{d},\"lost\":{d}}}", .{ if (index == 0) ",\"mediaJobs\":{" else ",", kind, making, lost });
+        try writer.print("{s}\"{t}\":{{\"making\":{d},\"lost\":{d},\"waitingForWorkspace\":{d},\"savedWaitingForWorkspace\":{d}}}", .{ if (index == 0) ",\"mediaJobs\":{" else ",", kind, making, lost, waiting_for_workspace, saved_waiting_for_workspace });
     }
     try writer.writeByte('}');
 }
@@ -1641,7 +1658,7 @@ fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const ta
             if (std.mem.eql(u8, &value.id, &hex)) break true;
         } else false;
         const left = task_policy.leftContent(run, output).?;
-        try writeOutputRecord(writer, text, canonical.id, output, .{ .kind = left.kind, .digest = left.digest }, .{ .updated = updated }, file_open);
+        try writeOutputRecord(writer, text, canonical.id, output, .{ .kind = left.kind, .digest = left.digest }, .{ .updated = updated, .reply_path = output.nameAsRunEnded(run.id) }, file_open);
         output_count += 1;
     }
     var first_observation = output_count == 0;
@@ -1657,7 +1674,7 @@ fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const ta
         } else {
             const output = task_policy.outputByIdentity(task, id) orelse continue;
             if (!first_observation) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            try writeOutputRecord(writer, text, output.id, output, .{ .kind = output.kind, .digest = task_policy.latestOutputContent(task, output, run.id) }, .{ .updated = true, .elsewhere = true }, file_open);
+            try writeOutputRecord(writer, text, output.id, output, .{ .kind = output.kind, .digest = task_policy.latestOutputContent(task, output, run.id) }, .{ .updated = true, .elsewhere = true, .reply_path = output.nameAsRunEnded(run.id) }, file_open);
             first_observation = false;
         }
     }
@@ -1693,6 +1710,8 @@ const OutputPlacement = struct {
     updated: bool = false,
     /// An earlier Run's output listed with this Run: it has no place here.
     elsewhere: bool = false,
+    /// What the reply calls it, where a later Run renamed it.
+    reply_path: ?[]const u8 = null,
 };
 
 /// One output, whatever made it: its kind and place say how it shows. The
@@ -1709,6 +1728,10 @@ fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, o
         writer.print(",\"open\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, if (hidden) "" else output.locator);
+    if (placement.reply_path) |path| if (!hidden and !text.containsSensitive(path)) {
+        writer.writeAll(",\"replyPath\":") catch return error.SnapshotTooLarge;
+        try text.writeJson(writer, path);
+    };
     if (content.kind) |kind|
         writer.print(",\"kind\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge
     else
@@ -1740,13 +1763,18 @@ pub fn writeToolProjection(writer: *std.Io.Writer, text_projection: TextProjecti
     while (state.stage != .done) try writeToolStage(writer, text_projection, tool, &state);
 }
 
-fn writeFileReferenceEntry(writer: *std.Io.Writer, text: TextProjection, reference: *const task_state.FileReferenceView) Error!void {
+/// `path` is a link's; a Tool's references have none.
+fn writeFileReferenceEntry(writer: *std.Io.Writer, text: TextProjection, reference: *const task_state.FileReferenceView, path: ?[]const u8) Error!void {
     writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, reference.id);
     writer.writeAll(",\"title\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, reference.title);
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, reference.display_path);
+    if (path) |value| {
+        writer.writeAll(",\"path\":") catch return error.SnapshotTooLarge;
+        try text.writeJson(writer, value);
+    }
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
@@ -1895,7 +1923,7 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         .bash_output, .kill_shell => parse(BackgroundJobInput, "job_id", allocator, tool),
         .web_search => parse(WebSearchInput, "query", allocator, tool),
         .web_fetch => parse(WebFetchInput, "url", allocator, tool),
-        .skill => parse(struct { skill: []const u8 }, "skill", allocator, tool),
+        .skill => skillInvocationName(allocator, tool.input),
         // The server an add or a remove names; a list names none.
         .manage_mcp => parse(struct { name: ?[]const u8 = null }, "name", allocator, tool),
         .scheduled_tasks => parse(struct { title: ?[]const u8 = null }, "title", allocator, tool),
@@ -1905,6 +1933,16 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         // `writeProcessTarget` names a connector's tool.
         .mcp, .generate_image, .generate_video, .generate_audio => null,
     };
+}
+
+/// Both the live step and its paged record name the invocation the model
+/// requested, even after the Skill catalog changes.
+fn skillInvocationName(allocator: std.mem.Allocator, input: []const u8) ?[]const u8 {
+    const args = std.json.parseFromSliceLeaky(struct { name: std.json.Value }, allocator, input, .{ .ignore_unknown_fields = true }) catch return null;
+    if (args.name != .string) return null;
+    const name = args.name.string;
+    if (name.len == 0 or name.len > 128 or std.mem.indexOfAny(u8, name, " \t\r\n") != null) return null;
+    return name;
 }
 
 fn writeProcessTarget(w: *std.Io.Writer, text: TextProjection, tool: *const ToolProjection, scratch: *JsonScratch) Error!void {
@@ -2176,19 +2214,33 @@ pub fn writeThinking(w: *std.Io.Writer, text: TextProjection, block: *const task
 
 /// `links` lets body text open the files the Run referenced: one reference per
 /// display path, the newest kept, newest first, until the source budget is
-/// spent; `linksComplete` says whether any were left.
-fn writeRunFileReferences(writer: *std.Io.Writer, text: TextProjection, run: *const task_state.RunRecord, scratch: std.mem.Allocator) Error!void {
+/// spent; `linksComplete` says whether any were left. `path` is where the file
+/// is in the Workspace. It is empty when there is none to open: the file is
+/// outside, its path holds a credential, or the display path stands for files
+/// in different places, as a file outside shows by its name alone.
+fn writeRunFileReferences(writer: *std.Io.Writer, text: TextProjection, run: *const task_state.RunRecord, root: []const u8, references: FileReferences) Error!void {
     writer.writeAll(",\"fileReferences\":{\"links\":[") catch return error.SnapshotTooLarge;
+    var arena: std.heap.ArenaAllocator = .init(references.scratch);
+    defer arena.deinit();
+    const scratch = arena.allocator();
     const Candidate = struct { order: u64, index: usize, reference: *const task_state.FileReferenceView };
     var candidates: std.ArrayList(Candidate) = .empty;
-    defer candidates.deinit(scratch);
+    var paths: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (run.tools) |*entry| {
         const tool = &(entry.* orelse continue);
         const refs = tool.file_refs orelse continue;
         for (refs, 0..) |*reference_entry, index| {
             const reference = &(reference_entry.* orelse continue);
-            if (reference.display_path.len == 0) continue;
+            // The Renderer keys links by the path it receives. Two different
+            // paths read the same only once a credential in them is hidden, so a
+            // path holding one is no link: what body text could name is hidden.
+            if (reference.display_path.len == 0 or text.containsSensitive(reference.display_path)) continue;
             try candidates.append(scratch, .{ .order = tool.order, .index = index, .reference = reference });
+            const storage = try scratch.alloc(u8, reference.locator.len);
+            const located = references.paths.path_fn(root, reference.locator_kind, reference.locator, storage) orelse "";
+            const path = if (std.mem.eql(u8, located, reference.display_path) or !text.containsSensitive(located)) located else "";
+            const known = try paths.getOrPut(scratch, reference.display_path);
+            if (!known.found_existing) known.value_ptr.* = path else if (!std.mem.eql(u8, known.value_ptr.*, path)) known.value_ptr.* = "";
         }
     }
     const Newest = struct {
@@ -2197,20 +2249,13 @@ fn writeRunFileReferences(writer: *std.Io.Writer, text: TextProjection, run: *co
         }
     };
     std.mem.sort(Candidate, candidates.items, {}, Newest.first);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(scratch);
     var source_bytes: usize = 0;
     var link_count: usize = 0;
     var complete = true;
     for (candidates.items) |candidate| {
         const reference = candidate.reference;
-        // The Renderer keys links by the path it receives. Two different
-        // paths read the same only once a credential in them is hidden, so a
-        // path holding one is no link: what body text could name is hidden.
-        if (text.containsSensitive(reference.display_path)) continue;
-        const known = try seen.getOrPut(scratch, reference.display_path);
-        if (known.found_existing) continue;
-        const bytes = reference.id.len + reference.title.len + reference.display_path.len + file_link_entry_bytes;
+        const path = (paths.fetchRemove(reference.display_path) orelse continue).value;
+        const bytes = reference.id.len + reference.title.len + reference.display_path.len + path.len + file_link_entry_bytes;
         if (bytes > run_file_link_source_bytes - source_bytes) {
             complete = false;
             break;
@@ -2218,7 +2263,7 @@ fn writeRunFileReferences(writer: *std.Io.Writer, text: TextProjection, run: *co
         source_bytes += bytes;
         if (link_count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
         link_count += 1;
-        try writeFileReferenceEntry(writer, text, reference);
+        try writeFileReferenceEntry(writer, text, reference, path);
     }
     writer.print("],\"linksComplete\":{}}}", .{complete}) catch return error.SnapshotTooLarge;
 }
@@ -2282,7 +2327,7 @@ fn writeToolStage(writer: *std.Io.Writer, text_projection: TextProjection, tool:
                 if (file_ref_count != 0) writer.writeByte(',') catch
                     return error.SnapshotTooLarge;
                 file_ref_count += 1;
-                try writeFileReferenceEntry(writer, text_projection, reference);
+                try writeFileReferenceEntry(writer, text_projection, reference, null);
             };
             writer.writeAll("]}") catch return error.SnapshotTooLarge;
         },
@@ -2521,7 +2566,7 @@ fn writeToolPresentation(
 
     // Bash has its own presentation; unsupported tools must not initialize
     // the generic parser scratch merely to return a null presentation.
-    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch, ManageScheduledTasks, ManageMemory }, tool.name) orelse {
+    const kind = std.meta.stringToEnum(enum { Read, Write, Edit, Glob, Grep, BashOutput, KillShell, WebSearch, WebFetch, Skill, ManageScheduledTasks, ManageMemory }, tool.name) orelse {
         writer.writeAll("null") catch return error.SnapshotTooLarge;
         return false;
     };
@@ -2644,6 +2689,17 @@ fn writeToolPresentation(
         redacted = text.containsSensitive(value.query);
         writer.writeAll("{\"kind\":\"web_search\",\"query\":") catch return error.SnapshotTooLarge;
         try text.writeJson(writer, value.query);
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+        return redacted;
+    }
+    if (kind == .Skill) {
+        const name = skillInvocationName(allocator.allocator(), tool.input) orelse {
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
+            return false;
+        };
+        redacted = text.containsSensitive(name);
+        writer.writeAll("{\"kind\":\"skill\",\"target\":") catch return error.SnapshotTooLarge;
+        try text.writeJson(writer, if (redacted) "***" else name);
         writer.writeByte('}') catch return error.SnapshotTooLarge;
         return redacted;
     }
@@ -2973,10 +3029,13 @@ fn writeUiHistory(
         task.durable.ui_history_next
     else
         0;
+    var count: usize = 0;
     for (0..task.durable.ui_history_count) |offset| {
-        if (offset != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
-        const index = (start + offset) % history.len;
-        try writeUiRecord(writer, text, &(history[index] orelse unreachable));
+        const record = &(history[(start + offset) % history.len] orelse unreachable);
+        if (!task_policy.requestProjected(task, record)) continue;
+        if (count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        count += 1;
+        try writeUiRecord(writer, text, record);
     }
 }
 
@@ -3217,6 +3276,47 @@ test "a policy answer names its basis and no other answer does, as the Renderer 
     }
     try writer.writeByte(']');
     try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").permission_policy_records, "\r\n"), writer.buffered());
+}
+
+test "what a turn asked is not projected once an edited message replaced the turn" {
+    const allocator = std.testing.allocator;
+    var runs: [3]?task_state.RunRecord = @splat(null);
+    for (&runs, 1..) |*slot, id| {
+        slot.* = @as(task_state.RunRecord, undefined);
+        slot.*.?.id = id;
+        slot.*.?.coverage = .covered;
+        slot.*.?.superseded_by_run_id = null;
+        slot.*.?.shared_copy = .unknown;
+    }
+    var history: [4]?task_state.UiRecord = undefined;
+    for (&history, [_]u64{ 2, 3, 1, 2 }, 1..) |*slot, run_id, id|
+        slot.* = .{ .request_id = id, .run_id = run_id, .order = id, .kind = .permission, .state = .allowed_once, .answered_by = .user };
+    var task: task_state.Task = undefined;
+    task.durable.runs = &runs;
+    task.durable.shared = .none;
+    task.durable.ui_history = &history;
+    task.durable.ui_history_count = history.len;
+    // The oldest record is the third: the ring has gone round.
+    task.durable.ui_history_next = 2;
+    const expectRequests = struct {
+        fn check(of: *const task_state.Task, expected: []const u64) !void {
+            var storage: [4096]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&storage);
+            try writer.writeByte('[');
+            try writeUiHistory(&writer, FixtureText.projection, of);
+            try writer.writeByte(']');
+            const parsed = try std.json.parseFromSlice([]const struct { requestId: []const u8 }, allocator, writer.buffered(), .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            try std.testing.expectEqual(expected.len, parsed.value.len);
+            for (expected, parsed.value) |id, record| try std.testing.expectEqual(id, try std.fmt.parseInt(u64, record.requestId, 10));
+        }
+    }.check;
+    try expectRequests(&task, &.{ 3, 4, 1, 2 });
+    runs[1].?.superseded_by_run_id = 3;
+    try expectRequests(&task, &.{ 3, 2 });
+    // The edit came to nothing, and the turn is back with what it asked.
+    runs[2].?.coverage = .excluded;
+    try expectRequests(&task, &.{ 3, 4, 1, 2 });
 }
 
 test "a sensitive read MetaWork leaves to a person matches the independent Renderer fixture" {
@@ -3480,7 +3580,14 @@ const ExcerptTestText = struct {
 
 test "Product view process tool kinds and in-flight groups match the Renderer fixture" {
     const allocator = std.testing.allocator;
-    const fixture = try std.json.parseFromSlice(struct { kinds: std.json.Value, segment: std.json.Value, connectorSegment: std.json.Value, connectorTool: std.json.Value }, allocator, @import("task_view_fixture").process_tools, .{});
+    const fixture = try std.json.parseFromSlice(struct {
+        kinds: std.json.Value,
+        segment: std.json.Value,
+        connectorSegment: std.json.Value,
+        connectorTool: std.json.Value,
+        stoppedTool: std.json.Value,
+        skillTool: std.json.Value,
+    }, allocator, @import("task_view_fixture").process_tools, .{});
     defer fixture.deinit();
     var covered = std.EnumSet(ToolKind).initEmpty();
     var cases = fixture.value.kinds.object.iterator();
@@ -3553,19 +3660,81 @@ test "Product view process tool kinds and in-flight groups match the Renderer fi
     const connector_tool = try std.json.Stringify.valueAlloc(allocator, fixture.value.connectorTool, .{});
     defer allocator.free(connector_tool);
     try std.testing.expectEqualStrings(connector_tool, writer.buffered());
+
+    // What a generation stopped with its Run answered, as AgentCore wraps it.
+    const video: ToolProjection = .{
+        .route_digest = agent.toolRouteDigest("video-1"),
+        .id = @constCast("video-1"),
+        .name = @constCast("GenerateVideo"),
+        .order = 2,
+        .after_output_count = 1,
+        .input = @constCast("{\"prompt\":\"a paper boat\"}"),
+        .progress = &.{},
+        .content = @constCast("{\"error\":{\"code\":\"other\",\"category\":\"system_error\",\"detail\":\"{\\\"status\\\":\\\"outcome_unknown\\\"}\",\"recoverable\":true}}"),
+        .state = .failed,
+        .is_error = true,
+    };
+    writer = std.Io.Writer.fixed(&storage);
+    try writeToolPageEntry(&writer, text.projection(), &video, null, false);
+    const stopped_tool = try std.json.Stringify.valueAlloc(allocator, fixture.value.stoppedTool, .{});
+    defer allocator.free(stopped_tool);
+    try std.testing.expectEqualStrings(stopped_tool, writer.buffered());
+
+    // A single call names the same Skill in the live step, group and record.
+    var skill: ToolProjection = .{
+        .route_digest = agent.toolRouteDigest("skill-1"),
+        .id = @constCast("skill-1"),
+        .name = @constCast("Skill"),
+        .order = 1,
+        .after_output_count = 0,
+        .input = @constCast("{\"name\":\"frontend-design\",\"values\":[\"argument\"]}"),
+        .progress = &.{},
+        .content = @constCast("Skill contents"),
+        .state = .completed,
+    };
+    writer = std.Io.Writer.fixed(&storage);
+    try writeToolPageEntry(&writer, text.projection(), &skill, null, false);
+    const skill_tool = try std.json.Stringify.valueAlloc(allocator, fixture.value.skillTool, .{});
+    defer allocator.free(skill_tool);
+    try std.testing.expectEqualStrings(skill_tool, writer.buffered());
+
+    skill.state = .running;
+    run.in_flight.clearRetainingCapacity();
+    try run.in_flight.append(allocator, skill.route_digest);
+    writer = std.Io.Writer.fixed(&storage);
+    _ = try writeProcessSegments(&writer, text.projection(), &run, true, &.{.{ .tool = &skill }}, &.{}, allocator);
+    try std.testing.expectEqual(2, std.mem.count(u8, writer.buffered(), "\"target\":\"frontend-design\""));
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "argument") == null);
+
+    skill.input_truncated = true;
+    writer = std.Io.Writer.fixed(&storage);
+    try writeToolPageEntry(&writer, text.projection(), &skill, null, false);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"presentation\":null") != null);
+    skill.input_truncated = false;
+    skill.input = @constCast("{\"name\":\"fixture-\\u0073ecret\"}");
+    writer = std.Io.Writer.fixed(&storage);
+    try writeToolPageEntry(&writer, text.projection(), &skill, null, false);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"target\":\"***\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "fixture-") == null);
 }
 
 test "file links leave out paths holding a known credential, so no two read the same" {
     // Stored paths can still hold a credential the projection knows; once it
     // is hidden, two different paths would reach the Renderer as one.
+    const Paths = struct {
+        fn of(root: []const u8, _: task_state.FileReferenceLocatorKind, locator: []const u8, _: []u8) ?[]const u8 {
+            return if (std.mem.eql(u8, root, "/workspace")) locator else null;
+        }
+    };
     const text: ExcerptTestText = .{ .secret = "sk-known-secret" };
-    var refs: [3][1]?task_state.FileReferenceView = undefined;
-    var tools: [3]?task_state.ToolView = undefined;
-    for ([_][]const u8{ "src/plain.txt", "src/alpha-sk-known-secret.txt", "src/omega-sk-known-secret.txt" }, 0..) |path, index| {
+    var refs: [4][1]?task_state.FileReferenceView = undefined;
+    var tools: [4]?task_state.ToolView = undefined;
+    for ([_][]const u8{ "src/plain.txt", "src/alpha-sk-known-secret.txt", "src/omega-sk-known-secret.txt", "sk-known-secret/name.txt" }, 0..) |path, index| {
         refs[index] = .{.{
-            .id = @constCast(path),
+            .id = @constCast(if (index == 3) "name" else path),
             .title = @constCast("file"),
-            .display_path = @constCast(path),
+            // The last shows by its name alone, which holds none.
+            .display_path = @constCast(if (index == 3) "name.txt" else path),
             .kind = @constCast("read"),
             .locator_kind = .workspace_path,
             .locator = @constCast(path),
@@ -3597,9 +3766,9 @@ test "file links leave out paths holding a known credential, so no two read the 
     };
     var storage: [1024]u8 = undefined;
     var writer = std.Io.Writer.fixed(&storage);
-    try writeRunFileReferences(&writer, text.projection(), &run, std.testing.allocator);
+    try writeRunFileReferences(&writer, text.projection(), &run, "/workspace", .{ .scratch = std.testing.allocator, .paths = .{ .path_fn = Paths.of } });
     try std.testing.expectEqualStrings(
-        ",\"fileReferences\":{\"links\":[{\"id\":\"src/plain.txt\",\"title\":\"file\",\"displayPath\":\"src/plain.txt\"}],\"linksComplete\":true}",
+        ",\"fileReferences\":{\"links\":[{\"id\":\"name\",\"title\":\"file\",\"displayPath\":\"name.txt\",\"path\":\"\"},{\"id\":\"src/plain.txt\",\"title\":\"file\",\"displayPath\":\"src/plain.txt\",\"path\":\"src/plain.txt\"}],\"linksComplete\":true}",
         writer.buffered(),
     );
 }

@@ -1423,6 +1423,84 @@ test("queued and stopped message commands name the message, and Stop names only 
   await assert.rejects(client.tasks.deleteInput("1", "input-1"));
 });
 
+test("deleteInput sends returnedToDraft only when explicitly set to true", async () => {
+  const calls = [];
+  const reply = {
+    taskId: "1",
+    operationId: "input-1",
+    deleted: true,
+    reason: null,
+  };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return reply;
+    }),
+  });
+  assert.deepEqual(await client.tasks.deleteInput("1", "input-1"), reply);
+  assert.deepEqual(
+    await client.tasks.deleteInput("1", "input-1", { returnedToDraft: false }),
+    reply,
+  );
+  assert.deepEqual(
+    await client.tasks.deleteInput("1", "input-1", { returnedToDraft: true }),
+    reply,
+  );
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.tasks.deleteInput",
+      payload: { taskId: "1", operationId: "input-1" },
+    },
+    {
+      command: "metawork.tasks.deleteInput",
+      payload: { taskId: "1", operationId: "input-1" },
+    },
+    {
+      command: "metawork.tasks.deleteInput",
+      payload: {
+        taskId: "1",
+        operationId: "input-1",
+        returnedToDraft: true,
+      },
+    },
+  ]);
+});
+
+test("turn-start answers name the exact message and question revision", async () => {
+  const calls = [];
+  const reply = {
+    taskId: "1",
+    operationId: "input-1",
+    answered: true,
+    reason: null,
+  };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return reply;
+    }),
+  });
+  assert.deepEqual(
+    await client.tasks.answerTurnStart("1", "input-1", "7", "retry"),
+    reply,
+  );
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.tasks.answerTurnStart",
+      payload: {
+        taskId: "1",
+        operationId: "input-1",
+        revision: "7",
+        answer: "retry",
+      },
+    },
+  ]);
+  reply.operationId = "input-2";
+  await assert.rejects(
+    client.tasks.answerTurnStart("1", "input-1", "7", "continue_without"),
+  );
+});
+
 test("continuing a turn sends its Run and the visible text, retrying it no text, and each is answered like a message", async () => {
   const calls = [];
   const answers = {

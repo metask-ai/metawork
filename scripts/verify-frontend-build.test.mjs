@@ -47,3 +47,53 @@ test("a new production chunk needs a Host-recognized error location", async (t) 
     /Unregistered Renderer chunk: new-main/,
   );
 });
+
+test("the component for Office documents is never fetched with the interface", async (t) => {
+  const responsive =
+    "@media (max-width:819px){}@media (max-width:619px){}@media (max-width:560px){}";
+  const build = async (files) => {
+    const root = await frontendBuildFixture(t, responsive);
+    const dist = path.join(root, "frontend/dist");
+    await writeFile(
+      path.join(dist, "index.html"),
+      `<meta http-equiv="Content-Security-Policy" content="${releaseCsp}"><script type="module" src="/assets/main-ABCdef12.js"></script>`,
+    );
+    for (const [name, source] of Object.entries({
+      "office-preview-ABCdef12.js": "export const a=1",
+      ...files,
+    }))
+      await writeFile(path.join(dist, "assets", name), source);
+    return root;
+  };
+  await assert.doesNotReject(
+    verifyFrontendBuild(
+      await build({
+        "main-ABCdef12.js":
+          'import{a}from"./index-ABCdef12.js";const b=()=>import("./office-preview-ABCdef12.js")',
+        "index-ABCdef12.js": "export const a=1",
+      }),
+    ),
+  );
+  // Directly, for its effect alone, or through another file.
+  for (const files of [
+    { "main-ABCdef12.js": 'import{a}from"./office-preview-ABCdef12.js"' },
+    { "main-ABCdef12.js": 'import"./office-preview-ABCdef12.js"' },
+    {
+      "main-ABCdef12.js": 'import{a}from"./index-ABCdef12.js"',
+      "index-ABCdef12.js": 'export{a}from"./office-preview-ABCdef12.js"',
+    },
+  ])
+    await assert.rejects(
+      verifyFrontendBuild(await build(files)),
+      /office-preview-ABCdef12\.js at every start/u,
+    );
+  await assert.rejects(
+    verifyFrontendBuild(
+      await build({
+        "main-ABCdef12.js": "",
+        "render-worker-x-ABCdef12.mjs": "",
+      }),
+    ),
+    /unused Office render worker/u,
+  );
+});

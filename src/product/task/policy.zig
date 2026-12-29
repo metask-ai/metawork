@@ -625,7 +625,6 @@ pub const AdmissionError = error{
     ExecutorShuttingDown,
     RestoreBusy,
     TaskPersistenceOutcomeUnknown,
-    McpRestoreBusy,
     RecoveryUnavailable,
     /// The ended turn a recovery command named may not be continued now.
     RunRecoveryUnavailable,
@@ -681,7 +680,6 @@ pub fn refusalReason(err: AdmissionError) SendInputReason {
         // a refusal here fails as `admission_failed`, logged by its cause.
         error.RestoreBusy,
         error.TaskPersistenceOutcomeUnknown,
-        error.McpRestoreBusy,
         error.RecoveryUnavailable,
         error.TaskPersistenceUnavailable,
         error.TaskPersistenceFailed,
@@ -729,23 +727,15 @@ pub fn dispose(unit: InputUnit, err: AdmissionError) InputDisposition {
             error.CatalogLoading => .{ .wait = .catalog_loading },
             error.RestoreBusy => .{ .wait = .session_recovering },
             error.TaskPersistenceOutcomeUnknown => .{ .wait = .history_blocked },
-            // D3 (§7 Q1): MCP applying its configuration holds the restore
-            // back for a moment; its apply ends with a wake.
-            error.McpRestoreBusy => .{ .wait = .session_recovering },
             error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.ContinuedElsewhere, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
         },
-        // The restore entry already reported the refusal as the user would
-        // see it; every refusal it reports fails the message
-        // (renderer-bridge-contract). MCP applying its configuration is asked
-        // before the entry is called, and the message waits for it (D3).
-        .queued_restore => switch (err) {
-            error.McpRestoreBusy => .{ .wait = .session_recovering },
-            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.TaskBusy, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogLoading, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.ContinuedElsewhere, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
-        },
+        // Every refusal the restore entry reports fails the message
+        // (renderer-bridge-contract).
+        .queued_restore => fail,
         .continuation_binding, .continuation_run, .command_run => fail,
         .continuation_preparation => switch (err) {
             error.CatalogLoading, error.TaskBusy => .{ .wait = null },
-            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.ContinuedElsewhere, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.McpRestoreBusy, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
+            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.ContinuedElsewhere, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
         },
     };
 }
@@ -761,8 +751,6 @@ pub const Wake = enum {
     close_worker,
     /// The restore job notifies when it finishes.
     restore_job,
-    /// An MCP configuration apply notifies when it settles.
-    mcp_apply,
     /// The approval job, or a transition in the same pass.
     approval_job,
     /// The history writer's job notifies when it finishes.
@@ -773,6 +761,9 @@ pub const Wake = enum {
     models_catalog,
     /// Account's tick in the same wake.
     account,
+    /// A Workspace check notifies when a disk answers, and its timer when the
+    /// wait is over.
+    workspace_check,
 };
 
 /// Every input wait names who ends it. Exhaustive: a new reason has no
@@ -783,21 +774,21 @@ pub fn wakeOf(reason: InputWaitReason) []const Wake {
         .run_active, .run_not_ready, .run_stopping, .run_finishing, .run_changed, .compacting => &.{.agent_events},
         .task_busy => &.{.worker_lease},
         .session_closing => &.{.close_worker},
-        // A restore this message started, or one MCP's apply holds back.
-        .session_recovering => &.{ .restore_job, .mcp_apply },
+        // A restore this message started.
+        .session_recovering => &.{.restore_job},
         .approval_mode_change => &.{.approval_job},
         .model_selection_preparing, .history_blocked => &.{.history_writer},
         .catalog_loading => &.{.skill_catalog_job},
         .models_catalog_loading => &.{.models_catalog},
         .metask_authorization_recovering => &.{.account},
+        .workspace_checking => &.{.workspace_check},
     };
 }
 
 test "every input wait names who ends it, and every refusal row is a decision" {
     for (std.enums.values(InputWaitReason)) |reason| try std.testing.expect(wakeOf(reason).len != 0);
-    // A message that waits on a restore is ended by the restore job, or by
-    // MCP's apply when that is what holds the restore back (D3).
-    try std.testing.expectEqualSlices(Wake, &.{ .restore_job, .mcp_apply }, wakeOf(.session_recovering));
+    // A message that waits on a restore is ended by the restore job.
+    try std.testing.expectEqualSlices(Wake, &.{.restore_job}, wakeOf(.session_recovering));
     // Naming an error is total: one no row names is Unclassified, which the
     // dispositions decide about like any other.
     try std.testing.expectEqual(error.Unclassified, admissionError(error.NotAnAdmissionError));
@@ -1421,6 +1412,7 @@ pub fn forgetReplacement(task: *task_state.Task, run_id: u64) void {
 pub fn leaveCopy(task: *task_state.Task, binding: *task_state.shared_session.Binding, run: *const task_state.RunRecord) void {
     // As in `supersedeFrom`: what is still read there may be of before.
     task.shared_tail = null;
+    task.shared_unconfirmed = null;
     retireReplaced(task, run);
     const position = run.conversation_position orelse return;
     if (binding.own) |*own| if (own.count > position -| 1) {
@@ -1466,6 +1458,13 @@ pub fn runProjected(task: *const task_state.Task, run: *const task_state.RunReco
 /// newest Run of the Conversation, which is always projected.
 pub fn compactProjected(task: *const task_state.Task, compact: *const task_state.CompactRecord) bool {
     const run = task_state.findRunConst(task.durable.runs, compact.after_run_id) orelse return false;
+    return runProjected(task, run);
+}
+
+/// What a step asked goes with the Run it was asked in, so it is projected only
+/// where that Run is. The record stays in Product history, as the Run does.
+pub fn requestProjected(task: *const task_state.Task, record: *const task_state.UiRecord) bool {
+    const run = task_state.findRunConst(task.durable.runs, record.run_id) orelse return false;
     return runProjected(task, run);
 }
 
@@ -1695,7 +1694,7 @@ pub fn recoveryDecision(task: *const task_state.Task, run: *const task_state.Run
     if (!facts.accepts_input) return .none;
     const terminal = task_state.productTerminalFacts(run) orelse return .none;
     if (!run.event_stream_finalized or terminal.outcome == .completed) return .none;
-    for (task.durable.runs) |entry| if (entry) |other| {
+    for (task.durable.runs) |*entry| if (entry.*) |*other| {
         if (other.id > run.id) return .none;
         if (other.input_continuation_pending) return .none;
     };
@@ -4168,7 +4167,7 @@ pub fn noteSavedCopy(task: *task_state.Task, run: ?*task_state.RunRecord, saved:
 pub fn noteSharedCopy(allocator: std.mem.Allocator, task: *task_state.Task, reading: *const task_state.SharedCopyReading) bool {
     const binding = task.durable.shared.binding() orelse return false;
     if (!binding.published) return false;
-    for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return false;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.shared_copy == .unsaved) return false;
     // Shorter than what was confirmed, it is not told by that.
     if (binding.own) |own| if (own.count <= reading.count)
         binding.setOwn(allocator, reading.content_id, own.count, own.tail_digest) catch {};
@@ -4194,7 +4193,7 @@ pub fn confirmSharedCopy(allocator: std.mem.Allocator, task: *task_state.Task, t
     if (!binding.published or binding.deleting or !std.mem.eql(u8, &binding.session_id, &tail.session_id)) return false;
     // What is there is about to be sorted, from what was confirmed until now.
     if (opensShared(task)) return false;
-    for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return false;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.shared_copy == .unsaved) return false;
     if (binding.own) |own| {
         const before = if (tail.before) |*known| known else return false;
         if (own.count != before.count or !std.meta.eql(own.tail_digest, before.tail_digest)) return false;

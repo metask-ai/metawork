@@ -47,7 +47,7 @@ import {
 } from "./run-presentation.ts";
 import { useProcessGroup, type RunToolSource } from "./run-tools.ts";
 import { ToolDetailView } from "./ToolDetailView.tsx";
-import { toolFailure } from "./tool-failure.ts";
+import { stoppedStep, toolFailure } from "./tool-failure.ts";
 
 const stepIcons: Record<ProcessToolKind, Parameters<typeof Icon>[0]["name"]> = {
   read: "instructions",
@@ -270,6 +270,7 @@ function LiveText({
         </span>
         <span
           className="run-line-text"
+          data-live="true"
           key={`failed:${step.order}`}
           title={words.full ?? undefined}
         >
@@ -304,21 +305,39 @@ export function RunStage({
   target,
   connectorNames,
   cards = none,
-  afterText = false,
 }: {
   target: LiveTarget;
   connectorNames: ConnectorNames;
   cards?: ReadonlySet<string>;
-  /** A text just ended above: a step usually follows at once, so the line
-   * waits a moment before it says the Run works. */
-  afterText?: boolean;
 }) {
   return (
-    <div
-      className="run-stage run-line"
-      data-quiet={(afterText && target.kind === "working") || undefined}
-    >
+    <div className="run-stage run-line">
       <LiveText target={target} connectorNames={connectorNames} cards={cards} />
+    </div>
+  );
+}
+
+/**
+ * What a message in the conversation still waits for, where its Run's own
+ * line will be and like it. `children` is what can be done about it.
+ */
+export function StartingLine({
+  message = "queue.starting",
+  children,
+}: {
+  message?: MessageId;
+  children?: ReactNode;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="run-line starting-line">
+      <LineIcon>
+        <span className="run-line-dot" />
+      </LineIcon>
+      <span className="run-line-text" data-live="true" role="status">
+        {t(message)}
+      </span>
+      {children && <span className="starting-line-actions">{children}</span>}
     </div>
   );
 }
@@ -419,8 +438,13 @@ function ProcessTool({
   const recordDetails = toolDetailAvailable(tool);
   const hasDetails = recordDetails || approval !== null;
   const why = toolFailure(tool, kind);
+  const stopped = stoppedStep(why);
   const failure =
-    why && ("text" in why ? why.text : t(why.message, why.values));
+    why && !stopped
+      ? "text" in why
+        ? why.text
+        : t(why.message, why.values)
+      : null;
   const changes =
     (kind === "write" || kind === "edit") && tool.state === "completed"
       ? recordedFile(tool)
@@ -457,8 +481,18 @@ function ProcessTool({
           )}
         </span>
         {(tool.state === "failed" || incomplete) && (
-          <span className={incomplete ? "run-step-state" : "run-step-failed"}>
-            {t(incomplete ? "process.incomplete" : "process.step_failed")}
+          <span
+            className={
+              incomplete || stopped ? "run-step-state" : "run-step-failed"
+            }
+          >
+            {t(
+              incomplete
+                ? "process.incomplete"
+                : stopped
+                  ? "process.failure.stopped"
+                  : "process.step_failed",
+            )}
           </span>
         )}
         <span className="run-step-meta">
@@ -560,6 +594,9 @@ export function RunProcess({
   const showDetails = expanded || reasons;
   const { page, retry } = useProcessGroup(toolSource, segment, showDetails);
   const loading = showDetails && (!page || page.status === "loading");
+  const lastRecord = page?.entries.find(
+    ({ order }) => order === segment.lastTool?.order,
+  );
   const summary = live
     ? null
     : groupSummary(
@@ -568,6 +605,12 @@ export function RunProcess({
         connectorNames,
         t,
         reasons && page?.status !== "error",
+        // Only its record tells a stopped step from a failed one, and one read
+        // before the step ended does not yet.
+        reasons &&
+          page?.status !== "error" &&
+          (lastRecord?.state !== "failed" ||
+            stoppedStep(toolFailure(lastRecord, kindOf(lastRecord)))),
       );
   const group = useRef<HTMLElement>(null);
   const wasLoading = useRef(false);
