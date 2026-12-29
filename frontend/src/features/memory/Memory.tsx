@@ -8,7 +8,7 @@ import { useMemorySettings } from "./hooks.ts";
  * switch through the Host, offered while the session is available. Each
  * generation and security epoch gets a section of its own, so nothing shown
  * or typed against the old store stays. Settings navigation lists it after
- * Instructions (docs/ui-design.md, 记忆).
+ * Instructions (docs/requirements.md §5.4).
  */
 export function Memory({
   headingRef,
