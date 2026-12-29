@@ -414,15 +414,28 @@ export function ScheduledTasksPage({
     selected.epoch !== editingEpoch &&
     !busy;
   const hasScheduledTasks = snapshot.scheduledTasks.length > 0;
-  const hasNextRun = snapshot.scheduledTasks.some(
-    (task) => task.nextRunAtUnixSeconds !== null,
-  );
+  const nextRuns = snapshot.scheduledTasks
+    .map((task) => task.nextRunAtUnixSeconds)
+    .filter((next) => next !== null)
+    .join();
+  // Reads the clock again when the first countdown has a minute less to show.
+  // Not every plan falls on a whole minute: "every 10 minutes" counts from
+  // the moment it was made.
   useEffect(() => {
-    if (!hasNextRun) return;
-    setNow(Date.now());
-    const interval = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(interval);
-  }, [hasNextRun]);
+    if (!nextRuns) return;
+    const dues = nextRuns.split(",").map((next) => Number(next) * 1000);
+    let timer = 0;
+    const tick = () => {
+      const current = Date.now();
+      setNow(current);
+      const changes = dues
+        .filter((due) => due > current)
+        .map((due) => (due - current) % 60_000 || 60_000);
+      timer = window.setTimeout(tick, Math.min(60_000, ...changes));
+    };
+    tick();
+    return () => window.clearTimeout(timer);
+  }, [nextRuns]);
   const isOnce = draft.recurrenceKind === "once";
   const timeLabel = t("scheduled.time");
   const availableModels = modelOptions(snapshot);
