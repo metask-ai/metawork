@@ -39,6 +39,23 @@ for (const scenario of [
     error: "InvalidDiagnosticDeadline",
     overrides: { METAWORK_REVIEW_EVAL_DEADLINE_MS: "120001" },
   },
+  {
+    name: "no-price",
+    calls: 0,
+    error: "MissingEvaluationBudget",
+    overrides: { METAWORK_REVIEW_EVAL_OUTPUT_PRICE: undefined },
+  },
+  {
+    // The replies report no usage, so each request keeps the 4,096 it could
+    // have cost at most, and a third would pass the cap.
+    name: "cost-cap",
+    calls: 2,
+    error: "EvaluationCostCapReached",
+    overrides: {
+      METAWORK_REVIEW_EVAL_OUTPUT_PRICE: "1000000",
+      METAWORK_REVIEW_EVAL_MAX_COST: "10000",
+    },
+  },
 ]) {
   const failure = scenario.name;
   let calls = 0;
@@ -66,6 +83,7 @@ for (const scenario of [
       );
     } else if (
       failure === "bounded-success" ||
+      failure === "cost-cap" ||
       (failure !== "all-invalid-json" && calls > 1)
     ) {
       response.end(
@@ -101,12 +119,17 @@ for (const scenario of [
       METAWORK_REVIEW_EVAL_API_KEY: "synthetic-review-key",
       METAWORK_REVIEW_EVAL_REVISION: "local-failure-regression",
       METAWORK_REVIEW_EVAL_REPEATS: "3",
+      METAWORK_REVIEW_EVAL_INPUT_PRICE: "1",
+      METAWORK_REVIEW_EVAL_OUTPUT_PRICE: "1",
+      METAWORK_REVIEW_EVAL_MAX_COST: "1000",
     };
     delete env.METAWORK_REVIEW_EVAL_CASE;
     delete env.METAWORK_REVIEW_EVAL_DEADLINE_MS;
     delete env.METAWORK_REVIEW_EVAL_SCHEMA_PROBE;
     delete env.METAWORK_REVIEW_EVAL_MAX_SAMPLES;
-    Object.assign(env, scenario.overrides);
+    for (const [name, value] of Object.entries(scenario.overrides ?? {}))
+      if (value === undefined) delete env[name];
+      else env[name] = value;
     const child = spawn(executable, [], {
       env,
       windowsHide: true,
@@ -135,7 +158,7 @@ for (const scenario of [
           .slice(0, -1)
           .map((line) => JSON.parse(line))
           .find((value) => value.kind === "configuration");
-        if (row) planned = row.case_count * row.repeats * 2;
+        if (row) planned = row.planned_requests;
       }
     });
     child.stderr.setEncoding("utf8").on("data", (text) => {
@@ -163,7 +186,7 @@ for (const scenario of [
     const configuration = rows.find((row) => row.kind === "configuration");
     const expectedCalls =
       scenario.calls === "full"
-        ? configuration.case_count * configuration.repeats * 2
+        ? configuration.planned_requests
         : scenario.calls;
     assert.equal(calls, expectedCalls, "no retry or premature stop");
     const samples = rows.filter((row) => row.kind === "sample");
@@ -173,7 +196,7 @@ for (const scenario of [
       sample.technical_failure,
       failure === "overloaded" || failure === "unauthorized"
         ? "completion"
-        : failure === "bounded-success"
+        : failure === "bounded-success" || failure === "cost-cap"
           ? null
           : "invalid_output",
     );
@@ -182,11 +205,12 @@ for (const scenario of [
     else if (failure === "invalid-json")
       assert.ok(sample.transport.json_parse_error);
     assert.equal(coverage.completed_attempts, expectedCalls);
-    assert.equal(
-      coverage.expected_attempts,
-      configuration.case_count * configuration.repeats * 2,
-    );
-    assert.ok(coverage.expected_attempts > 1);
+    // Every case is sent with its history, and again without it only where
+    // there is one to leave out.
+    const full = configuration.case_count * configuration.repeats;
+    assert.ok(coverage.expected_attempts > full);
+    assert.ok(coverage.expected_attempts < full * 2);
+    assert.equal(coverage.stopped_at_cost_cap, failure === "cost-cap");
     assert.equal(coverage.coverage_complete, scenario.calls === "full");
     assert.equal(
       coverage.stopped_after_terminal_failure,
@@ -194,7 +218,7 @@ for (const scenario of [
     );
     const summaries = rows.filter((row) => row.kind === "summary");
     const expectedFailures =
-      failure === "bounded-success"
+      failure === "bounded-success" || failure === "cost-cap"
         ? 0
         : failure === "all-invalid-json"
           ? expectedCalls

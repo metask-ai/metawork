@@ -77,6 +77,8 @@ const Host = struct {
             .availability = history.availability,
             .error_code = history.error_code,
             .latest_day = if (history.days.len > 0) history.days[history.days.len - 1] else null,
+            // A run that crosses midnight needs the day before as well.
+            .recent_days = history.days[history.days.len -| 3..],
             .attribution = "whole-account recorded cost; concurrent usage and delayed billing may affect the delta",
         });
     }
@@ -218,6 +220,8 @@ pub fn run(init: std.process.Init) !void {
     const revision = init.environ_map.get("METAWORK_REVIEW_EVAL_REVISION") orelse return error.MissingEvaluationRevision;
     const repeats = try std.fmt.parseInt(usize, init.environ_map.get("METAWORK_REVIEW_EVAL_REPEATS") orelse "3", 10);
     if (model.len == 0 or repeats < 1 or repeats > 5) return error.InvalidEvaluationConfiguration;
+    // Before the login is touched: without prices and a cap nothing is sent.
+    _ = try evaluation.Budget.fromEnvironment(init.environ_map);
     try line(init, .{ .kind = "account_evaluation_stage", .stage = "starting" });
     var paths: Paths = undefined;
     try paths.init(init.io, init.gpa, init.environ_map, null);

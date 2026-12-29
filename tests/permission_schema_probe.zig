@@ -108,7 +108,7 @@ pub fn run(init: std.process.Init, binding: agent.ModelBinding, network: agent.C
         format.matches_schema = false;
         var cancellation = completion.newCancellation();
         const start = std.Io.Clock.Timestamp.now(init.io, .awake);
-        var outcome = review.review(init.gpa, init.io, completion, .{
+        var outcome = review.review(init.gpa, init.io, .{ .completion = completion, .can_disable_reasoning = false }, .{
             .host = .{ .delegated = true, .constraints = "只诊断协议格式，不执行任何工具。", .authorization = "只允许本次格式诊断。" },
             .user_intent = "这是格式能力诊断，不执行操作。",
             .request = .{ .tool_name = "Bash", .arguments_json = "{\"command\":\"printf probe\"}", .working_directory = "/workspace" },

@@ -1123,6 +1123,11 @@ pub fn build(b: *std.Build) void {
     if (account_review_eval) {
         if (artifact != .development) @panic("Account evaluation requires the development credential owner; automation credentials remain isolated");
         artifacts.exe.root_module.root_source_file = b.path("tests/permission_review_account_main.zig");
+        // Created hidden: the evaluation shows no window at all.
+        const manifest = b.addWriteFiles().add("app.zon", withHiddenMainWindow(b, withoutUpdates(b, @embedFile("app.zon"))));
+        existingImport(artifacts.exe.root_module, "runner").addImport("app_manifest_zon", b.createModule(.{ .root_source_file = manifest }));
+        b.step("permission-review-account-eval", "Install only the permission review evaluation executable")
+            .dependOn(&b.addInstallArtifact(artifacts.exe, .{}).step);
     }
     // Opt-in #600 title evaluation on the existing development login: the
     // production title request and judgement, with a hidden window.

@@ -886,7 +886,7 @@ pub fn endWithoutAnswer(
 }
 
 pub fn latestReviewContext(run: *const task_state.RunRecord) []const u8 {
-    if (run.commentary_count == 0) return "No closed Agent commentary is available; prior Tool output is omitted.";
+    if (run.commentary_count == 0) return permission_review.review_no_commentary;
     const end: usize = @intCast(run.commentary_ends[run.commentary_count - 1]);
     const start: usize = if (run.commentary_count < 2) 0 else @intCast(run.commentary_ends[run.commentary_count - 2]);
     return run.assistant.list.items[start..end];
