@@ -1481,8 +1481,10 @@ const App = struct {
                 // Any timer may find a renewal due: the Account beat can be
                 // late, and what this timer asks for may need the result.
                 if (self.account_coordinator) |coordinator| {
+                    // A one-shot timer does not ring again: a notice that
+                    // fails is reported, and the timer still handled.
                     if (coordinator.tick()) if (self.dispatcher) |dispatcher| if (dispatcher.connectedWindow() != null)
-                        try dispatcher.emitProductChanged();
+                        dispatcher.emitProductChanged() catch |err| native_runtime.recordDispatchError(@tagName(value), err);
                     if (coordinator.ownsTimer(timer.id)) return;
                 }
                 if (timer.id == feedback_coordinator.timer_id) {

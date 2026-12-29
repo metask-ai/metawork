@@ -3004,7 +3004,6 @@ pub const Runtime = struct {
         // anything is published.
         self.syncProviderCredentialsNoFail();
         _ = self.schedule.refreshAdmissionNoFail(authority.binding(), self.scheduleRedaction());
-        _ = self.schedule.rearmNoFail(authority.binding(), self.scheduleRedaction());
         _ = self.schedule.takeChanged();
         self.bumpRevision();
     }
@@ -6217,6 +6216,9 @@ pub const Runtime = struct {
     }
 
     pub fn onScheduledTaskTimer(self: *Runtime) void {
+        // It rang, so none is set: a pass sets the next, for the same time
+        // too when this one only came to look at the clock again.
+        self.schedule.cancelTimer();
         if (self.shutting_down) return;
         self.syncLifecycleWithScheduleTimer(true);
     }
@@ -6841,7 +6843,12 @@ pub const Runtime = struct {
         // Agent readiness is a Product lifecycle wake, not a Renderer wake.
         // Reconcile even when no Renderer is connected so background Runs can
         // request termination and Schedules can consume their terminal facts.
-        self.syncLifecycle();
+        // A plan past its time runs in this wake, without waiting for its
+        // alarm. Not in every pass: a command to pause or delete it makes one
+        // first.
+        const plan_overdue = self.schedule.alarmOverdue();
+        if (plan_overdue) self.schedule.cancelTimer();
+        self.syncLifecycleWithScheduleTimer(plan_overdue);
         if (!self.shutting_down and self.agent_runtime.hasPendingEvents())
             _ = self.agent_runtime.notifyEventConsumer();
         if (first_projection_error) |err| return err;
@@ -16647,6 +16654,82 @@ const MetaskScheduleFixture = struct {
         try std.testing.expect(self.control.scheduleAdmission(null, item.binding) == .run);
     }
 };
+
+/// The alarm as the system keeps it: set in whole seconds, at least one and at
+/// most sixty, and gone once it rang.
+const TestScheduleAlarm = struct {
+    now_ms: u64,
+    rings_at_ms: ?u64 = null,
+
+    fn now(context: ?*anyopaque) ?u64 {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        return self.now_ms / std.time.ms_per_s;
+    }
+
+    fn arm(context: ?*anyopaque, due: u64) bool {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        self.rings_at_ms = self.now_ms + std.time.ms_per_s * std.math.clamp(due -| now(self).?, 1, 60);
+        return true;
+    }
+
+    fn cancel(context: ?*anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        self.rings_at_ms = null;
+    }
+
+    fn rang(self: *@This()) bool {
+        if ((self.rings_at_ms orelse return false) > self.now_ms) return false;
+        self.rings_at_ms = null;
+        return true;
+    }
+};
+
+test "a plan runs on time whatever else wakes Product, and at the first wake after a sleep" {
+    for ([_]struct { while_waiting: enum { passes, model_output, nothing, sleep }, lead_ms: u64, slept_ms: u64 = 0 }{
+        .{ .while_waiting = .passes, .lead_ms = 5_300 },
+        .{ .while_waiting = .model_output, .lead_ms = 5_300 },
+        // Longer than one alarm: it is set again each time it rings early.
+        .{ .while_waiting = .nothing, .lead_ms = 150_300 },
+        .{ .while_waiting = .sleep, .lead_ms = 40_300, .slept_ms = 35_000 },
+        .{ .while_waiting = .sleep, .lead_ms = 40_300, .slept_ms = 20 * std.time.ms_per_min },
+    }) |row| {
+        errdefer std.debug.print("{t}, slept {d} ms\n", .{ row.while_waiting, row.slept_ms });
+        var fixture: MetaskScheduleFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        try fixture.loadCatalog("token-a");
+        var alarm: TestScheduleAlarm = .{ .now_ms = 2_000_000 - row.lead_ms };
+        product_schedule.testing.configure(&fixture.control.schedule, .{ .context = &alarm, .enabled = true, .now_unix_seconds = TestScheduleAlarm.now, .arm = TestScheduleAlarm.arm, .cancel = TestScheduleAlarm.cancel }, fixture.persistence.capability(), .ready);
+        const id = try fixture.schedule();
+        var queue: TestEventQueue = .{};
+        defer queue.deinit();
+        queue.install(&fixture.control);
+        defer fixture.control.agent_runtime.* = test_agent_port;
+        if (row.while_waiting == .sleep) {
+            // The clock goes on without the alarm.
+            alarm.now_ms += row.slept_ms;
+            alarm.rings_at_ms.? += row.slept_ms;
+        }
+        const expected_ms = @max(2_000_000, alarm.now_ms);
+        if (row.while_waiting == .sleep) try fixture.control.drainAgentEvents();
+        while (alarm.now_ms < expected_ms + 3_000) : (alarm.now_ms += 10) {
+            if (alarm.rang()) fixture.control.onScheduledTaskTimer();
+            switch (row.while_waiting) {
+                // As the look at a shared conversation makes one.
+                .passes => if (alarm.now_ms % 990 < 10) fixture.control.syncLifecycle(),
+                .model_output => if (alarm.now_ms % 100 == 0) {
+                    try queue.push("{\"text_chunk\":\"x\"}");
+                    try fixture.control.drainAgentEvents();
+                },
+                .nothing, .sleep => {},
+            }
+        }
+        const occurrences = fixture.control.schedule.store.find(id).?.occurrences();
+        try std.testing.expectEqual(1, occurrences.len);
+        try std.testing.expectEqual(2_000, occurrences[0].planned_at_unix_seconds);
+        try std.testing.expectEqual(expected_ms / std.time.ms_per_s, occurrences[0].triggered_at_unix_seconds);
+    }
+}
 
 test "Scheduled Task keeps its Metask model across renewals, logins and restarts" {
     var fixture: MetaskScheduleFixture = undefined;
