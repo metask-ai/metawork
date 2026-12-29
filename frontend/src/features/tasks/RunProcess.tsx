@@ -605,11 +605,12 @@ export function RunProcess({
         connectorNames,
         t,
         reasons && page?.status !== "error",
-        // Only its record tells a stopped step from a failed one.
+        // Only its record tells a stopped step from a failed one, and one read
+        // before the step ended does not yet.
         reasons &&
-          (loading ||
-            (lastRecord !== undefined &&
-              stoppedStep(toolFailure(lastRecord, kindOf(lastRecord))))),
+          page?.status !== "error" &&
+          (lastRecord?.state !== "failed" ||
+            stoppedStep(toolFailure(lastRecord, kindOf(lastRecord)))),
       );
   const group = useRef<HTMLElement>(null);
   const wasLoading = useRef(false);

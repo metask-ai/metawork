@@ -749,7 +749,7 @@ test("a generation stopped with its turn reads as stopped, never as failed, and 
     },
     "0",
   ).entries;
-  const group = (tool, read = true) => {
+  const group = (tool, read = tool) => {
     const run = turn({ phase: "cancelled", tools: [tool] });
     return render(
       view(
@@ -761,7 +761,10 @@ test("a generation stopped with its turn reads as stopped, never as failed, and 
             securityEpoch: "1",
             loader: () => new Promise(() => {}),
             cache: read
-              ? runToolsCacheFor({ id: "3", runs: [run] }, "1")
+              ? runToolsCacheFor(
+                  { id: "3", runs: [turn({ tools: [read] })] },
+                  "1",
+                )
               : new RunToolsCache(),
             revision: run.process.revision,
           },
@@ -784,11 +787,21 @@ test("a generation stopped with its turn reads as stopped, never as failed, and 
     assert.doesNotMatch(container.textContent, /didn't work|failed/, name);
     cleanup();
   }
-  // Until its record is read, the group's line does not say which it was.
-  const unread = group(stopped, false);
-  assert.ok(said(unread, ".run-line-body"));
-  assert.doesNotMatch(unread.textContent, /didn't work|failed/);
-  cleanup();
+  // Until its record is read, the group's line does not say which it was: not
+  // read at all, or last read while the step still ran.
+  const running = {
+    ...stopped,
+    state: "running",
+    isError: false,
+    content: "",
+    errorDetail: null,
+  };
+  for (const read of [null, running]) {
+    const unread = group(stopped, read);
+    assert.ok(said(unread, ".run-line-body"));
+    assert.doesNotMatch(unread.textContent, /didn't work|failed/);
+    cleanup();
+  }
   const failed = group(
     failedWith(2, {
       status: "provider_rejected",
