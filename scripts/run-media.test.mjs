@@ -13,7 +13,11 @@ import {
   mediaTiles,
 } from "../frontend/src/features/tasks/media-calls.ts";
 import { translate } from "../frontend/src/i18n/runtime.ts";
+import { decodeRunProcessPage } from "../frontend/src/contracts/decode-contracts.ts";
+import { RunToolsCache } from "../frontend/src/features/tasks/run-tools.ts";
 import {
+  failedAnswer,
+  processToolsFixture,
   runToolsCacheFor,
   withToolSummary,
 } from "./test-support/run-tools-fixture.mjs";
@@ -105,7 +109,7 @@ function generation(order, state, values = {}) {
   };
 }
 const failedWith = (order, result) =>
-  generation(order, "failed", { content: JSON.stringify(result) });
+  generation(order, "failed", failedAnswer(JSON.stringify(result)));
 
 // An image output, registered when its call or presentation finished.
 function image(id, path, order) {
@@ -727,5 +731,85 @@ test("a failed step's process row says why in words, never its result's JSON, wh
   const detail = rows()[2].querySelector('[role="region"]');
   assert.ok(detail !== null, "the step's details are open");
   assert.match(detail.textContent, /\{"status":"size_limit"\}/);
+  await act(async () => {});
+});
+
+test("a generation stopped with its turn reads as stopped, never as failed, and a failed one still says so", async () => {
+  // The record as the Host writes it, read by the real decoder.
+  const [stopped] = decodeRunProcessPage(
+    {
+      generation: "1",
+      requestId: "1",
+      state: "ready",
+      securityEpoch: "1",
+      revision: "1",
+      total: "1",
+      entries: [processToolsFixture.stoppedTool],
+      nextAfterOrder: null,
+    },
+    "0",
+  ).entries;
+  const group = (tool, read = tool) => {
+    const run = turn({ phase: "cancelled", tools: [tool] });
+    return render(
+      view(
+        createElement(RunProcess, {
+          segment: run.process.segments[0],
+          toolSource: {
+            taskId: "3",
+            runId: "7",
+            securityEpoch: "1",
+            loader: () => new Promise(() => {}),
+            cache: read
+              ? runToolsCacheFor(
+                  { id: "3", runs: [turn({ tools: [read] })] },
+                  "1",
+                )
+              : new RunToolsCache(),
+            revision: run.process.revision,
+          },
+          connectorNames: new Map(),
+          approvals: new Map(),
+          stopped: true,
+          onExpandedChange: () => {},
+          expandedToolIds: new Set(),
+          onToolExpandedChange: () => {},
+        }),
+      ),
+    ).container;
+  };
+  const said = (container, name) =>
+    container.querySelector(name)?.textContent ?? null;
+  for (const name of ["GenerateImage", "GenerateVideo", "GenerateAudio"]) {
+    const container = group({ ...stopped, name });
+    assert.equal(said(container, ".run-step-state"), "Stopped", name);
+    assert.equal(said(container, ".run-step-reason"), null);
+    assert.doesNotMatch(container.textContent, /didn't work|failed/, name);
+    cleanup();
+  }
+  // Until its record is read, the group's line does not say which it was: not
+  // read at all, or last read while the step still ran.
+  const running = {
+    ...stopped,
+    state: "running",
+    isError: false,
+    content: "",
+    errorDetail: null,
+  };
+  for (const read of [null, running]) {
+    const unread = group(stopped, read);
+    assert.ok(said(unread, ".run-line-body"));
+    assert.doesNotMatch(unread.textContent, /didn't work|failed/);
+    cleanup();
+  }
+  const failed = group(
+    failedWith(2, {
+      status: "provider_rejected",
+      reason: "insufficient_balance",
+    }),
+  );
+  assert.match(said(failed, ".run-line-body"), /didn't work$/);
+  assert.equal(said(failed, ".run-step-failed"), "didn't work");
+  assert.equal(said(failed, ".run-step-reason"), "Insufficient balance");
   await act(async () => {});
 });

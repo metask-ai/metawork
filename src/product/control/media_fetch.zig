@@ -1,8 +1,8 @@
 //! Fetching the video and audio files ended Runs were not given
 //! (docs/product-architecture.md, "已提交的生成"). Task keeps the jobs and says
 //! which is due; each look at one is an auxiliary job here that only reads:
-//! it asks the gateway once and downloads a finished file, or checks the file
-//! the Run had saved. A one-shot timer runs only while Task has a job that
+//! it asks the gateway once and downloads a finished file once, or checks the
+//! file the Run had saved. A one-shot timer runs only while Task has a job that
 //! waits.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -35,19 +35,21 @@ pub const Work = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     due: task.MediaJobDue,
+    /// On the run clock.
+    started_ms: u64,
     /// Null when the Run had saved the file.
     fetch: ?ports.MediaFetch,
     delivery: task.OwnedFileDelivery,
-    found: Found = .later,
+    found: Found = .{ .later = null },
 
-    const Found = union(enum) { saved: agent.OutputReceipt, inspect_failed: agent.MediaJobReceipt, lost: agent.MediaJobFailure, unknown_job, later };
+    const Found = union(enum) { saved: agent.OutputReceipt, inspect_failed: agent.MediaJobReceipt, lost: agent.MediaJobFailure, unknown_job, later: ?agent.MediaJobEvidence };
 
     pub fn run(self: *Work, cancellation: *agent.http_transport.Cancellation) void {
-        self.found = if (self.due.saved) |*file| self.inspect(file) else switch (agent.fetchMediaJob(self.due.kind, self.allocator, self.fetch.?.input, &self.due.id, cancellation)) {
+        self.found = if (self.due.saved) |*file| self.inspect(file) else switch (agent.fetchMediaJob(self.due.kind, self.allocator, self.io, self.fetch.?.input, &self.due.id, cancellation)) {
             .saved => |receipt| self.inspect(&receipt),
             .lost => |failure| .{ .lost = failure },
             .unknown_job => .unknown_job,
-            .later => .later,
+            .later => |trouble| .{ .later = trouble },
         };
     }
 
@@ -399,11 +401,13 @@ fn start(self: *Runtime, due: task.MediaJobDue) !void {
     if (fetch) |*owned| if (due.refused_generation == owned.credential_generation) return error.UnknownJob;
     var delivery = (self.file_delivery_preparation orelse return error.Unavailable).prepare(authority) orelse return error.Unavailable;
     errdefer delivery.deinit();
-    if (!self.task_runtime.beginMediaJobFetch(&due, self.run_clock.now() orelse 0, self.run_clock.nowUnixMs())) return error.Expired;
+    const now_ms = self.run_clock.now() orelse 0;
+    if (!self.task_runtime.beginMediaJobFetch(&due, now_ms, self.run_clock.nowUnixMs())) return error.Expired;
     _ = try self.media_fetch.jobs.start(self.allocator, .{
         .io = self.io,
         .allocator = self.allocator,
         .due = due,
+        .started_ms = now_ms,
         .fetch = fetch,
         .delivery = delivery,
     }, if (fetch) |*owned| .init(owned.input.transport) else .{}, .{ .context = self.change_notifier.context, .wake_fn = self.change_notifier.wake });
@@ -413,7 +417,7 @@ fn settle(self: *Runtime, job: *Jobs.Job) void {
     defer Jobs.destroy(job);
     const work = &job.work;
     const due = &work.due;
-    const found = if (wanted(self, due)) work.found else .later;
+    const found: Work.Found = if (wanted(self, due)) work.found else .{ .later = null };
     self.task_runtime.settleMediaJob(due, switch (found) {
         .saved => |*receipt| .{ .saved = receipt },
         .inspect_failed => |receipt| inspected: {
@@ -425,7 +429,35 @@ fn settle(self: *Runtime, job: *Jobs.Job) void {
         .unknown_job => .{ .unknown_job = work.fetch.?.credential_generation },
         .later => .later,
     }, self.taskEventEffects());
-    if (found == .lost) logLost(self, due, found.lost);
+    switch (found) {
+        .lost => |failure| logLost(self, due, failure),
+        .later => |trouble| {
+            // A look slower than the interval is due again as it ends. Four
+            // such ones would never leave a place to the others.
+            const now_ms = self.run_clock.now() orelse 0;
+            if (now_ms -| work.started_ms >= interval_ms) self.task_runtime.markMediaJobLooked(due, now_ms);
+            if (trouble) |evidence| if (self.task_runtime.noteMediaJobTrouble(due, evidence)) logTrouble(self, due, evidence);
+        },
+        else => {},
+    }
+}
+
+/// A look the job outlives: what the gateway answered or how the connection
+/// failed. With no attempt made the status query was the last request.
+fn logTrouble(self: *Runtime, due: *const task.MediaJobDue, evidence: agent.MediaJobEvidence) void {
+    const failure: agent.MediaJobFailure = .download_failed;
+    if (self.log_sink) |sink| switch (due.kind) {
+        inline else => |kind| sink.record(.warn, .@"host_tool.failed", .{
+            .task_id = due.task_id,
+            .run_id = due.run_id,
+            .tool = log.literal(kind.tool().name),
+            .reason = std.meta.activeTag(failure),
+            .origin = if (evidence.http_status != null) log.Origin.external_service else failure.origin(),
+            .http_status = evidence.http_status,
+            .transport_error = evidence.transport_error,
+            .attempts = evidence.attempts,
+        }),
+    };
 }
 
 fn logLost(self: *Runtime, due: *const task.MediaJobDue, failure: agent.MediaJobFailure) void {

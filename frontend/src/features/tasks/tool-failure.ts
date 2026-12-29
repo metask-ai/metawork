@@ -17,6 +17,16 @@ export type ToolFailure =
   | { text: string }
   | null;
 
+/** Whether the step was stopped with its turn, which is no failure. */
+export function stoppedStep(failure: ToolFailure): boolean {
+  return (
+    failure !== null &&
+    "message" in failure &&
+    (failure.message === "media.stopped" ||
+      failure.message === "process.failure.stopped")
+  );
+}
+
 /** ViewImage's statuses a person can act on; any other is a plain failure. */
 const viewImageStatuses = [
   "size_limit",
