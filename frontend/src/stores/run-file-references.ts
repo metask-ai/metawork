@@ -1,4 +1,8 @@
-import type { RunFileLink, RunView } from "../contracts/contracts.ts";
+import type {
+  OutputView,
+  RunFileLink,
+  RunView,
+} from "../contracts/contracts.ts";
 
 /**
  * A reference the Run's page carries. References only on Tool records are
@@ -10,6 +14,32 @@ export function findRunFileReference(
 ): RunFileLink | undefined {
   for (const reference of run.fileReferences?.links ?? [])
     if (reference.id === referenceId) return reference;
+}
+
+/**
+ * The output a path in a Run's reply names: the one the reply knew by it,
+ * before one that has the name now.
+ */
+export function replyOutput(
+  run: RunView,
+  path: string,
+): OutputView | undefined {
+  return (
+    run.outputs.find((output) => output.replyPath === path) ??
+    run.outputs.find((output) => output.displayPath === path)
+  );
+}
+
+/**
+ * The path a name in a Run's reply stands for. One that is an output's own path
+ * is that output's, though it is another file's short name too.
+ */
+export function replyFilePath(
+  run: RunView,
+  name: string,
+  reference: RunFileLink,
+): string {
+  return replyOutput(run, name) === undefined ? reference.path : name;
 }
 
 // The names in a reply's text that open a file of the Workspace, each with

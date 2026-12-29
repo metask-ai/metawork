@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   conversationFileReferable,
@@ -170,6 +171,61 @@ test("only reply links inside the task workspace enter the picker", () => {
     ["reports/one.pdf"],
   );
   assert.equal(files[0].source.target.kind, "workspace");
+});
+
+test("the picker lists a renamed output once, and no other file for the name its reply uses", () => {
+  const renamed = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/renamed-outputs.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const [first] = renamed["7"];
+  const listed = (
+    outputs,
+    response = "`report.md` [again](report.md) [notes](notes.md)",
+    path = "report.md",
+  ) =>
+    conversationFiles(
+      {
+        id: "3",
+        inputSubmissions: [],
+        runs: [
+          {
+            id: "7",
+            submittedAtUnixMs: null,
+            outputs,
+            input: { kind: "text" },
+            output: {
+              commentary: [],
+              responseKind: "final",
+              response,
+            },
+            fileReferences: {
+              links: [
+                { id: "ref", title: "report.md", displayPath: path, path },
+              ],
+              linksComplete: true,
+            },
+          },
+        ],
+      },
+      { id: "2", epoch: "1", canonicalRoot: "/project" },
+    ).map((file) => [file.path, file.source.target.kind]);
+  assert.deepEqual(listed([first]), [
+    ["report-v1.md", "output"],
+    ["notes.md", "workspace"],
+  ]);
+  // A path is not another file's short name, an output's or not.
+  assert.deepEqual(listed([first], "[report](report.md)", "sub/report.md"), [
+    ["report-v1.md", "output"],
+  ]);
+  assert.deepEqual(listed([], "[report](report.md#top)", "sub/report.md"), [
+    ["report.md", "workspace"],
+  ]);
 });
 
 test("a conversation file joins only the draft of its own Task", () => {

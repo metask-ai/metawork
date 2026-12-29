@@ -2851,6 +2851,12 @@ const Rig = struct {
     /// Sends one turn that cannot take place, and waits until it is given back:
     /// it must be, with a reason, and no Run may have begun.
     fn sayInVain(self: *Rig, task_id: u64, text: []const u8) !Shown {
+        try std.testing.expectEqual(.shared_conversation_unavailable, try self.sayRefused(task_id, text));
+        return self.task(task_id).shared_shown orelse error.NothingShown;
+    }
+
+    /// Sends a message that starts no Run and comes back. Why.
+    fn sayRefused(self: *Rig, task_id: u64, text: []const u8) !state.SendInputReason {
         const before = latestRun(self.task(task_id));
         var operation: [48]u8 = undefined;
         const operation_id = try std.fmt.bufPrint(&operation, "send-{d}-{x}", .{ task_id, std.hash.Wyhash.hash(0, text) });
@@ -2863,9 +2869,8 @@ const Rig = struct {
             const current = self.task(task_id);
             try std.testing.expectEqual(before, latestRun(current));
             for (current.input_submissions.items) |*submission| if (submission.state == .failed and std.mem.eql(u8, submission.submission.operationId(), operation_id)) {
-                try std.testing.expectEqual(.shared_conversation_unavailable, submission.reason.?);
                 try std.testing.expectEqualStrings(text, submission.input.text.value);
-                return current.shared_shown orelse error.NothingShown;
+                return submission.reason.?;
             };
             if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) {
                 std.debug.print("the message is still waiting: operation {any}; the conversation: {any}\n", .{ current.runtime.active_operation, current.sharing });
@@ -5095,11 +5100,16 @@ test "a shared Task whose checkpoint is gone goes on from the shared copy, and o
     const lost = std.mem.trim(u8, options.conversation_lost, "{}\r\n");
     const buffer = try allocator.alloc(u8, 1024 * 1024);
     defer allocator.free(buffer);
+    // The start reads neither: each finds it out when it goes on.
     for ([_]u64{ shared, alone }) |task_id| {
-        try std.testing.expectEqual(.blob_missing, rig.task(task_id).durable.checkpoint_anchor);
+        try std.testing.expectEqual(.available, rig.task(task_id).durable.checkpoint_anchor);
         const view = try rig.host.control.writeViewFixture(buffer, .{ .task_id = task_id });
-        try std.testing.expectEqual(task_id == alone, std.mem.indexOf(u8, view, lost) != null);
+        try std.testing.expect(std.mem.indexOf(u8, view, lost) == null);
     }
+    try std.testing.expectEqual(.checkpoint_unavailable, try rig.sayRefused(alone, "Turn 03"));
+    try std.testing.expectEqual(.blob_missing, rig.task(alone).durable.checkpoint_anchor);
+    const view = try rig.host.control.writeViewFixture(buffer, .{ .task_id = alone });
+    try std.testing.expect(std.mem.indexOf(u8, view, lost) != null);
     try rig.say(shared, "Turn 03");
     try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03" });
 }
@@ -6123,19 +6133,36 @@ test "a picture a turn makes, renames and shows again is one output, and is foll
         const anchor = run.outputs.items[0].anchor.?;
         try std.testing.expect(anchor.presentation_order < tools[1].order);
 
-        // A later turn renames it with a copy before it and one after it, by name.
-        try rig.provider.call("Bash", "{\"command\":\"cp generated-images/menu.png generated-images/a.png; cp generated-images/menu.png generated-images/z.png; mv generated-images/menu.png generated-images/last.png\"}");
+        // A later turn renames it, gives its name to another file and shows
+        // both: each is the output of the turn that showed it first.
+        try rig.provider.call("Bash", "{\"command\":\"mv generated-images/menu.png generated-images/first.png; echo another > generated-images/menu.png\"}");
+        try rig.provider.then("PresentFiles", "{\"paths\":[\"generated-images/menu.png\",\"generated-images/first.png\"]}");
         try rig.say(task_id, "Turn 02");
+        try expectMade(&rig, task_id, made, id, "generated-images/first.png");
+        const both = rig.runOf(task_id, Rig.latestRun(rig.task(task_id)));
+        try std.testing.expectEqual(2, both.outputs.items.len);
+        try std.testing.expectEqual(0, both.updated_outputs.len);
+        for ([_][]const u8{ "generated-images/menu.png", "generated-images/first.png" }, both.outputs.items) |path, *output| {
+            try std.testing.expectEqualStrings(path, output.locator);
+            try std.testing.expect(output.renamed == null);
+        }
+
+        // The next renames it with a copy before it and one after it, by name.
+        try rig.provider.call("Bash", "{\"command\":\"cp generated-images/first.png generated-images/a.png; cp generated-images/first.png generated-images/z.png; mv generated-images/first.png generated-images/last.png\"}");
+        try rig.say(task_id, "Turn 03");
         try expectMade(&rig, task_id, made, id, "generated-images/last.png");
         // The next deletes it, and the copies stay.
         try rig.provider.call("Bash", "{\"command\":\"rm generated-images/last.png\"}");
-        try rig.goesOnAfterRestart(task_id, &.{ "Turn 01", "Turn 02" }, "Turn 03");
+        try rig.goesOnAfterRestart(task_id, &.{ "Turn 01", "Turn 02", "Turn 03" }, "Turn 04");
         try std.testing.expectError(error.FileNotFound, studio.read("generated-images/last.png"));
         for ([_][]const u8{ "generated-images/a.png", "generated-images/z.png" }) |path| allocator.free(try studio.read(path));
         for ([_]bool{ false, true }) |restarted| {
             if (restarted) try rig.restart();
             try expectMade(&rig, task_id, made, id, "generated-images/last.png");
-            try std.testing.expectEqual(anchor, rig.runOf(task_id, made).outputs.items[0].anchor.?);
+            const output = &rig.runOf(task_id, made).outputs.items[0];
+            try std.testing.expectEqual(anchor, output.anchor.?);
+            // Its reply still knows it by the name it gave it.
+            try std.testing.expectEqualStrings("generated-images/menu.png", output.nameAsRunEnded(made).?);
         }
     }
 }

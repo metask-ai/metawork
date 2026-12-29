@@ -180,7 +180,9 @@ pub const scheduled_task_snapshot_overhead: usize = 1024;
 pub const skill_snapshot_structure = skill_runtime.Runtime.snapshotStructureBounds();
 // One output's entry in its Run: identity, flags, kind, place, decimal size
 // and content version, at most 280 bytes of JSON beside its path. The path is
-// projected text and belongs to the globally bounded projection.
+// projected text and belongs to the globally bounded projection. So does the
+// name a renamed one had, and the key that name needs fits in what the two
+// leave of it: a valid path has nothing JSON escapes.
 pub const output_snapshot_overhead: usize = 288;
 pub const run_snapshot_overhead: usize = 1024 + output_snapshot_overhead * lifecycle.max_outputs_per_run;
 pub const commentary_segment_snapshot_overhead: usize = 3;

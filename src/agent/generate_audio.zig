@@ -209,7 +209,7 @@ const Fixture = struct {
     fn look(self: *Fixture) !media_job.Fetched {
         const transport: http.Transport = .{ .context = self, .perform_fn = perform };
         var cancellation: http.Cancellation = .init(transport);
-        return media_job.fetch(.audio, std.testing.allocator, .{
+        return media_job.fetch(.audio, std.testing.allocator, std.testing.io, .{
             .endpoint = endpoint,
             .source = "fixture-source",
             .credential = .{ .context = self, .read_fn = read },
@@ -355,19 +355,19 @@ test "a look from outside the call asks once, only reads, and says what came of 
         downloaded: usize = 0,
     };
     for ([_]Case{
-        .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"processing\"}" } }, .found = .later },
-        .{ .query = .{ .failure = error.ConnectFailed }, .found = .later },
-        .{ .query = .{ .json = .{ 401, "{}" } }, .found = .later },
-        .{ .query = .{ .json = .{ 429, "{}" } }, .found = .later },
-        .{ .query = .{ .json = .{ 503, "bad gateway" } }, .found = .later },
-        .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_2\",\"status\":\"completed\"}" } }, .found = .later },
+        .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"processing\"}" } }, .found = .{ .later = null } },
+        .{ .query = .{ .failure = error.ConnectFailed }, .found = .{ .later = .{ .transport_error = .connect } } },
+        .{ .query = .{ .json = .{ 401, "{}" } }, .found = .{ .later = .{ .http_status = 401 } } },
+        .{ .query = .{ .json = .{ 429, "{}" } }, .found = .{ .later = .{ .http_status = 429 } } },
+        .{ .query = .{ .json = .{ 503, "bad gateway" } }, .found = .{ .later = .{ .http_status = 503 } } },
+        .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_2\",\"status\":\"completed\"}" } }, .found = .{ .later = .{ .http_status = 200 } } },
         .{ .query = .{ .json = .{ 404, "{}" } }, .found = .unknown_job },
         .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"failed\"}" } }, .found = .{ .lost = .provider_rejected } },
         .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"completed\"}" } }, .found = invalid },
         // Downloaded once: whatever may pass waits for the next look.
-        .{ .download = .{ .status = 503 }, .found = .later, .downloaded = 1 },
-        .{ .download = .{ .status = 403 }, .found = .later, .downloaded = 1 },
-        .{ .download = .{ .broken = Fixture.mp3 }, .found = .later, .downloaded = 1 },
+        .{ .download = .{ .status = 503 }, .found = .{ .later = .{ .attempts = 1, .http_status = 503 } }, .downloaded = 1 },
+        .{ .download = .{ .status = 403 }, .found = .{ .later = .{ .attempts = 1, .http_status = 403 } }, .downloaded = 1 },
+        .{ .download = .{ .broken = Fixture.mp3 }, .found = .{ .later = .{ .attempts = 1, .transport_error = .read } }, .downloaded = 1 },
         .{ .download = .{ .failure = error.ResponseTooLarge }, .found = invalid, .downloaded = 1 },
         .{ .download = .{ .body = "<html>not found</html>" }, .found = invalid, .downloaded = 1 },
         .{ .found = .{ .saved = try .init("generated-audio/a.mp3", Fixture.mp3.len) }, .downloaded = 1 },

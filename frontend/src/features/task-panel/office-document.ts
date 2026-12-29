@@ -294,14 +294,21 @@ async function showExcel(session: Session): Promise<Shown | null> {
       }),
   });
   const { position } = session;
-  if (position && "sheet" in position && position.sheet < viewer.sheetCount)
-    await (
-      position.sheet === viewer.sheetIndex || workbook.isHidden(position.sheet)
-        ? Promise.resolve()
-        : viewer.goToSheet(position.sheet)
-    )
-      .then(() => viewer.setViewportOffset({ x: position.x, y: position.y }))
-      .catch(partError(session));
+  if (
+    position &&
+    "sheet" in position &&
+    position.sheet < viewer.sheetCount &&
+    !workbook.isHidden(position.sheet)
+  )
+    // Asked for even where it is the sheet already named: that one is still on
+    // its way, and until it is there the component has nowhere to scroll to.
+    await viewer.goToSheet(position.sheet).then(() => {
+      // The place is set at once, but drawn only when its rows are read, for
+      // seconds in a long sheet. A document closed meanwhile must not wait.
+      void viewer
+        .setViewportOffset({ x: position.x, y: position.y })
+        .catch(partError(session));
+    }, partError(session));
   return {
     position: () => ({
       sheet: viewer.sheetIndex,

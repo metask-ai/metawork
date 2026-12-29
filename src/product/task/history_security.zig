@@ -82,6 +82,17 @@ pub fn redact(allocator: std.mem.Allocator, value: anytype, secret: []const u8) 
             };
             if (comptime T == wire.ModelErrorWire)
                 result.host_redacted = value.host_redacted or try contains(allocator, value, secret);
+            // A path with bytes masked in it is none: an output is hidden with
+            // its path, and one that was renamed only loses the name it had.
+            if (comptime T == wire.OutputWire) {
+                if (matches(value.locator, secret)) {
+                    result.locator = "";
+                    result.redacted = true;
+                    result.renamed = null;
+                } else if (value.renamed) |renamed| if (matches(renamed.from, secret)) {
+                    result.renamed = null;
+                };
+            }
             break :blk result;
         },
         .optional => if (value) |item| try redact(allocator, item, secret) else null,

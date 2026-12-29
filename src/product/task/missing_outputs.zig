@@ -1,6 +1,6 @@
 //! Where the files of outputs went that are gone from their paths when a Run
-//! ends. Only a worker's reading of the Workspace: the records follow on the
-//! main thread (`events.zig`, `adoptMissingOutputs`).
+//! ends, or have another file there. Only a worker's reading of the Workspace:
+//! the records follow on the main thread (`events.zig`, `adoptMissingOutputs`).
 
 const std = @import("std");
 const agent = @import("metawork_agent_contract");
@@ -353,8 +353,10 @@ const Gone = struct {
 /// missing only when the Workspace says so for certain. An output is given up
 /// only when every place was looked at and no file there may be it: one that
 /// holds the same and is not known to be another leaves the output where it
-/// was. A file that had several names is found for each of them. Everything is
-/// the arena's.
+/// was. A file that had several names is found for each of them. An output
+/// whose path another file took is looked for only among the files the Run
+/// showed: in its folder, what has its number may be the backup an edit left,
+/// and the output is then the file at the path. Everything is the arena's.
 pub fn find(arena: std.mem.Allocator, delivery: *const state.OwnedFileDelivery, shown: []const agent.OutputReceipt, tracked: []const state.TrackedOutput, cancelled: *const Cancelled) std.mem.Allocator.Error![]const state.MissingOutputs.Entry {
     return (try findWithBudget(arena, delivery, shown, tracked, cancelled, null)).items;
 }
@@ -363,6 +365,7 @@ pub fn findWithBudget(arena: std.mem.Allocator, delivery: *const state.OwnedFile
     const stamp = delivery.stamp_fn orelse return .{};
     var search: Search = .{ .arena = arena, .delivery = delivery, .cancelled = cancelled, .budget = budget };
     var recovered: std.ArrayList([32]u8) = .empty;
+    var missing: std.ArrayList(state.MissingOutputs.Entry) = .empty;
     for (shown) |*receipt| {
         if (search.cut()) return .{};
         const path = try arena.dupe(u8, receipt.pathView());
@@ -393,6 +396,21 @@ pub fn findWithBudget(arena: std.mem.Allocator, delivery: *const state.OwnedFile
             try search.gone.append(arena, .{ .path = path, .facts = facts, .inode = inode, .own = false, .id = output.id });
     }
 
+    // First, and so followed first: the paths these leave are free for others.
+    for (shown) |*receipt| {
+        const at = indexOf(search.here.items, receipt.pathView()) orelse continue;
+        if (try search.movedAway(shown, receipt.pathView(), &receipt.facts())) |now|
+            try missing.append(arena, .{ .path = search.here.orderedRemove(at), .now = now, .of = .ended_run });
+        if (search.cut()) return .{};
+    }
+    for (tracked) |*output| {
+        const before = output.before orelse continue;
+        const at = indexOf(search.earlier.items, output.locator) orelse continue;
+        if (try search.movedAway(shown, output.locator, &before)) |now|
+            try missing.append(arena, .{ .path = search.earlier.orderedRemove(at), .now = now, .of = .earlier_runs });
+        if (search.cut()) return .{};
+    }
+
     for (shown) |*receipt| {
         const path = receipt.pathView();
         if (!has(search.here.items, path) or has(search.earlier.items, path)) continue;
@@ -402,7 +420,6 @@ pub fn findWithBudget(arena: std.mem.Allocator, delivery: *const state.OwnedFile
             entry.now = try arena.dupe(u8, path);
         };
     }
-    var missing: std.ArrayList(state.MissingOutputs.Entry) = .empty;
     var settled: std.ArrayList([32]u8) = .empty;
     for (search.gone.items) |*entry| {
         if (search.cut()) return .{};
@@ -433,6 +450,30 @@ const Search = struct {
     fn inodeOf(self: *const Search, path: []const u8, facts: *const Facts) ?std.Io.File.INode {
         const rename = self.delivery.rename_search orelse return null;
         return rename.inode_fn(self.delivery.input.context, path, facts);
+    }
+
+    /// Where the Run showed the file that was at a path, now that another is
+    /// there. Both files are read again: one keeps its number under every name
+    /// it has, so it moved only when its number is at the other path and not
+    /// at this one.
+    fn movedAway(self: *Search, shown: []const agent.OutputReceipt, path: []const u8, facts: *const Facts) std.mem.Allocator.Error!?[]const u8 {
+        const was: Gone = .{ .path = path, .facts = facts.*, .inode = self.inodeOf(path, facts) orelse return null, .own = false };
+        for (shown) |*receipt| {
+            const now = receipt.pathView();
+            if (std.ascii.eqlIgnoreCase(now, path) or !has(self.here.items, now) or has(self.earlier.items, now)) continue;
+            const held = receipt.facts();
+            if (!was.is(self.inodeOf(now, &held), &held) or self.numberNow(now) != was.inode) continue;
+            const other = self.numberNow(path) orelse return null;
+            return if (other == was.inode) null else try self.arena.dupe(u8, now);
+        }
+        return null;
+    }
+
+    fn numberNow(self: *const Search, path: []const u8) ?std.Io.File.INode {
+        return switch (self.delivery.input.inspect_fn(self.delivery.input.context, path, self.cancelled)) {
+            .verified => |facts| self.inodeOf(path, &facts),
+            .failed => null,
+        };
     }
 
     /// Looks through one folder once for every missing file that was in it.
@@ -484,6 +525,11 @@ fn has(paths: []const []const u8, path: []const u8) bool {
     return false;
 }
 
+fn indexOf(paths: []const []const u8, path: []const u8) ?usize {
+    for (paths, 0..) |known, index| if (std.mem.eql(u8, known, path)) return index;
+    return null;
+}
+
 const Disk = struct {
     const File = struct { path: []const u8, byte: u8, id: ?u8 = null, size: u64 = 4, locked: bool = false };
 
@@ -524,7 +570,11 @@ const Disk = struct {
     fn inodeOf(context: *anyopaque, path: []const u8, facts: *const Facts) ?std.Io.File.INode {
         const self: *Disk = @ptrCast(@alignCast(context));
         const byte = facts.sha256[0];
-        const id = if (self.at(path)) |file| file.id orelse file.byte else for (self.known) |known| {
+        if (self.at(path)) |file| if (file.byte == byte) {
+            const id = file.id orelse byte;
+            return if (id == 0) null else id;
+        };
+        const id = for (self.known) |known| {
             if (std.mem.eql(u8, known.path, path) and known.byte == byte) break known.id orelse byte;
         } else 0;
         return if (id == 0) null else id;
@@ -681,6 +731,41 @@ test "neither a number nor a content alone says a file is the one that is gone" 
         for ([_]bool{ false, true }) |earlier|
             try expectMissing(&.{}, &unproven, &.{.{ .path = "a.png", .id = if (id == 0) 0 else 1, .earlier = earlier }});
     }
+}
+
+test "an output whose path another file took follows its own file only to where the turn showed it" {
+    const old = [_]Known{ .{ .path = "quote.md" }, .{ .path = "quote.md", .earlier = true } };
+    var disk: Disk = .{ .files = &.{ .{ .path = "quote.md", .byte = 2 }, .{ .path = "quote-a.md", .byte = 1 }, .{ .path = "copy.md", .byte = 1, .id = 3 } } };
+    for (old) |quote| {
+        try expectMissing(&.{"quote.md>quote-a.md"}, &disk, &.{ quote, .{ .path = "quote-a.md" } });
+        // Not shown there, it may be the backup an edit left behind.
+        try expectMissing(&.{}, &disk, &.{quote});
+        // Only a copy of it was shown, or an earlier turn has an output there.
+        try expectMissing(&.{}, &disk, &.{ quote, .{ .path = "copy.md" } });
+        try expectMissing(&.{}, &disk, &.{ quote, .{ .path = "quote-a.md" }, .{ .path = "quote-a.md", .earlier = true } });
+        // Shown there, and renamed again without being shown.
+        var again: Disk = .{ .files = &.{ .{ .path = "quote.md", .byte = 2 }, .{ .path = "quote-a.md", .byte = 3 }, .{ .path = "quote-b.md", .byte = 1 } } };
+        try expectMissing(&.{}, &again, &.{ quote, .{ .path = "quote-a.md" } });
+        // Two names of one file, and one that cannot be read, say nothing.
+        for ([_]Disk.File{ .{ .path = "quote.md", .byte = 1 }, .{ .path = "quote.md", .byte = 2, .locked = true } }) |here| {
+            var same: Disk = .{ .files = &.{ here, .{ .path = "quote-a.md", .byte = 1 } } };
+            try expectMissing(&.{}, &same, &.{ quote, .{ .path = "quote-a.md" } });
+        }
+    }
+    // A disk that tells case apart: what is gone is not at the other's path.
+    var apart: Disk = .{ .files = &.{ .{ .path = "Quote.md", .byte = 2 }, .{ .path = "quote-a.md", .byte = 1 } }, .case_sensitive = true };
+    try expectMissing(&.{"quote.md>quote-a.md"}, &apart, &.{ old[0], .{ .path = "Quote.md", .byte = 2, .earlier = true }, .{ .path = "quote-a.md" } });
+    // The turn showed the file that took the path as well: that one is its
+    // output there, and the earlier turn's is the other.
+    try expectMissing(&.{"quote.md>quote-a.md"}, &disk, &.{ old[1], .{ .path = "quote.md", .byte = 2 }, .{ .path = "quote-a.md" } });
+}
+
+test "a path one output left is where another may have gone" {
+    // report.md became report-v1.md, and then report-v2.md became report.md.
+    var disk: Disk = .{ .files = &.{ .{ .path = "report-v1.md", .byte = 1 }, .{ .path = "report.md", .byte = 2 } } };
+    for ([_]bool{ false, true }) |earlier| try expectMissing(&.{ "report.md>report-v1.md", "report-v2.md>report.md" }, &disk, &.{
+        .{ .path = "report.md", .earlier = earlier }, .{ .path = "report-v2.md", .byte = 2, .earlier = earlier }, .{ .path = "report-v1.md" },
+    });
 }
 
 test "what cannot be read is not taken for missing, and may be what is looked for" {

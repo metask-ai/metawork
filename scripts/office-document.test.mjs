@@ -127,6 +127,20 @@ class Office {
     this.options = options;
     const office = this;
     office.log.push("viewer opened");
+    // A sheet, the first one too, comes a while after it is asked for, at its
+    // top, and only the last one asked for does. Before it nothing scrolls.
+    let asked = 0;
+    let arrived = false;
+    const showSheet = async (index) => {
+      const request = ++asked;
+      await new Promise((resolve) => setImmediate(resolve));
+      if (request !== asked) return;
+      if (office.sheets[index].error) throw office.sheets[index].error;
+      arrived = true;
+      office.sheet = index;
+      office.offset = { x: 0, y: 0 };
+      options.onSheetChange(index, office.sheets.length);
+    };
     const viewer = {
       destroy: () => office.log.push("viewer destroyed"),
       get pageCount() {
@@ -152,18 +166,14 @@ class Office {
       get sheetNames() {
         return office.sheets.map(({ name }) => name);
       },
-      goToSheet: async (index) => {
-        if (office.sheets[index].error) throw office.sheets[index].error;
-        office.sheet = index;
-        options.onSheetChange(index, office.sheets.length);
-      },
+      goToSheet: showSheet,
       getViewportOffset: () => office.offset,
       setViewportOffset: async (offset) => {
-        office.offset = offset;
+        if (arrived) office.offset = offset;
       },
       scrollToCell: async (cell) => office.log.push(`cell ${cell}`),
     };
-    if (this.kind === "xlsx") queueMicrotask(() => options.onSheetChange(0, 1));
+    if (this.kind === "xlsx") void showSheet(0);
     return viewer;
   }
 }
@@ -277,6 +287,11 @@ test("the reader comes back to the place the document still has", async () => {
     { name: "Away", rows: [], hidden: true },
   ];
   for (const [position, expected] of [
+    // The one it opens with, too, which is not there yet when it opens.
+    [
+      { sheet: 0, x: 5, y: 700 },
+      { sheet: 0, x: 5, y: 700 },
+    ],
     [
       { sheet: 1, x: 5, y: 700 },
       { sheet: 1, x: 5, y: 700 },

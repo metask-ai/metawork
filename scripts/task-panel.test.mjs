@@ -15,6 +15,7 @@ import { processGroupRefreshMs } from "../frontend/src/features/tasks/run-tools.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { JSDOM } from "jsdom";
@@ -3032,6 +3033,115 @@ test("a file link opens the menu of the file it names", async () => {
   }
   assert.equal(asked.length, 3);
   assert.deepEqual(previewed, []);
+});
+
+const renamedOutputs = JSON.parse(
+  readFileSync(
+    new URL(
+      "../frontend/src/contracts/__fixtures__/renamed-outputs.fixture",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+);
+
+/** Clicks each named link of a reply and asks its menu to save the file. */
+async function useReplyLinks(run, names) {
+  const used = [];
+  const props = {
+    workspaceRoot: "/Users/me/ws",
+    workspaceIdentity: { workspaceId: "1", workspaceEpoch: "2" },
+    onPreviewWorkspaceFile: (_taskId, path) => used.push(path),
+  };
+  const handler = {
+    connected: true,
+    canReference: true,
+    perform: async (file) => {
+      used.push([file.target.kind, file.target.outputId, file.displayPath]);
+      return null;
+    },
+  };
+  render(
+    createElement(
+      FileMenuProvider,
+      { value: handler },
+      taskContentElement(task({ currentRunId: "9", runs: [run] }), "1", props),
+    ),
+  );
+  for (const name of names) {
+    const link = within(document.querySelector(".agent-response")).getByText(
+      name,
+    );
+    fireEvent.click(link);
+    await act(async () => fireEvent.contextMenu(link));
+    const menu = await screen.findByRole("menu", { name: "File actions" });
+    await act(async () =>
+      fireEvent.click(within(menu).getByRole("menuitem", { name: "Save as…" })),
+    );
+    await waitFor(() => assert.ok(!screen.queryByRole("menu")));
+  }
+  return used;
+}
+
+test("a link opens and saves the output its reply knew by that name, whatever has the name now", async () => {
+  // report.md became report-v1.md in one later turn, and in the next
+  // report-v2.md became report.md.
+  const [first, second] = renamedOutputs["7"];
+  const used = await useReplyLinks(
+    {
+      ...linkedRun("The first is `report.md`, the other [v2](report-v2.md).", [
+        { id: "ref", title: "report.md", displayPath: "report.md" },
+      ]),
+      // Another file is report.md now, whichever is listed first.
+      outputs: [second, first],
+    },
+    ["report.md", "v2"],
+  );
+  assert.deepEqual(used, [
+    "report-v1.md",
+    ["output", first.id, "report-v1.md"],
+    "report.md",
+    ["output", second.id, "report.md"],
+  ]);
+});
+
+test("a link to a new file under the name an output had earlier in the turn opens the new file", async () => {
+  // The turn renamed quote.md to quote-a.md, wrote another quote.md and
+  // showed only the first.
+  const [{ replyPath: _, ...output }] = renamedOutputs["7"];
+  const used = await useReplyLinks(
+    {
+      ...linkedRun("[new](quote.md) [renamed](quote-a.md)"),
+      outputs: [{ ...output, displayPath: "quote-a.md" }],
+    },
+    ["new", "renamed"],
+  );
+  assert.deepEqual(used, [
+    "quote.md",
+    ["workspace", undefined, "quote.md"],
+    "quote-a.md",
+    ["output", output.id, "quote-a.md"],
+  ]);
+});
+
+test("a link to an output's own path is not taken for another file's short name", async () => {
+  // A script wrote report.md, so only the other file has a reference.
+  const [output] = renamedOutputs["7"];
+  const used = await useReplyLinks(
+    {
+      ...linkedRun("[report](report.md) and `sub/report.md`", [
+        { id: "ref", title: "report.md", displayPath: "sub/report.md" },
+      ]),
+      outputs: [output],
+    },
+    ["report", "sub/report.md"],
+  );
+  assert.deepEqual(used, [
+    "report-v1.md",
+    ["output", output.id, "report-v1.md"],
+    "sub/report.md",
+    ["reference", undefined, "sub/report.md"],
+  ]);
 });
 
 test("Markdown file links follow Workspace availability without remounting output", () => {

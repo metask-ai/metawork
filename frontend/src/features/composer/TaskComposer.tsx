@@ -466,7 +466,8 @@ export function TaskComposer({
         accessRequired={Boolean(
           newTaskDraftActive &&
           composerWorkspace &&
-          composerWorkspace.authorization !== "available",
+          composerWorkspace.authorization !== "available" &&
+          composerWorkspace.authorization !== "checking",
         )}
         workspaceLabel={
           composerWorkspace?.displayName || composerWorkspaceTitle

@@ -7312,8 +7312,10 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.TaskDelete, invocation.request.payload);
         defer parsed.deinit();
         const task_id = try handlers.parseWireId(parsed.value.taskId);
-        try (try self.requireProductControl()).keepTaskUnshared(task_id);
+        const kept = (try self.requireProductControl()).keepTaskUnshared(task_id);
+        // One that is refused may have found why, which the next view says.
         self.notifyCommitted();
+        try kept;
         return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"kept\":true}}", .{task_id});
     }
 

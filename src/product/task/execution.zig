@@ -295,8 +295,9 @@ pub fn executeRun(context: *anyopaque) void {
 }
 
 /// Finds where the files of the Task's outputs went that are no longer at
-/// their paths, by the file each was when it was shown: so before the files
-/// this Run showed are read again. Cut short, it says nothing of any.
+/// their paths, or have another file there, by the file each was when it was
+/// shown: so before the files this Run showed are read again. Cut short, it
+/// says nothing of any.
 fn findMissingOutputs(io: std.Io, run: *state.RunRecord, shown: []const agent.OutputReceipt, exiting: *const std.atomic.Value(bool), workspace_id: u64, task_id: u64, log_sink: ?log.Sink) void {
     const delivery = run.file_delivery orelse return;
     const execution = run.execution orelse return;
@@ -363,6 +364,10 @@ fn observeOutputs(run: *state.RunRecord, phase: enum { before, after }, shown: [
         }
         if (endCheckCut(run, exiting)) return;
         const before = output.before orelse continue;
+        // Its file is elsewhere now: another one is at its path.
+        if (for (execution.missing_outputs.items) |*entry| {
+            if (entry.of == .earlier_runs and std.mem.eql(u8, entry.path, output.locator)) break true;
+        } else false) continue;
         if (for (shown) |*receipt| {
             if (std.mem.eql(u8, receipt.pathView(), output.locator)) break true;
         } else false) continue;
@@ -420,6 +425,32 @@ test "Run output observation compares against bytes at execution start" {
     try std.testing.expect(artifacts[0].after == null);
     observeOutputs(&run, .after, &.{}, &never_exiting);
     try std.testing.expectEqual(state.OutputRecord.Digest{ .size_bytes = 4, .sha256 = @splat(3) }, artifacts[0].after.?);
+}
+
+test "an earlier output that moved is not said to hold what the file at its old path does" {
+    const Source = struct {
+        byte: u8 = 1,
+        fn inspect(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return .{ .verified = .{ .size_bytes = 4, .sha256 = @splat(self.byte), .kind = .file, .modified_ns = 0 } };
+        }
+        fn release(_: *anyopaque) void {}
+    };
+    var source: Source = .{};
+    var tracked = [_]state.TrackedOutput{.{ .id = ("01" ** 16).*, .locator = @constCast("quote.md") }};
+    var execution: state.RunExecution = .{ .tracked_outputs = &tracked };
+    var run: state.RunRecord = undefined;
+    run.execution = &execution;
+    run.pending_termination = .init(.none);
+    run.file_delivery = .{ .input = .{ .context = &source, .inspect_fn = Source.inspect }, .release_fn = Source.release };
+    observeOutputs(&run, .before, &.{}, &never_exiting);
+    source.byte = 2;
+    execution.missing_outputs.items = &.{.{ .path = "quote.md", .now = "quote-a.md", .of = .earlier_runs }};
+    observeOutputs(&run, .after, &.{}, &never_exiting);
+    try std.testing.expect(tracked[0].after == null);
+    execution.missing_outputs.items = &.{};
+    observeOutputs(&run, .after, &.{}, &never_exiting);
+    try std.testing.expect(tracked[0].after != null);
 }
 
 test "the end of a Run reads a shown file again only when its size or modification time moved" {
