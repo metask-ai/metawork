@@ -23,7 +23,7 @@
 
 - 收口当前任务直接造成的代码、测试和 allowlist 不一致，不扩展到未经请求的相邻重构。
 - 不为内部实现保留平行 active path、无要求的兼容层或静默 fallback；public contract 或用户明确批准的迁移需要兼容时，以对应合同为准。
-- 只有在没有 active contract、回归或长期证据职责时，才删除失去职责的实现、fixture 和阶段材料；Git 历史负责恢复，不建立 active archive。
+- 只有在没有 active contract 或回归职责时，才删除失去职责的实现、fixture 和阶段材料；Git 历史负责恢复，不建立 active archive。
 - 选择满足当前要求的最简单实现。模块拆分必须有具体的 owner、内聚性、依赖隔离、生命周期或可测试性收益，不以行数、目标目录树或未来 capability 为理由。
 - 机器 identifier、外部路径、symbol 和 wire name 保持精确；产品文字使用 MetaWork、Metask 和 Metask AgentCore。
 - 同一事实只在一份 source of truth 中定义。机器可判定事实优先由唯一机器真源拥有；散文只定义其外部语义、约束和理由。
@@ -56,4 +56,4 @@
 - lifecycle、真实 ProductDelivery 或 AgentCore 调用链：运行对应 lifecycle/vertical；只有存在独立平台失败模式时才追加平台验证。
 - 不因修改 `build.zig`、脚本名或 lock 路径机械扩大平台矩阵；若错误会在下一次 build/test 中平台无差异地 fail closed，当前平台验证即可。
 
-标准命令、平台矩阵和长期证据规则以 [验证规范](docs/validation.md) 为准。缺少目标的 AgentCore npm 平台包 时必须明确失败，不能跳过 AgentCore 用例后报告成功。
+标准命令和验证规则以 [验证规范](docs/validation.md) 为准。缺少目标的 AgentCore npm 平台包 时必须明确失败，不能跳过 AgentCore 用例后报告成功。
