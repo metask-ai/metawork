@@ -505,7 +505,7 @@ pub const Runtime = struct {
     alarm: ?struct {
         /// The time it was asked for.
         due: u64,
-        /// The same, or a second after it was set for a time already past.
+        /// The same, or the next second when that time was already past.
         rings_at: u64,
     } = null,
     changed: bool = false,
@@ -1770,9 +1770,11 @@ pub const Runtime = struct {
         return earliest;
     }
 
-    /// Sets the alarm for the earliest time something is due. One already set
-    /// for that time stays as it is: every lifecycle pass comes here, and
-    /// setting it again would put it off for as long as passes keep coming.
+    /// Sets the alarm for the earliest time something is due. Once that time
+    /// is past, the alarm set for it stays as it is: every lifecycle pass
+    /// comes here, and setting it again would put it off for as long as passes
+    /// keep coming. Until then it is set again, since one that stood still
+    /// while the computer slept would ring late.
     pub fn rearmNoFail(
         self: *Runtime,
         binding: ExecutionBinding,
@@ -1784,10 +1786,11 @@ pub const Runtime = struct {
             return false;
         };
         const due = timerDueAt(item);
-        if (self.alarm) |alarm| if (alarm.due == due) return false;
+        const current = self.timer.now() orelse 0;
+        if (self.alarm) |alarm| if (alarm.due == due and due <= current) return false;
         self.cancelTimer();
         if (self.timer.armAt(due)) {
-            self.alarm = .{ .due = due, .rings_at = @max(due, (self.timer.now() orelse 0) +| 1) };
+            self.alarm = .{ .due = due, .rings_at = @max(due, current +| 1) };
             return false;
         }
         var candidate = self.store.clone(self.allocator) catch return false;
@@ -2958,7 +2961,7 @@ test "preflight policy follows the preflight's closed categories" {
             .retry => try std.testing.expectEqual(@as(?u64, 260), effects.armed_at),
             .out_of_memory => {
                 try std.testing.expectEqual(@as(?u64, null), effects.armed_at);
-                // Tried again a second after the next pass, not on every one.
+                // Tried again in the next second, not on every wake.
                 _ = runtime.rearmNoFail(testBinding(), redaction);
                 try std.testing.expect(!runtime.alarmOverdue());
                 effects.now = 201;

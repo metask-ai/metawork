@@ -1876,7 +1876,7 @@ test("each countdown changes on its own minute without a snapshot, and the timer
     [0, ["Runs in 3 minutes", "Runs in 3 minutes"], 10],
     [10, ["Runs in 2 minutes", "Runs in 3 minutes"], 37],
     [47, ["Runs in 2 minutes", "Runs in 2 minutes"], 23],
-    // The computer slept past two changes.
+    // The computer slept past a change.
     [100, ["Runs in 1 minute", "Runs in 2 minutes"], 7],
     [107, ["Runs in 1 minute", "Runs in 1 minute"], 23],
     [130, ["Waiting to run", "Runs in 1 minute"], 37],

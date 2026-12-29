@@ -6843,8 +6843,9 @@ pub const Runtime = struct {
         // Agent readiness is a Product lifecycle wake, not a Renderer wake.
         // Reconcile even when no Renderer is connected so background Runs can
         // request termination and Schedules can consume their terminal facts.
-        // A plan past its time runs in this wake, whatever became of its alarm.
-        // Not in every pass: a command to pause or delete it makes one first.
+        // A plan past its time runs in this wake, without waiting for its
+        // alarm. Not in every pass: a command to pause or delete it makes one
+        // first.
         const plan_overdue = self.schedule.alarmOverdue();
         if (plan_overdue) self.schedule.cancelTimer();
         self.syncLifecycleWithScheduleTimer(plan_overdue);
@@ -16684,14 +16685,15 @@ const TestScheduleAlarm = struct {
 };
 
 test "a plan runs on time whatever else wakes Product, and at the first wake after a sleep" {
-    for ([_]struct { while_waiting: enum { passes, model_output, nothing, sleep }, lead_ms: u64 }{
+    for ([_]struct { while_waiting: enum { passes, model_output, nothing, sleep }, lead_ms: u64, slept_ms: u64 = 0 }{
         .{ .while_waiting = .passes, .lead_ms = 5_300 },
         .{ .while_waiting = .model_output, .lead_ms = 5_300 },
         // Longer than one alarm: it is set again each time it rings early.
         .{ .while_waiting = .nothing, .lead_ms = 150_300 },
-        .{ .while_waiting = .sleep, .lead_ms = 40_300 },
+        .{ .while_waiting = .sleep, .lead_ms = 40_300, .slept_ms = 35_000 },
+        .{ .while_waiting = .sleep, .lead_ms = 40_300, .slept_ms = 20 * std.time.ms_per_min },
     }) |row| {
-        errdefer std.debug.print("{t}\n", .{row.while_waiting});
+        errdefer std.debug.print("{t}, slept {d} ms\n", .{ row.while_waiting, row.slept_ms });
         var fixture: MetaskScheduleFixture = undefined;
         try fixture.init();
         defer fixture.deinit();
@@ -16703,15 +16705,13 @@ test "a plan runs on time whatever else wakes Product, and at the first wake aft
         defer queue.deinit();
         queue.install(&fixture.control);
         defer fixture.control.agent_runtime.* = test_agent_port;
-        var expected_ms: u64 = 2_000_000;
         if (row.while_waiting == .sleep) {
             // The clock goes on without the alarm.
-            const slept_ms = 20 * std.time.ms_per_min;
-            alarm.now_ms += slept_ms;
-            alarm.rings_at_ms.? += slept_ms;
-            expected_ms = alarm.now_ms;
-            try fixture.control.drainAgentEvents();
+            alarm.now_ms += row.slept_ms;
+            alarm.rings_at_ms.? += row.slept_ms;
         }
+        const expected_ms = @max(2_000_000, alarm.now_ms);
+        if (row.while_waiting == .sleep) try fixture.control.drainAgentEvents();
         while (alarm.now_ms < expected_ms + 3_000) : (alarm.now_ms += 10) {
             if (alarm.rang()) fixture.control.onScheduledTaskTimer();
             switch (row.while_waiting) {
