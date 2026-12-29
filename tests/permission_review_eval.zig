@@ -5,7 +5,7 @@ const std = @import("std");
 const agent = @import("metawork_agent");
 const review = @import("permission_review");
 const network_trace = @import("permission_review_network_trace");
-const conversations = @import("permission_review_conversations.zig");
+const conversations = @import("support/permission_review_conversations.zig");
 const ProviderErrorType = enum { overloaded_error, rate_limit_error, authentication_error, invalid_request_error, permission_error, not_found_error, api_error, timeout_error, other };
 
 const Usage = @FieldType(review.Suggestion, "usage");
