@@ -228,6 +228,9 @@ const TASK_EXPORTS = [
   "OwnedMediaJobExecution",
   "MediaJobNote",
   "MediaJobDue",
+  // Control enumerates due jobs without consuming their retry turn; a Task
+  // callback would introduce another borrowed reentry path (G4).
+  "MediaJobCursor",
   "MediaCredentialGeneration",
   "MediaCredentials",
   "PendingInterruption",

@@ -107,10 +107,9 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     var durable_changed = task_sync.durable_changed or recovery.durable_changed;
     // What ended Runs were not given: Runs' callbacks noted it, and looks at it
     // came back.
-    if (@import("media_fetch.zig").sync(self)) {
-        changed = true;
-        durable_changed = true;
-    }
+    const media = @import("media_fetch.zig").sync(self);
+    changed = media.projection_changed or media.durable_changed or changed;
+    durable_changed = media.durable_changed or durable_changed;
     if (self.finalizeWorkspaceRemovalsNoFail()) {
         changed = true;
         durable_changed = true;
@@ -194,6 +193,7 @@ pub fn advanceTaskInputs(self: *Runtime) void {
     task_driver.drive(self);
     // A first Run admitted here asks for its title now, beside the Run.
     self.syncAutomaticTitleJobs();
+    self.flushDeferredMcpRetryNoFail();
 }
 
 pub fn reapTaskInputResources(self: *Runtime) void {

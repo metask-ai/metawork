@@ -4231,10 +4231,23 @@ function decodeRun(value: unknown, path: string): RunView {
 function decodeMediaJobs(value: unknown, path: string) {
   const item = object(value, path, ["video", "audio"]);
   const counts = (kind: "video" | "audio"): LeftMediaCounts => {
-    const left = object(item[kind], `${path}.${kind}`, ["making", "lost"]);
+    const left = object(item[kind], `${path}.${kind}`, [
+      "making",
+      "lost",
+      "waitingForWorkspace",
+      "savedWaitingForWorkspace",
+    ]);
     return {
       making: countValue(left.making, `${path}.${kind}.making`),
       lost: countValue(left.lost, `${path}.${kind}.lost`),
+      waitingForWorkspace: countValue(
+        left.waitingForWorkspace,
+        `${path}.${kind}.waitingForWorkspace`,
+      ),
+      savedWaitingForWorkspace: countValue(
+        left.savedWaitingForWorkspace,
+        `${path}.${kind}.savedWaitingForWorkspace`,
+      ),
     };
   };
   return { video: counts("video"), audio: counts("audio") };

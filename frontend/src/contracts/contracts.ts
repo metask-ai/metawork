@@ -1471,7 +1471,12 @@ export type RunView = {
 };
 /** How many files the gateway still makes for an ended turn, and how many
  * will not come. */
-export type LeftMediaCounts = { making: number; lost: number };
+export type LeftMediaCounts = {
+  making: number;
+  lost: number;
+  waitingForWorkspace: number;
+  savedWaitingForWorkspace: number;
+};
 export type ConversationContext = {
   /** What the Conversation takes up of its model's window; null while no
    * reading holds for the Conversation and the model the Task has now. */

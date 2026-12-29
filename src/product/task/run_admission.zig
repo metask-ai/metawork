@@ -260,6 +260,8 @@ pub fn prepareRun(
     job.* = .{
         .run = run_record,
         .task_id = task.durable.id,
+        .workspace_id = task.durable.workspace_id,
+        .log_sink = self.log_sink,
         .run_trace = effects.worker.run_trace,
         .lease = run_lease.take(),
         .checkpoint_lease = checkpoint_lease.take(),
@@ -343,6 +345,7 @@ fn rewindFor(self: *Runtime, task: *task_state.Task, access: *task_agent_session
         if (err == error.SessionNotIdle) return error.TaskBusy;
         // Core may have done it all the same.
         task.shared_tail = null;
+        task.shared_unconfirmed = null;
         if (task.runtime.attached()) |attached| attached.health = .session_poisoned;
         return err;
     };
@@ -954,6 +957,7 @@ pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edit
     // What is still read of the shared copy is of before. The binding cannot
     // tell: a turn that was never counted there leaves it as it is.
     task.shared_tail = null;
+    task.shared_unconfirmed = null;
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
         if (run.id == by_run_id or task_policy.runSuperseded(task, run)) continue;
@@ -962,6 +966,13 @@ pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edit
         if (recorded == position and run.id < edited_run_id and (run.coverage == .excluded or !task_policy.turnTakenIn(run))) continue;
         run.superseded_by_run_id = by_run_id;
         run.noteProjectionChange();
+        // Its outputs leave the visible conversation. Their process-local
+        // negative rename markers no longer have a record to describe.
+        for (run.outputs.items) |output| {
+            const id = std.fmt.bytesToHex(output.id, .lower);
+            if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id)) |index|
+                _ = task.settled_missing_output_ids.swapRemove(index);
+        }
         // The one explicit resend a retired message gets is offered in its own
         // turn's card, and this turn no longer has one. Nothing can reach that
         // text again, so it is released here instead of being held for a

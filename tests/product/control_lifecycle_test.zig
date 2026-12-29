@@ -13177,6 +13177,7 @@ test "a step in progress when the application went is still told after it starts
         var operation: [16]u8 = undefined;
         try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(task_id, lost, try std.fmt.bufPrint(&operation, "continue-{d}", .{round}), .{ .@"continue" = "Continue" })).outcome);
         try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"running\"");
+        try fake_core.run_input_received.wait();
         const account = try deliveredAccount();
         defer std.testing.allocator.free(account);
         try std.testing.expect(std.mem.indexOf(u8, account, expected) != null);
@@ -22533,6 +22534,11 @@ test "an explicit Run rebinds its Session and runs while the connectors' configu
             return current.input_submissions.items.len == 0;
         }
     }.began);
+    try c.waitUntil(runs + 1, struct {
+        fn ran(expected: usize) bool {
+            return RecoveryContract.counter("run_calls") >= expected;
+        }
+    }.ran);
     try std.testing.expectEqual(.apply, c.runtime.mcp_operation.phase);
     try std.testing.expectEqual(restores + 1, RecoveryContract.counter("checkpoint_restores"));
     try std.testing.expectEqual(runs + 1, RecoveryContract.counter("run_calls"));

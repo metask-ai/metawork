@@ -1024,6 +1024,9 @@ pub const Configuration = struct {
     /// How a Session's close gets its thread.
     close_threads: task_runtime.CloseThreads = .{},
     change_notifier: ChangeNotifier = .{},
+    /// Directory checks use the nonblocking Application wake relay. Their
+    /// revocation lock must never call the Host wake directly.
+    media_probe_notifier: ChangeNotifier = .{},
     directories: AppDirectories = .{},
     schedule_timer: ScheduleTimer = .{},
     system_time_zone: SystemTimeZone = .{},
@@ -2092,6 +2095,10 @@ pub const CleanupKeeps = struct {
 };
 
 pub const Runtime = struct {
+    pub fn renameScanDetached(self: *Runtime) bool {
+        return self.task_runtime.renameScanDetached(self.io);
+    }
+
     pub const testTask = if (builtin.is_test) TestSupport.findTask else struct {};
     pub const testTaskConst = if (builtin.is_test) TestSupport.findTaskConst else struct {};
     pub const testTaskSlots = if (builtin.is_test) TestSupport.taskSlots else struct {};
@@ -2145,6 +2152,7 @@ pub const Runtime = struct {
     skill_readers: [2]?struct { scope: SkillReadScope, security_epoch: u64, readable: bool = true, fingerprint: u64 = 0 } = @splat(null),
     skill_reader_versions: [2]u64 = @splat(0),
     change_notifier: ChangeNotifier,
+    media_probe_notifier: ChangeNotifier,
     run_notifier: RunNotifier,
     system_time_zone: SystemTimeZone = .{},
     /// The shared Sessions this process has, and giving them up.
@@ -2208,6 +2216,7 @@ pub const Runtime = struct {
     video_run_preparation: ?control_ports.MediaJobPreparation = null,
     audio_run_preparation: ?control_ports.MediaJobPreparation = null,
     media_fetch_preparation: ?control_ports.MediaFetchPreparation = null,
+    media_workspace_probe_preparation: ?control_ports.MediaWorkspaceProbePreparation = null,
     account_authorization: ?account_contract.AuthorizationQuery = null,
     /// Lends the signed-in account's picture to the thumbnail tier.
     account_avatar: ?account_contract.AvatarSource = null,
@@ -2486,6 +2495,7 @@ pub const Runtime = struct {
             .schedule = schedule,
             .skill = skill,
             .change_notifier = configuration.change_notifier,
+            .media_probe_notifier = configuration.media_probe_notifier,
             .scheduled_task_requests = .{ .allocator = allocator, .notifier = configuration.change_notifier },
             .memory_requests = .{ .allocator = allocator, .notifier = configuration.change_notifier },
             .system_time_zone = configuration.system_time_zone,
@@ -4342,6 +4352,7 @@ pub const Runtime = struct {
         // It would be shared, were it not for the history.
         if (!self.task_runtime.sharesSession(task_id) and self.newSharedRoot(permission) != null) self.task_runtime.noteNotShared(task_id);
         if (permission == .interactive) self.rememberTaskModelPreference(task_id);
+        _ = self.retryExhaustedMcpConnectionsQuiet();
         self.bumpRevision();
         return task_id;
     }
@@ -5012,7 +5023,9 @@ pub const Runtime = struct {
             return error.UnknownTask;
         const result = try task_driver.driveCommand(self, task_id, binding_epoch, &input);
         self.syncAutomaticTitleJobs();
-        return commandRunId(result);
+        const run_id = try commandRunId(result);
+        self.retryExhaustedMcpConnectionsNoFail();
+        return run_id;
     }
 
     /// What an explicit Run command reports: the Run, or why there is none.
@@ -5040,6 +5053,7 @@ pub const Runtime = struct {
             return result;
         };
         result.outcome = .accepted;
+        self.deferMcpExhaustedRetryAfterTaskAdmission(task_id);
         self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
@@ -5131,6 +5145,7 @@ pub const Runtime = struct {
             return result;
         };
         result.outcome = .accepted;
+        self.deferMcpExhaustedRetryAfterTaskAdmission(task_id);
         self.reapTaskInputResources();
         self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
@@ -5194,6 +5209,7 @@ pub const Runtime = struct {
             return result;
         };
         result.outcome = .accepted;
+        self.deferMcpExhaustedRetryAfterTaskAdmission(task_id);
         self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
@@ -5740,7 +5756,9 @@ pub const Runtime = struct {
     ) Error!u64 {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
-        return commandRunId(try task_driver.driveCommand(self, task_id, expected_binding_epoch, &input));
+        const run_id = try commandRunId(try task_driver.driveCommand(self, task_id, expected_binding_epoch, &input));
+        self.retryExhaustedMcpConnectionsNoFail();
+        return run_id;
     }
 
     pub const StagedTaskInput = struct {
@@ -6237,6 +6255,15 @@ pub const Runtime = struct {
     /// MetaWork came to the front, or went behind another application.
     pub fn setInFront(self: *Runtime, in_front: bool) void {
         shared_watch.setInFront(self, in_front);
+        const entering = in_front and !self.media_fetch.in_front;
+        self.media_fetch.in_front = in_front;
+        if (entering) media_fetch.onAttention(self, null);
+        if (in_front) self.retryExhaustedMcpConnectionsNoFail();
+    }
+
+    /// Opening a Task is already reported by its scoped snapshot request.
+    pub fn attendMediaWorkspace(self: *Runtime, task_id: u64) void {
+        media_fetch.onAttention(self, task_id);
     }
 
     /// The shared Session timer fired.
@@ -7580,6 +7607,27 @@ pub const Runtime = struct {
         if (self.shutting_down) return;
         if (self.mcp) |*runtime|
             if (runtime.recoverExpiredCatalog()) self.bumpRevision();
+    }
+
+    fn retryExhaustedMcpConnectionsQuiet(self: *Runtime) bool {
+        if (self.shutting_down) return false;
+        if (self.mcp) |*runtime| return runtime.retryExhaustedConnections();
+        return false;
+    }
+
+    fn retryExhaustedMcpConnectionsNoFail(self: *Runtime) void {
+        if (self.retryExhaustedMcpConnectionsQuiet()) self.bumpRevision();
+    }
+
+    fn deferMcpExhaustedRetryAfterTaskAdmission(self: *Runtime, task_id: u64) void {
+        if (self.shutting_down) return;
+        if (self.mcp) |*runtime| runtime.deferRetryAfterTaskAdmission(task_id);
+    }
+
+    pub fn flushDeferredMcpRetryNoFail(self: *Runtime) void {
+        if (self.shutting_down) return;
+        if (self.mcp) |*runtime|
+            if (runtime.flushDeferredRetry()) self.bumpRevision();
     }
 
     fn updateMcpRefreshDeadlineNoFail(self: *Runtime) void {
@@ -10300,6 +10348,10 @@ pub const Runtime = struct {
         self.media_fetch_preparation = preparation;
     }
 
+    pub fn setMediaWorkspaceProbePreparation(self: *Runtime, preparation: ?control_ports.MediaWorkspaceProbePreparation) void {
+        self.media_workspace_probe_preparation = preparation;
+    }
+
     pub fn setFileDeliveryPreparation(self: *Runtime, preparation: ?control_ports.FileDeliveryPreparation) void {
         self.file_delivery_preparation = preparation;
     }
@@ -11732,6 +11784,7 @@ fn initTestRuntimeWithLimits(control: *Runtime, limits: Limits, configuration: C
     // wires its own notifier.
     var counted = configuration;
     if (counted.change_notifier.wake == &noChangeNotification) counted.change_notifier = test_control_wakes.notifier();
+    if (counted.media_probe_notifier.wake == &noChangeNotification) counted.media_probe_notifier = test_control_wakes.notifier();
     control.* = try Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -29702,44 +29755,86 @@ test "a file is not added behind a write whose outcome is unknown, and is told s
 
 /// A Run's callbacks and the gateway behind Task 3, Run 7: what the Run noted
 /// of its videos, and what looking at one from outside the Run comes to.
+fn waitMediaTestEvent(event: *const std.Io.Event) !void {
+    for (0..5_000) |_| {
+        if (event.isSet()) return;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    return error.TestTimeout;
+}
+
+/// A completed directory probe needs another Control pass before it starts
+/// the fetch. Stop at the worker's gate, before any pass can admit its file.
+fn waitMediaTestEventDuringLifecycle(control: *Runtime, event: *const std.Io.Event) !void {
+    for (0..5_000) |_| {
+        control.syncLifecycle();
+        if (event.isSet()) return;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    return error.TestTimeout;
+}
+
 const MediaFetchHarness = struct {
-    const Answer = enum { pending, done, unreachable_gateway, unknown_job, failed, refused_file, unwritable, held, held_file };
+    const Answer = enum { pending, done, unreachable_gateway, unknown_job, failed, refused_file, unwritable, temp_file_missing, held, held_query, held_file };
+    const Workspace = enum(u8) { present, missing, blocked, replaced_by_file, held };
 
     main_thread_id: std.Thread.Id,
+    workspace_id: u64 = 1,
     answer: Answer = .pending,
+    pending_id: ?[]const u8 = null,
     now_ms: u64 = 1_000,
     unix_ms: u64 = 1_800_000_000_000,
     signed_in: bool = true,
+    workspace: std.atomic.Value(Workspace) = .init(.present),
+    probes: std.atomic.Value(usize) = .init(0),
+    probes_prepared: std.atomic.Value(usize) = .init(0),
+    probes_done: std.atomic.Value(usize) = .init(0),
     generation: u64 = 1,
     notes: std.ArrayList(product_task.MediaJobNote) = .empty,
     notes_taken: usize = 0,
     submissions: std.atomic.Value(usize) = .init(0),
     queries: std.atomic.Value(usize) = .init(0),
     downloads: std.atomic.Value(usize) = .init(0),
+    saved_files: std.atomic.Value(usize) = .init(0),
+    last_job_mutex: std.Io.Mutex = .init,
     last_job: [32]u8 = @splat(0),
     cancelled: std.atomic.Value(bool) = .init(false),
     entered: std.Io.Event = .unset,
     release: std.Io.Event = .unset,
     released: usize = 0,
     armed: usize = 0,
+    last_armed_ms: u64 = 0,
+    cancelled_timers: usize = 0,
     /// The user deleted what the Run saved.
     file_gone: bool = false,
+    hold_inspect_once: std.atomic.Value(bool) = .init(false),
+    inspect_entered: std.Io.Event = .unset,
+    inspect_release: std.Io.Event = .unset,
 
     fn deinit(self: *MediaFetchHarness) void {
+        // Detached probes may finish releasing their test context after
+        // Control has consumed the result. Keep the harness alive until then.
+        for (0..5_000) |_| {
+            if (self.probes_done.load(.acquire) == self.probes_prepared.load(.acquire)) break;
+            std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch unreachable;
+        }
+        std.debug.assert(self.probes_done.load(.acquire) == self.probes_prepared.load(.acquire));
         self.notes.deinit(std.testing.allocator);
     }
 
     fn configuration(self: *MediaFetchHarness, history: *TestTaskPersistence, restored: ?[]const u8) Configuration {
         return .{
             .change_notifier = test_control_wakes.notifier(),
+            .media_probe_notifier = test_control_wakes.notifier(),
             .task_persistence = history.capability(restored),
             .run_clock = .{ .context = self, .now_ms_fn = now, .now_unix_ms_fn = unixNow },
-            .media_fetch_timer = .{ .context = self, .enabled = true, .arm_after = arm },
+            .media_fetch_timer = .{ .context = self, .enabled = true, .arm_after = arm, .cancel = cancelTimer },
         };
     }
 
     fn bind(self: *MediaFetchHarness, control: *Runtime) void {
         control.setMediaFetchPreparation(.{ .context = self, .prepare_fn = prepare });
+        control.setMediaWorkspaceProbePreparation(.{ .context = self, .prepare_fn = prepareProbe });
         control.setFileDeliveryPreparation(.{ .context = self, .prepare_fn = prepareDelivery });
     }
 
@@ -29777,11 +29872,25 @@ const MediaFetchHarness = struct {
 
     /// Passes until no look is under way.
     fn settle(_: *MediaFetchHarness, control: *Runtime) !void {
-        var wait = beginTestControlWait(control);
-        while (true) : (try wait.next()) {
+        for (0..5_000) |_| {
             control.syncLifecycle();
-            if (std.mem.allEqual(?*media_fetch.Jobs.Job, &control.media_fetch.jobs.jobs, null)) return;
+            const probe_idle = std.mem.allEqual(?*media_fetch.Probe, &control.media_fetch.probes, null);
+            if (probe_idle and std.mem.allEqual(?*media_fetch.Jobs.Job, &control.media_fetch.jobs.jobs, null)) return;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
+        return error.TestTimeout;
+    }
+
+    fn waitEntered(self: *MediaFetchHarness, control: *Runtime) !void {
+        for (0..5_000) |_| {
+            control.syncLifecycle();
+            if (!std.mem.allEqual(?*media_fetch.Jobs.Job, &control.media_fetch.jobs.jobs, null)) {
+                try waitMediaTestEvent(&self.entered);
+                return;
+            }
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestTimeout;
     }
 
     /// The timer, `after_ms` later.
@@ -29806,9 +29915,14 @@ const MediaFetchHarness = struct {
 
     fn arm(context: ?*anyopaque, delay_ms: u64) bool {
         const self: *MediaFetchHarness = @ptrCast(@alignCast(context.?));
-        std.debug.assert(delay_ms == 30_000);
+        std.debug.assert(delay_ms == 30_000 or delay_ms == 600_000);
         self.armed += 1;
+        self.last_armed_ms = delay_ms;
         return true;
+    }
+
+    fn cancelTimer(context: ?*anyopaque) void {
+        @as(*MediaFetchHarness, @ptrCast(@alignCast(context.?))).cancelled_timers += 1;
     }
 
     fn takeNote(context: *anyopaque) ?product_task.MediaJobNote {
@@ -29820,7 +29934,7 @@ const MediaFetchHarness = struct {
 
     fn prepare(context: *anyopaque, kind: lifecycle.MediaJobKind, authority: product_workspace.TaskAuthority) ?control_ports.MediaFetch {
         const self: *MediaFetchHarness = @ptrCast(@alignCast(context));
-        std.debug.assert(std.Thread.getCurrentId() == self.main_thread_id and kind == .video and authority.id == 1);
+        std.debug.assert(std.Thread.getCurrentId() == self.main_thread_id and kind == .video and authority.id == self.workspace_id);
         if (!self.signed_in) return null;
         return .{
             .input = .{
@@ -29836,7 +29950,37 @@ const MediaFetchHarness = struct {
         };
     }
 
+    fn prepareProbe(context: *anyopaque, authority: product_workspace.TaskAuthority) ?control_ports.MediaWorkspaceProbe {
+        const self: *MediaFetchHarness = @ptrCast(@alignCast(context));
+        std.debug.assert(std.Thread.getCurrentId() == self.main_thread_id and authority.id == self.workspace_id);
+        _ = self.probes_prepared.fetchAdd(1, .acq_rel);
+        return .{ .context = self, .check_fn = checkWorkspace, .release_fn = releaseProbe };
+    }
+
+    fn checkWorkspace(context: *anyopaque) control_ports.MediaWorkspaceState {
+        const self: *MediaFetchHarness = @ptrCast(@alignCast(context));
+        std.debug.assert(std.Thread.getCurrentId() != self.main_thread_id);
+        _ = self.probes.fetchAdd(1, .acq_rel);
+        const state = self.workspace.load(.acquire);
+        if (state == .held) {
+            self.entered.set(std.testing.io);
+            self.release.waitUncancelable(std.testing.io);
+        }
+        return switch (state) {
+            .present => .ready,
+            .missing => .missing,
+            .blocked => .unknown,
+            .replaced_by_file => .unwritable,
+            .held => .unknown,
+        };
+    }
+
     fn releaseNothing(_: *anyopaque) void {}
+
+    fn releaseProbe(context: *anyopaque) void {
+        const self: *MediaFetchHarness = @ptrCast(@alignCast(context));
+        _ = self.probes_done.fetchAdd(1, .acq_rel);
+    }
 
     fn releaseFetch(context: *anyopaque) void {
         @as(*MediaFetchHarness, @ptrCast(@alignCast(context))).released += 1;
@@ -29869,14 +30013,22 @@ const MediaFetchHarness = struct {
         const stream = request.stream orelse {
             _ = self.queries.fetchAdd(1, .acq_rel);
             const id = request.url["https://video.example.test/v1/videos/".len..];
+            self.last_job_mutex.lockUncancelable(std.testing.io);
             @memcpy(self.last_job[0..id.len], id);
-            const status: []const u8 = switch (self.answer) {
+            self.last_job_mutex.unlock(std.testing.io);
+            const answer: Answer = if (self.pending_id) |pending_id| if (std.mem.eql(u8, pending_id, id)) .pending else self.answer else self.answer;
+            const status: []const u8 = switch (answer) {
                 .unreachable_gateway => return error.ConnectFailed,
                 .unknown_job => return .{ .status = 404, .body = "" },
                 .held => return self.hold(cancellation),
+                .held_query => held: {
+                    self.entered.set(std.testing.io);
+                    self.release.waitUncancelable(std.testing.io);
+                    break :held "completed";
+                },
                 .pending => "in_progress",
                 .failed => "failed",
-                .done, .refused_file, .unwritable, .held_file => "completed",
+                .done, .refused_file, .unwritable, .temp_file_missing, .held_file => "completed",
             };
             const body = std.fmt.bufPrint(buffer, "{{\"id\":\"{s}\",\"status\":\"{s}\"}}", .{ id, status }) catch return error.ResponseTooLarge;
             return .{ .status = 200, .body = body };
@@ -29890,14 +30042,15 @@ const MediaFetchHarness = struct {
 
     fn save(context: *anyopaque, _: *const lifecycle.MediaJobId, _: ?*std.Io.Reader, _: ?u64, _: *const lifecycle.http_transport.Cancellation) lifecycle.MediaJobOutcome {
         const self: *MediaFetchHarness = @ptrCast(@alignCast(context));
-        if (self.answer == .unwritable) return .{ .failed = .{ .output_failed = .filesystem } };
+        if (self.answer == .unwritable or self.answer == .temp_file_missing or self.workspace.load(.acquire) == .replaced_by_file) return .{ .failed = .{ .output_failed = .filesystem } };
         if (self.answer == .held_file) {
             // Saved already when its Run stops wanting it.
             self.entered.set(std.testing.io);
             self.release.waitUncancelable(std.testing.io);
         }
         var path: [64]u8 = undefined;
-        const name = std.fmt.bufPrint(&path, "generated-videos/video-{d}.mp4", .{self.downloads.load(.acquire)}) catch unreachable;
+        const saved_number = self.saved_files.fetchAdd(1, .acq_rel) + 1;
+        const name = std.fmt.bufPrint(&path, "generated-videos/video-{d}.mp4", .{saved_number}) catch unreachable;
         return .{ .saved = lifecycle.MediaJobReceipt.init(name, 28) catch unreachable };
     }
 
@@ -29907,7 +30060,12 @@ const MediaFetchHarness = struct {
 
     fn inspect(context: *anyopaque, path: []const u8, _: *const std.atomic.Value(bool)) lifecycle.FileDeliveryInspection {
         std.debug.assert(std.mem.startsWith(u8, path, "generated-videos/video-"));
-        if (@as(*MediaFetchHarness, @ptrCast(@alignCast(context))).file_gone) return .{ .failed = .missing };
+        const self: *MediaFetchHarness = @ptrCast(@alignCast(context));
+        if (self.hold_inspect_once.swap(false, .acq_rel)) {
+            self.inspect_entered.set(std.testing.io);
+            self.inspect_release.waitUncancelable(std.testing.io);
+        }
+        if (self.workspace.load(.acquire) == .missing or self.file_gone) return .{ .failed = .missing };
         return .{ .verified = .{ .size_bytes = 28, .sha256 = @splat(8), .kind = .video, .modified_ns = 0 } };
     }
 
@@ -29919,8 +30077,10 @@ const MediaFetchHarness = struct {
     }
 };
 
-const making_one_video = "\"mediaJobs\":{\"video\":{\"making\":1,\"lost\":0},\"audio\":{\"making\":0,\"lost\":0}}";
-const lost_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"lost\":1},\"audio\":{\"making\":0,\"lost\":0}}";
+const making_one_video = "\"mediaJobs\":{\"video\":{\"making\":1,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
+const missing_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":1,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
+const saved_missing_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":1},\"audio\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
+const lost_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"lost\":1,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
 
 test "media fetch: a Run that ended without one of its videos gets it later, once, at the end of its reply" {
     var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
@@ -29944,7 +30104,10 @@ test "media fetch: a Run that ended without one of its videos gets it later, onc
     try harness.finish(&control);
     try harness.settle(&control);
     try std.testing.expectEqual([3]usize{ 0, 1, 0 }, harness.requests());
-    try std.testing.expectEqualStrings("video_two", std.mem.sliceTo(&harness.last_job, 0));
+    harness.last_job_mutex.lockUncancelable(std.testing.io);
+    const last_job = harness.last_job;
+    harness.last_job_mutex.unlock(std.testing.io);
+    try std.testing.expectEqualStrings("video_two", std.mem.sliceTo(&last_job, 0));
     try std.testing.expectEqual(@as(usize, 1), harness.armed);
     try MediaFetchHarness.expectView(&control, making_one_video);
     try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_one") == null);
@@ -29972,6 +30135,687 @@ test "media fetch: a Run that ended without one of its videos gets it later, onc
     try std.testing.expectEqual(armed, harness.armed);
     try std.testing.expectEqual([3]usize{ 0, 2, 1 }, harness.requests());
     try std.testing.expectEqual(harness.requests()[1], harness.released);
+}
+
+test "media fetch: missing Workspace waits without a query or download, then saves once when it returns" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done };
+    defer harness.deinit();
+    harness.workspace.store(.missing, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    try harness.settle(&control);
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    try std.testing.expectEqual(@as(usize, 1), run.media_jobs.items.len);
+    try std.testing.expect(!run.media_jobs.items[0].lost);
+    try MediaFetchHarness.expectView(&control, missing_one_video);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_one") != null);
+    for (0..10) |_| try harness.tick(&control, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    try std.testing.expect(harness.probes.load(.acquire) <= 11);
+    harness.workspace.store(.present, .release);
+    try harness.tick(&control, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 1, 1 }, harness.requests());
+    try std.testing.expectEqual(@as(usize, 0), run.media_jobs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    try std.testing.expect(harness.cancelled_timers > 0);
+    try harness.tick(&control, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 1, 1 }, harness.requests());
+}
+
+test "media fetch: media of one absent Workspace share one directory probe per interval" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done };
+    defer harness.deinit();
+    harness.workspace.store(.missing, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.submitted("video_two");
+    try harness.finish(&control);
+    try harness.settle(&control);
+    for (0..10) |_| try harness.tick(&control, 30_000);
+    try std.testing.expect(harness.probes.load(.acquire) <= 11);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    try std.testing.expectEqual(@as(usize, 2), run.media_jobs.items.len);
+    for (run.media_jobs.items) |job| try std.testing.expect(!job.lost);
+}
+
+test "media fetch: one root check lets the second ready video pass a still-making first video" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done, .pending_id = "video_one" };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.submitted("video_two");
+    try harness.finish(&control);
+    try harness.settle(&control);
+    try std.testing.expectEqual([3]usize{ 0, 2, 1 }, harness.requests());
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), run.media_jobs.items.len);
+    try std.testing.expectEqualStrings("video_one", run.media_jobs.items[0].id.view());
+    try std.testing.expectEqual(@as(usize, 1), harness.probes.load(.acquire));
+}
+
+test "media fetch: fifth ready video starts as soon as a download place opens" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .held_file };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    defer harness.release.set(std.testing.io);
+    try harness.start(&control);
+    for ([_][]const u8{ "video_one", "video_two", "video_three", "video_four", "video_five" }) |id| try harness.submitted(id);
+    try harness.finish(&control);
+    for (0..5_000) |_| {
+        control.syncLifecycle();
+        if (harness.downloads.load(.acquire) == 4) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestTimeout;
+    try std.testing.expectEqual([3]usize{ 0, 4, 4 }, harness.requests());
+    try std.testing.expectEqual(@as(usize, 1), harness.probes.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 5), control.testTask(3).?.durable.runs[0].?.media_jobs.items.len);
+    harness.release.set(std.testing.io);
+    try harness.settle(&control);
+    try std.testing.expectEqual([3]usize{ 0, 5, 5 }, harness.requests());
+    try std.testing.expectEqual(@as(usize, 5), control.testTask(3).?.durable.runs[0].?.outputs.items.len);
+}
+
+test "media fetch: missing Workspace still expires at 24 hours and a file in its place fails normally" {
+    for ([_]MediaFetchHarness.Workspace{ .missing, .replaced_by_file }) |state| {
+        var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done };
+        defer harness.deinit();
+        harness.workspace.store(state, .release);
+        var storage: [256 * 1024]u8 = undefined;
+        var history = TestTaskPersistence{ .storage = &storage };
+        var control = try testRuntimeWith(harness.configuration(&history, null));
+        defer control.deinit();
+        try harness.start(&control);
+        try harness.submitted("video_one");
+        try harness.finish(&control);
+        try harness.settle(&control);
+        const run = &control.testTask(3).?.durable.runs[0].?;
+        try std.testing.expectEqual([3]usize{ 0, @intFromBool(state == .replaced_by_file), @intFromBool(state == .replaced_by_file) }, harness.requests());
+        try std.testing.expectEqual(state == .replaced_by_file, run.media_jobs.items[0].lost);
+        if (state == .missing) {
+            try harness.tick(&control, 24 * std.time.ms_per_hour - 1);
+            try std.testing.expect(!run.media_jobs.items[0].lost);
+            try harness.tick(&control, 1);
+            try std.testing.expect(run.media_jobs.items[0].lost);
+        }
+        harness.workspace.store(.present, .release);
+        try harness.tick(&control, 30_000);
+        try std.testing.expectEqual([3]usize{ 0, @intFromBool(state == .replaced_by_file), @intFromBool(state == .replaced_by_file) }, harness.requests());
+        try MediaFetchHarness.expectView(&control, lost_one_video);
+    }
+}
+
+test "media fetch: a previously saved file waits past 24 hours while this process stays open" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .signed_in = false };
+    defer harness.deinit();
+    harness.workspace.store(.missing, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.saved("video_one", "generated-videos/video-7.mp4");
+    try harness.finish(&control);
+    try harness.settle(&control);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    try std.testing.expect(!control.testTask(3).?.durable.runs[0].?.media_jobs.items[0].lost);
+    try MediaFetchHarness.expectView(&control, saved_missing_one_video);
+    try harness.tick(&control, 24 * std.time.ms_per_hour);
+    try std.testing.expect(!control.testTask(3).?.durable.runs[0].?.media_jobs.items[0].lost);
+    try std.testing.expectEqual(@as(u64, 600_000), harness.last_armed_ms);
+    harness.workspace.store(.present, .release);
+    try harness.tick(&control, 600_000);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    try MediaFetchHarness.expectView(&control, null);
+    try std.testing.expectEqual(@as(usize, 1), control.testTask(3).?.durable.runs[0].?.outputs.items.len);
+}
+
+test "media fetch: a saved file missing when its Workspace returns is lost once" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .signed_in = false, .file_gone = true };
+    defer harness.deinit();
+    harness.workspace.store(.missing, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.saved("video_one", "generated-videos/video-7.mp4");
+    try harness.finish(&control);
+    try harness.settle(&control);
+    try MediaFetchHarness.expectView(&control, saved_missing_one_video);
+    harness.now_ms += 24 * std.time.ms_per_hour;
+    harness.unix_ms += 24 * std.time.ms_per_hour;
+    harness.workspace.store(.present, .release);
+    try harness.tick(&control, 600_000);
+    try MediaFetchHarness.expectView(&control, lost_one_video);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    const probes = harness.probes.load(.acquire);
+    try harness.tick(&control, 600_000);
+    try std.testing.expectEqual(probes, harness.probes.load(.acquire));
+}
+
+test "media fetch: a root moved after its check keeps a downloaded or already saved file" {
+    for ([_]bool{ false, true }) |already_saved| {
+        var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done, .signed_in = !already_saved, .hold_inspect_once = .init(true) };
+        defer harness.deinit();
+        var storage: [256 * 1024]u8 = undefined;
+        var history = TestTaskPersistence{ .storage = &storage };
+        var control = try testRuntimeWith(harness.configuration(&history, null));
+        defer control.deinit();
+        defer harness.inspect_release.set(std.testing.io);
+        try harness.start(&control);
+        try harness.submitted("video_one");
+        if (already_saved) try harness.saved("video_one", "generated-videos/video-already-saved.mp4");
+        try harness.finish(&control);
+        try waitMediaTestEventDuringLifecycle(&control, &harness.inspect_entered);
+        harness.workspace.store(.missing, .release);
+        harness.inspect_release.set(std.testing.io);
+        try harness.settle(&control);
+        try MediaFetchHarness.expectView(&control, saved_missing_one_video);
+        try std.testing.expectEqual([3]usize{ 0, @intFromBool(!already_saved), @intFromBool(!already_saved) }, harness.requests());
+        harness.workspace.store(.present, .release);
+        try harness.tick(&control, 30_000);
+        try MediaFetchHarness.expectView(&control, null);
+        try std.testing.expectEqual(@as(usize, 1), control.testTask(3).?.durable.runs[0].?.outputs.items.len);
+        try std.testing.expectEqual([3]usize{ 0, @intFromBool(!already_saved), @intFromBool(!already_saved) }, harness.requests());
+    }
+}
+
+test "media fetch: an absent file under an existing root still ends as lost" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .signed_in = false, .file_gone = true };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.saved("video_one", "generated-videos/video-already-saved.mp4");
+    try harness.finish(&control);
+    try harness.settle(&control);
+    try MediaFetchHarness.expectView(&control, lost_one_video);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    try std.testing.expectEqual(@as(usize, 2), harness.probes.load(.acquire));
+}
+
+test "media fetch: a saved path is memory-only, so restart within 24 hours fetches one output" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done };
+    defer harness.deinit();
+    harness.workspace.store(.missing, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    {
+        var control = try testRuntimeWith(harness.configuration(&history, null));
+        defer control.deinit();
+        try harness.start(&control);
+        try harness.submitted("video_one");
+        try harness.saved("video_one", "generated-videos/video-already-saved.mp4");
+        try harness.finish(&control);
+        try harness.settle(&control);
+        try settleTestHistoryWriter(&control);
+    }
+    const saved = try std.testing.allocator.dupe(u8, storage[0..history.len]);
+    defer std.testing.allocator.free(saved);
+    var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), harness.configuration(&history, saved));
+    defer restored.deinit();
+    product_workspace.testing.setAuthorization(&restored.workspace, 1, .available);
+    harness.workspace.store(.present, .release);
+    harness.bind(&restored);
+    try harness.settle(&restored);
+    try std.testing.expectEqual([3]usize{ 0, 1, 1 }, harness.requests());
+    const run = &restored.testTask(3).?.durable.runs[0].?;
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), run.media_jobs.items.len);
+}
+
+test "media fetch: a saved path is forgotten at restart and the job expires after 24 hours" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done };
+    defer harness.deinit();
+    harness.workspace.store(.missing, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    {
+        var control = try testRuntimeWith(harness.configuration(&history, null));
+        defer control.deinit();
+        try harness.start(&control);
+        try harness.submitted("video_one");
+        try harness.saved("video_one", "generated-videos/video-already-saved.mp4");
+        try harness.finish(&control);
+        try harness.settle(&control);
+        try settleTestHistoryWriter(&control);
+    }
+    const saved = try std.testing.allocator.dupe(u8, storage[0..history.len]);
+    defer std.testing.allocator.free(saved);
+    harness.unix_ms += 24 * std.time.ms_per_hour;
+    var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), harness.configuration(&history, saved));
+    defer restored.deinit();
+    product_workspace.testing.setAuthorization(&restored.workspace, 1, .available);
+    harness.workspace.store(.present, .release);
+    harness.bind(&restored);
+    try harness.settle(&restored);
+    try MediaFetchHarness.expectView(&restored, lost_one_video);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+}
+
+test "media fetch: an unwritable probe cannot settle a video before the gateway finishes" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .pending };
+    defer harness.deinit();
+    harness.workspace.store(.replaced_by_file, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    try harness.settle(&control);
+    try MediaFetchHarness.expectView(&control, making_one_video);
+    try std.testing.expectEqual([3]usize{ 0, 1, 0 }, harness.requests());
+    harness.workspace.store(.present, .release);
+    harness.answer = .done;
+    try harness.tick(&control, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 2, 1 }, harness.requests());
+    try MediaFetchHarness.expectView(&control, null);
+}
+
+test "media fetch: only a definite missing root changes the waiting tile" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done };
+    defer harness.deinit();
+    harness.workspace.store(.blocked, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    try harness.settle(&control);
+    try MediaFetchHarness.expectView(&control, making_one_video);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    harness.workspace.store(.missing, .release);
+    try harness.tick(&control, 30_000);
+    try MediaFetchHarness.expectView(&control, missing_one_video);
+    harness.workspace.store(.present, .release);
+    try harness.tick(&control, 30_000);
+    try MediaFetchHarness.expectView(&control, null);
+    try std.testing.expectEqual([3]usize{ 0, 1, 1 }, harness.requests());
+}
+
+test "media fetch: foreground and Task opening retry only a known missing root after five seconds" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done };
+    defer harness.deinit();
+    harness.workspace.store(.missing, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    try harness.settle(&control);
+    const probes = harness.probes.load(.acquire);
+    control.setInFront(true);
+    control.attendMediaWorkspace(3);
+    try std.testing.expectEqual(probes, harness.probes.load(.acquire));
+    harness.now_ms += 5_000;
+    harness.unix_ms += 5_000;
+    control.attendMediaWorkspace(3);
+    try harness.settle(&control);
+    try std.testing.expectEqual(probes + 1, harness.probes.load(.acquire));
+    control.attendMediaWorkspace(3);
+    try std.testing.expectEqual(probes + 1, harness.probes.load(.acquire));
+    control.setInFront(false);
+    harness.now_ms += 5_000;
+    harness.unix_ms += 5_000;
+    harness.workspace.store(.present, .release);
+    control.setInFront(true);
+    try harness.settle(&control);
+    try std.testing.expectEqual([3]usize{ 0, 1, 1 }, harness.requests());
+}
+
+test "media fetch: a retrieval downloading before 24 hours finishes and registers" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .held_file };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    defer harness.release.set(std.testing.io);
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    try harness.waitEntered(&control);
+    harness.unix_ms += 24 * std.time.ms_per_hour;
+    control.onMediaFetchTimer();
+    try std.testing.expect(!control.testTask(3).?.durable.runs[0].?.media_jobs.items[0].lost);
+    harness.release.set(std.testing.io);
+    try harness.settle(&control);
+    try std.testing.expectEqual([3]usize{ 0, 1, 1 }, harness.requests());
+    try std.testing.expectEqual(@as(usize, 1), control.testTask(3).?.durable.runs[0].?.outputs.items.len);
+    try MediaFetchHarness.expectView(&control, null);
+}
+
+test "media fetch: a retrieval querying before 24 hours may finish and register" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .held_query };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    defer harness.release.set(std.testing.io);
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    try harness.waitEntered(&control);
+    harness.unix_ms += 24 * std.time.ms_per_hour;
+    control.onMediaFetchTimer();
+    try std.testing.expect(!control.testTask(3).?.durable.runs[0].?.media_jobs.items[0].lost);
+    harness.release.set(std.testing.io);
+    try harness.settle(&control);
+    try std.testing.expectEqual([3]usize{ 0, 1, 1 }, harness.requests());
+    try std.testing.expectEqual(@as(usize, 1), control.testTask(3).?.durable.runs[0].?.outputs.items.len);
+}
+
+test "media fetch: a historical lost job is never reopened when its Workspace returns" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done };
+    defer harness.deinit();
+    harness.workspace.store(.missing, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    {
+        var control = try testRuntimeWith(harness.configuration(&history, null));
+        defer control.deinit();
+        try harness.start(&control);
+        try harness.submitted("video_one");
+        try harness.finish(&control);
+        try harness.settle(&control);
+        try harness.tick(&control, 24 * std.time.ms_per_hour);
+        try std.testing.expect(control.testTask(3).?.durable.runs[0].?.media_jobs.items[0].lost);
+        try settleTestHistoryWriter(&control);
+    }
+    const saved = try std.testing.allocator.dupe(u8, storage[0..history.len]);
+    defer std.testing.allocator.free(saved);
+    var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), harness.configuration(&history, saved));
+    defer restored.deinit();
+    product_workspace.testing.setAuthorization(&restored.workspace, 1, .available);
+    harness.workspace.store(.present, .release);
+    harness.bind(&restored);
+    try harness.settle(&restored);
+    try harness.tick(&restored, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    try std.testing.expect(restored.testTask(3).?.durable.runs[0].?.media_jobs.items[0].lost);
+}
+
+test "media fetch: missing Workspace survives restart and archive" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done };
+    defer harness.deinit();
+    harness.workspace.store(.missing, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    {
+        var control = try testRuntimeWith(harness.configuration(&history, null));
+        defer control.deinit();
+        try harness.start(&control);
+        try harness.submitted("video_one");
+        try harness.finish(&control);
+        try harness.settle(&control);
+        try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    }
+    const saved = try std.testing.allocator.dupe(u8, storage[0..history.len]);
+    defer std.testing.allocator.free(saved);
+    var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), harness.configuration(&history, saved));
+    defer restored.deinit();
+    product_workspace.testing.setAuthorization(&restored.workspace, 1, .available);
+    harness.bind(&restored);
+    try harness.settle(&restored);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    try restored.setTaskArchived(3, true);
+    harness.workspace.store(.present, .release);
+    try harness.tick(&restored, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 1, 1 }, harness.requests());
+}
+
+test "media fetch: deleting a Task while its Workspace is absent cannot download later" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done };
+    defer harness.deinit();
+    harness.workspace.store(.missing, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    try harness.settle(&control);
+    detachTaskForTest(&control, control.testTask(3).?);
+    try control.deleteTask(3);
+    control.syncLifecycle();
+    try std.testing.expect(harness.cancelled_timers > 0);
+    harness.workspace.store(.present, .release);
+    try harness.tick(&control, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+}
+
+test "media fetch: shutdown never joins a stuck Workspace probe" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .held };
+    defer harness.deinit();
+    harness.workspace.store(.held, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    defer harness.release.set(std.testing.io);
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    try waitMediaTestEventDuringLifecycle(&control, &harness.entered);
+    harness.unix_ms += 24 * std.time.ms_per_hour;
+    control.onMediaFetchTimer();
+    try std.testing.expect(control.testTask(3).?.durable.runs[0].?.media_jobs.items[0].lost);
+    control.shutdownExecutor();
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    try std.testing.expectEqual(@as(usize, 1), control.testTask(3).?.durable.runs[0].?.media_jobs.items.len);
+    harness.release.set(std.testing.io);
+    for (0..5_000) |_| {
+        if (harness.probes_done.load(.acquire) == 1) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestTimeout;
+}
+
+test "media fetch: probe revocation does not wait for a Host wake lock" {
+    const Host = struct {
+        mutex: std.Io.Mutex = .init,
+        held: std.Io.Event = .unset,
+        shutdown_started: std.Io.Event = .unset,
+        direct_entered: std.Io.Event = .unset,
+        relay_called: std.Io.Event = .unset,
+        shutdown_done: std.atomic.Value(bool) = .init(false),
+        done_before_unlock: bool = false,
+
+        fn hold(self: *@This()) void {
+            self.mutex.lockUncancelable(std.testing.io);
+            self.held.set(std.testing.io);
+            self.shutdown_started.waitUncancelable(std.testing.io);
+            // Correct shutdown releases us immediately. A blocked direct
+            // Host callback uses the five-second escape hatch instead.
+            for (0..5_000) |_| {
+                if (self.shutdown_done.load(.acquire)) break;
+                std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch unreachable;
+            }
+            self.done_before_unlock = self.shutdown_done.load(.acquire);
+            self.mutex.unlock(std.testing.io);
+        }
+
+        fn direct(context: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.direct_entered.set(std.testing.io);
+            self.mutex.lockUncancelable(std.testing.io);
+            self.mutex.unlock(std.testing.io);
+            return true;
+        }
+
+        fn relay(context: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.relay_called.set(std.testing.io);
+            return true;
+        }
+    };
+    var host: Host = .{};
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    defer harness.deinit();
+    harness.workspace.store(.held, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var configuration = harness.configuration(&history, null);
+    configuration.change_notifier = .{ .context = &host, .wake = Host.direct };
+    configuration.media_probe_notifier = .{ .context = &host, .wake = Host.relay };
+    var control = try testRuntimeWith(configuration);
+    defer control.deinit();
+    defer harness.release.set(std.testing.io);
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    try waitMediaTestEventDuringLifecycle(&control, &harness.entered);
+    host.direct_entered.reset();
+    const holder = try std.Thread.spawn(.{}, Host.hold, .{&host});
+    var holder_joined = false;
+    defer {
+        if (!holder_joined) {
+            host.shutdown_started.set(std.testing.io);
+            holder.join();
+        }
+    }
+    try waitMediaTestEvent(&host.held);
+    harness.release.set(std.testing.io);
+    for (0..5_000) |_| {
+        if (host.relay_called.isSet() or host.direct_entered.isSet()) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestTimeout;
+    host.shutdown_started.set(std.testing.io);
+    media_fetch.shutdown(&control);
+    host.shutdown_done.store(true, .release);
+    holder.join();
+    holder_joined = true;
+    try std.testing.expect(host.done_before_unlock);
+    try std.testing.expect(host.relay_called.isSet());
+    try std.testing.expect(!host.direct_entered.isSet());
+}
+
+test "media fetch: a completed Workspace probe wakes Control without waiting for its timer" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    defer harness.deinit();
+    harness.workspace.store(.held, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    defer harness.release.set(std.testing.io);
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    try waitMediaTestEventDuringLifecycle(&control, &harness.entered);
+    const armed = harness.armed;
+    var wait = beginTestControlWait(&control);
+    harness.release.set(std.testing.io);
+    try wait.next();
+    control.syncLifecycle();
+    try harness.settle(&control);
+    try std.testing.expectEqual(armed, harness.armed);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+}
+
+test "media fetch: a permanently stuck volume has a bounded number of probe threads" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .held };
+    defer harness.deinit();
+    harness.workspace.store(.held, .release);
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    defer harness.release.set(std.testing.io);
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    try waitMediaTestEventDuringLifecycle(&control, &harness.entered);
+    for (0..12) |_| {
+        harness.now_ms += 35_000;
+        harness.unix_ms += 35_000;
+        control.onMediaFetchTimer();
+    }
+    try std.testing.expectEqual(@as(usize, 1), harness.probes.load(.acquire));
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    control.shutdownExecutor();
+    harness.release.set(std.testing.io);
+    for (0..5_000) |_| {
+        if (harness.probes_done.load(.acquire) == harness.probes.load(.acquire)) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestTimeout;
+}
+
+test "media fetch: two Workspaces each serve later videos while another is still pending" {
+    var stuck: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done, .pending_id = "video_one" };
+    defer stuck.deinit();
+    stuck.workspace.store(.held, .release);
+    var first_storage: [256 * 1024]u8 = undefined;
+    var first_history = TestTaskPersistence{ .storage = &first_storage };
+    var first = try testRuntimeWith(stuck.configuration(&first_history, null));
+    defer first.deinit();
+    defer stuck.release.set(std.testing.io);
+    try stuck.start(&first);
+    try stuck.submitted("video_one");
+    try stuck.submitted("video_two");
+    try stuck.finish(&first);
+    try waitMediaTestEventDuringLifecycle(&first, &stuck.entered);
+
+    var ready: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .workspace_id = 2, .answer = .done, .pending_id = "video_one" };
+    defer ready.deinit();
+    var second_storage: [256 * 1024]u8 = undefined;
+    var second_history = TestTaskPersistence{ .storage = &second_storage };
+    var second = try testRuntimeWith(ready.configuration(&second_history, null));
+    defer second.deinit();
+    const root = if (builtin.os.tag == .windows) "C:\\metawork-test-second" else "/tmp/metawork-test-second";
+    product_workspace.testing.installOwned(&second.workspace, 1, .{
+        .id = 2,
+        .canonical_root = try second.copyBounded(root, second.limits.max_workspace_bytes),
+        .projected_root_storage = try second.copyBounded(root, second.limits.max_workspace_bytes),
+        .projected_root_len = root.len,
+        .display_name_storage = try second.copyBounded("second", second.limits.max_workspace_bytes),
+        .display_name_len = "second".len,
+        .recent_order = 2,
+    });
+    second.testTask(3).?.durable.workspace_id = 2;
+    try ready.start(&second);
+    try ready.submitted("video_one");
+    try ready.submitted("video_two");
+    try ready.finish(&second);
+    try ready.settle(&second);
+    try std.testing.expectEqual([3]usize{ 0, 2, 1 }, ready.requests());
+    try std.testing.expectEqual(@as(usize, 1), stuck.probes.load(.acquire));
+    stuck.workspace.store(.present, .release);
+    stuck.release.set(std.testing.io);
+    try stuck.settle(&first);
+    try stuck.tick(&first, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 2, 1 }, stuck.requests());
 }
 
 test "media fetch: a file and what was read of a shared conversation are both in the history, whichever comes back first" {
@@ -30024,8 +30868,8 @@ test "media fetch: a file and what was read of a shared conversation are both in
         task.shared_tail = task_test_state.SharedTail.of(binding, &saved, run.id).?;
         // Both are under way, and all there was to write is written.
         try settleTestHistoryWriter(&control);
-        harness.entered.waitUncancelable(std.testing.io);
-        reading.entered.waitUncancelable(std.testing.io);
+        try harness.waitEntered(&control);
+        try waitMediaTestEvent(&reading.entered);
         const Stored = struct {
             fn expect(kept: *const TestTaskPersistence, has_file: bool, has_reading: bool) !void {
                 const bytes = kept.storage[0..kept.len];
@@ -30143,8 +30987,6 @@ test "media fetch: a video the Run saved and never showed is taken from its file
         const run = &control.testTask(3).?.durable.runs[0].?;
         try harness.submitted("video_one");
         try harness.saved("video_one", "generated-videos/video-7.mp4");
-        // The computer slept a day before the Run was found cut off.
-        harness.unix_ms += 24 * std.time.ms_per_hour;
         try harness.finish(&control);
         try harness.settle(&control);
         try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
@@ -30218,6 +31060,7 @@ test "media fetch: looks go on until the gateway, the file or a day says there i
         .{ .answer = .failed, .queries = .{ 1, 1 }, .lost = true },
         .{ .answer = .refused_file, .queries = .{ 1, 1 }, .downloads = 1, .lost = true },
         .{ .answer = .unwritable, .queries = .{ 1, 1 }, .downloads = 1, .lost = true },
+        .{ .answer = .temp_file_missing, .queries = .{ 1, 1 }, .downloads = 1, .lost = true },
     }) |case| {
         errdefer std.debug.print("answer {t}\n", .{case.answer});
         var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = case.answer };
@@ -30292,12 +31135,13 @@ test "media fetch: nothing is fetched for a turn that no longer shows, a deleted
         var control = try testRuntimeWith(harness.configuration(&history, null));
         defer control.deinit();
         defer Change.undo(&control);
+        defer harness.release.set(std.testing.io);
         try harness.start(&control);
         try harness.submitted("video_one");
         // Signed out, a job waits before anything is asked of it.
         harness.signed_in = when != .before;
         try harness.finish(&control);
-        if (when != .before) harness.entered.waitUncancelable(std.testing.io);
+        if (when != .before) try harness.waitEntered(&control);
         try Change.make(&control, gone);
         harness.signed_in = true;
         harness.release.set(std.testing.io);
@@ -30323,7 +31167,7 @@ test "media fetch: quitting cuts a look short at once and keeps the job for the 
     try harness.submitted("video_one");
     try harness.finish(&control);
     // The gateway never answers this one.
-    harness.entered.waitUncancelable(std.testing.io);
+    try harness.waitEntered(&control);
     control.shutdownExecutor();
     try std.testing.expect(harness.cancelled.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), harness.released);
@@ -30338,11 +31182,12 @@ test "media fetch: a file that was just fetched as MetaWork quits is in the last
     var history = TestTaskPersistence{ .storage = &storage };
     var control = try testRuntimeWith(harness.configuration(&history, null));
     defer control.deinit();
+    defer harness.release.set(std.testing.io);
     try harness.start(&control);
     try harness.submitted("video_one");
     try harness.finish(&control);
     // The file is saved, and no pass has taken it in before the quit begins.
-    harness.entered.waitUncancelable(std.testing.io);
+    try waitMediaTestEventDuringLifecycle(&control, &harness.entered);
     harness.release.set(std.testing.io);
     try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "generated-videos/video-1.mp4") == null);
     control.shutdownExecutor();
@@ -31788,4 +32633,873 @@ test "workspace byte boundary audit keeps admitted directories usable" {
     std.debug.print("boundary directories={d} admitted={d} workspaces={d}/{d}/{d} snapshots={d}/{d}/{d}\n", .{
         count, capacity, before, removed, reselected, initial_snapshot, removed_snapshot, reselected_snapshot,
     });
+}
+
+const McpCooldownControlHarness = struct {
+    const server_id = "mcp-0123456789abcdef0123";
+    const oauth_server_id = "mcp-fedcba9876543210fedc";
+    const mcp_limits: mcp_configuration.Limits = .{
+        .max_servers = 8,
+        .max_tools_per_server = 32,
+        .max_namespace_bytes = 128,
+        .max_credential_locators = 64,
+        .max_runtime_secrets_per_server = 128,
+        .max_runtime_secret_bytes_per_server = 16 * 1024,
+    };
+
+    const Effects = struct {
+        fn commit(_: ?*anyopaque, _: []const u8) mcp_configuration.PersistenceEffect {
+            return .committed;
+        }
+        fn clear(_: ?*anyopaque) mcp_configuration.PersistenceEffect {
+            return .committed;
+        }
+        fn probe(_: ?*anyopaque, _: []const u8) mcp_configuration.CredentialPresence {
+            return .missing;
+        }
+        fn create(_: ?*anyopaque, _: []const u8, _: []const u8) bool {
+            return true;
+        }
+        fn delete(_: ?*anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn fill(_: ?*anyopaque, output: *[16]u8) bool {
+            @memset(output, 0xcd);
+            return true;
+        }
+    };
+
+    const CaptureExecutor = struct {
+        enqueues: usize = 0,
+        cancels: usize = 0,
+        queued: ?mcp_ports.Job = null,
+
+        fn enqueue(context: *anyopaque, job: mcp_ports.Job) error{ ExecutorShuttingDown, QueueFull }!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            std.debug.assert(self.queued == null);
+            self.enqueues += 1;
+            self.queued = job;
+        }
+
+        fn cancel(context: *anyopaque, identity: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const job = self.queued orelse return false;
+            if (job.identity != identity) return false;
+            self.queued = null;
+            self.cancels += 1;
+            job.cancel_fn(job.context);
+            return true;
+        }
+    };
+
+    const FakeAgent = struct {
+        control: ?*Runtime = null,
+        capture: *CaptureExecutor,
+        next_route_id: u64 = 100,
+        next_run_id: u64 = 10,
+        runs_prepared: usize = 0,
+        runs_started: std.atomic.Value(usize) = .init(0),
+        mcp_updates: usize = 0,
+        mcp_refresh_rejections: usize = 0,
+        enqueues_at_last_run_prepare: usize = 0,
+        enqueues_at_last_mcp_update: usize = 0,
+        message_count: u64 = 0,
+        rewinds: usize = 0,
+        restores: usize = 0,
+        fail_next_prepare_run: bool = false,
+
+        fn retain(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn release(_: ?*anyopaque) void {}
+        fn stopEvents(_: ?*anyopaque) void {}
+        fn closeOutcome(_: ?*anyopaque, _: lifecycle.ExternalInterruption) lifecycle.CloseOutcome {
+            return .closed;
+        }
+        fn refreshSkill(_: ?*anyopaque, _: *lifecycle.CatalogLease, _: lifecycle.SkillPolicyInput) (lifecycle.Error || std.mem.Allocator.Error)!void {}
+        fn setModel(_: ?*anyopaque, _: []const u8) lifecycle.Error!void {}
+        fn setReasoningEffort(_: ?*anyopaque, _: ?lifecycle.ReasoningEffort) lifecycle.Error!void {}
+        fn clearSkill(_: ?*anyopaque) (lifecycle.Error || std.mem.Allocator.Error)!void {}
+        fn skillMatches(_: ?*anyopaque, _: *lifecycle.CatalogLease, _: lifecycle.SkillPolicyInput) bool {
+            return true;
+        }
+        fn updateMcpSelection(raw: ?*anyopaque, _: ?*const lifecycle.McpSelection) (lifecycle.Error || std.mem.Allocator.Error)!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.control) |ctrl| if (ctrl.mcp) |*mcp| if (mcp.hasRefreshJob()) {
+                self.mcp_refresh_rejections += 1;
+                return error.McpRefreshInProgress;
+            };
+            self.mcp_updates += 1;
+            self.enqueues_at_last_mcp_update = self.capture.enqueues;
+        }
+        fn captureRestore(_: ?*anyopaque) (lifecycle.Error || std.mem.Allocator.Error)!lifecycle.SessionRestoreInputs {
+            return error.SessionClosing;
+        }
+        fn snapshot(_: ?*anyopaque) lifecycle.surface.SessionSnapshot {
+            return .{
+                .session_id = 100,
+                .state = .idle,
+                .workspace_root = "/tmp/metawork-test",
+                .active_run_id = 0,
+                .active_compact_id = 0,
+                .pending_ui_request_id = null,
+            };
+        }
+        fn updatePermissionMode(_: ?*anyopaque, _: lifecycle.PermissionMode, _: lifecycle.PermissionMode) lifecycle.Error!lifecycle.PermissionModeUpdate {
+            return .{ .changed = false, .policy_generation = 1 };
+        }
+        fn conversationBounds(raw: ?*anyopaque) lifecycle.Error!lifecycle.ConversationBounds {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return .{ .message_count = self.message_count, .compact_boundary = 0 };
+        }
+        fn confirmSynced(_: ?*anyopaque, _: []const u8) (lifecycle.Error || std.mem.Allocator.Error)!lifecycle.SyncConfirmation {
+            return .changed_elsewhere;
+        }
+        fn savedTurns(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: u64) (lifecycle.Error || std.mem.Allocator.Error)!?lifecycle.SavedTurns {
+            return null;
+        }
+        fn rewindToUserMessage(raw: ?*anyopaque, position: u64, _: u64) lifecycle.Error!lifecycle.RewindOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.rewinds += 1;
+            if (position > 0 and self.message_count >= position) self.message_count = position - 1;
+            return .{ .rewound = .unkept };
+        }
+        fn setInstructions(_: ?*anyopaque, _: lifecycle.Instructions) lifecycle.Error!lifecycle.InstructionsApplied {
+            return .{};
+        }
+        fn updateCredential(_: ?*anyopaque, _: []const u8) lifecycle.Error!void {}
+        fn requestTermination(_: ?*anyopaque, _: u64, _: lifecycle.TerminationSignal) lifecycle.Error!void {}
+        fn prepareRun(raw: ?*anyopaque, _: lifecycle.RunInput) (lifecycle.Error || std.mem.Allocator.Error)!u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.next_run_id += 1;
+            return self.next_run_id;
+        }
+        fn prepareRunWithTools(
+            raw: ?*anyopaque,
+            _: lifecycle.RunInput,
+            _: ?lifecycle.ImageGenerationRunInput,
+            _: ?lifecycle.FileDeliveryInput,
+            _: ?lifecycle.McpManageInput,
+            _: ?lifecycle.MediaJobInput,
+            _: ?lifecycle.MediaJobInput,
+            _: ?lifecycle.view_image.Input,
+            _: ?lifecycle.read_office.Input,
+            _: ?lifecycle.ScheduledTasksInput,
+            _: ?lifecycle.ManageMemoryInput,
+        ) (lifecycle.Error || std.mem.Allocator.Error)!u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.fail_next_prepare_run) {
+                self.fail_next_prepare_run = false;
+                return error.InvalidRunInput;
+            }
+            self.next_run_id += 1;
+            self.runs_prepared += 1;
+            self.message_count += 2;
+            self.enqueues_at_last_run_prepare = self.capture.enqueues;
+            return self.next_run_id;
+        }
+        fn runExecute(_: ?*anyopaque, _: u64, _: u64) lifecycle.TerminalResult {
+            return .{
+                .allocator = std.testing.allocator,
+                .diagnostic_storage = &.{},
+                .diagnostic_len = 0,
+                .diagnostic_truncated = false,
+                .abi_status = .ok,
+                .raw_status_code = 0,
+                .stop_reason = .end_turn,
+                .raw_stop_reason_code = 0,
+                .abort_status = null,
+                .raw_abort_status_code = null,
+                .termination_signal = null,
+                .failure = null,
+                .session_disposition_at_completion = .reusable,
+            };
+        }
+        const run_vtable: lifecycle.RunPort.VTable = .{ .execute = runExecute };
+        const control_vtable: lifecycle.RunControl.VTable = .{
+            .try_retain = retain,
+            .release = release,
+            .submit_input = struct {
+                fn call(_: ?*anyopaque, _: u64, _: u64, _: u64, _: []const u8) lifecycle.control.InputSubmission {
+                    return .{ .rejected = .not_ready };
+                }
+            }.call,
+            .update_permission_mode = struct {
+                fn call(_: ?*anyopaque, _: u64, _: u64, _: lifecycle.PermissionMode) lifecycle.control.LivePermissionUpdate {
+                    return .rejected;
+                }
+            }.call,
+            .input_observation = struct {
+                fn call(_: ?*anyopaque, _: u64, _: u64) ?lifecycle.control.InputObservation {
+                    return null;
+                }
+            }.call,
+            .request_termination = struct {
+                fn call(_: ?*anyopaque, _: u64, _: u64, _: lifecycle.TerminationSignal) lifecycle.TerminationRequestResult {
+                    return .already_terminal;
+                }
+            }.call,
+        };
+        fn beginRunOutcome(raw: ?*anyopaque, run_id: u64) lifecycle.BeginRunOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.runs_started.fetchAdd(1, .acq_rel);
+            return .{ .run = .{
+                .context = self,
+                .vtable = &run_vtable,
+                .run_id = run_id,
+                .generation = 1,
+                .base_lease = .{ .control = .{
+                    .context = self,
+                    .vtable = &control_vtable,
+                    .run_id = run_id,
+                    .generation = 1,
+                } },
+            } };
+        }
+        fn cancelPreparedRun(_: ?*anyopaque, _: u64) lifecycle.Error!void {}
+        fn prepareCompact(_: ?*anyopaque) (lifecycle.Error || std.mem.Allocator.Error)!u64 {
+            return error.SessionClosing;
+        }
+        fn cancelPreparedCompact(_: ?*anyopaque, _: u64) lifecycle.Error!void {}
+        fn executePreparedCompact(_: ?*anyopaque, _: u64) lifecycle.Error!lifecycle.CompactTerminalResult {
+            return error.SessionClosing;
+        }
+        fn requestCompactCancellation(_: ?*anyopaque, _: u64, _: lifecycle.ExternalInterruption) lifecycle.port.CompactCancellation!void {}
+        fn respondPermission(_: ?*anyopaque, _: u64, _: u64, _: lifecycle.PermissionChoice) (lifecycle.Error || std.mem.Allocator.Error)!void {}
+        fn releaseUiUnanswered(_: ?*anyopaque, _: u64, _: u64) lifecycle.Error!void {}
+        fn cancelUiRequest(_: ?*anyopaque, _: u64, _: u64) lifecycle.Error!void {}
+        fn answerScheduledTasks(_: ?*anyopaque, _: u64, _: u64, _: bool, _: []const u8) (lifecycle.Error || std.mem.Allocator.Error)!void {}
+        fn answerMemory(_: ?*anyopaque, _: u64, _: u64, _: bool, _: []const u8) (lifecycle.Error || std.mem.Allocator.Error)!void {}
+        fn failUiContract(_: ?*anyopaque, _: u64) lifecycle.Error!void {}
+        fn pendingUi(_: ?*anyopaque) ?lifecycle.SessionPort.PendingUiObservation {
+            return null;
+        }
+        fn copyPendingUi(_: ?*anyopaque, _: std.mem.Allocator) (lifecycle.Error || std.mem.Allocator.Error)!lifecycle.PendingUiRequest {
+            return error.NoPendingUiRequest;
+        }
+        fn answerHandoff(_: ?*anyopaque, _: lifecycle.handoff.Answer) lifecycle.Error!lifecycle.handoff.Result {
+            return .done;
+        }
+        fn exportCheckpoint(_: ?*anyopaque, _: lifecycle.CheckpointLimits, _: lifecycle.CheckpointSink, _: u64, _: u64, _: []const u8) lifecycle.Error!lifecycle.CheckpointOutcome {
+            return error.SessionClosing;
+        }
+
+        const session_vtable: lifecycle.SessionPort.VTable = .{
+            .retain_reference = retain,
+            .release_reference = release,
+            .stop_event_delivery = stopEvents,
+            .close_outcome = closeOutcome,
+            .refresh_skill_catalog = refreshSkill,
+            .set_model = setModel,
+            .set_reasoning_effort = setReasoningEffort,
+            .clear_skill_policy = clearSkill,
+            .skill_policy_matches = skillMatches,
+            .update_mcp_selection = updateMcpSelection,
+            .capture_restore_inputs = captureRestore,
+            .snapshot = snapshot,
+            .update_permission_mode = updatePermissionMode,
+            .conversation_bounds = conversationBounds,
+            .confirm_synced = confirmSynced,
+            .saved_turns = savedTurns,
+            .rewind_to_user_message = rewindToUserMessage,
+            .set_instructions = setInstructions,
+            .update_credential = updateCredential,
+            .request_termination = requestTermination,
+            .prepare_run = prepareRun,
+            .prepare_run_with_tools = prepareRunWithTools,
+            .begin_run_outcome = beginRunOutcome,
+            .cancel_prepared_run = cancelPreparedRun,
+            .prepare_compact = prepareCompact,
+            .cancel_prepared_compact = cancelPreparedCompact,
+            .execute_prepared_compact = executePreparedCompact,
+            .request_compact_cancellation = requestCompactCancellation,
+            .respond_permission = respondPermission,
+            .release_ui_unanswered = releaseUiUnanswered,
+            .cancel_ui_request = cancelUiRequest,
+            .answer_scheduled_tasks = answerScheduledTasks,
+            .answer_memory = answerMemory,
+            .fail_ui_request_identity_contract = failUiContract,
+            .pending_ui_observation = pendingUi,
+            .copy_pending_ui_request = copyPendingUi,
+            .answer_handoff = answerHandoff,
+            .export_checkpoint = exportCheckpoint,
+        };
+
+        const OpenRouteResult = @typeInfo(@typeInfo(@FieldType(lifecycle.RuntimePort.VTable, "create_session_route")).pointer.child).@"fn".return_type.?;
+        const ReopenRouteResult = @typeInfo(@typeInfo(@FieldType(lifecycle.RuntimePort.VTable, "restore_session_route")).pointer.child).@"fn".return_type.?;
+
+        fn openTestRoute(raw: ?*anyopaque, _: lifecycle.SessionOpenOptions) OpenRouteResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.next_route_id += 1;
+            return .{
+                .id = self.next_route_id,
+                .session = .{ .context = self, .vtable = &session_vtable },
+            };
+        }
+        fn reopenTestRoute(raw: ?*anyopaque, _: lifecycle.SessionRestoreOptions) ReopenRouteResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.next_route_id += 1;
+            self.restores += 1;
+            return .{
+                .id = self.next_route_id,
+                .session = .{ .context = self, .vtable = &session_vtable },
+                .report = .{
+                    .health = .complete,
+                    .checkpoint_generation = 1,
+                    .policy_generation = 1,
+                    .catalog_generation = 0,
+                    .invalidated_skill_authority = 0,
+                    .restored_permission_rules = 0,
+                    .invalidated_permission_rules = 0,
+                    .invalidated_mcp_bindings = 0,
+                },
+            };
+        }
+        fn releaseTestRoute(_: ?*anyopaque, _: lifecycle.SessionPort) lifecycle.Error!void {}
+        fn restoreAdmission(_: ?*anyopaque, _: ?u64) lifecycle.RuntimePort.RestoreAdmission {
+            return .available;
+        }
+
+        const runtime_vtable: lifecycle.RuntimePort.VTable = blk: {
+            var copy = lifecycle.RuntimePort.quiet.vtable.*;
+            copy.create_session_route = openTestRoute;
+            copy.restore_session_route = reopenTestRoute;
+            copy.release_closed_session = releaseTestRoute;
+            copy.restore_admission = restoreAdmission;
+            break :blk copy;
+        };
+
+        fn port(self: *@This()) lifecycle.RuntimePort {
+            return .{ .context = self, .vtable = &runtime_vtable };
+        }
+    };
+
+    refresh_timer: TestMcpRefreshTimer = .{ .now_ms = 100_000 },
+    capture: CaptureExecutor = .{},
+    agent: FakeAgent = undefined,
+    control: Runtime = undefined,
+    previous_executor: mcp_ports.Executor = undefined,
+    source: [32]u8 = undefined,
+
+    fn init(self: *@This(), include_oauth_server: bool) !void {
+        const oauth_wire: mcp_configuration.OauthAuthorizationWire = .{
+            .status = "consent_required",
+            .registration = .{
+                .kind = "pre_registered",
+                .issuer = null,
+                .client_id = "client",
+                .token_endpoint_auth_method = "none",
+                .client_credential_revision = 1,
+                .client_secret_ref = null,
+            },
+            .consent = null,
+            .grant = null,
+        };
+        var wire: mcp_configuration.ServerWire = .{
+            .id = server_id,
+            .display_name = "Remote MCP",
+            .namespace = "remote_mcp",
+            .enabled = true,
+            .negotiation = "automatic",
+            .timeout_ms = 5000,
+            .transport = .{ .kind = "streamable_http", .url = "https://mcp.example.test/rpc" },
+            .auth = .{ .kind = "none", .oauth = null },
+            .connection_approval = null,
+            .tools = &.{},
+        };
+        const approval_fp = mcp_configuration.connectionFingerprint(wire);
+        wire.connection_approval = .{ .fingerprint = &approval_fp };
+        var oauth_srv: mcp_configuration.ServerWire = .{
+            .id = oauth_server_id,
+            .display_name = "OAuth MCP",
+            .namespace = "oauth_mcp",
+            .enabled = true,
+            .negotiation = "automatic",
+            .timeout_ms = 5000,
+            .transport = .{ .kind = "streamable_http", .url = "https://oauth.example.test/rpc" },
+            .auth = .{ .kind = "oauth", .oauth = oauth_wire },
+            .connection_approval = null,
+            .tools = &.{},
+        };
+        const oauth_fp = mcp_configuration.connectionFingerprint(oauth_srv);
+        oauth_srv.connection_approval = .{ .fingerprint = &oauth_fp };
+        var single_server = [_]mcp_configuration.ServerWire{wire};
+        var two_servers = [_]mcp_configuration.ServerWire{ wire, oauth_srv };
+        const registry: mcp_configuration.RegistryWire = .{
+            .schema_version = mcp_configuration.schema_version,
+            .generation = 1,
+            .oauth_operation = null,
+            .servers = if (include_oauth_server) &two_servers else &single_server,
+        };
+        var encoded_storage: [8192]u8 = undefined;
+        const encoded = try mcp_configuration.encode(&encoded_storage, registry, mcp_limits);
+        var preparation = try mcp_configuration.prepare(std.testing.allocator, encoded, true, false, .{}, mcp_limits);
+        var preparation_owned = true;
+        defer if (preparation_owned) preparation.deinit();
+        var empty_prep = try mcp_configuration.prepare(std.testing.allocator, null, true, false, .{}, mcp_limits);
+        defer empty_prep.deinit();
+        var empty_manifest = (try mcp_configuration.RuntimeManifest.candidate(std.testing.allocator, &empty_prep)) orelse return error.TestUnexpectedResult;
+        var empty_manifest_owned = true;
+        defer if (empty_manifest_owned) empty_manifest.deinit();
+
+        self.agent = .{ .capture = &self.capture };
+        var limits = testLimits();
+        limits.max_tasks = 6;
+        limits.max_runs_per_task = 8;
+        limits.max_snapshot_bytes = 32 * 1024 * 1024;
+        try initTestRuntimeWithLimits(&self.control, limits, .{
+            .mcp_refresh_timer = self.refresh_timer.timer(),
+            .mcp = .{
+                .preparation = &preparation,
+                .management = .{
+                    .persistence = .{
+                        .available = true,
+                        .commit_journal_fn = Effects.commit,
+                        .commit_registry_fn = Effects.commit,
+                        .clear_journal_fn = Effects.clear,
+                    },
+                    .credentials = .{
+                        .available = true,
+                        .probe_fn = Effects.probe,
+                        .create_fn = Effects.create,
+                        .delete_fn = Effects.delete,
+                    },
+                    .locator_generator = .{ .available = true, .fill_fn = Effects.fill },
+                    .identity_generator = .{ .available = true, .fill_fn = Effects.fill },
+                    .limits = mcp_limits,
+                    .runtime_manifest = &empty_manifest,
+                },
+            },
+        });
+        preparation_owned = false;
+        empty_manifest_owned = false;
+        self.agent.control = &self.control;
+        self.control.agent_runtime.* = self.agent.port();
+
+        const mcp = if (self.control.mcp) |*value| value else return error.TestUnexpectedResult;
+        self.previous_executor = mcp.ports.executor;
+        mcp.ports.executor = .{
+            .context = &self.capture,
+            .enqueue_fn = CaptureExecutor.enqueue,
+            .cancel_fn = CaptureExecutor.cancel,
+        };
+
+        var applied_prep = try mcp_configuration.prepare(std.testing.allocator, encoded, true, false, .{}, mcp_limits);
+        var applied_prep_owned = true;
+        defer if (applied_prep_owned) applied_prep.deinit();
+        var applied_manifest = (try mcp_configuration.RuntimeManifest.candidate(std.testing.allocator, &applied_prep)) orelse return error.TestUnexpectedResult;
+        var applied_manifest_owned = true;
+        defer if (applied_manifest_owned) applied_manifest.deinit();
+        try self.control.beginMcpConfigurationApply(1);
+        try std.testing.expect(self.control.completeMcpConfigurationApply(1, &applied_prep, &applied_manifest, null, null, false));
+        applied_prep_owned = false;
+        applied_manifest_owned = false;
+
+        const management = if (mcp_testing.state(mcp).management) |*value| value else return error.TestUnexpectedResult;
+        const desired = management.desiredRegistry() orelse return error.TestUnexpectedResult;
+        self.source = mcp_configuration.runtimeDescriptorFingerprint(desired.servers[0]);
+    }
+
+    fn deinit(self: *@This()) void {
+        if (self.capture.queued) |job| {
+            self.capture.queued = null;
+            job.cancel_fn(job.context);
+        }
+        if (self.control.mcp) |*mcp| {
+            if (mcp_testing.refreshJob(mcp)) |job| {
+                if (job.state.load(.acquire) == .running) {
+                    job.outcome = .empty;
+                    job.state.store(.completed, .release);
+                }
+            }
+            _ = self.control.commitMcpRefreshJobNoFail();
+            mcp.ports.executor = self.previous_executor;
+        }
+        self.control.deinit();
+    }
+
+    fn mcpRuntime(self: *@This()) !*mcp_runtime.Runtime {
+        return if (self.control.mcp) |*value| value else error.TestUnexpectedResult;
+    }
+
+    fn finishRefreshUnavailable(self: *@This()) !void {
+        const mcp = try self.mcpRuntime();
+        const job = mcp_testing.refreshJob(mcp) orelse return error.TestUnexpectedResult;
+        self.capture.queued = null;
+        job.outcome = .{ .unavailable = .{ .activation = .refresh_failed } };
+        job.state.store(.completed, .release);
+        _ = self.control.commitMcpRefreshJobNoFail();
+    }
+
+    fn finishRefreshHealthy(self: *@This()) !void {
+        const Clock = struct {
+            fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+                std.debug.assert(clock == .awake);
+                const timer: *TestMcpRefreshTimer = @ptrCast(@alignCast(context.?));
+                return .{ .nanoseconds = @as(i96, timer.now_ms) * std.time.ns_per_ms };
+            }
+            const vtable = blk: {
+                var v = std.Io.failing.vtable.*;
+                v.now = now;
+                break :blk v;
+            };
+        };
+        const health = [_]lifecycle.mcp.catalog.ActivationServer{.{
+            .id = server_id,
+            .binding_identity = @splat(1),
+            .state = .ready,
+            .configured_tool_count = 0,
+            .selected_tool_count = 0,
+            .issue_count = 0,
+        }};
+        const catalog = [_]lifecycle.McpCatalogServer{.{
+            .binding_identity = @splat(1),
+            .namespace = "remote_mcp",
+            .fresh = true,
+            .ttl_remaining_ms = std.time.ms_per_hour,
+            .tool_offset = 0,
+            .tool_count = 0,
+        }};
+        const activation = try lifecycle.mcp.catalog.activationFromWire(
+            std.testing.allocator,
+            .{ .userdata = &self.refresh_timer, .vtable = &Clock.vtable },
+            .{
+                .registry_generation = 1,
+                .state = .ready,
+                .projection = .{ .owner_id = 1, .generation = 1, .observed_age_ns = 0, .servers = &catalog, .tools = &.{}, .issues = &.{} },
+                .selection = null,
+                .published_servers = &health,
+                .published_tools = &.{},
+            },
+        );
+        const mcp = try self.mcpRuntime();
+        const job = mcp_testing.refreshJob(mcp) orelse return error.TestUnexpectedResult;
+        self.capture.queued = null;
+        job.outcome = .{ .activated = .{ .activation = activation, .selection = null } };
+        job.state.store(.completed, .release);
+        _ = self.control.commitMcpRefreshJobNoFail();
+    }
+
+    /// Drives the real all-servers-down path into consecutive_failures pause
+    /// without manually mutating refresh_failures or refresh_paused.
+    fn driveIntoConsecutiveFailuresPause(self: *@This()) !void {
+        const mcp = try self.mcpRuntime();
+        self.refresh_timer.now_ms += 2_000;
+        try std.testing.expect(try self.control.observeMcpConnectionLoss(server_id, self.source));
+        for (0..5) |index| {
+            if (index > 0) {
+                const due = mcp_testing.state(mcp).refresh_deadline_ms orelse return error.TestUnexpectedResult;
+                self.refresh_timer.now_ms = due;
+                self.control.onMcpRefreshTimer();
+            }
+            try std.testing.expect(mcp.hasRefreshJob());
+            self.refresh_timer.now_ms += 1_000;
+            try self.finishRefreshUnavailable();
+        }
+        try std.testing.expect(mcp_testing.state(mcp).refresh_paused);
+        try std.testing.expectEqual(@as(u8, 5), mcp_testing.state(mcp).refresh_failures);
+    }
+
+    fn waitUntilTaskIdle(self: *@This(), task_id: u64) !void {
+        var wait = beginTestControlWait(&self.control);
+        while (self.control.task_runtime.taskRunInProgress(task_id)) {
+            try self.control.drainAgentEvents();
+            if (!self.control.task_runtime.taskRunInProgress(task_id)) break;
+            try wait.next();
+        }
+        try self.control.drainAgentEvents();
+    }
+};
+
+test "MCP all-servers-down consecutive_failures pause retries on foreground return with 1m/5m/15m cooldown and resets on recovery" {
+    const h = try std.testing.allocator.create(McpCooldownControlHarness);
+    defer std.testing.allocator.destroy(h);
+    h.* = .{};
+    try h.init(false);
+    defer h.deinit();
+
+    const mcp = try h.mcpRuntime();
+    try h.driveIntoConsecutiveFailuresPause();
+    const pause_ended_ms = h.refresh_timer.now_ms;
+    try std.testing.expectEqual(@as(usize, 5), h.capture.enqueues);
+
+    // Before 1m cooldown: does not trigger.
+    h.refresh_timer.now_ms = pause_ended_ms + 59_999;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 5), h.capture.enqueues);
+
+    // At 1m cooldown: allows 1 refresh while paused; failing keeps paused and advances to 5m.
+    h.refresh_timer.now_ms = pause_ended_ms + 60_000;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 6), h.capture.enqueues);
+    try std.testing.expect(mcp.hasRefreshJob());
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 6), h.capture.enqueues);
+    h.refresh_timer.now_ms += 1_000;
+    const retry1_ended_ms = h.refresh_timer.now_ms;
+    try h.finishRefreshUnavailable();
+    try std.testing.expect(mcp_testing.state(mcp).refresh_paused);
+
+    // 5m cooldown: silent at 1m and 299.999s, triggers at 300s.
+    h.refresh_timer.now_ms = retry1_ended_ms + 299_999;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 6), h.capture.enqueues);
+    h.refresh_timer.now_ms = retry1_ended_ms + 300_000;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 7), h.capture.enqueues);
+    h.refresh_timer.now_ms += 1_000;
+    const retry2_ended_ms = h.refresh_timer.now_ms;
+    try h.finishRefreshUnavailable();
+    try std.testing.expect(mcp_testing.state(mcp).refresh_paused);
+
+    // 15m cooldown: silent at 899.999s, triggers at 900s, stays capped at 15m.
+    h.refresh_timer.now_ms = retry2_ended_ms + 899_999;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 7), h.capture.enqueues);
+    h.refresh_timer.now_ms = retry2_ended_ms + 900_000;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 8), h.capture.enqueues);
+    h.refresh_timer.now_ms += 1_000;
+    const retry3_ended_ms = h.refresh_timer.now_ms;
+    try h.finishRefreshUnavailable();
+    try std.testing.expect(mcp_testing.state(mcp).refresh_paused);
+
+    // Still 15m after 3rd failure; this time server recovers and lifts pause.
+    h.refresh_timer.now_ms = retry3_ended_ms + 899_999;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 8), h.capture.enqueues);
+    h.refresh_timer.now_ms = retry3_ended_ms + 900_000;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(@as(usize, 9), h.capture.enqueues);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshHealthy();
+    try std.testing.expect(!mcp_testing.state(mcp).refresh_paused);
+    try std.testing.expectEqual(@as(usize, 0), mcp_testing.state(mcp).connection_losses.items.len);
+}
+
+test "MCP sendInput on unrecovered old Task admits and starts Run before triggering cooldown retry" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    var store = try checkpoint_store.FileStore.init(std.testing.io, home);
+    defer store.deinit();
+    const history_storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(history_storage);
+    var history: TestTaskPersistence = .{ .storage = history_storage };
+
+    const h = try std.testing.allocator.create(McpCooldownControlHarness);
+    defer std.testing.allocator.destroy(h);
+    h.* = .{};
+    try h.init(false);
+    defer h.deinit();
+    h.control.checkpoint_store = &store;
+    h.control.checkpoint_store_health.store(.ready, .release);
+    h.control.task_persistence = history.capability(null);
+    h.control.history_writer.health = .ready;
+    h.control.canonical_user_home = try h.control.allocator.dupe(u8, home);
+
+    const selection = try TestSupport.fixtureModelSelection(&h.control);
+    const task_id = try h.control.createTaskInWorkspace(1, 1, selection, null, null, .{ .interactive = null });
+    const prior_run_id = try h.control.runTask(task_id, .{ .text = "before restart" });
+    try h.waitUntilTaskIdle(task_id);
+    const runs_before = h.agent.runs_prepared;
+
+    const blob = "old-task-checkpoint";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(blob, &digest, .{});
+    var writer = try store.begin(task_id, blob.len);
+    defer writer.deinit();
+    try writer.write(blob);
+    const identity = try writer.commit(1, digest, blob.len);
+    const task = h.control.testTask(task_id) orelse return error.TestUnexpectedResult;
+    const prior_run = if (task.durable.runs[0]) |*run| run else return error.TestUnexpectedResult;
+    prior_run.coverage = .covered;
+    task.durable.checkpoint_anchor = .available;
+    task.durable.checkpoint = .{
+        .blob = identity,
+        .session = .{
+            .logical_session_id = try h.control.allocator.dupe(u8, "000000000000000000000001"),
+            .last_run_id = prior_run_id,
+            .last_compact_id = 0,
+            .model = try h.control.allocator.dupe(u8, task.durable.execution_model),
+            .message_count = 2,
+        },
+        .anchor = .{ .terminal = .{ .run = prior_run_id }, .binding_epoch = 1 },
+    };
+    detachTaskForTest(&h.control, task);
+
+    const mcp = try h.mcpRuntime();
+    try h.driveIntoConsecutiveFailuresPause();
+    const enqueues_before = h.capture.enqueues;
+    h.refresh_timer.now_ms += 60_000;
+
+    // Sending a message to the unrecovered old Task must NOT enqueue MCP refresh
+    // while recovery is still in flight; the Run must admit and start first.
+    const sent = try h.control.sendInput("old-task-send", task_id, .{ .text = "resume old task" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try std.testing.expectEqual(enqueues_before, h.capture.enqueues);
+    try std.testing.expect(!mcp.hasRefreshJob());
+    try std.testing.expect(task.runtime.restore_job != null);
+
+    var wait = beginTestControlWait(&h.control);
+    while (h.agent.runs_prepared == runs_before) {
+        try h.control.drainAgentEvents();
+        if (h.agent.runs_prepared > runs_before) break;
+        try wait.next();
+    }
+    try std.testing.expectEqual(@as(usize, 1), h.agent.restores);
+    try std.testing.expectEqual(@as(usize, 0), h.agent.mcp_refresh_rejections);
+    try std.testing.expectEqual(runs_before + 1, h.agent.runs_prepared);
+    try std.testing.expectEqual(enqueues_before, h.agent.enqueues_at_last_mcp_update);
+    try std.testing.expectEqual(enqueues_before, h.agent.enqueues_at_last_run_prepare);
+    try std.testing.expectEqual(enqueues_before + 1, h.capture.enqueues);
+    try std.testing.expect(mcp.hasRefreshJob());
+
+    try h.waitUntilTaskIdle(task_id);
+    try std.testing.expect(h.agent.runs_started.load(.acquire) >= runs_before + 1);
+}
+
+test "MCP cooldown retry covers createTask, runTask, sendInput, retryTaskInput, editTaskInput, and running manual refresh" {
+    const h = try std.testing.allocator.create(McpCooldownControlHarness);
+    defer std.testing.allocator.destroy(h);
+    h.* = .{};
+    try h.init(false);
+    defer h.deinit();
+
+    const selection = try TestSupport.fixtureModelSelection(&h.control);
+    const task_id = try h.control.createTaskInWorkspace(1, 1, selection, null, null, .{ .interactive = null });
+    try h.driveIntoConsecutiveFailuresPause();
+    var expected_enqueues = h.capture.enqueues;
+
+    // 1. createTaskInWorkspace triggers after cooldown.
+    h.refresh_timer.now_ms += 60_000;
+    const task2_id = try h.control.createTaskInWorkspace(1, 1, selection, null, null, .{ .interactive = null });
+    try std.testing.expect(task2_id != task_id);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    // Simulate running auto-retry and verify manual refresh promotes without busy error.
+    {
+        const mcp = try h.mcpRuntime();
+        const job = mcp_testing.refreshJob(mcp) orelse return error.TestUnexpectedResult;
+        h.capture.queued = null;
+        job.state.store(.running, .release);
+        try h.control.refreshMcpCatalog();
+        try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+        // Complete as healthy, then drive into pause again (cooldown reset to 60s).
+        try h.finishRefreshHealthy();
+        try h.driveIntoConsecutiveFailuresPause();
+        expected_enqueues = h.capture.enqueues;
+    }
+
+    // 2. createTaskForWorkspace(.manual) triggers after 60s (proves reset).
+    h.refresh_timer.now_ms += 60_000;
+    _ = try h.control.createTaskForWorkspace(.{ .manual = .{ .workspace_id = 1, .expected_epoch = 1 } }, 1, selection, null, null, .{ .interactive = null });
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshUnavailable();
+
+    // 3. runTask triggers after 5m cooldown, and admits/starts the Run first.
+    h.refresh_timer.now_ms += 300_000;
+    const run1_id = try h.control.runTask(task_id, .{ .text = "run task entry" });
+    try std.testing.expect(run1_id != 0);
+    try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    try h.waitUntilTaskIdle(task_id);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshUnavailable();
+
+    // 4. runTaskAtBinding triggers after 15m cooldown, and admits/starts the Run first.
+    h.refresh_timer.now_ms += 900_000;
+    const run2_id = try h.control.runTaskAtBinding(task_id, 1, .{ .text = "run at binding" });
+    try std.testing.expect(run2_id != 0);
+    try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    try h.waitUntilTaskIdle(task_id);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshUnavailable();
+
+    // 5. sendInput on attached Task admits & starts Run before triggering cooldown retry.
+    h.refresh_timer.now_ms += 900_000;
+    const runs_before_send = h.agent.runs_prepared;
+    const sent = try h.control.sendInput("send-attached", task_id, .{ .text = "send input entry" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try std.testing.expectEqual(runs_before_send + 1, h.agent.runs_prepared);
+    try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    try h.waitUntilTaskIdle(task_id);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshUnavailable();
+
+    // 6. editTaskInput admits & starts Run before triggering cooldown retry.
+    const edited_task = h.control.testTask(task_id) orelse return error.TestUnexpectedResult;
+    const edited_run_entry = edited_task.durable.runs[0] orelse return error.TestUnexpectedResult;
+    const edited_run_id = edited_run_entry.id;
+    h.refresh_timer.now_ms += 900_000;
+    const runs_before_edit = h.agent.runs_prepared;
+    const edited = try h.control.editTaskInput("edit-entry", task_id, edited_run_id, .{ .text = "edited message" });
+    try std.testing.expectEqual(.accepted, edited.outcome);
+    try std.testing.expectEqual(runs_before_edit + 1, h.agent.runs_prepared);
+    try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    try h.waitUntilTaskIdle(task_id);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshUnavailable();
+
+    // 7. retryTaskInput admits & starts Run before triggering cooldown retry.
+    h.agent.fail_next_prepare_run = true;
+    const queued_for_fail = try h.control.sendInput("failed-op", task2_id, .{ .text = "retry me" });
+    try std.testing.expectEqual(.accepted, queued_for_fail.outcome);
+    try std.testing.expect(!h.agent.fail_next_prepare_run);
+    h.refresh_timer.now_ms += 900_000;
+    const runs_before_retry = h.agent.runs_prepared;
+    const retried = try h.control.retryTaskInput(task2_id, "failed-op", "retry-entry");
+    try std.testing.expectEqual(.accepted, retried.outcome);
+    try std.testing.expectEqual(runs_before_retry + 1, h.agent.runs_prepared);
+    try std.testing.expectEqual(expected_enqueues, h.agent.enqueues_at_last_run_prepare);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+    try h.waitUntilTaskIdle(task2_id);
+
+    // 8. createTask (opening a workspace root directly) triggers after cooldown.
+    var ws_tmp = std.testing.tmpDir(.{});
+    defer ws_tmp.cleanup();
+    const ws_root = try ws_tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(ws_root);
+    h.refresh_timer.now_ms += 1_000;
+    try h.finishRefreshUnavailable();
+    h.refresh_timer.now_ms += 900_000;
+    const task3_id = try h.control.createTask(.{ .workspace_root = ws_root, .trust = .explicitly_trusted }, selection);
+    try std.testing.expect(task3_id != task2_id);
+    expected_enqueues += 1;
+    try std.testing.expectEqual(expected_enqueues, h.capture.enqueues);
+}
+
+test "MCP control layer does not trigger cooldown retry while OAuth authorization is in progress" {
+    const h = try std.testing.allocator.create(McpCooldownControlHarness);
+    defer std.testing.allocator.destroy(h);
+    h.* = .{};
+    try h.init(true);
+    defer h.deinit();
+
+    const selection = try TestSupport.fixtureModelSelection(&h.control);
+    const task_id = try h.control.createTaskInWorkspace(1, 1, selection, null, null, .{ .interactive = null });
+    try h.driveIntoConsecutiveFailuresPause();
+    const enqueues_before = h.capture.enqueues;
+
+    var start = (try h.control.beginMcpAuthorization(1, McpCooldownControlHarness.oauth_server_id)) orelse return error.TestUnexpectedResult;
+    defer start.deinit();
+
+    h.refresh_timer.now_ms += 60_000;
+    h.control.setInFront(true);
+    try std.testing.expectEqual(enqueues_before, h.capture.enqueues);
+    const sent = try h.control.sendInput("during-oauth", task_id, .{ .text = "message while signing in" });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try std.testing.expectEqual(enqueues_before, h.capture.enqueues);
+    try h.waitUntilTaskIdle(task_id);
 }

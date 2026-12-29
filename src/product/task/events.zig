@@ -207,9 +207,13 @@ pub fn captureTrackedOutputs(allocator: std.mem.Allocator, task: *const task_sta
         if (!task_policy.runProjected(task, run)) continue;
         for (run.outputs.items) |*output| {
             if (output.redacted or output.locator.len == 0 or task_policy.conversationOutput(task, output) != output) continue;
+            const id = std.fmt.bytesToHex(output.id, .lower);
+            const rename_settled = for (task.settled_missing_output_ids.items) |settled| {
+                if (std.mem.eql(u8, &settled, &id)) break true;
+            } else false;
             const locator = try allocator.dupe(u8, output.locator);
             errdefer allocator.free(locator);
-            try tracked.append(allocator, .{ .id = std.fmt.bytesToHex(output.id, .lower), .locator = locator });
+            try tracked.append(allocator, .{ .id = id, .locator = locator, .rename_settled = rename_settled });
         }
     };
     return tracked.toOwnedSlice(allocator);
@@ -277,6 +281,7 @@ fn recordOutput(
         existing.anchor = try outputPlace(task, run);
         existing.kind = receipt.kind;
         existing.digest = digest;
+        forgetSettledAt(task, path.value);
         return;
     };
     if (run.outputs.items.len >= agent.max_outputs_per_run) return error.ToolCapacity;
@@ -291,6 +296,18 @@ fn recordOutput(
         .redacted = redacted,
     });
     owned = false;
+    if (!redacted) forgetSettledAt(task, path.value);
+}
+
+/// Showing a new file at a previously absent path gives that old identity a
+/// new content baseline. A later disappearance must be eligible for search.
+fn forgetSettledAt(task: *task_state.Task, path: []const u8) void {
+    for (task.durable.runs) |*slot| if (slot.*) |*run| for (run.outputs.items) |*output| {
+        if (output.redacted or !std.mem.eql(u8, output.locator, path)) continue;
+        const id = std.fmt.bytesToHex(output.id, .lower);
+        if (task_state.settledMissingIndex(task.settled_missing_output_ids.items, id)) |index|
+            _ = task.settled_missing_output_ids.swapRemove(index);
+    };
 }
 
 /// A file the Run showed, as the worker read it again when the Run ended:
