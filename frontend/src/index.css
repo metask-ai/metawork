@@ -5887,7 +5887,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   border-radius: 10px;
 }
 
-/* Card typography (docs/ui-design.md §16.4): the title reads as a file
+/* Card typography: the title reads as a file
    name, the phase as interface body text; buttons use the control size. */
 .mcp-installation-card > strong,
 .office-request-card > strong {

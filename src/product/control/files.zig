@@ -89,14 +89,21 @@ pub fn requireFileLocation(self: *const Runtime, location: file_target.Location)
         return error.RestrictedFile;
 }
 
+/// The path below `root` a Run's reference is read at, and the Renderer opens
+/// it by. Null when no read may reach it.
+pub fn referencePath(root: []const u8, kind: @FieldType(product_task.FileReference, "locator_kind"), locator: []const u8, storage: []u8) ?[]const u8 {
+    const relative = referenceRelativePath(.host, root, switch (kind) {
+        .workspace_path => .{ .relative = locator },
+        .absolute_path => .{ .absolute = locator },
+        .uri => return null,
+    }, storage) orelse return null;
+    return if (file_preview.validWorkspacePath(relative, false)) relative else null;
+}
+
 pub fn referenceLocation(self: *const Runtime, target: FileTarget.Reference, scratch: *[file_target.max_path_bytes]u8) file_target.Error!file_target.Location {
     const reference = self.task_runtime.fileReference(target.task_id, target.run_id, target.id) orelse return error.UnknownFile;
-    const relative = referenceRelativePath(.host, reference.workspace_root, switch (reference.locator_kind) {
-        .workspace_path => .{ .relative = reference.locator },
-        .absolute_path => .{ .absolute = reference.locator },
-        .uri => return error.UnsupportedFile,
-    }, scratch) orelse return error.RestrictedFile;
-    if (!file_preview.validWorkspacePath(relative, false)) return error.RestrictedFile;
+    if (reference.locator_kind == .uri) return error.UnsupportedFile;
+    const relative = referencePath(reference.workspace_root, reference.locator_kind, reference.locator, scratch) orelse return error.RestrictedFile;
     return .{
         .workspace_id = reference.workspace_id,
         .workspace_epoch = reference.workspace_epoch,

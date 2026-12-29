@@ -5,8 +5,7 @@
 //! changes, and in the manual approval mode the Agent edits Workspace files
 //! without asking, so remembering it would let through whatever code is put
 //! there later. The card offers to remember an allow only for a command none
-//! of whose programs runs code from a file or from its own text; it still
-//! offers to remember a denial, which only narrows.
+//! of whose programs runs code from a file or from its own text.
 //!
 //! The list is MetaWork's own constant, after Codex's banned prefix
 //! suggestions (`codex-rs/core/src/exec_policy.rs`), and a remembered command

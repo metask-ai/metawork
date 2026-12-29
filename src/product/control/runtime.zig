@@ -8692,6 +8692,7 @@ pub const Runtime = struct {
             .text = text.task(),
             .output_path_validator = if (self.file_delivery_preparation) |preparation| preparation.validate_path_fn else null,
             .file_open = if (self.file_effects) |effects| .{ .context = effects.context, .kind_fn = effects.open_kind_fn } else null,
+            .file_reference_paths = .{ .path_fn = control_files.referencePath },
             .catalog = .{
                 .context = text,
                 .write_fn = writeTaskCatalogProjection,
@@ -14198,9 +14199,15 @@ test "File Preview resolves a reference and a Workspace path by one rule" {
     // Only a directory may be the root.
     _ = try control.resolveDirectory(testWorkspacePath(3, 1, ""));
 
+    const targets = [_]FileTarget{ by_reference, by_path };
+    // A Session that is let go takes no file with it.
+    task.runtime.close_requested = true;
+    for (targets) |target| try std.testing.expect(expected.eql(try control.resolveFileTarget(target, &scratch)));
+    _ = try control.resolveDirectory(testWorkspacePath(3, 1, ""));
+    task.runtime.close_requested = false;
+
     // Every fact that held at admission is asked again at completion, so each
     // one has to turn the answer by itself.
-    const targets = [_]FileTarget{ by_reference, by_path };
     task.deletion = .deleting;
     try std.testing.expectError(error.UnknownFile, control.resolveFileTarget(by_reference, &scratch));
     try std.testing.expectError(error.RestrictedFile, control.resolveFileTarget(by_path, &scratch));
@@ -23091,6 +23098,40 @@ test "task page carries the Tool summary and file references, never the records"
     try std.testing.expect(std.mem.indexOf(u8, aggregate, "\"fileReferences\"") == null);
 }
 
+test "a file link has the path its reference is read at, and none when its name is not one file of the Workspace" {
+    const limits = testLimits();
+    var control = try testRuntimeWithLimits(limits, .{});
+    defer control.deinit();
+    const root = control.testTaskSlots()[0].?.durable.workspace_root;
+    const encoded = try std.fmt.allocPrint(std.testing.allocator, "{{\"tool_result\":{{\"id\":\"read\",\"name\":\"Read\",\"input\":\"{{}}\",\"content\":\"\",\"is_error\":false,\"elapsed_ms\":1,\"file_refs\":[" ++
+        "{{\"locator\":{{\"workspace_path\":\"docs/报告#2.md\"}},\"title\":\"报告#2.md\",\"kind\":\"read\"}}," ++
+        "{{\"locator\":{{\"workspace_path\":\"100%25.md\"}},\"title\":\"100%25.md\",\"kind\":\"read\"}}," ++
+        "{{\"locator\":{{\"absolute_path\":\"{0s}/docs/图表.md\"}},\"title\":\"图表.md\",\"kind\":\"read\"}}," ++
+        // Outside, a file shows by its name alone: here as one in the root does.
+        "{{\"locator\":{{\"workspace_path\":\"同名.md\"}},\"title\":\"同名.md\",\"kind\":\"read\"}}," ++
+        "{{\"locator\":{{\"absolute_path\":\"{0s}-other/同名.md\"}},\"title\":\"同名.md\",\"kind\":\"read\"}}," ++
+        "{{\"locator\":{{\"absolute_path\":\"{0s}-other/外部.md\"}},\"title\":\"外部.md\",\"kind\":\"read\"}}]}}}}", .{root});
+    defer std.testing.allocator.free(encoded);
+    var envelope = try testEnvelope(3, 7, encoded);
+    defer envelope.deinit();
+    try control.applyEvent(&envelope);
+    var storage: [96 * 1024]u8 = undefined;
+    const view = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    defer parsed.deinit();
+    const references = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("fileReferences").?;
+    const written = try std.json.Stringify.valueAlloc(std.testing.allocator, references, .{});
+    defer std.testing.allocator.free(written);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, contract_fixture.run_file_links, "\r\n"), written);
+    for (references.object.get("links").?.array.items) |link| {
+        const path = link.object.get("path").?.string;
+        if (path.len == 0) continue;
+        var scratch: [file_target.max_path_bytes]u8 = undefined;
+        const location = try control.referenceLocation(testReference(7, link.object.get("id").?.string).reference, &scratch);
+        try std.testing.expectEqualStrings(location.relative, path);
+    }
+}
+
 test "a Run's file links stop at their source budget, newest first" {
     var limits = testLimits();
     limits.max_projection_bytes = 1024 * 1024;
@@ -23124,10 +23165,10 @@ test "a Run's file links stop at their source budget, newest first" {
     try std.testing.expect(!references.get("linksComplete").?.bool);
     try std.testing.expect(links.len > 24 and links.len < 72);
     var source: usize = 0;
-    for (links) |link| source += link.object.get("displayPath").?.string.len;
+    for (links) |link| source += link.object.get("displayPath").?.string.len + link.object.get("path").?.string.len;
     try std.testing.expect(source <= task_test_view.run_file_link_source_bytes);
     try std.testing.expect(std.mem.indexOf(u8, links[0].object.get("displayPath").?.string, "/three-23.zig") != null);
-    try std.testing.expect(std.mem.indexOf(u8, links[links.len - 1].object.get("displayPath").?.string, "/one-") != null);
+    try std.testing.expect(std.mem.indexOf(u8, links[links.len - 1].object.get("displayPath").?.string, "/two-") != null);
 }
 
 fn testToolPageOrders(control: *Runtime, output: []u8, source_budget: usize, orders: *std.ArrayList(u64)) !u64 {
@@ -23340,7 +23381,7 @@ test "Runtime projects typed AgentCore file references into bounded tool entries
     // The task page links body text to the same reference.
     var view_storage: [96 * 1024]u8 = undefined;
     const view = try control.writeViewFixture(&view_storage, .{ .task_id = 3 });
-    try std.testing.expect(std.mem.indexOf(u8, view, "\"links\":[{\"id\":\"file-3-1-1-1\",\"title\":\"main.zig\",\"displayPath\":\"src/main.zig\"}],\"linksComplete\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, view, "\"links\":[{\"id\":\"file-3-1-1-1\",\"title\":\"main.zig\",\"displayPath\":\"src/main.zig\",\"path\":\"src/main.zig\"}],\"linksComplete\":true") != null);
     try std.testing.expect(control.task_runtime.fileReference(
         3,
         7,
@@ -24595,7 +24636,7 @@ test "file preview delivers nothing when the same target resolves to another fil
     try std.testing.expect(!control.hasFilePreviews());
 }
 
-test "file preview describes and delivers a delivered video in place and leaves a Workspace path as a file" {
+test "file preview describes and delivers a video, as an output and as a Workspace path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -24612,33 +24653,35 @@ test "file preview describes and delivers a delivered video in place and leaves 
     control.preview_lane.copies = copies.copies();
     try recordTestOutput(control, @splat(3), "clip.mp4");
     const output: FileTarget = .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(3) } };
+    const by_path: FileTarget = .{ .workspace = testWorkspacePath(3, 1, "clip.mp4") };
     var capture: PreviewTestCapture = .{};
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileDescription(1, output));
-    try capture.wait(control);
-    try std.testing.expectEqual(FilePreviewState.ready, capture.state);
-    try std.testing.expectEqualDeep(FileDescription{ .size_bytes = bytes.len, .kind = .video }, capture.description.?);
-    try std.testing.expect(capture.image == null and !control.hasFilePreviews());
-    capture = .{};
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileDescription(2, .{ .workspace = testWorkspacePath(3, 1, "clip.mp4") }));
-    try capture.wait(control);
-    try std.testing.expectEqualDeep(FileDescription{ .size_bytes = bytes.len, .kind = .{ .file = .{ .previewable = false } } }, capture.description.?);
+    for ([_]FileTarget{ output, by_path }, 1..) |target, id| {
+        capture = .{};
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileDescription(id, target));
+        try capture.wait(control);
+        try std.testing.expectEqual(FilePreviewState.ready, capture.state);
+        try std.testing.expectEqualDeep(FileDescription{ .size_bytes = bytes.len, .kind = .video }, capture.description.?);
+        try std.testing.expect(capture.image == null and !control.hasFilePreviews());
+    }
     // Delivering it still scans every byte the video holds.
     capture = .{};
     try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(3, output));
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "clip.mp4", .data = bytes[0..24] });
-    capture = .{};
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(4, output));
-    try capture.wait(control);
-    try std.testing.expectEqual(FilePreviewState.ready, capture.state);
-    try std.testing.expectEqualStrings("video/mp4", capture.image.?.media_type);
-    try std.testing.expect(control.releaseFilePreview(4));
+    for ([_]FileTarget{ output, by_path }, 4..) |target, id| {
+        capture = .{};
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(id, target));
+        try capture.wait(control);
+        try std.testing.expectEqual(FilePreviewState.ready, capture.state);
+        try std.testing.expectEqualStrings("video/mp4", capture.image.?.media_type);
+        try std.testing.expect(control.releaseFilePreview(id));
+    }
 
     // A description answers to the same authority as the file itself.
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission{ .immediate = .missing }, control.beginFileDescription(5, .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(4) } }));
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission{ .immediate = .missing }, control.beginFileDescription(6, .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(4) } }));
     capture = .{};
-    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileDescription(6, output));
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileDescription(7, output));
     product_workspace.testing.setAuthorization(&control.workspace, 2, .removing);
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.restricted, capture.state);

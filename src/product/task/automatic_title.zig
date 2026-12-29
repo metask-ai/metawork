@@ -1,4 +1,4 @@
-//! A Task's automatic title (docs/requirements.md §5.4): Task decides when
+//! A Task's automatic title (docs/requirements.md §5.3): Task decides when
 //! one is asked for, from what, and whether it may replace the title. The
 //! request is an auxiliary call that Product Control runs as its own job,
 //! started once the first Run is admitted, beside that Run and not after it.

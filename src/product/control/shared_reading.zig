@@ -57,6 +57,8 @@ pub const Content = struct {
     compact_boundary: u64,
     /// The last message; null when there is none.
     tail: ?[32]u8,
+    /// Digest of `known.count - 1` actually read from disk in this pass.
+    checked_digest: ?[32]u8 = null,
     /// Follows what `Plan.shown` named. Otherwise it stands for everything
     /// written elsewhere that was on screen before.
     continues: bool,
@@ -149,6 +151,7 @@ pub fn load(arena: Allocator, port: anytype, plan: Plan) Error!Content {
             offset = page.next_offset orelse {
                 const all = messages.items[dropped..];
                 const tail = if (all.len > 0) all[all.len - 1].digest else null;
+                const checked_digest: ?[32]u8 = if (checked and dropped == 0 and all.len > 0 and all[0].index == known.?.count - 1) all[0].digest else null;
                 // The message that was checked is on screen already.
                 const new = if (checked and dropped == 0) all[1..] else all;
                 return .{
@@ -156,6 +159,7 @@ pub fn load(arena: Allocator, port: anytype, plan: Plan) Error!Content {
                     .total = page.total,
                     .compact_boundary = page.compact_boundary,
                     .tail = tail,
+                    .checked_digest = checked_digest,
                     .continues = continues,
                     .rewritten = rewritten,
                     .begins = begins,

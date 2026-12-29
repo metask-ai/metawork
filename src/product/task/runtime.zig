@@ -84,7 +84,7 @@ pub const ExecutionIdentity = struct {
     model: []const u8,
 };
 
-pub const FileLocatorKind = enum { workspace_path, absolute_path, uri };
+pub const FileLocatorKind = task_state.FileReferenceLocatorKind;
 pub const FilePosition = struct { line: u64, column: u64 };
 pub const FileRange = struct { start: FilePosition, end: FilePosition };
 pub const FileReference = struct {
@@ -1160,6 +1160,7 @@ pub const ProjectionEffects = struct {
     text: task_view.TextProjection,
     output_path_validator: ?*const fn ([]const u8) error{InvalidOutputPath}!void = null,
     file_open: ?task_view.FileOpen = null,
+    file_reference_paths: task_view.FileReferencePaths,
     catalog: task_view.CatalogProjection,
     max_pending_ui_json_bytes: usize,
     turn_start: ?TurnStart = null,
@@ -2554,6 +2555,9 @@ pub const Runtime = struct {
         last_run: ?u64,
         /// `task_policy.anythingSaid`.
         anything_said: bool,
+        /// Whether a saved version is waiting to be confirmed (`shared_tail` or
+        /// `shared_unconfirmed`).
+        has_unconfirmed: bool,
         /// What others wrote that the history has taken in.
         segments: []const task_state.shared_session.Segment,
     };
@@ -2568,6 +2572,7 @@ pub const Runtime = struct {
         return .{
             .last_run = last_run,
             .anything_said = task_policy.anythingSaid(task),
+            .has_unconfirmed = task.shared_unconfirmed != null or task.shared_tail != null,
             .segments = task.durable.foreign_segments.items,
             .task_id = task_id,
             .workspace = task.durable.workspace_root,
@@ -2611,6 +2616,34 @@ pub const Runtime = struct {
     /// `sharing_runtime.leastCount`. Goes through the Runs, so not for every pass.
     pub fn sharedLeast(self: *const Runtime, task_id: u64) u64 {
         return sharing_runtime.leastCount(self.findConst(task_id) orelse return 0);
+    }
+
+    /// `sharing_runtime.placeRead`. Reuses `adoption.adopt` on read-only viewings.
+    pub fn placeSharedRead(
+        self: *const Runtime,
+        allocator: std.mem.Allocator,
+        task_id: u64,
+        content_id: []const u8,
+        count: u64,
+        first: u64,
+        before_digest: ?[32]u8,
+        turns: []const task_sharing.adoption.Turn,
+    ) std.mem.Allocator.Error!?sharing_runtime.ReadPlacement {
+        const task = self.findConst(task_id) orelse return null;
+        return sharing_runtime.placeRead(allocator, task, content_id, count, first, before_digest, turns);
+    }
+
+    /// Finishes confirming a previously unread saved version when a read-only
+    /// pass reads the exact same version and its tail digest. Uses the exact
+    /// same checks as `noteSharedTail` (`task_policy.confirmSharedCopy`).
+    pub fn confirmUnconfirmedShared(self: *Runtime, task_id: u64, content_id: []const u8, count: u64, digest: [32]u8) bool {
+        const task = self.find(task_id) orelse return false;
+        const unconfirmed = task.shared_unconfirmed orelse return false;
+        if (task.sharing != .viewer) return false;
+        if (!std.mem.eql(u8, unconfirmed.content_id.slice(), content_id) or unconfirmed.count != count) return false;
+        if (!task_policy.confirmSharedCopy(self.allocator, task, &unconfirmed, digest)) return false;
+        task.shared_unconfirmed = null;
+        return true;
     }
 
     /// The Task after `after` that shares a conversation; 0 starts over.
@@ -2744,7 +2777,11 @@ pub const Runtime = struct {
         const wanted = task.shared_tail orelse return false;
         if (!wanted.asked) return false;
         task.shared_tail = null;
-        if (digest) |found| if (task_policy.confirmSharedCopy(self.allocator, task, tail, found)) return true;
+        if (digest) |found| if (task_policy.confirmSharedCopy(self.allocator, task, tail, found)) {
+            task.shared_unconfirmed = null;
+            return true;
+        };
+        task.shared_unconfirmed = tail.*;
         recordSharedCopy(self, task, tail.run_id, .tail_unread, null);
         return false;
     }
@@ -3271,9 +3308,11 @@ pub const Runtime = struct {
         for (self.tasks) |entry| if (entry) |task| try out.append(allocator, task.durable.id);
     }
 
+    /// Whether the Task still reads the files of a Workspace. That its Session
+    /// closes changes nothing: an idle one is let go while its Task stays open.
     pub fn workspaceFileTaskMatches(self: *const Runtime, task_id: u64, workspace_id: u64) bool {
         const task = self.findConst(task_id) orelse return false;
-        return task.deletion == .idle and !task.runtime.close_requested and task.durable.workspace_id == workspace_id;
+        return task.deletion == .idle and task.durable.workspace_id == workspace_id;
     }
 
     pub fn runAdmissionFacts(self: *const Runtime, task_id: u64) error{ UnknownTask, TaskClosing }!struct {
@@ -3716,11 +3755,7 @@ pub const Runtime = struct {
                     .title = reference.title,
                     .display_path = reference.display_path,
                     .kind = reference.kind,
-                    .locator_kind = switch (reference.locator_kind) {
-                        .workspace_path => .workspace_path,
-                        .absolute_path => .absolute_path,
-                        .uri => .uri,
-                    },
+                    .locator_kind = reference.locator_kind,
                     .locator = reference.locator,
                     .range = if (reference.range) |range| .{
                         .start = .{ .line = range.start.line, .column = range.start.column },
@@ -6447,7 +6482,7 @@ pub const Runtime = struct {
                 if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
                 effects.fileOpen(external),
                 self.allocator,
-                self.allocator,
+                .{ .scratch = self.allocator, .paths = effects.file_reference_paths },
             );
         }
         writer.writeAll("]}") catch return error.SnapshotTooLarge;
@@ -6517,7 +6552,7 @@ pub const Runtime = struct {
             .pending_ui = .{ .context = &pending_ui_context, .write_fn = writePendingUiProjection },
             .run_start = start,
             .run_end = end,
-            .file_references = self.allocator,
+            .file_references = .{ .scratch = self.allocator, .paths = effects.file_reference_paths },
         });
         writer.writeAll(",\"turnStart\":") catch return error.SnapshotTooLarge;
         if (effects.turn_start) |turn| {
@@ -8782,7 +8817,7 @@ pub fn hasWaitingInputs(task: *const task_state.Task) bool {
 
 /// A message the user inserted into this Run that has not joined it yet:
 /// it may still change what the Run does. A message queued for the next Run
-/// does not (docs/product-architecture.md §2.2).
+/// does not (docs/product-architecture.md §3).
 pub fn hasInsertingInputs(task: *const task_state.Task, run_id: u64) bool {
     for (task.input_submissions.items) |record| if (record.state == .waiting and record.delivery.insertsInto(run_id)) return true;
     return false;
@@ -9073,8 +9108,10 @@ fn recordSavedCopy(self: *const Runtime, task: *const task_state.Task, run_id: ?
 /// of one, and lets go of it. Its last message is still to be read.
 fn takeSharedCopy(self: *Runtime, task: *task_state.Task, run_id: ?u64, slot: *?task_state.SharedCopyReading) void {
     const reading = if (slot.*) |*value| value else return;
-    if (task_policy.noteSharedCopy(self.allocator, task, reading))
+    if (task_policy.noteSharedCopy(self.allocator, task, reading)) {
         task.shared_tail = .of(task.durable.shared.bindingConst().?, reading, run_id);
+        task.shared_unconfirmed = null;
+    }
     reading.deinit(self.allocator);
     slot.* = null;
 }
@@ -16193,6 +16230,142 @@ test "MetaWork's last turn is compared only where what was typed is all there wa
         try std.testing.expectEqual(null, sharing_runtime.lastTurn(&task));
     }
     runs[1].?.input = typed;
+}
+
+test "a viewer places an unconfirmed saved turn only from facts bound to the version read" {
+    const allocator = std.testing.allocator;
+    const digest = agent.saved_session.textInputDigest;
+    const Turn = task_sharing.adoption.Turn;
+    const original = digest("ORIGINAL");
+    const other = digest("OTHER");
+    const v1 = "120:ab:cd";
+    const v2 = "240:ef:01";
+    const v3 = "360:02:03";
+    const tail_one: [32]u8 = @splat(7);
+    const wrong_tail: [32]u8 = @splat(9);
+
+    var task = testModelIntentTask();
+    var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "ORIGINAL"), reviewHistoryTestRun(2, "SECOND") };
+    for (&runs, [_]u64{ 1, 3 }) |*slot, position| {
+        const run = &slot.*.?;
+        run.terminal_payload = .{
+            .exclude_on_product_terminal = false,
+            .phase = .completed,
+            .outcome = .completed,
+            .cause = null,
+            .session_disposition_at_completion = .reusable,
+        };
+        run.terminal_publication = .init(.published);
+        run.conversation_position = position;
+        run.coverage = .covered;
+        run.shared_copy = .saved;
+        run.core_handoff = .init(.handed);
+    }
+    task.durable.runs = runs[0..1];
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(allocator);
+    defer task.durable.foreign_segments.deinit(allocator);
+    const binding = task.durable.shared.binding().?;
+    binding.published = true;
+
+    var reading_one = task_state.SharedCopyReading.from(allocator, v1, 2).?;
+    defer reading_one.deinit(allocator);
+    task.shared_unconfirmed = task_state.SharedTail.of(binding, &reading_one, 1).?;
+
+    // Exact match with MetaWork's unconfirmed save: recognized, nothing shown twice.
+    const one_turn = [_]Turn{.{ .at = 0, .input = original }};
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 2, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, v1, 2, 0, null, &one_turn),
+    );
+    // Different content_id (someone replaced or regenerated the answer, even with
+    // the same question): never trust a stale writer; the answer is shown.
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 1, .after_run = 1 }),
+        try sharing_runtime.placeRead(allocator, &task, v2, 2, 0, null, &one_turn),
+    );
+    // Someone else added a turn after the unconfirmed one: only theirs is shown.
+    const two_turns = [_]Turn{ .{ .at = 0, .input = original }, .{ .at = 2, .input = other } };
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 2, .after_run = 1 }),
+        try sharing_runtime.placeRead(allocator, &task, v2, 4, 0, null, &two_turns),
+    );
+    // Different question in the same place: shown in full from message 0.
+    const replaced = [_]Turn{.{ .at = 0, .input = other }};
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 0, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, v2, 2, 0, null, &replaced),
+    );
+    // Unclear input in the shared copy: never hidden.
+    const unclear = [_]Turn{.{ .at = 0, .input = null }};
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 0, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, v1, 2, 0, null, &unclear),
+    );
+    // Incomplete reading that does not start at own_count: leave as read.
+    try std.testing.expectEqual(
+        @as(?sharing_runtime.ReadPlacement, null),
+        try sharing_runtime.placeRead(allocator, &task, v1, 2, 1, null, &.{}),
+    );
+
+    // An interrupted turn keeps its recovery notice even on an exact version match.
+    runs[0].?.terminal_payload.phase = .interrupted;
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 0, .after_run = 1 }),
+        try sharing_runtime.placeRead(allocator, &task, v1, 2, 0, null, &one_turn),
+    );
+    runs[0].?.terminal_payload.phase = .completed;
+
+    // A redacted turn is recognized on an exact version match, and shows its answer
+    // once the version no longer matches.
+    const saved_input = runs[0].?.input;
+    runs[0].?.input.text.redacted = true;
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 2, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, v1, 2, 0, null, &one_turn),
+    );
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 1, .after_run = 1 }),
+        try sharing_runtime.placeRead(allocator, &task, v2, 2, 0, null, &one_turn),
+    );
+    runs[0].?.input = saved_input;
+
+    // After a restart (no in-memory unconfirmed version): own question is
+    // recognized, and the answer is shown once because last writer is unknown.
+    task.shared_unconfirmed = null;
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 1, .after_run = 1 }),
+        try sharing_runtime.placeRead(allocator, &task, v1, 2, 0, null, &one_turn),
+    );
+
+    // Turn 1 confirmed, Turn 2 saved but unconfirmed.
+    task.durable.runs = &runs;
+    try binding.setOwn(allocator, v1, 2, tail_one);
+    var reading_two = task_state.SharedCopyReading.from(allocator, v2, 4).?;
+    defer reading_two.deinit(allocator);
+    task.shared_unconfirmed = task_state.SharedTail.of(binding, &reading_two, 2).?;
+    const second_turn = [_]Turn{.{ .at = 2, .input = digest("SECOND") }};
+    // Exact unconfirmed version match.
+    try std.testing.expectEqualDeep(
+        @as(?sharing_runtime.ReadPlacement, .{ .begins = 4, .after_run = null }),
+        try sharing_runtime.placeRead(allocator, &task, v2, 4, 2, tail_one, &second_turn),
+    );
+    // Different version without a real checked digest from disk: do not trim.
+    try std.testing.expectEqual(
+        @as(?sharing_runtime.ReadPlacement, null),
+        try sharing_runtime.placeRead(allocator, &task, v3, 4, 2, null, &second_turn),
+    );
+    // Different version with a wrong checked digest: do not trim.
+    try std.testing.expectEqual(
+        @as(?sharing_runtime.ReadPlacement, null),
+        try sharing_runtime.placeRead(allocator, &task, v3, 4, 2, wrong_tail, &second_turn),
+    );
+    // Already confirmed task (no unconfirmed version): fast path skips placement.
+    task.shared_unconfirmed = null;
+    try std.testing.expectEqual(
+        @as(?sharing_runtime.ReadPlacement, null),
+        try sharing_runtime.placeRead(allocator, &task, v2, 4, 2, tail_one, &second_turn),
+    );
 }
 
 test "a conversation as long as it was, and with the same end, is MetaWork's own only while every turn of it is there" {

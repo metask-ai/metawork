@@ -923,7 +923,13 @@ fn settle(self: *Runtime, job: *Job) bool {
                 _ = shared_tasks.send(self, done.target.task_id, .read_failed);
                 return false;
             }
-            const kept = keep(self, entry, job.arena.state, content.?, shown.?, done.plan.own, now.last_run) catch {
+            var after_run = now.last_run;
+            placeReadContent(self, done.target.task_id, &now, content.?, &after_run);
+            if (content.?.tail) |tail_digest| {
+                if (self.task_runtime.confirmUnconfirmedShared(done.target.task_id, content.?.content_id, content.?.total, tail_digest))
+                    self.history_writer.noteDurableChange();
+            }
+            const kept = keep(self, entry, job.arena.state, content.?, shown.?, done.plan.own, after_run) catch {
                 _ = shared_tasks.send(self, done.target.task_id, .read_failed);
                 return false;
             };
@@ -991,6 +997,37 @@ pub fn writerOf(self: *const Runtime, task_id: u64) sharing.adoption.Writer {
 fn holderOf(observation: facts.Observation) ?sharing.shown.Product {
     const holder = if (observation == .present) observation.present.holder orelse return null else return null;
     return if (holder.product == null) null else .of(holder.product);
+}
+
+/// Trims messages that `adoption.adopt` already recognizes as MetaWork's own
+/// saved Runs, as when a turn was saved before its last message was read.
+/// Leaves `content` as it was read when it cannot be placed without guessing.
+fn placeReadContent(self: *Runtime, task_id: u64, now: *const SharedTarget, content: *reading.Content, after_run: *?u64) void {
+    if (content.continues or content.rewritten or content.messages.len == 0) return;
+    if (now.own_count != null and !now.has_unconfirmed) return;
+    const own_count = now.own_count orelse 0;
+    if (content.first > own_count) return;
+    var turns: std.ArrayList(sharing.adoption.Turn) = .empty;
+    defer turns.deinit(self.allocator);
+    for (content.messages) |message| if (message.starts_turn) {
+        turns.append(self.allocator, .{ .at = message.index, .input = if (message.input_unclear) null else message.input }) catch return;
+    };
+    const placement = (self.task_runtime.placeSharedRead(
+        self.allocator,
+        task_id,
+        content.content_id,
+        content.total,
+        content.first,
+        content.checked_digest,
+        turns.items,
+    ) catch return) orelse return;
+    if (placement.begins < content.first) return;
+    var skip: usize = 0;
+    while (skip < content.messages.len and content.messages[skip].index < placement.begins) skip += 1;
+    content.messages = content.messages[skip..];
+    content.begins = placement.begins;
+    content.first = if (content.messages.len > 0) content.messages[0].index else content.total;
+    if (placement.begins < content.total) after_run.* = placement.after_run;
 }
 
 /// Adds a reading to what is held of the Task. False when nothing of it had

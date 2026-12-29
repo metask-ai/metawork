@@ -354,7 +354,6 @@ function renderCompletedSurface(
         fileChangesEnabled: false,
         outputsEnabled,
         onContinueRun() {},
-        onPreviewFile() {},
         loadAttachmentThumbnail,
         onOpenSentAttachment,
         onReviewFileChanges() {},

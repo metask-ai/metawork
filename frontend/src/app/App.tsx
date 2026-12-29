@@ -406,7 +406,6 @@ function AppContent() {
     snapshot,
     activeTask,
     activeTaskId: appState.activeTaskId,
-    retainHistory: run.retainHistory,
   });
   const runFileAction = useCallback<
     import("../contracts/contracts.ts").FileActionHandler
@@ -1461,7 +1460,7 @@ function AppContent() {
                   disabled={bridgeUnavailable}
                   onPreview={
                     taskPanel.workspaceFilesAvailable
-                      ? taskPanel.openOutputPreview
+                      ? taskPanel.openWorkspaceFile
                       : undefined
                   }
                   onViewSource={
@@ -1655,7 +1654,6 @@ function AppContent() {
                   },
                   failedRunId: pageFailedRunId,
                 }}
-                onPreviewFile={taskPanel.openFilePreview}
                 workspaceRoot={
                   taskPanel.workspace && !taskPanel.workspace.redacted
                     ? taskPanel.workspace.canonicalRoot || null

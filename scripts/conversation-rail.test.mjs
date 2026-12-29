@@ -442,7 +442,6 @@ function contentProps(task, manifest, history, extra = {}) {
     outputsEnabled: false,
     webLink: () => undefined,
     onContinueRun() {},
-    onPreviewFile() {},
     onReviewFileChanges() {},
     onRespond() {},
     renderPendingUi: () => null,

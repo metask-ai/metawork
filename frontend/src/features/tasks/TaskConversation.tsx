@@ -53,7 +53,6 @@ export function TaskConversation({
   | "requestingStop"
   | "onInspectDraft"
   | "onShowOutputs"
-  | "onPreviewFile"
   | "onReviewFileChanges"
   | "onPreviewWorkspaceFile"
   | "workspaceRoot"
@@ -188,7 +187,6 @@ export function TaskConversation({
         onOpenConnectors={() => navigation.openAppPage("mcp")}
         connectorNames={connectorNames}
         metaskPages={given.metaskPages}
-        onPreviewFile={given.onPreviewFile}
         loadRunTools={run.loadRunTools}
         securityEpoch={snapshot.securityEpoch}
         workspaceRoot={given.workspaceRoot}
