@@ -592,7 +592,7 @@ Credential 是 opaque bytes。redaction 必须覆盖流式跨 chunk 与 UTF-8 co
 
 MetaWork 只做三件事：
 
-- **界面：** Renderer 经内置 bridge 发 5 条 `native-sdk.updates.*` 请求，从 `updates:status` 读状态（[Renderer Bridge 合同](renderer-bridge-contract.md#应用内更新)），呈现见 [UI 设计规范](ui-design.md#58-左下角账号入口)。
+- **界面：** Renderer 经内置 bridge 发 5 条 `native-sdk.updates.*` 请求，从 `updates:status` 读状态（[Renderer Bridge 合同](renderer-bridge-contract.md#应用内更新)），呈现见 [UI 设计规范](ui-design.md#56-账号菜单与应用更新)。
 - **后台下载的触发：** Renderer 的更新 hook 在状态变为发现新版时请求下载；状态带 `authorization`（macOS 需要管理员授权才能替换的安装）时不自动下载，用户本次运行取消过的版本不再自动下载，下载失败不自动重试。重启前有任务在运行时由界面确认；重启经 SDK 退出，走正常关闭路径，正在运行的 Run 随退出中断，按既有恢复规则继续。
 - **日志：** Application 在 `App.start` 用 `updater.engine.attach` 挂一个只读观察者、`App.stop` 时摘下。SDK 在持有投递锁时调用它，所以它只复制状态、写日志，从不向引擎发请求。`state`、`version`、`error`、`reason`、`authorization` 任一变化时记一条 `update.state`，带上 `installed` 和 `channel`，`state = error` 记 warn；状态带 `last updated` 时记一次 `update.installed`，带 `install failed` 时记一次 `update.install_failed`（warn）。不记进度和耗时，不推导挂上之前发生的事。
 
@@ -758,7 +758,7 @@ Task 主线程独占用户消息接收与可信生成图片引用接纳的单调
 
 高水位随 Task 保存，裁剪不降低；序号允许空洞，已提交记录的序号不回用，溢出或非法关系明确失败。图片引用、锚点和高水位进入同一历史快照；保存失败沿用既有健康及 outcome_unknown，不扩展执行幂等保证。锚点按容量校验，允许撤回后超过现存输出数。
 
-canonical Task record 的 `presentation_format=1` 明确启用位置编码：`next_presentation_order` 必填；submission 及生成图片引用的 `presentation_state` 必须为 `anchored | legacy`。anchored 必须含合法位置，legacy 必须显式为空且仅表示受控读取的旧事实；新接收/生成记录只能写 anchored。旧 Task 无 format 时只按既有 canonical 旧字段受控读取为位置未知，下一次写回显式保留 legacy；新版缺字段或非法状态不得退作旧历史。保持原 framed store、损坏隔离、原 payload 保护与恢复机制，不伪造旧数据顺序；旧记录的读取登记为[长期过渡兼容](transition-compatibility.md#历史中位置未知的旧记录)。Renderer 展示规则由 [UI 设计规范](ui-design.md#72-agent-对话渲染机制) 唯一拥有。
+canonical Task record 的 `presentation_format=1` 明确启用位置编码：`next_presentation_order` 必填；submission 及生成图片引用的 `presentation_state` 必须为 `anchored | legacy`。anchored 必须含合法位置，legacy 必须显式为空且仅表示受控读取的旧事实；新接收/生成记录只能写 anchored。旧 Task 无 format 时只按既有 canonical 旧字段受控读取为位置未知，下一次写回显式保留 legacy；新版缺字段或非法状态不得退作旧历史。保持原 framed store、损坏隔离、原 payload 保护与恢复机制，不伪造旧数据顺序；旧记录的读取登记为[长期过渡兼容](transition-compatibility.md#历史中位置未知的旧记录)。位置未知的旧记录按原有消息顺序显示，对话的显示规则见 [UI 设计规范](ui-design.md#7-对话)。
 
 插话 `transferred` 只表示输入已交给同一 Task 内真实存在且顺序更后的目标 Run，不表示原轮采纳或目标执行成功；必须保留 receipt，且不能携带原轮采纳活动锚点。其他状态不得关联转入目标。旧记录缺少可空转入关联时仅解释为没有转入事实，不推测目标；等待接续、失败原因和原文均为运行时事实，不由恢复重新激活。
 
