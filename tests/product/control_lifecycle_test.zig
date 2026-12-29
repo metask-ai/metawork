@@ -22766,6 +22766,610 @@ test "returned missing-reference delete keeps notice until accepted message whil
     }
 }
 
+fn instructionProfileAt(session_index: usize, expected_run_id: u64) !fixture.FakePromptProfile {
+    const session = &fake_core.sessions[session_index];
+    session.lock();
+    defer session.unlock();
+    try std.testing.expect(session.in_use and !session.destroyed);
+    try std.testing.expectEqual(expected_run_id, session.run_id);
+    return session.prompt_profile;
+}
+
+fn waitTaskCompletedRuns(control: *product_control.Runtime, task_id: u64, expected_runs: usize) !*task_state.RunRecord {
+    const task = control.testTask(task_id).?;
+    var wakes = beginControlWait(control);
+    while (true) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.durable.runs[expected_runs - 1]) |*run| {
+            if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) {
+                try std.testing.expectEqual(product_task.RunOutcome.completed, task_state.productTerminalFacts(run).?.outcome);
+                return run;
+            }
+        }
+        try wakes.next();
+    }
+}
+
+test "turn start blocked project keeps global instructions after retry, bypass, second task, and global edit" {
+    const Clock = struct {
+        now_ms: std.atomic.Value(u64) = .init(10_000),
+        fn now(context: ?*anyopaque) ?u64 {
+            const self: *const @This() = @ptrCast(@alignCast(context.?));
+            return self.now_ms.load(.acquire);
+        }
+    };
+    const HoldProject = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        calls: std.atomic.Value(u32) = .init(0),
+        fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+            return .{ .observation = .absent, .outcome = .absent };
+        }
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 4, .max_sessions = 4 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write(InstructionFiles.project_path, "Project rule.");
+    var clock: Clock = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    configuration.run_clock = .{ .context = &clock, .now_ms_fn = Clock.now };
+    configuration.turn_start_timer = .{ .enabled = true };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 4,
+        .max_tasks = 4,
+        .max_runs_per_task = 4,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+
+    var hold: HoldProject = .{};
+    const original_ctx = control.turn_start_reads.ops.context;
+    const original_project = control.turn_start_reads.ops.project_fn;
+    defer {
+        hold.release.set(std.testing.io);
+        control.turn_start_reads.ops.context = original_ctx;
+        control.turn_start_reads.ops.project_fn = original_project;
+    }
+    control.turn_start_reads.ops.context = &hold;
+    control.turn_start_reads.ops.project_fn = HoldProject.project;
+
+    // (a) Project hangs -> question -> retry (still blocked) -> continue_without:
+    //     global instructions are delivered to execution, project is omitted,
+    //     and page projection reports only project skipped (not global).
+    const task1 = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("a-1", task1, .{ .text = "first turn" })).outcome);
+    try hold.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    clock.now_ms.store(20_000, .release);
+    control.onTurnStartTimer();
+    try waitInstructionQuestion(&control, task1);
+
+    const rev1 = control.turn_start_reads.currentWait(task1).?.revision;
+    try std.testing.expect(control.answerTurnStart(task1, "a-1", rev1, .retry));
+    try waitInstructionQuestion(&control, task1);
+    const rev2 = control.turn_start_reads.currentWait(task1).?.revision;
+    try std.testing.expect(control.answerTurnStart(task1, "a-1", rev2, .continue_without));
+    const run1 = try waitTaskCompletedRuns(&control, task1, 1);
+
+    const profile1 = try instructionProfileAt(0, run1.id);
+    const global1 = profile1.find("host:user-instructions-global");
+    try std.testing.expect(global1 != null);
+    try std.testing.expect(std.mem.endsWith(u8, profile1.sectionText(global1.?), "Global rule."));
+    try std.testing.expect(profile1.find("host:user-instructions-project") == null);
+    try std.testing.expectEqual(task_state.product_instructions.State.applied, run1.instructions.?.global.state);
+
+    var buf: [512 * 1024]u8 = undefined;
+    const notice1 = try control.writeViewFixture(&buf, .{ .task_id = task1 });
+    try std.testing.expect(std.mem.indexOf(u8, notice1, "\"turnStart\":{\"state\":\"notice\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice1, "\"projectReason\":\"io_error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice1, "\"globalReason\":null") != null);
+
+    // (b) Next message in the same task while still blocked: no question, runs with global and without project.
+    try std.testing.expectEqual(.accepted, (try control.sendInput("b-1", task1, .{ .text = "second turn" })).outcome);
+    const run2 = try waitTaskCompletedRuns(&control, task1, 2);
+    const profile2 = try instructionProfileAt(0, run2.id);
+    const global2 = profile2.find("host:user-instructions-global");
+    try std.testing.expect(global2 != null);
+    try std.testing.expect(std.mem.endsWith(u8, profile2.sectionText(global2.?), "Global rule."));
+    try std.testing.expect(profile2.find("host:user-instructions-project") == null);
+    try std.testing.expectEqual(task_state.product_instructions.State.applied, run2.instructions.?.global.state);
+
+    // (c) Another task in the same blocked workspace: asks question, continue_without delivers global.
+    const task2 = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("c-1", task2, .{ .text = "other task" })).outcome);
+    try waitInstructionQuestion(&control, task2);
+    const rev_c = control.turn_start_reads.currentWait(task2).?.revision;
+    try std.testing.expect(control.answerTurnStart(task2, "c-1", rev_c, .continue_without));
+    const run_c = try waitTaskCompletedRuns(&control, task2, 1);
+    const profile_c = try instructionProfileAt(1, run_c.id);
+    const global_c = profile_c.find("host:user-instructions-global");
+    try std.testing.expect(global_c != null);
+    try std.testing.expect(std.mem.endsWith(u8, profile_c.sectionText(global_c.?), "Global rule."));
+    try std.testing.expect(profile_c.find("host:user-instructions-project") == null);
+
+    // (d) While still blocked, global file changes between attempts: retry delivers the revised content.
+    const task3 = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("d-1", task3, .{ .text = "revised global" })).outcome);
+    try waitInstructionQuestion(&control, task3);
+    try files.write(InstructionFiles.global_path, "Global rule revised.");
+    const rev_d1 = control.turn_start_reads.currentWait(task3).?.revision;
+    try std.testing.expect(control.answerTurnStart(task3, "d-1", rev_d1, .retry));
+    try waitInstructionQuestion(&control, task3);
+    const rev_d2 = control.turn_start_reads.currentWait(task3).?.revision;
+    try std.testing.expect(control.answerTurnStart(task3, "d-1", rev_d2, .continue_without));
+    const run_d = try waitTaskCompletedRuns(&control, task3, 1);
+    const profile_d = try instructionProfileAt(2, run_d.id);
+    const global_d = profile_d.find("host:user-instructions-global");
+    try std.testing.expect(global_d != null);
+    try std.testing.expect(std.mem.endsWith(u8, profile_d.sectionText(global_d.?), "Global rule revised."));
+    try std.testing.expect(profile_d.find("host:user-instructions-project") == null);
+    try std.testing.expectEqual(@as(u32, 1), hold.calls.load(.acquire));
+
+    // Release the single stuck workspace reader and verify all reader slots return.
+    hold.release.set(std.testing.io);
+    var reap_wakes = beginControlWait(&control);
+    while (control.turn_start_reads.jobs.items.len != 0) {
+        control.turn_start_reads.reap();
+        if (control.turn_start_reads.jobs.items.len != 0) try reap_wakes.next();
+    }
+}
+
+test "turn start blocked project and blocked global ask at deadline, omit both, and return all reader slots" {
+    const Clock = struct {
+        now_ms: std.atomic.Value(u64) = .init(10_000),
+        fn now(context: ?*anyopaque) ?u64 {
+            const self: *const @This() = @ptrCast(@alignCast(context.?));
+            return self.now_ms.load(.acquire);
+        }
+    };
+    const DualHold = struct {
+        project_entered: std.Io.Event = .unset,
+        project_release: std.Io.Event = .unset,
+        global_entered: std.Io.Event = .unset,
+        global_release: std.Io.Event = .unset,
+        block_global: std.atomic.Value(bool) = .init(false),
+        inner_read: *const fn (?*anyopaque, std.Io, std.mem.Allocator, []const u8, ?[]const u8) anyerror!task_state.product_instructions.SourceResult,
+
+        fn read(context: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: ?[]const u8) anyerror!task_state.product_instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (root == null and self.block_global.load(.acquire)) {
+                self.global_entered.set(io);
+                self.global_release.waitUncancelable(io);
+            }
+            return self.inner_read(null, io, allocator, path, root);
+        }
+
+        fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.project_entered.set(io);
+            self.project_release.waitUncancelable(io);
+            return .{ .observation = .absent, .outcome = .absent };
+        }
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write(InstructionFiles.project_path, "Project rule.");
+    var clock: Clock = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    configuration.run_clock = .{ .context = &clock, .now_ms_fn = Clock.now };
+    configuration.turn_start_timer = .{ .enabled = true };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 2,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+
+    const original_ctx = control.turn_start_reads.ops.context;
+    const original_read = control.turn_start_reads.ops.read_fn;
+    const original_project = control.turn_start_reads.ops.project_fn;
+    var hold: DualHold = .{ .inner_read = original_read };
+    defer {
+        hold.project_release.set(std.testing.io);
+        hold.global_release.set(std.testing.io);
+        control.turn_start_reads.ops.context = original_ctx;
+        control.turn_start_reads.ops.read_fn = original_read;
+        control.turn_start_reads.ops.project_fn = original_project;
+    }
+    control.turn_start_reads.ops.context = &hold;
+    control.turn_start_reads.ops.read_fn = DualHold.read;
+    control.turn_start_reads.ops.project_fn = DualHold.project;
+
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("e-1", task_id, .{ .text = "dual hang" })).outcome);
+    try hold.project_entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    clock.now_ms.store(20_000, .release);
+    control.onTurnStartTimer();
+    try waitInstructionQuestion(&control, task_id);
+
+    // Now home also hangs when retrying.
+    hold.block_global.store(true, .release);
+    const rev1 = control.turn_start_reads.currentWait(task_id).?.revision;
+    try std.testing.expect(control.answerTurnStart(task_id, "e-1", rev1, .retry));
+    try hold.global_entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    // Before 10s deadline, must still wait for global instead of asking immediately.
+    clock.now_ms.store(25_000, .release);
+    control.onTurnStartTimer();
+    try std.testing.expect(!control.turn_start_reads.currentWait(task_id).?.question);
+    // At 10s deadline, question appears.
+    clock.now_ms.store(30_000, .release);
+    control.onTurnStartTimer();
+    try waitInstructionQuestion(&control, task_id);
+
+    const rev2 = control.turn_start_reads.currentWait(task_id).?.revision;
+    try std.testing.expect(control.answerTurnStart(task_id, "e-1", rev2, .continue_without));
+    const run = try waitTaskCompletedRuns(&control, task_id, 1);
+    const profile = try instructionProfileAt(0, run.id);
+    try std.testing.expect(profile.find("host:user-instructions-global") == null);
+    try std.testing.expect(profile.find("host:user-instructions-project") == null);
+
+    var buf: [512 * 1024]u8 = undefined;
+    const notice = try control.writeViewFixture(&buf, .{ .task_id = task_id });
+    try std.testing.expect(std.mem.indexOf(u8, notice, "\"turnStart\":{\"state\":\"notice\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "\"projectReason\":\"io_error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "\"globalReason\":\"io_error\"") != null);
+
+    // Release both stuck reads and verify all reader slots return.
+    hold.global_release.set(std.testing.io);
+    hold.project_release.set(std.testing.io);
+    var reap_wakes = beginControlWait(&control);
+    while (control.turn_start_reads.jobs.items.len != 0) {
+        control.turn_start_reads.reap();
+        if (control.turn_start_reads.jobs.items.len != 0) try reap_wakes.next();
+    }
+}
+
+test "turn start ten retries while project is blocked stay within reader limit and release slots" {
+    const Clock = struct {
+        now_ms: std.atomic.Value(u64) = .init(10_000),
+        fn now(context: ?*anyopaque) ?u64 {
+            const self: *const @This() = @ptrCast(@alignCast(context.?));
+            return self.now_ms.load(.acquire);
+        }
+    };
+    const HoldProject = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+            return .{ .observation = .absent, .outcome = .absent };
+        }
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write(InstructionFiles.project_path, "Project rule.");
+    var clock: Clock = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    configuration.run_clock = .{ .context = &clock, .now_ms_fn = Clock.now };
+    configuration.turn_start_timer = .{ .enabled = true };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 1,
+        .max_runs_per_task = 2,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+
+    var hold: HoldProject = .{};
+    const original_ctx = control.turn_start_reads.ops.context;
+    const original_project = control.turn_start_reads.ops.project_fn;
+    defer {
+        hold.release.set(std.testing.io);
+        control.turn_start_reads.ops.context = original_ctx;
+        control.turn_start_reads.ops.project_fn = original_project;
+    }
+    control.turn_start_reads.ops.context = &hold;
+    control.turn_start_reads.ops.project_fn = HoldProject.project;
+
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("f-1", task_id, .{ .text = "ten retries" })).outcome);
+    try hold.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    clock.now_ms.store(20_000, .release);
+    control.onTurnStartTimer();
+    try waitInstructionQuestion(&control, task_id);
+
+    for (0..10) |_| {
+        const rev = control.turn_start_reads.currentWait(task_id).?.revision;
+        try std.testing.expect(control.answerTurnStart(task_id, "f-1", rev, .retry));
+        try std.testing.expect(control.turn_start_reads.jobs.items.len <= 4);
+        try waitInstructionQuestion(&control, task_id);
+        control.turn_start_reads.reap();
+        // Only the one stuck project reader remains; the global-only reader already finished and released its slot.
+        try std.testing.expectEqual(@as(usize, 1), control.turn_start_reads.jobs.items.len);
+    }
+
+    hold.release.set(std.testing.io);
+    var reap_wakes = beginControlWait(&control);
+    while (control.turn_start_reads.jobs.items.len != 0) {
+        control.turn_start_reads.reap();
+        if (control.turn_start_reads.jobs.items.len != 0) try reap_wakes.next();
+    }
+}
+
+test "turn start full reader after capacity recovery clears previous_unreturned and delivers project and global" {
+    const Clock = struct {
+        now_ms: std.atomic.Value(u64) = .init(10_000),
+        fn now(context: ?*anyopaque) ?u64 {
+            const self: *const @This() = @ptrCast(@alignCast(context.?));
+            return self.now_ms.load(.acquire);
+        }
+    };
+    const Hold = struct {
+        old_entered: std.Io.Event = .unset,
+        old_release: std.Io.Event = .unset,
+        other_entered: [3]std.Io.Event = .{ .unset, .unset, .unset },
+        other_release: std.Io.Event = .unset,
+        other_count: std.atomic.Value(u32) = .init(0),
+        new_entered: fixture.Reached = .{},
+        new_release: std.Io.Event = .unset,
+        w_calls: std.atomic.Value(u32) = .init(0),
+        workspace_w: []const u8,
+        inner_project: *const fn (?*anyopaque, std.Io, std.mem.Allocator, []const u8, []const u8, ?task_state.product_instructions.Observation, ?task_state.product_instructions.Fingerprint, bool) anyerror!task_state.product_instructions.SourceResult,
+
+        fn project(context: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: []const u8, global: ?task_state.product_instructions.Observation, installed: ?task_state.product_instructions.Fingerprint, unattended: bool) anyerror!task_state.product_instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (std.mem.eql(u8, root, self.workspace_w)) {
+                const call = self.w_calls.fetchAdd(1, .acq_rel);
+                if (call == 0) {
+                    self.old_entered.set(io);
+                    self.old_release.waitUncancelable(io);
+                    return .{ .observation = .absent, .outcome = .absent };
+                }
+                self.new_entered.mark();
+                self.new_release.waitUncancelable(io);
+                return self.inner_project(null, io, allocator, path, root, global, installed, unattended);
+            }
+            const idx = self.other_count.fetchAdd(1, .acq_rel);
+            if (idx < 3) self.other_entered[idx].set(io);
+            self.other_release.waitUncancelable(io);
+            return .{ .observation = .absent, .outcome = .absent };
+        }
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 8, .max_sessions = 6 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write(InstructionFiles.project_path, "Project rule.");
+    try files.tmp.dir.createDirPath(std.testing.io, "other0");
+    try files.tmp.dir.createDirPath(std.testing.io, "other1");
+    try files.tmp.dir.createDirPath(std.testing.io, "other2");
+    const other_roots = [_][:0]u8{
+        try files.tmp.dir.realPathFileAlloc(std.testing.io, "other0", std.testing.allocator),
+        try files.tmp.dir.realPathFileAlloc(std.testing.io, "other1", std.testing.allocator),
+        try files.tmp.dir.realPathFileAlloc(std.testing.io, "other2", std.testing.allocator),
+    };
+    defer for (other_roots) |r| std.testing.allocator.free(r);
+
+    var clock: Clock = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    configuration.run_clock = .{ .context = &clock, .now_ms_fn = Clock.now };
+    configuration.turn_start_timer = .{ .enabled = true };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 8,
+        .max_tasks = 6,
+        .max_runs_per_task = 2,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+
+    const original_ctx = control.turn_start_reads.ops.context;
+    const original_project = control.turn_start_reads.ops.project_fn;
+    var hold: Hold = .{ .workspace_w = files.workspace, .inner_project = original_project };
+    defer {
+        hold.old_release.set(std.testing.io);
+        hold.other_release.set(std.testing.io);
+        hold.new_release.set(std.testing.io);
+        control.turn_start_reads.ops.context = original_ctx;
+        control.turn_start_reads.ops.project_fn = original_project;
+    }
+    control.turn_start_reads.ops.context = &hold;
+    control.turn_start_reads.ops.project_fn = Hold.project;
+
+    // 1. Occupy all 4 reader slots: 1 stuck on workspace W + 3 on other workspaces.
+    const stuck_task = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("old-w", stuck_task, .{ .text = "old" })).outcome);
+    try hold.old_entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    var other_tasks: [3]u64 = undefined;
+    for (other_roots, 0..) |root, idx| {
+        other_tasks[idx] = try control.createTask(.{ .workspace_root = root, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+        var op_buf: [16]u8 = undefined;
+        const op = try std.fmt.bufPrint(&op_buf, "other-{d}", .{idx});
+        try std.testing.expectEqual(.accepted, (try control.sendInput(op, other_tasks[idx], .{ .text = "busy" })).outcome);
+        try hold.other_entered[idx].waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    }
+
+    // 2. Advance clock past deadline so old-w blocks workspace W, then send on task_t while all 4 slots are full.
+    clock.now_ms.store(20_000, .release);
+    control.onTurnStartTimer();
+    const task_t = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("g-1", task_t, .{ .text = "wait for slot" })).outcome);
+    try std.testing.expect(control.turn_start_reads.currentWait(task_t).?.previous_unreturned);
+    try std.testing.expect(control.turn_start_reads.currentWait(task_t).?.capacity_waiting);
+
+    // 3. Cancel stuck_task and release old-w so workspace W recovers and frees a slot.
+    var wake_new = beginControlWait(&control);
+    hold.new_entered.alsoEnds(&wake_new);
+    try control.stopTask(stuck_task);
+    hold.old_release.set(std.testing.io);
+    while (!hold.new_entered.isMarked()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (!hold.new_entered.isMarked()) try wake_new.next();
+    }
+
+    // At this exact point, task_t's full reader finished .global and published .project.
+    // Syncing lifecycle must NOT abort the healthy full reader into a spurious question.
+    try control.drainAgentEvents();
+    control.syncLifecycle();
+    try std.testing.expect(!control.turn_start_reads.currentWait(task_t).?.question);
+    try std.testing.expect(!control.turn_start_reads.currentWait(task_t).?.previous_unreturned);
+
+    // 4. Release the project read: task_t completes with BOTH global and project, no question, no skip notice.
+    hold.new_release.set(std.testing.io);
+    const run_t = try waitTaskCompletedRuns(&control, task_t, 1);
+    const profile_t = try instructionProfileAt(4, run_t.id);
+    const global_idx = profile_t.find("host:user-instructions-global");
+    const project_idx = profile_t.find("host:user-instructions-project");
+    try std.testing.expect(global_idx != null);
+    try std.testing.expect(project_idx != null);
+    try std.testing.expect(std.mem.endsWith(u8, profile_t.sectionText(global_idx.?), "Global rule."));
+    try std.testing.expect(std.mem.endsWith(u8, profile_t.sectionText(project_idx.?), "Project rule."));
+    try std.testing.expectEqual(task_state.product_instructions.State.applied, run_t.instructions.?.global.state);
+    try std.testing.expectEqual(task_state.product_instructions.State.applied, run_t.instructions.?.project.?.state);
+    if (control.turnStartProjection(task_t)) |ts| {
+        try std.testing.expect(ts.state != .question);
+        try std.testing.expect(!ts.project_unreadable);
+        try std.testing.expect(!ts.previous_unreturned);
+        try std.testing.expect(ts.project_reason == null);
+        try std.testing.expect(ts.global_reason == null);
+    }
+
+    // Release the 3 filler tasks and reap all slots.
+    for (other_tasks) |tid| try control.stopTask(tid);
+    hold.other_release.set(std.testing.io);
+    var reap_wakes = beginControlWait(&control);
+    while (control.turn_start_reads.jobs.items.len != 0) {
+        control.turn_start_reads.reap();
+        if (control.turn_start_reads.jobs.items.len != 0) try reap_wakes.next();
+    }
+}
+
+test "turn start runTask refuses blocked trusted workspace immediately and runs with global after bypass" {
+    const Clock = struct {
+        now_ms: std.atomic.Value(u64) = .init(10_000),
+        fn now(context: ?*anyopaque) ?u64 {
+            const self: *const @This() = @ptrCast(@alignCast(context.?));
+            return self.now_ms.load(.acquire);
+        }
+    };
+    const HoldProject = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?task_state.product_instructions.Observation, _: ?task_state.product_instructions.Fingerprint, _: bool) anyerror!task_state.product_instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+            return .{ .observation = .absent, .outcome = .absent };
+        }
+    };
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 4, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write(InstructionFiles.project_path, "Project rule.");
+    var clock: Clock = .{};
+    var configuration = productControlConfiguration();
+    configuration.directories.canonical_user_home = files.home;
+    configuration.run_clock = .{ .context = &clock, .now_ms_fn = Clock.now };
+    configuration.turn_start_timer = .{ .enabled = true };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 4,
+        .max_tasks = 2,
+        .max_runs_per_task = 4,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+
+    var hold: HoldProject = .{};
+    const original_ctx = control.turn_start_reads.ops.context;
+    const original_project = control.turn_start_reads.ops.project_fn;
+    defer {
+        hold.release.set(std.testing.io);
+        control.turn_start_reads.ops.context = original_ctx;
+        control.turn_start_reads.ops.project_fn = original_project;
+    }
+    control.turn_start_reads.ops.context = &hold;
+    control.turn_start_reads.ops.project_fn = HoldProject.project;
+
+    // 1. Block the trusted workspace with task1's reader past deadline.
+    const task1 = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("i-1", task1, .{ .text = "stuck" })).outcome);
+    try hold.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    clock.now_ms.store(20_000, .release);
+    control.onTurnStartTimer();
+    try waitInstructionQuestion(&control, task1);
+
+    // 2. Direct runTask on task2 (same blocked trusted workspace, no bypass):
+    //    must immediately return error.WorkspaceUnavailable, spawn no new reader,
+    //    and leave no .command Wait behind.
+    const task2 = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    const jobs_before = control.turn_start_reads.jobs.items.len;
+    try std.testing.expectError(error.WorkspaceUnavailable, control.runTask(task2, .{ .text = "direct blocked" }));
+    try std.testing.expectEqual(jobs_before, control.turn_start_reads.jobs.items.len);
+    for (control.turn_start_reads.waits.items) |wait| {
+        try std.testing.expect(!(wait.task_id == task2 and wait.identity == .command));
+    }
+
+    // 3. After continue_without marks bypass on task1, direct runTask on task1
+    //    succeeds and still carries global instructions (without project).
+    const rev = control.turn_start_reads.currentWait(task1).?.revision;
+    try std.testing.expect(control.answerTurnStart(task1, "i-1", rev, .continue_without));
+    _ = try waitTaskCompletedRuns(&control, task1, 1);
+
+    const direct_run_id = try runPreparedTask(&control, task1, .{ .text = "direct after bypass" });
+    const run2 = try waitTaskCompletedRuns(&control, task1, 2);
+    try std.testing.expectEqual(direct_run_id, run2.id);
+    const profile2 = try instructionProfileAt(0, run2.id);
+    const global2 = profile2.find("host:user-instructions-global");
+    try std.testing.expect(global2 != null);
+    try std.testing.expect(std.mem.endsWith(u8, profile2.sectionText(global2.?), "Global rule."));
+    try std.testing.expect(profile2.find("host:user-instructions-project") == null);
+    try std.testing.expectEqual(task_state.product_instructions.State.applied, run2.instructions.?.global.state);
+
+    hold.release.set(std.testing.io);
+    var reap_wakes = beginControlWait(&control);
+    while (control.turn_start_reads.jobs.items.len != 0) {
+        control.turn_start_reads.reap();
+        if (control.turn_start_reads.jobs.items.len != 0) try reap_wakes.next();
+    }
+}
+
 test "a Run carries the user's instruction files, and a later Run replaces them only when a file changed" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });

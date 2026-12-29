@@ -4094,10 +4094,13 @@ pub const Runtime = struct {
                 location_count += 1;
             },
         };
+        const needs_global = self.canonical_user_home != null and wait.global_result == null and !wait.global_unreadable;
+        const non_queued_will_refuse = request.identity != .queued and
+            (((project_expected and wait.project_result == null) or wait.unreadable_project) and !manager.hasBypass(task_id) or location_count != 0);
         var job = manager.find(task_id, request.identity);
-        if (job == null) {
+        if (job == null and !(wait.previous_unreturned and !needs_global)) {
             const source = self.skill.turnSource();
-            job = manager.start(.{
+            const config: turn_start.Config = .{
                 .home = self.canonical_user_home,
                 .root = workspace.canonical_root,
                 .task_id = task_id,
@@ -4118,57 +4121,95 @@ pub const Runtime = struct {
                 else
                     null,
                 .now_ms = now,
-            }) catch |err| switch (err) {
+            };
+            job = manager.start(config) catch |err| switch (err) {
                 error.Full => full: {
                     wait.capacity_waiting = true;
                     break :full null;
                 },
                 error.Blocked => blocked: {
                     wait.previous_unreturned = true;
-                    break :blocked null;
+                    if (non_queued_will_refuse) {
+                        wait.active = false;
+                        return .{ .refused = error.WorkspaceUnavailable };
+                    }
+                    if (!needs_global) break :blocked null;
+                    const global_job = manager.startGlobalOnly(config) catch |global_err| switch (global_err) {
+                        error.Full => {
+                            wait.capacity_waiting = true;
+                            break :blocked null;
+                        },
+                        else => return .{ .refused = global_err },
+                    };
+                    if (global_job == null) {
+                        wait.global_unreadable = true;
+                        wait.capacity_waiting = false;
+                    }
+                    break :blocked global_job;
                 },
                 else => return .{ .refused = err },
             };
         }
+        var reader_stage: ?turn_start.Stage = null;
         if (job) |reader| {
             wait.capacity_waiting = false;
-            const result = reader.takeSources();
-            if (result.global) |value| wait.global_result = value;
-            if (result.project) |value| wait.project_result = value;
-            if (reader.skip_global and wait.global_result == null) wait.global_unreadable = true;
-            const stage = reader.stage.load(.acquire);
-            if (@intFromEnum(stage) >= @intFromEnum(turn_start.Stage.discovery) and reader.reference_result == .missing) {
-                wait.missing_reference = true;
-                wait.active = false;
-                manager.retire(reader);
-                return .missing_reference;
-            }
-            if (@intFromEnum(stage) >= @intFromEnum(turn_start.Stage.discovery) and reader.reference_result == .unresolved) wait.unresolved_references = true;
-            if (wait.project_result) |source| {
-                if (source.transient)
-                    wait.unreadable_project = true;
-                if (source.observation == .absent or source.outcome == .document or source.outcome == .empty)
-                    manager.clearBypass(task_id);
-            }
-            if (@intFromEnum(stage) >= @intFromEnum(turn_start.Stage.query_wait) and reader.discovery_failure != null and !wait.skill_skipped) {
-                const failure = reader.discovery_failure.?;
-                self.skill.recordTurnSourceFailure(workspace.id, workspace.epoch, switch (failure.stage) {
-                    .discover => .discover,
-                    .builtin => .builtin,
-                    .sources => .sources,
-                }, failure.err);
-                wait.skill_skipped = true;
-                reader.skipQuery();
-            }
-            if (@intFromEnum(stage) >= @intFromEnum(turn_start.Stage.query_wait) and
-                (reader.discovery_ok or wait.skill_skipped or self.canonical_user_home == null) and
-                !wait.unreadable_project and !wait.unresolved_references)
-            {
-                if (!reader.discovery_ok) wait.skill_skipped = true;
-                return .ready;
+            if (!reader.global_only) wait.previous_unreturned = false;
+            if (reader.global_only) {
+                const polled = manager.pollGlobalOnly(reader);
+                if (polled.global) |value| {
+                    if (wait.global_result) |*old| old.deinit(std.heap.c_allocator);
+                    wait.global_result = value;
+                    wait.global_unreadable = false;
+                }
+                if (polled.done) job = null;
+            } else {
+                const result = reader.takeSources();
+                const stage = result.stage;
+                reader_stage = stage;
+                if (result.global) |value| {
+                    if (wait.global_result) |*old| old.deinit(std.heap.c_allocator);
+                    wait.global_result = value;
+                    wait.global_unreadable = false;
+                }
+                if (result.project) |value| {
+                    if (wait.project_result) |*old| old.deinit(std.heap.c_allocator);
+                    wait.project_result = value;
+                }
+                if (reader.skip_global and wait.global_result == null) wait.global_unreadable = true;
+                if (@intFromEnum(stage) >= @intFromEnum(turn_start.Stage.discovery) and reader.reference_result == .missing) {
+                    wait.missing_reference = true;
+                    wait.active = false;
+                    manager.retire(reader);
+                    return .missing_reference;
+                }
+                if (@intFromEnum(stage) >= @intFromEnum(turn_start.Stage.discovery) and reader.reference_result == .unresolved) wait.unresolved_references = true;
+                if (wait.project_result) |source| {
+                    if (source.transient)
+                        wait.unreadable_project = true;
+                    if (source.observation == .absent or source.outcome == .document or source.outcome == .empty)
+                        manager.clearBypass(task_id);
+                }
+                if (@intFromEnum(stage) >= @intFromEnum(turn_start.Stage.query_wait) and reader.discovery_failure != null and !wait.skill_skipped) {
+                    const failure = reader.discovery_failure.?;
+                    self.skill.recordTurnSourceFailure(workspace.id, workspace.epoch, switch (failure.stage) {
+                        .discover => .discover,
+                        .builtin => .builtin,
+                        .sources => .sources,
+                    }, failure.err);
+                    wait.skill_skipped = true;
+                    reader.skipQuery();
+                }
+                if (@intFromEnum(stage) >= @intFromEnum(turn_start.Stage.query_wait) and
+                    (reader.discovery_ok or wait.skill_skipped or self.canonical_user_home == null) and
+                    !wait.unreadable_project and !wait.unresolved_references)
+                {
+                    if (!reader.discovery_ok) wait.skill_skipped = true;
+                    return .ready;
+                }
             }
         }
-        if (wait.previous_unreturned or wait.deadlineReached(now) or wait.unreadable_project or wait.unresolved_references) {
+        const global_pending = wait.previous_unreturned and self.canonical_user_home != null and wait.global_result == null and !wait.global_unreadable;
+        if ((wait.previous_unreturned and !global_pending) or wait.deadlineReached(now) or wait.unreadable_project or wait.unresolved_references) {
             if (self.canonical_user_home != null and wait.global_result == null) wait.global_unreadable = true;
             if (wait.capacity_waiting and !wait.capacity_logged and wait.deadlineReached(now)) {
                 wait.capacity_logged = true;
@@ -4180,7 +4221,7 @@ pub const Runtime = struct {
                 });
             }
             if (project_expected and wait.project_result == null) wait.unreadable_project = true;
-            if (location_count != 0 and (job == null or @intFromEnum(job.?.stage.load(.acquire)) < @intFromEnum(turn_start.Stage.discovery))) wait.unresolved_references = true;
+            if (location_count != 0 and (reader_stage == null or @intFromEnum(reader_stage.?) < @intFromEnum(turn_start.Stage.discovery))) wait.unresolved_references = true;
             if (wait.unreadable_project and !manager.hasBypass(task_id) or wait.unresolved_references) {
                 if (request.identity != .queued) {
                     wait.active = false;
@@ -4193,7 +4234,16 @@ pub const Runtime = struct {
                 return .pending;
             }
             wait.skill_skipped = true;
-            if (job) |reader| reader.skipQuery();
+            if (job) |reader| {
+                if (reader.global_only) {
+                    const taken = manager.retireTakingSources(reader);
+                    if (taken.global) |value| {
+                        if (wait.global_result) |*old| old.deinit(std.heap.c_allocator);
+                        wait.global_result = value;
+                        wait.global_unreadable = false;
+                    }
+                } else reader.skipQuery();
+            }
             return .ready;
         }
         return .pending;
@@ -4293,7 +4343,22 @@ pub const Runtime = struct {
                 self.task_runtime.taskBindingEpoch(task_id) != wait.binding_epoch) return false;
             if (answer == .continue_without and wait.unreadable_project)
                 self.turn_start_reads.markBypass(task_id) catch return false;
-            if (self.turn_start_reads.find(task_id, wait.identity)) |job| self.turn_start_reads.retire(job);
+            if (self.turn_start_reads.find(task_id, wait.identity)) |job| {
+                if (answer == .continue_without) {
+                    const finished = self.turn_start_reads.retireTakingSources(job);
+                    if (finished.global) |value| {
+                        if (wait.global_result) |*old| old.deinit(std.heap.c_allocator);
+                        wait.global_result = value;
+                        wait.global_unreadable = false;
+                    }
+                    if (finished.project) |value| {
+                        if (wait.project_result) |*old| old.deinit(std.heap.c_allocator);
+                        wait.project_result = value;
+                    }
+                } else {
+                    self.turn_start_reads.retire(job);
+                }
+            }
             wait.question = false;
             switch (answer) {
                 .retry => {
@@ -9411,6 +9476,7 @@ pub const Runtime = struct {
         // memory identity asks for fresh bytes, not a new turn deadline.
         turn.memory_key = memory_key;
         turn.memory_key_set = true;
+        turn.previous_unreturned = false;
         turn.skill_skipped = false;
         turn.unreadable_project = false;
         turn.global_unreadable = false;
@@ -9466,8 +9532,15 @@ pub const Runtime = struct {
         if (self.turn_start_reads.currentWait(task_id)) |turn| {
             if (self.turn_start_reads.find(task_id, turn.identity)) |reader| {
                 const finished = reader.takeSources();
-                if (finished.global) |value| turn.global_result = value;
-                if (finished.project) |value| turn.project_result = value;
+                if (finished.global) |value| {
+                    if (turn.global_result) |*old| old.deinit(std.heap.c_allocator);
+                    turn.global_result = value;
+                    turn.global_unreadable = false;
+                }
+                if (finished.project) |value| {
+                    if (turn.project_result) |*old| old.deinit(std.heap.c_allocator);
+                    turn.project_result = value;
+                }
             }
             if (turn.project_result != null and turn.project_result.?.body_skipped and !std.meta.eql(memory_key, turn.memory_key)) {
                 // Memory changed after the source fingerprint was checked.

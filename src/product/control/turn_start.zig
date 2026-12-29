@@ -134,6 +134,7 @@ pub const Job = struct {
     started_ms: u64,
     query_started_ms: ?u64 = null,
     skip_global: bool = false,
+    global_only: bool = false,
     stage: std.atomic.Value(Stage) = .init(.global),
     abandoned: std.atomic.Value(bool) = .init(false),
     local_ready: std.Io.Event = .unset,
@@ -153,7 +154,7 @@ pub const Job = struct {
     discovery: ?sources.Discovery = null,
     discovery_failure: ?struct { stage: enum { discover, builtin, sources }, err: anyerror } = null,
 
-    fn create(io: std.Io, wake: *WakeState, ops: Ops, config: Config, skip_global: bool) !*Job {
+    fn create(io: std.Io, wake: *WakeState, ops: Ops, config: Config, skip_global: bool, global_only: bool) !*Job {
         const allocator = std.heap.c_allocator;
         const home = try allocator.dupe(u8, config.home orelse "");
         errdefer allocator.free(home);
@@ -161,28 +162,30 @@ pub const Job = struct {
         errdefer allocator.free(root);
         var paths = try instructions.resolveTaskPaths(allocator, if (config.home != null) home else null, .{
             .root = root,
-            .manual = config.manual,
-            .explicitly_trusted = config.trusted,
+            .manual = !global_only and config.manual,
+            .explicitly_trusted = !global_only and config.trusted,
         });
         errdefer paths.deinit(allocator);
         if (skip_global) {
             if (paths.global) |path| allocator.free(path);
             paths.global = null;
         }
-        const references = try allocator.alloc(file_target.Location, config.references.len);
+        const source_refs = if (global_only) &[_]file_target.Location{} else config.references;
+        const references = try allocator.alloc(file_target.Location, source_refs.len);
         var copied: usize = 0;
         errdefer {
             for (references[0..copied]) |location| location.free(allocator);
             allocator.free(references);
         }
-        for (config.references, 0..) |location, index| {
+        for (source_refs, 0..) |location, index| {
             references[index] = try location.clone(allocator);
             copied += 1;
         }
-        const builtin_root = if (config.builtin_root) |path| try allocator.dupe(u8, path) else null;
+        const builtin_root = if (!global_only) (if (config.builtin_root) |path| try allocator.dupe(u8, path) else null) else null;
         errdefer if (builtin_root) |path| allocator.free(path);
-        if (config.builtin_lifetime) |lifetime| try lifetime.retain();
-        errdefer if (config.builtin_lifetime) |lifetime| lifetime.release();
+        const builtin_lifetime = if (!global_only) config.builtin_lifetime else null;
+        if (builtin_lifetime) |lifetime| try lifetime.retain();
+        errdefer if (builtin_lifetime) |lifetime| lifetime.release();
         const job = try allocator.create(Job);
         job.* = .{
             .io = io,
@@ -203,9 +206,10 @@ pub const Job = struct {
             .paths = paths,
             .references = references,
             .builtin_root = builtin_root,
-            .builtin_lifetime = config.builtin_lifetime,
+            .builtin_lifetime = builtin_lifetime,
             .started_ms = config.now_ms,
             .skip_global = skip_global,
+            .global_only = global_only,
         };
         return job;
     }
@@ -241,6 +245,7 @@ pub const Job = struct {
             self.global_result = self.ops.read_fn(self.ops.context, self.io, allocator, path, null) catch instructions.SourceResult.unavailable();
             self.global_observation = self.global_result.?.observation;
         }
+        if (self.global_only) return;
         self.publish(.project);
         if (self.abandoned.load(.acquire)) return;
         if (self.paths.project) |entry| {
@@ -356,15 +361,23 @@ pub const Job = struct {
         self.skipQuery();
     }
 
+    pub const TakenSources = struct {
+        stage: Stage,
+        global: ?instructions.SourceResult,
+        project: ?instructions.SourceResult,
+    };
+
     /// Called only by the owner thread after a published stage. The worker
     /// never touches an earlier stage's value after publishing the next one.
-    pub fn takeSources(self: *Job) struct { global: ?instructions.SourceResult, project: ?instructions.SourceResult } {
+    /// Returns the single `stage` observation used to take the sources so
+    /// callers never act on a newer stage than the one they harvested from.
+    pub fn takeSources(self: *Job) TakenSources {
         const stage = self.stage.load(.acquire);
         const global = if (@intFromEnum(stage) >= @intFromEnum(Stage.project)) self.global_result else null;
         const project = if (@intFromEnum(stage) >= @intFromEnum(Stage.references)) self.project_result else null;
         if (@intFromEnum(stage) >= @intFromEnum(Stage.project)) self.global_result = null;
         if (@intFromEnum(stage) >= @intFromEnum(Stage.references)) self.project_result = null;
-        return .{ .global = global, .project = project };
+        return .{ .stage = stage, .global = global, .project = project };
     }
 
     pub fn cloneDiscovery(self: *const Job) std.mem.Allocator.Error!?sources.Discovery {
@@ -611,6 +624,20 @@ pub const Manager = struct {
         return .{ .context = self.wake, .notify_fn = WakeState.notifyQuery };
     }
 
+    fn spawnJob(self: *Manager, config: Config, skip_global: bool, global_only: bool) StartError!*Job {
+        const job = Job.create(self.io, self.wake, self.ops, config, skip_global, global_only) catch return error.OutOfMemory;
+        self.jobs.append(std.heap.c_allocator, job) catch {
+            job.destroy();
+            return error.OutOfMemory;
+        };
+        job.thread = std.Thread.spawn(.{}, Job.run, .{job}) catch {
+            _ = self.jobs.pop();
+            job.destroy();
+            return error.ThreadUnavailable;
+        };
+        return job;
+    }
+
     pub fn start(self: *Manager, config: Config) StartError!*Job {
         self.reap();
         var active: usize = 0;
@@ -619,7 +646,8 @@ pub const Manager = struct {
             if (job.thread == null) continue;
             active += 1;
             const stage = job.stage.load(.acquire);
-            if (@intFromEnum(stage) >= @intFromEnum(Stage.project) and
+            if (!job.global_only and
+                @intFromEnum(stage) >= @intFromEnum(Stage.project) and
                 @intFromEnum(stage) <= @intFromEnum(Stage.discovery) and
                 std.mem.eql(u8, job.root, config.root))
             {
@@ -631,17 +659,28 @@ pub const Manager = struct {
             }
         }
         if (active >= max_readers) return error.Full;
-        const job = Job.create(self.io, self.wake, self.ops, config, skip_global) catch return error.OutOfMemory;
-        self.jobs.append(std.heap.c_allocator, job) catch {
-            job.destroy();
-            return error.OutOfMemory;
-        };
-        job.thread = std.Thread.spawn(.{}, Job.run, .{job}) catch {
-            _ = self.jobs.pop();
-            job.destroy();
-            return error.ThreadUnavailable;
-        };
-        return job;
+        return self.spawnJob(config, skip_global, false);
+    }
+
+    /// Starts a reader that only reads the global instructions file when the
+    /// workspace itself is blocked by an earlier unreturned reader. Returns
+    /// `null` when the home file is already known to be stuck (`skip_global`).
+    pub fn startGlobalOnly(self: *Manager, config: Config) StartError!?*Job {
+        self.reap();
+        var active: usize = 0;
+        var skip_global = false;
+        for (self.jobs.items) |job| {
+            if (job.thread == null) continue;
+            active += 1;
+            const stage = job.stage.load(.acquire);
+            if (stage == .global and config.home != null and std.mem.eql(u8, job.home, config.home.?)) {
+                if (config.now_ms -| job.started_ms >= deadline_ms)
+                    skip_global = true;
+            }
+        }
+        if (skip_global) return null;
+        if (active >= max_readers) return error.Full;
+        return try self.spawnJob(config, false, true);
     }
 
     /// Finished queries no longer block new queries. Every worker also holds
@@ -673,22 +712,67 @@ pub const Manager = struct {
         }
     }
 
+    pub const GlobalOnlyPoll = struct {
+        done: bool,
+        global: ?instructions.SourceResult,
+    };
+
+    /// Harvests a `global_only` reader using one `stage` observation and
+    /// retires it only if that same observation already shows completion,
+    /// preventing a stage transition between taking sources and retiring from
+    /// discarding a newly written `global_result`.
+    pub fn pollGlobalOnly(self: *Manager, job: *Job) GlobalOnlyPoll {
+        return self.pollGlobalOnlyWithStageHook(job, null, null);
+    }
+
+    fn pollGlobalOnlyWithStageHook(
+        self: *Manager,
+        job: *Job,
+        after_take: ?*const fn (?*anyopaque) void,
+        hook_ctx: ?*anyopaque,
+    ) GlobalOnlyPoll {
+        const taken = job.takeSources();
+        if (after_take) |hook| hook(hook_ctx);
+        const done = @intFromEnum(taken.stage) >= @intFromEnum(Stage.project);
+        if (done) self.retire(job);
+        return .{ .done = done, .global = taken.global };
+    }
+
     pub fn retire(self: *Manager, job: *Job) void {
+        _ = self.retireInner(job, false);
+    }
+
+    /// Retires `job`, harvesting any sources available once any finished thread
+    /// has been joined so a just-completed read is never destroyed uncollected.
+    pub fn retireTakingSources(self: *Manager, job: *Job) Job.TakenSources {
+        return self.retireInner(job, true);
+    }
+
+    fn retireInner(self: *Manager, job: *Job, take_sources: bool) Job.TakenSources {
         job.abandon();
         job.retired = true;
-        // A query_wait worker has no disk or link call left. Cancellation
-        // wakes its condition, so reclaim its slot before the next Task asks
-        // for one; a query already executing remains asynchronous.
-        if (job.thread) |thread| if (job.stage.load(.acquire) == .query_wait or job.finished.isSet()) {
-            thread.join();
-            job.thread = null;
+        // A query_wait or done worker has no disk or link call left.
+        // Cancellation wakes query_wait, so reclaim its slot before the next
+        // Task asks for one; a query already executing remains asynchronous.
+        if (job.thread) |thread| {
+            const stage = job.stage.load(.acquire);
+            if (stage == .query_wait or stage == .done or job.finished.isSet()) {
+                thread.join();
+                job.thread = null;
+            }
+        }
+        const taken = if (take_sources) job.takeSources() else Job.TakenSources{
+            .stage = job.stage.load(.acquire),
+            .global = null,
+            .project = null,
         };
         for (self.jobs.items, 0..) |candidate, index| if (candidate == job) {
-            if (job.thread != null) return;
+            if (job.thread != null) return taken;
             _ = self.jobs.swapRemove(index);
             job.destroy();
-            return;
+            return taken;
         };
+        return taken;
     }
 
     /// Call after the execution owner closed its link. Query callers have
@@ -870,6 +954,175 @@ test "a disconnected directory is isolated before catalog discovery" {
     try waitEventWithin(&broken.finished, std.testing.io);
     try waitEventWithin(&other.finished, std.testing.io);
     manager.reap();
+}
+
+test "global-only reader reads home without touching a blocked workspace and returns its slot" {
+    const Harness = struct {
+        project_blocked: std.Io.Event = .unset,
+        project_release: std.Io.Event = .unset,
+        global_blocked: std.Io.Event = .unset,
+        global_release: std.Io.Event = .unset,
+        block_global: std.atomic.Value(bool) = .init(false),
+        project_calls: std.atomic.Value(u32) = .init(0),
+        probe_calls: std.atomic.Value(u32) = .init(0),
+        discover_calls: std.atomic.Value(u32) = .init(0),
+
+        fn read(context: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: ?[]const u8) anyerror!instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (root == null) {
+                if (self.block_global.load(.acquire)) {
+                    self.global_blocked.set(io);
+                    self.global_release.waitUncancelable(io);
+                }
+                const file_path = try allocator.dupe(u8, path);
+                errdefer allocator.free(file_path);
+                const body = try allocator.dupe(u8, "Global rule.");
+                return .{
+                    .observation = .{ .file = .{ .size = body.len, .mtime_ns = 1 } },
+                    .outcome = .{ .document = .{ .path = file_path, .text = body, .truncated = false } },
+                };
+            }
+            return .{ .observation = .absent, .outcome = .absent };
+        }
+
+        fn project(context: ?*anyopaque, io: std.Io, _: std.mem.Allocator, _: []const u8, _: []const u8, _: ?instructions.Observation, _: ?instructions.Fingerprint, _: bool) anyerror!instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            _ = self.project_calls.fetchAdd(1, .acq_rel);
+            self.project_blocked.set(io);
+            self.project_release.waitUncancelable(io);
+            return .{ .observation = .absent, .outcome = .absent };
+        }
+
+        fn probe(context: ?*anyopaque, _: std.Io, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            _ = self.probe_calls.fetchAdd(1, .acq_rel);
+        }
+
+        fn discover(context: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, _: []const u8, _: ?[]const u8) anyerror!sources.Discovery {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            _ = self.discover_calls.fetchAdd(1, .acq_rel);
+            return .{ .allocator = allocator, .default_user = .missing, .default_workspace = .missing };
+        }
+    };
+    var harness: Harness = .{};
+    var manager = try Manager.init(std.testing.io, .{
+        .context = &harness,
+        .read_fn = Harness.read,
+        .project_fn = Harness.project,
+        .probe_fn = Harness.probe,
+        .discover_fn = Harness.discover,
+    });
+    defer _ = manager.deinitAfterLink();
+    defer {
+        harness.project_release.set(std.testing.io);
+        harness.global_release.set(std.testing.io);
+    }
+
+    const stuck = try manager.start(.{ .home = "/home", .root = "/stuck", .manual = true, .trusted = true, .now_ms = 0 });
+    try waitEventWithin(&harness.project_blocked, std.testing.io);
+    try std.testing.expectError(error.Blocked, manager.start(.{ .home = "/home", .root = "/stuck", .manual = true, .trusted = true, .now_ms = deadline_ms }));
+
+    const global_only = (try manager.startGlobalOnly(.{ .home = "/home", .root = "/stuck", .manual = true, .trusted = true, .now_ms = deadline_ms })).?;
+    try waitEventWithin(&global_only.finished, std.testing.io);
+    const taken = global_only.takeSources();
+    try std.testing.expect(taken.global != null);
+    var g = taken.global.?;
+    defer g.deinit(std.heap.c_allocator);
+    try std.testing.expectEqualStrings("Global rule.", g.outcome.document.text);
+    try std.testing.expect(taken.project == null);
+    try std.testing.expectEqual(@as(u32, 1), harness.project_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), harness.probe_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), harness.discover_calls.load(.acquire));
+    manager.retire(global_only);
+    try std.testing.expectEqual(@as(usize, 1), manager.jobs.items.len);
+
+    // When home itself is also stuck past deadline, startGlobalOnly skips without spawning.
+    harness.block_global.store(true, .release);
+    const stuck_global = (try manager.startGlobalOnly(.{ .home = "/home", .root = "/stuck", .now_ms = deadline_ms })).?;
+    try waitEventWithin(&harness.global_blocked, std.testing.io);
+    try std.testing.expectEqual(@as(?*Job, null), try manager.startGlobalOnly(.{ .home = "/home", .root = "/stuck", .now_ms = deadline_ms * 2 }));
+    harness.global_release.set(std.testing.io);
+    harness.project_release.set(std.testing.io);
+    try waitEventWithin(&stuck_global.finished, std.testing.io);
+    try waitEventWithin(&stuck.local_ready, std.testing.io);
+    stuck.skipQuery();
+    try waitEventWithin(&stuck.finished, std.testing.io);
+    manager.retire(stuck_global);
+    manager.retire(stuck);
+    manager.reap();
+    try std.testing.expectEqual(@as(usize, 0), manager.jobs.items.len);
+}
+
+test "global-only poll uses one stage observation and retireTakingSources keeps finished global" {
+    const Harness = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        job: ?*Job = null,
+
+        fn read(context: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: ?[]const u8) anyerror!instructions.SourceResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (root == null) {
+                self.entered.set(io);
+                self.release.waitUncancelable(io);
+                const file_path = try allocator.dupe(u8, path);
+                errdefer allocator.free(file_path);
+                const body = try allocator.dupe(u8, "Global rule.");
+                return .{
+                    .observation = .{ .file = .{ .size = body.len, .mtime_ns = 1 } },
+                    .outcome = .{ .document = .{ .path = file_path, .text = body, .truncated = false } },
+                };
+            }
+            return .{ .observation = .absent, .outcome = .absent };
+        }
+
+        fn releaseAndWaitDone(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.release.set(std.testing.io);
+            waitEventWithin(&self.job.?.finished, std.testing.io) catch unreachable;
+        }
+    };
+    var harness: Harness = .{};
+    var manager = try Manager.init(std.testing.io, .{
+        .context = &harness,
+        .read_fn = Harness.read,
+        .probe_fn = FakeProbe.succeeds,
+    });
+    defer _ = manager.deinitAfterLink();
+    defer harness.release.set(std.testing.io);
+
+    // 1. Deterministically force stage to transition .global -> .done right
+    //    between takeSources() and the completion check: pollGlobalOnly must
+    //    not retire the job based on the newer stage and discard global_result.
+    const job1 = (try manager.startGlobalOnly(.{ .home = "/home", .root = "/stuck", .now_ms = 0 })).?;
+    harness.job = job1;
+    try waitEventWithin(&harness.entered, std.testing.io);
+    const first = manager.pollGlobalOnlyWithStageHook(job1, Harness.releaseAndWaitDone, &harness);
+    try std.testing.expect(!first.done);
+    try std.testing.expect(first.global == null);
+    try std.testing.expectEqual(@as(usize, 1), manager.jobs.items.len);
+
+    const second = manager.pollGlobalOnly(job1);
+    try std.testing.expect(second.done);
+    try std.testing.expect(second.global != null);
+    var g1 = second.global.?;
+    defer g1.deinit(std.heap.c_allocator);
+    try std.testing.expectEqualStrings("Global rule.", g1.outcome.document.text);
+    try std.testing.expectEqual(@as(usize, 0), manager.jobs.items.len);
+
+    // 2. retireTakingSources harvests a finished global_only result before
+    //    destroying the job.
+    harness.entered = .unset;
+    harness.release = .unset;
+    const job2 = (try manager.startGlobalOnly(.{ .home = "/home", .root = "/stuck", .now_ms = 0 })).?;
+    try waitEventWithin(&harness.entered, std.testing.io);
+    harness.release.set(std.testing.io);
+    try waitEventWithin(&job2.finished, std.testing.io);
+    const retired = manager.retireTakingSources(job2);
+    try std.testing.expect(retired.global != null);
+    var g2 = retired.global.?;
+    defer g2.deinit(std.heap.c_allocator);
+    try std.testing.expectEqualStrings("Global rule.", g2.outcome.document.text);
+    try std.testing.expectEqual(@as(usize, 0), manager.jobs.items.len);
 }
 
 test "a stuck home file does not mark the working directory as stuck" {
@@ -1061,7 +1314,7 @@ test "a pending catalog query is either cancelled or claimed exactly once" {
     var manager = try Manager.init(std.testing.io, .{});
     defer _ = manager.deinitAfterLink();
     var harness: Harness = .{};
-    const cancelled = try Job.create(std.testing.io, manager.wake, .{}, .{ .home = "/home", .root = "/workspace" }, false);
+    const cancelled = try Job.create(std.testing.io, manager.wake, .{}, .{ .home = "/home", .root = "/workspace" }, false, false);
     defer cancelled.destroy();
     cancelled.stage.store(.query_wait, .release);
     try std.testing.expect(cancelled.assignQuery(harness.port(), 1));
@@ -1073,7 +1326,7 @@ test "a pending catalog query is either cancelled or claimed exactly once" {
     try std.testing.expectEqual(@as(usize, 1), harness.cancelled);
     try std.testing.expectEqual(@as(usize, 0), harness.executed);
 
-    const claimed = try Job.create(std.testing.io, manager.wake, .{}, .{ .home = "/home", .root = "/workspace" }, false);
+    const claimed = try Job.create(std.testing.io, manager.wake, .{}, .{ .home = "/home", .root = "/workspace" }, false, false);
     defer claimed.destroy();
     claimed.stage.store(.query_wait, .release);
     try std.testing.expect(claimed.assignQuery(harness.port(), 2));
