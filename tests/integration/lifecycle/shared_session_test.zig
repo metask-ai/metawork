@@ -12961,6 +12961,7 @@ test "a confirmed first turn is not duplicated after archiving while its folder 
     try rig.say(task_id, "Turn 01");
     try rig.untilRead(task_id);
     try std.testing.expect(rig.binding(task_id).?.own != null);
+    try rig.untilTitled(task_id);
 
     try rig.dir.rename("workspace", rig.dir, "away", io);
     try std.testing.expect(try rig.archive(task_id));
