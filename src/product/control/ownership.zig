@@ -396,6 +396,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "syncMediaJobs", .category = .other },
     .{ .name = "nextMediaJob", .category = .other },
     .{ .name = "markMediaJobLooked", .category = .other },
+    .{ .name = "noteMediaJobTrouble", .category = .other },
     .{ .name = "beginMediaJobFetch", .category = .other },
     .{ .name = "mediaInspectionFailed", .category = .other },
     .{ .name = "resolveMediaInspectionFailure", .category = .other },
