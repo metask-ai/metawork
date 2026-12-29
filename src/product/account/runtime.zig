@@ -23,8 +23,14 @@ const avatar_impl = @import("account_avatar");
 /// clocks decide what is due, and every event-loop turn asks them too.
 const beat_timer_id: u64 = 0x4d57_4143_4354_5246;
 const beat_interval_ns: u64 = 30 * std.time.ns_per_s;
-/// Renew four minutes before expiry so transient network glitches have room to retry.
-const renewal_lead_seconds: i64 = 240;
+/// Renew one quarter of the token's lifetime before expiry, clamped to
+/// [90s, 240s]: a beat one whole interval late still renews a minute before
+/// expiry, a one-hour token gets four minutes for transient retries, and
+/// tokens six minutes or shorter keep the 90-second floor instead of
+/// renewing back to back.
+const renewal_lead_divisor: i64 = 4;
+const renewal_lead_min_seconds: i64 = 90;
+const renewal_lead_max_seconds: i64 = 240;
 /// Keeps a token with a very short lifetime from renewing back to back.
 const renewal_min_age_seconds: i64 = 30;
 const renewal_retry_seconds: i64 = 30;
@@ -2533,11 +2539,22 @@ pub const Runtime = struct {
         });
     }
 
-    /// Its renewal comes before its end, however short its lifetime. Without
+    fn renewalLeadSeconds(lifetime: i64) i64 {
+        return std.math.clamp(
+            @divTrunc(lifetime, renewal_lead_divisor),
+            renewal_lead_min_seconds,
+            renewal_lead_max_seconds,
+        );
+    }
+
+    /// Its renewal comes one quarter of its lifetime before its end (clamped
+    /// to [90s, 240s]), never earlier than `renewal_min_age_seconds` after
+    /// load and never past expiry, using the same lead on both clocks. Without
     /// a wall clock (before 1970) the answer was dated from 0, so its expiry
     /// is its lifetime and only the boot clock judges it.
     fn dateGrant(self: *const Runtime, platform: ports_impl.Platform, grant: *credentials_impl.Grant) void {
         const lifetime = grant.expires_at -| (self.request.wall orelse 0);
+        const lead = renewalLeadSeconds(lifetime);
         const boot_now = platform.boot_clock.nowSeconds();
         const boot_expires = self.request.boot +| lifetime;
         grant.masked_until = boot_now +| lifetime +| masked_margin_seconds;
@@ -2547,10 +2564,10 @@ pub const Runtime = struct {
             .expires = .{ .wall = wall_expires, .boot = boot_expires },
             .renews = .{
                 .wall = if (wall_expires) |at|
-                    @min(@max(at -| renewal_lead_seconds, (wall_now orelse at) +| renewal_min_age_seconds), at)
+                    @min(@max(at -| lead, (wall_now orelse at) +| renewal_min_age_seconds), at)
                 else
                     null,
-                .boot = @min(@max(boot_expires -| renewal_lead_seconds, boot_now +| renewal_min_age_seconds), boot_expires),
+                .boot = @min(@max(boot_expires -| lead, boot_now +| renewal_min_age_seconds), boot_expires),
             },
         };
     }
@@ -6285,109 +6302,76 @@ test "a 401 on the VIP level is Account's to judge like any other" {
     try std.testing.expectEqual(@as(?u8, null), runtime.view().summary.vip_level);
 }
 
-test "renewal lead time schedules renewal 240 seconds before expiry and preserves short-lifetime bounds" {
-    var transport: RotationTestTransport = .{};
-    var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), transport.port(), TestSupport.loopbackEndpoint(), .{ .context = &transport, .notify_fn = runtimeTestWake });
-    var platform: TestSupport.Platform = .{ .now_unix_seconds = 1_000, .boot_seconds = 500 };
-    try platform.setStoredRefreshToken("refresh-token");
-    TestSupport.attachPlatform(&runtime, &platform);
-    defer {
-        TestSupport.detachPlatform(&runtime);
-        runtime.deinit();
-    }
-
-    var authenticated = try TestSupport.prepareAuthenticatedAndSchedule(&runtime, "account-1", "Metask", "access-token", "refresh-token", 4_600);
-    defer authenticated.deinit();
-    runtime.commit(&authenticated);
-    try std.testing.expectEqual(@as(?i64, 4_360), runtime.renew_at.?.wall);
-    try std.testing.expectEqual(@as(i64, 3_860), runtime.renew_at.?.boot);
-
-    platform.now_unix_seconds = 4_359;
-    platform.boot_seconds = 3_859;
-    try std.testing.expect(runtime.prepareDue() == null);
-
-    platform.now_unix_seconds = 4_360;
-    try startDueRenewal(&runtime);
-    try finishTestRefresh(&runtime);
-    try std.testing.expectEqual(@as(usize, 1), transport.calls);
-    try std.testing.expectEqual(@as(?i64, 7_720), runtime.renew_at.?.wall);
-    try std.testing.expectEqual(@as(i64, 7_219), runtime.renew_at.?.boot);
-    platform.now_unix_seconds = 7_719;
-    platform.boot_seconds = 7_218;
-    try std.testing.expect(runtime.prepareDue() == null);
-    platform.boot_seconds = 7_219;
-    var boot_due = runtime.prepareDue() orelse return error.TestUnexpectedResult;
-    defer boot_due.deinit();
-    try std.testing.expect(boot_due.transition.takeEffect().? == .refresh_token);
-
-    const ShortLifetimeTransport = struct {
-        calls: usize = 0,
-        fn port(self: *@This()) metask_client.Transport {
-            return .{ .context = self, .perform_fn = perform, .retire_fn = metask_client.retireNothing };
-        }
-        fn perform(context: *anyopaque, request: metask_client.Request, output: []u8) metask_client.TransportError!metask_client.Response {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            if (request.kind != .refresh_token) return error.ProtocolFailed;
-            self.calls += 1;
-            const body = if (self.calls % 2 == 1)
-                "{\"access_token\":\"short-access-1\",\"refresh_token\":\"short-refresh-1\",\"token_type\":\"Bearer\",\"expires_in\":120}"
-            else
-                "{\"access_token\":\"short-access-2\",\"refresh_token\":\"short-refresh-2\",\"token_type\":\"Bearer\",\"expires_in\":120}";
-            @memcpy(output[0..body.len], body);
-            return .{ .status = 200, .body = output[0..body.len] };
-        }
+test "renewal lead time scales to one quarter of lifetime clamped between 90 and 240 seconds on both clocks" {
+    const Case = struct {
+        lifetime: i64,
+        expected_wait: i64,
     };
-    var short_transport: ShortLifetimeTransport = .{};
-    var short_platform: TestSupport.Platform = .{ .now_unix_seconds = 100, .boot_seconds = 50 };
-    try short_platform.setStoredRefreshToken("refresh-token");
-    var short_runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), short_transport.port(), TestSupport.loopbackEndpoint(), .{ .context = &short_transport, .notify_fn = runtimeTestWake });
-    TestSupport.attachPlatform(&short_runtime, &short_platform);
-    defer {
-        TestSupport.detachPlatform(&short_runtime);
-        short_runtime.deinit();
+    const cases = [_]Case{
+        .{ .lifetime = 3_600, .expected_wait = 3_360 },
+        .{ .lifetime = 960, .expected_wait = 720 },
+        .{ .lifetime = 600, .expected_wait = 450 },
+        .{ .lifetime = 360, .expected_wait = 270 },
+        .{ .lifetime = 300, .expected_wait = 210 },
+        .{ .lifetime = 60, .expected_wait = 30 },
+        .{ .lifetime = 30, .expected_wait = 30 },
+    };
+    const wall_start: i64 = 1_000;
+    const boot_start: i64 = 500;
+
+    for (cases) |case| {
+        var transport: RotationTestTransport = .{};
+        var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), transport.port(), TestSupport.loopbackEndpoint(), .{ .context = &transport, .notify_fn = runtimeTestWake });
+        var platform: TestSupport.Platform = .{ .now_unix_seconds = wall_start, .boot_seconds = boot_start };
+        try platform.setStoredRefreshToken("refresh-token");
+        TestSupport.attachPlatform(&runtime, &platform);
+        defer {
+            TestSupport.detachPlatform(&runtime);
+            runtime.deinit();
+        }
+
+        var authenticated = try TestSupport.prepareAuthenticatedAndSchedule(
+            &runtime,
+            "account-1",
+            "Metask",
+            "access-token",
+            "refresh-token",
+            wall_start + case.lifetime,
+        );
+        defer authenticated.deinit();
+        runtime.commit(&authenticated);
+
+        const expected_wall = wall_start + case.expected_wait;
+        const expected_boot = boot_start + case.expected_wait;
+        try std.testing.expectEqual(@as(?i64, expected_wall), runtime.renew_at.?.wall);
+        try std.testing.expectEqual(expected_boot, runtime.renew_at.?.boot);
+
+        // Wall clock: one second early is not due; the exact second is due alone.
+        platform.now_unix_seconds = expected_wall - 1;
+        platform.boot_seconds = expected_boot - 1;
+        try std.testing.expect(runtime.prepareDue() == null);
+        platform.now_unix_seconds = expected_wall;
+        {
+            var wall_due = runtime.prepareDue() orelse return error.TestUnexpectedResult;
+            defer wall_due.deinit();
+            try std.testing.expect(wall_due.transition.takeEffect().? == .refresh_token);
+        }
+
+        // Boot clock: one second early is not due; the exact second is due alone.
+        platform.now_unix_seconds = expected_wall - 1;
+        platform.boot_seconds = expected_boot - 1;
+        try std.testing.expect(runtime.prepareDue() == null);
+        platform.boot_seconds = expected_boot;
+        {
+            var boot_due = runtime.prepareDue() orelse return error.TestUnexpectedResult;
+            defer boot_due.deinit();
+            try std.testing.expect(boot_due.transition.takeEffect().? == .refresh_token);
+        }
     }
-    var short_auth = try TestSupport.prepareAuthenticatedAndSchedule(&short_runtime, "account-1", "Metask", "access-token", "refresh-token", 220);
-    defer short_auth.deinit();
-    short_runtime.commit(&short_auth);
-    try std.testing.expectEqual(@as(?i64, 130), short_runtime.renew_at.?.wall);
-    try std.testing.expectEqual(@as(i64, 80), short_runtime.renew_at.?.boot);
-    try std.testing.expect(short_runtime.prepareDue() == null);
-    short_platform.now_unix_seconds = 129;
-    short_platform.boot_seconds = 79;
-    try std.testing.expect(short_runtime.prepareDue() == null);
 
-    short_platform.now_unix_seconds = 130;
-    short_platform.boot_seconds = 80;
-    try startDueRenewal(&short_runtime);
-    try finishTestRefresh(&short_runtime);
-    try std.testing.expectEqual(@as(usize, 1), short_transport.calls);
-    try std.testing.expectEqual(contract.AccountState.authenticated, short_runtime.view().state);
-    try std.testing.expectEqual(contract.ErrorCode.none, short_runtime.view().error_code);
-    try std.testing.expectEqual(@as(?i64, 160), short_runtime.renew_at.?.wall);
-    try std.testing.expectEqual(@as(i64, 110), short_runtime.renew_at.?.boot);
-    try std.testing.expect(short_runtime.prepareDue() == null);
-    short_platform.now_unix_seconds = 159;
-    short_platform.boot_seconds = 109;
-    try std.testing.expect(short_runtime.prepareDue() == null);
-    try std.testing.expectEqual(@as(usize, 1), short_transport.calls);
-
-    short_platform.now_unix_seconds = 160;
-    short_platform.boot_seconds = 110;
-    try startDueRenewal(&short_runtime);
-    try finishTestRefresh(&short_runtime);
-    try std.testing.expectEqual(@as(usize, 2), short_transport.calls);
-    try std.testing.expectEqual(contract.AccountState.authenticated, short_runtime.view().state);
-    try std.testing.expectEqual(contract.ErrorCode.none, short_runtime.view().error_code);
-    try std.testing.expectEqual(@as(?i64, 190), short_runtime.renew_at.?.wall);
-    try std.testing.expectEqual(@as(i64, 140), short_runtime.renew_at.?.boot);
-    try std.testing.expect(short_runtime.prepareDue() == null);
-    short_platform.now_unix_seconds = 189;
-    short_platform.boot_seconds = 139;
-    try std.testing.expect(short_runtime.prepareDue() == null);
-    try std.testing.expectEqual(@as(usize, 2), short_transport.calls);
-
-    platform.now_unix_seconds = 100;
-    platform.boot_seconds = 50;
+    // A token shorter than the 30-second minimum age still renews at expiry, never later.
+    var transport: RotationTestTransport = .{};
+    var platform: TestSupport.Platform = .{ .now_unix_seconds = 100, .boot_seconds = 50 };
     var tiny_runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), transport.port(), TestSupport.loopbackEndpoint(), .{ .context = &transport, .notify_fn = runtimeTestWake });
     TestSupport.attachPlatform(&tiny_runtime, &platform);
     defer {
@@ -6399,6 +6383,83 @@ test "renewal lead time schedules renewal 240 seconds before expiry and preserve
     tiny_runtime.commit(&tiny_auth);
     try std.testing.expectEqual(@as(?i64, 110), tiny_runtime.renew_at.?.wall);
     try std.testing.expectEqual(@as(i64, 60), tiny_runtime.renew_at.?.boot);
+}
+
+test "five-minute token consecutive renewals keep the main 210-second interval" {
+    const FiveMinuteTransport = struct {
+        calls: usize = 0,
+        fn port(self: *@This()) metask_client.Transport {
+            return .{ .context = self, .perform_fn = perform, .retire_fn = metask_client.retireNothing };
+        }
+        fn perform(context: *anyopaque, request: metask_client.Request, output: []u8) metask_client.TransportError!metask_client.Response {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (request.kind != .refresh_token) return error.ProtocolFailed;
+            self.calls += 1;
+            const body = if (self.calls % 2 == 1)
+                "{\"access_token\":\"five-min-access-1\",\"refresh_token\":\"five-min-refresh-1\",\"token_type\":\"Bearer\",\"expires_in\":300}"
+            else
+                "{\"access_token\":\"five-min-access-2\",\"refresh_token\":\"five-min-refresh-2\",\"token_type\":\"Bearer\",\"expires_in\":300}";
+            @memcpy(output[0..body.len], body);
+            return .{ .status = 200, .body = output[0..body.len] };
+        }
+    };
+    const main_interval: i64 = 300 - 90;
+    var transport: FiveMinuteTransport = .{};
+    var platform: TestSupport.Platform = .{ .now_unix_seconds = 1_000, .boot_seconds = 500 };
+    try platform.setStoredRefreshToken("refresh-token");
+    var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), transport.port(), TestSupport.loopbackEndpoint(), .{ .context = &transport, .notify_fn = runtimeTestWake });
+    TestSupport.attachPlatform(&runtime, &platform);
+    defer {
+        TestSupport.detachPlatform(&runtime);
+        runtime.deinit();
+    }
+
+    var auth = try TestSupport.prepareAuthenticatedAndSchedule(&runtime, "account-1", "Metask", "access-token", "refresh-token", 1_300);
+    defer auth.deinit();
+    runtime.commit(&auth);
+    const first_wall = runtime.renew_at.?.wall.?;
+    const first_boot = runtime.renew_at.?.boot;
+    try std.testing.expectEqual(@as(i64, 1_210), first_wall);
+    try std.testing.expectEqual(@as(i64, 710), first_boot);
+    platform.now_unix_seconds = first_wall - 1;
+    platform.boot_seconds = first_boot - 1;
+    try std.testing.expect(runtime.prepareDue() == null);
+
+    platform.now_unix_seconds = first_wall;
+    platform.boot_seconds = first_boot;
+    try startDueRenewal(&runtime);
+    try finishTestRefresh(&runtime);
+    try std.testing.expectEqual(@as(usize, 1), transport.calls);
+    try std.testing.expectEqual(contract.AccountState.authenticated, runtime.view().state);
+    try std.testing.expectEqual(contract.ErrorCode.none, runtime.view().error_code);
+    const second_wall = runtime.renew_at.?.wall.?;
+    const second_boot = runtime.renew_at.?.boot;
+    try std.testing.expect(second_wall - first_wall >= main_interval);
+    try std.testing.expect(second_boot - first_boot >= main_interval);
+    try std.testing.expectEqual(@as(i64, 1_420), second_wall);
+    try std.testing.expectEqual(@as(i64, 920), second_boot);
+    platform.now_unix_seconds = second_wall - 1;
+    platform.boot_seconds = second_boot - 1;
+    try std.testing.expect(runtime.prepareDue() == null);
+    try std.testing.expectEqual(@as(usize, 1), transport.calls);
+
+    platform.now_unix_seconds = second_wall;
+    platform.boot_seconds = second_boot;
+    try startDueRenewal(&runtime);
+    try finishTestRefresh(&runtime);
+    try std.testing.expectEqual(@as(usize, 2), transport.calls);
+    try std.testing.expectEqual(contract.AccountState.authenticated, runtime.view().state);
+    try std.testing.expectEqual(contract.ErrorCode.none, runtime.view().error_code);
+    const third_wall = runtime.renew_at.?.wall.?;
+    const third_boot = runtime.renew_at.?.boot;
+    try std.testing.expect(third_wall - second_wall >= main_interval);
+    try std.testing.expect(third_boot - second_boot >= main_interval);
+    try std.testing.expectEqual(@as(i64, 1_630), third_wall);
+    try std.testing.expectEqual(@as(i64, 1_130), third_boot);
+    platform.now_unix_seconds = third_wall - 1;
+    platform.boot_seconds = third_boot - 1;
+    try std.testing.expect(runtime.prepareDue() == null);
+    try std.testing.expectEqual(@as(usize, 2), transport.calls);
 }
 
 test "renewal lead time change keeps rotating-token safety boundary intact" {

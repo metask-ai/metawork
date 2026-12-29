@@ -683,7 +683,7 @@ export const enUS = {
   "account.error.authorization":
     "This authorization didn't go through. Sign in again.",
   "account.error.refresh":
-    "We couldn't confirm the result while renewing your sign-in. To keep your account secure, you've been signed out. Please sign in again.",
+    "Could not renew your sign-in. You have been signed out. Please sign in again.",
   "account.error.service":
     "Metask is temporarily unavailable. Check your connection or service status.",
   "account.error.metask_access":
