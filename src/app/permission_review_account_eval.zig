@@ -184,10 +184,12 @@ const Host = struct {
         var backend = CompletionHttp{ .http = &engine };
         const protocol = protocol_adapter.toAgent(input.target.protocol);
         if (std.mem.eql(u8, self.init.environ_map.get("METAWORK_REVIEW_EVAL_SCHEMA_PROBE") orelse "", "1")) {
+            var budget = try evaluation.Budget.fromEnvironment(self.init.environ_map);
+            var capped = evaluation.ObservedTransport{ .inner = backend.transport(), .budget = &budget };
             return @import("permission_schema_probe").run(self.init, .{
                 .target = .{ .provider_id = input.target.provider_id, .protocol = protocol, .base_url = input.target.base_url, .model = input.target.model },
                 .credential = input.api_key,
-            }, backend.transport(), self.revision);
+            }, capped.transport(), self.revision);
         }
         var observed = evaluation.ObservedTransport{ .inner = trace.wrap(backend.transport()), .trace = &trace };
         const completion = try agent.Completion.init(self.init.gpa, observed.transport(), .{
