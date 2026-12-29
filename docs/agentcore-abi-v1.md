@@ -26,7 +26,7 @@ dev、check、测试、构建及打包按 resolved target 选取平台包，检�
 
 ## 3. 调用与恢复验收
 
-Agent 按官方 SDK 的 borrowed/owned memory、callback、status/result 和 release 合同消费依赖。Host 侧身份、并发与失败收口约束由[集成契约](agentcore-integration.md)定义；operation disposition 与产品终态映射以 [RunResult 与 StopReason](agentcore-integration.md#10-runresult-与-stopreason)为准。
+Agent 按官方 SDK 的 borrowed/owned memory、callback、status/result 和 release 合同消费依赖。Host 侧身份、并发与失败收口约束由[集成契约](agentcore-integration.md)定义；每种返回怎么处理见 [RunResult 与 StopReason](agentcore-integration.md#10-runresult-与-stopreason)，产品终态的映射以 `src/product/task/policy.zig` 为准。
 
 升级必须保留既有产品历史与 checkpoint。使用上一版 Core 导出的非空原始 checkpoint，交给新版官方 restore，核对 Session identity、运行及 checkpoint 元数据，再实际执行一轮证明旧 Conversation 被消费。不能以空 Session 恢复替代；失败时保留原始 bytes 并明确报错，不解析、改写 checkpoint 或静默创建空 Conversation。
 
