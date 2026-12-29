@@ -1,4 +1,4 @@
-//! A Task's Session release (docs/product-architecture.md §2.2): detaching it, releasing an idle one under pressure, and releasing
+//! A Task's Session release (docs/product-architecture.md §4.6): detaching it, releasing an idle one under pressure, and releasing
 //! a Workspace's Sessions when it is removed.
 
 const std = @import("std");

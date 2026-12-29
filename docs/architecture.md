@@ -190,7 +190,7 @@ Native SDK 没有提供、MetaWork 又必须做的系统调用，由需要它的
 
 Storage 是 Foundation 的 SQL 存储服务族。SQL 合同拥有 backend-neutral SQL value、statement、query/mutation outcome、limit 和 migration mechanism；SQLite backend 是引擎，独占 engine connection、transaction、engine profile 与错误映射。Product owner 始终独占自己的 schema、migration 内容、health、恢复、并发和所需 durability policy，Storage 不因承载数据取得业务 policy。
 
-Product Control 的无状态 history schema 窄模块只依赖 SQL 合同，与 backend 消费同一个合同模块；该依赖不授予开库、查询或运行时 policy。Application 创建唯一的 history 数据库实例并拥有其文件生命周期，再向 Product 注入借用 capability，接线见 [Product 架构](product-architecture.md#43-workbench-历史存储)。直接 SQLite backend、conformance 和未来 backend 原位替换由 [Storage 架构](storage-architecture.md) 定义；新的使用方同样须显式完成 owner composition，不能通过共享数据库或通用 repository 绕过 Product 边界。
+Product Control 的无状态 history schema 窄模块只依赖 SQL 合同，与 backend 消费同一个合同模块；该依赖不授予开库、查询或运行时 policy。Application 创建唯一的 history 数据库实例并拥有其文件生命周期，再向 Product 注入借用 capability，写什么由 Product 决定，见 [Product 架构](product-architecture.md#43-workbench-历史存储)，接线在 `src/app/stores.zig`。直接 SQLite backend、conformance 和未来 backend 原位替换由 [Storage 架构](storage-architecture.md) 定义；新的使用方同样须显式完成 owner composition，不能通过共享数据库或通用 repository 绕过 Product 边界。
 
 ```text
 Product Control history schema -> Foundation SQL contract <- Foundation SQLite backend -> SQLite
@@ -233,7 +233,7 @@ MetaWork 自有的出站 HTTP 由 Foundation 的 HTTP 服务执行，Application
 
 ## 5. 部署、状态与故障域
 
-Product 在 Renderer 生命周期之外拥有产品状态。主视图进程丢失时，Application 决定自动重载或提示人工恢复，Bridge 撤销旧页面连接。后台 Run 继续执行，新页面连接后通过 Snapshot 重建视图；Application restart 先恢复经过校验的 Product history，Conversation attachment 只能经用户显式恢复事务重建。Bridge transport、Product durable fact 与 Agent execution fact 不能相互覆盖，精确事务见[Product 架构](product-architecture.md)。
+Product 在 Renderer 生命周期之外拥有产品状态。主视图进程丢失时，Application 决定自动重载或提示人工恢复，Bridge 撤销旧页面连接。后台 Run 继续执行，新页面连接后通过 Snapshot 重建视图；Application restart 先恢复经过校验的 Product history，Conversation attachment 只在需要时重建，例如用户发消息、切换审批模式或接着执行排队的消息，并且都走同一个恢复事务。Bridge transport、Product durable fact 与 Agent execution fact 不能相互覆盖，精确事务见[Product 架构](product-architecture.md)。
 
 | 模型                      | 故障隔离                       | 架构地位                           |
 | ------------------------- | ------------------------------ | ---------------------------------- |
