@@ -1289,6 +1289,16 @@ pub const CheckpointAnchor = enum {
     available,
     blob_missing,
     blob_mismatch,
+
+    /// What a failed read of the blob says of it: null when it says nothing,
+    /// because the blob could not be read just now.
+    pub fn ofFailure(err: anyerror) ?CheckpointAnchor {
+        return switch (err) {
+            error.BlobMissing => .blob_missing,
+            error.BlobMismatch => .blob_mismatch,
+            else => null,
+        };
+    }
 };
 
 pub const CheckpointAttempt = enum {

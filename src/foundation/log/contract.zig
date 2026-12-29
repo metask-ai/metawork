@@ -95,6 +95,7 @@ pub const Event = enum {
     @"run.stop_requested",
     @"run.output_rename_capacity_timeout",
     @"task.runs_interrupted_on_load",
+    @"task.history_restored",
     @"task.rewind_position_rejected",
     @"task.instructions_update_failed",
     @"instructions.operation_failed",

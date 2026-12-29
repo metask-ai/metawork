@@ -6738,14 +6738,21 @@ pub const Runtime = struct {
     }
 
     /// Goes on in MetaWork alone with a Task whose shared copy was deleted
-    /// elsewhere.
+    /// elsewhere, or can be opened by nobody any more.
     pub fn keepTaskUnshared(self: *Runtime, task_id: u64) Error!void {
         self.syncLifecycle();
-        if (!self.task_runtime.keepTaskUnshared(task_id)) return error.TaskBusy;
-        _ = shared_tasks.send(self, task_id, .unshared);
+        const outcome = self.task_runtime.keepTaskUnshared(task_id, self.checkpoint_store);
+        switch (outcome) {
+            .refused => return error.TaskBusy,
+            .kept => _ = shared_tasks.send(self, task_id, .unshared),
+            .checkpoint_lost => {},
+        }
         self.history_writer.noteDurableChange();
         self.history_writer.commitProjection();
         self.bumpRevision();
+        // It stays shared, and the next view says there is nothing to go on
+        // from.
+        if (outcome == .checkpoint_lost) return error.TaskBusy;
     }
 
     /// What a look at a Task's shared copy says of its title and archive mark.
@@ -8481,6 +8488,12 @@ pub const Runtime = struct {
             self.history_writer.setHealth(.degraded, .unknown);
         self.task_runtime.recordLoadInterruptions(recovered.value.tasks);
         try self.data_root_relocations.adopt(self.allocator, recovered.relocations);
+        // The window waits for all of the start. This line parts the time the
+        // projects' directories and the Tasks took from the clean-up's.
+        if (self.log_sink) |sink| sink.record(.info, .@"task.history_restored", .{
+            .tasks = self.task_runtime.taskCount(),
+            .projects = self.workspace.count(.manual),
+        });
     }
 
     fn retainRestoredWorkspace(self: *Runtime, recovered: *const task_persistence.RecoveredState, index: usize) Error!void {
@@ -8514,10 +8527,7 @@ pub const Runtime = struct {
     fn cleanupFileChangeStoreNoFail(self: *Runtime) void {
         if (self.history_writer.health != .ready) return;
         const store = self.file_change_store orelse return;
-        self.task_runtime.cleanupFileChangeStoreNoFail(
-            store,
-            self.limits.max_file_change_diff_bytes,
-        );
+        self.task_runtime.cleanupFileChangeStoreNoFail(store);
     }
 
     /// A Task's attachments go with it. Their directory outlives it only when
@@ -14277,7 +14287,10 @@ test "Task state round trip restores product history without fabricating a Sessi
             },
         );
         defer terminal_restore.deinit();
-        try std.testing.expectEqual(0, records.count);
+        // Nothing was cut short, so only the restore itself is told.
+        try std.testing.expectEqual(1, records.count);
+        try records.expect(0, .@"task.history_restored", .info, .{ .tasks = 1, .projects = 1 });
+        records.count = 0;
         const terminal_task = terminal_restore.testTask(3) orelse
             return error.TestUnexpectedResult;
         const terminal_run = findRun(terminal_task.durable.runs, 7) orelse
@@ -14439,7 +14452,9 @@ test "Task state round trip restores product history without fabricating a Sessi
         },
     );
     defer restored.deinit();
-    try std.testing.expectEqual(2, records.count);
+    // The clean-up comes after the last of these.
+    try std.testing.expectEqual(3, records.count);
+    try records.expect(2, .@"task.history_restored", .info, .{ .tasks = 1, .projects = 1 });
     try records.expect(1, .@"task.runs_interrupted_on_load", .warn, .{ .count = 1, .origin = "unknown" });
     try records.expect(0, .@"run.finished", .@"error", .{ .task_id = 3, .run_id = 7, .outcome = "interrupted", .cause = null, .interruption = "previous_exit", .origin = "unknown", .provider_retries = null, .permission_asks = null, .permission_auto_allowed = null });
     const task = restored.testTask(3) orelse return error.TestUnexpectedResult;

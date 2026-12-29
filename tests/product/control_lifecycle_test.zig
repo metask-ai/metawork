@@ -6558,11 +6558,8 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
         },
         restart_configuration,
     );
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        persistence_storage[0..persistence.len],
-        "\"checkpoint_anchor\":\"blob_mismatch\"",
-    ) != null);
+    // The window waits for a start, so none of this Task's blob was read.
+    try std.testing.expectEqual(.available, restored.testTaskConst(task_id).?.durable.checkpoint_anchor);
     // The damaged blob stays, and so does the record that names it.
     try std.testing.expectError(error.BlobMismatch, checkpoint_store.verify(post_compact_run_identity));
     try std.testing.expect(std.mem.indexOf(u8, persistence_storage[0..persistence.len], "\"checkpoint\":null") == null);
@@ -6584,11 +6581,7 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
         missing_configuration,
     );
     defer missing_restored.deinit();
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        persistence_storage[0..persistence.len],
-        "\"checkpoint_anchor\":\"blob_missing\"",
-    ) != null);
+    try std.testing.expectEqual(.available, missing_restored.testTaskConst(task_id).?.durable.checkpoint_anchor);
     fake_core.lock();
     const session_count = fake_core.session_created;
     fake_core.unlock();
@@ -6766,10 +6759,24 @@ test "a checkpoint that cannot be used leaves the other Tasks their conversation
             }
             try std.testing.expect(task.runtime.hasAttachedSession());
         }
-        // A file that only cannot be read now says nothing of what is in it,
-        // also once a message has tried.
-        try std.testing.expectEqual(fault != .unreadable, try saved.saidLost(1));
+        // The start read none of them. The Task that goes on finds it out, says
+        // so, and is marked where the file itself is at fault: one that only
+        // cannot be read now says nothing of what is in it.
+        const faulty = saved.control.testTaskConst(1).?;
+        try std.testing.expect(!try saved.saidLost(1));
+        try std.testing.expectEqual(.available, faulty.durable.checkpoint_anchor);
+        // With no message to save the history for, the mark is saved itself.
+        if (fault == .missing) {
+            _ = try saved.control.restoreTaskConversation(1, try saved.control.taskBindingEpoch(1));
+            try waitHistoryNeedle(&saved.control, &saved.persistence, "\"checkpoint_anchor\":\"blob_missing\"");
+        }
         try std.testing.expectEqual(.checkpoint_unavailable, (try saved.send("before", 1)).?);
+        const mark: task_state.CheckpointAnchor = switch (fault) {
+            .unreadable => .available,
+            .missing => .blob_missing,
+            .damaged => .blob_mismatch,
+        };
+        try std.testing.expectEqual(mark, faulty.durable.checkpoint_anchor);
         try std.testing.expectEqual(fault != .unreadable, try saved.saidLost(1));
         if (held) |*blob| {
             blob.release();
