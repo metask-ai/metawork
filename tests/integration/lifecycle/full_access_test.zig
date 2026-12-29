@@ -27,6 +27,8 @@
 //! 9. A fork Skill keeps the mode it started in; the Run around it goes on in
 //!    the one it was switched to.
 //! 10. A call that names an argument twice runs nothing and asks nobody.
+//! 11. Stop also stops the commands its Run left in the background, before the
+//!     Run shows as stopped, and leaves those of an earlier Run.
 const f = @import("lifecycle_fixture");
 const std = f.std;
 const control_api = f.product_control;
@@ -1321,4 +1323,84 @@ test "a call that names an argument twice runs nothing and asks nobody, in eithe
             try rig.expectFile("elsewhere/note.txt", null);
         }
     }
+}
+
+/// A command that goes on until it is stopped: a process it starts writes one
+/// more byte to a file every 100 ms. A test that dies leaves it two minutes.
+const beat_script =
+    \\import { spawn } from "node:child_process";
+    \\import { appendFileSync } from "node:fs";
+    \\const [script, file, writes] = process.argv.slice(1);
+    \\if (writes) {
+    \\  setInterval(() => appendFileSync(file, "x"), 100);
+    \\  setTimeout(() => process.exit(), 120_000);
+    \\} else {
+    \\  const child = spawn(process.execPath, [script, file, "writes"], { stdio: "inherit", windowsHide: true });
+    \\  child.on("exit", () => process.exit());
+    \\}
+    \\
+;
+
+fn beats(rig: *Rig, comptime name: []const u8) !u64 {
+    const found = rig.tmp.dir.statFile(io, "workspace/" ++ name, .{}) catch |failure| switch (failure) {
+        error.FileNotFound => return 0,
+        else => return failure,
+    };
+    return found.size;
+}
+
+fn awaitBeats(rig: *Rig, comptime name: []const u8, count: u64) !void {
+    for (0..3000) |_| {
+        if (try beats(rig, name) >= count) return;
+        try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    }
+    std.debug.print("{s} is at {d} of {d}\n", .{ name, try beats(rig, name), count });
+    return error.CommandNotRunning;
+}
+
+// AgentCore keeps a command it moved to the background after 15 seconds as it
+// keeps one the model put there, so nothing here waits for the 15 seconds.
+test "Stop also stops the commands its Run left in the background and none of an earlier Run" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.tmp.dir.writeFile(io, .{ .sub_path = "workspace/beat.mjs", .data = beat_script });
+    const gate = try std.fs.path.join(allocator, &.{ rig.root, "gate" });
+    defer allocator.free(gate);
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .full_access,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const task = rig.control.testTask(task_id).?;
+
+    // This Run ends by itself, and its command goes on.
+    _ = try rig.play(task_id, &.{.{ .tool = "Bash", .raw = "{\"command\":\"node beat.mjs earlier\",\"run_in_background\":true}" }}, &.{});
+    try awaitBeats(&rig, "earlier", try beats(&rig, "earlier") + 1);
+
+    // The model still owes its answer when the user stops this one.
+    const run_id = try rig.begin(task_id, &.{
+        .{ .tool = "Bash", .raw = "{\"command\":\"node beat.mjs stopped\",\"run_in_background\":true}" },
+        .{ .tool = "Read", .raw = "{}", .held = gate },
+    });
+    for (0..3000) |_| {
+        try rig.turn();
+        if (rig.tmp.dir.access(io, "gate.held", .{})) break else |_| {}
+        try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    } else return error.CommandNotStarted;
+    try awaitBeats(&rig, "stopped", 1);
+    try rig.control.cancel(task_id, run_id);
+    var wait = rig.wakes.begin();
+    while (true) : (try wait.next()) {
+        try rig.turn();
+        if (state.productTerminalFacts(state.findRun(task.durable.runs, run_id).?) != null) break;
+    }
+
+    // The first moment the Run shows as stopped. The other command is the
+    // clock: while it writes ten more, this one writes nothing.
+    const stopped = try beats(&rig, "stopped");
+    try awaitBeats(&rig, "earlier", try beats(&rig, "earlier") + 10);
+    try std.testing.expectEqual(stopped, try beats(&rig, "stopped"));
+    const run = try rig.settle(task_id, run_id);
+    try std.testing.expectEqual(task_api.RunOutcome.cancelled, state.productTerminalFacts(run).?.outcome);
 }

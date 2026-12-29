@@ -674,6 +674,7 @@ pub fn taskFacts(self: *Runtime, task_id: u64) protocol.TaskFacts {
             .available
         else |err|
             .{ .refused = err },
+        .workspace_checking = self.workspace.checking(query.workspace_id, query.workspace_epoch),
         .history_blocked = self.history_writer.blocked(),
         .checkpoint_detach_open = self.history_writer.gate(.checkpoint_detach) == .open,
         .workspace_catalog = if (self.workspaceCatalog(query.workspace_id)) |catalog|

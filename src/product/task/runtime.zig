@@ -2043,8 +2043,8 @@ pub const Runtime = struct {
             sessions.deinit(allocator);
         }
         for (self.tasks) |entry| if (entry) |task| {
-            const binding = task.durable.shared.bindingConst() orelse continue;
-            if (binding.published or binding.deleting or !task_policy.anythingSaid(task) or sharing_runtime.checkpointUsable(task)) continue;
+            if (!awaitsConfirmation(task) or sharing_runtime.checkpointUsable(task)) continue;
+            const binding = task.durable.shared.bindingConst().?;
             const root = try allocator.dupe(u8, binding.root);
             errdefer allocator.free(root);
             try sessions.append(allocator, .{ .task_id = task.durable.id, .session_id = binding.session_id, .root = root });
@@ -4117,6 +4117,10 @@ pub const Runtime = struct {
         media_jobs.markLooked(self, due, now_ms);
     }
 
+    pub fn noteMediaJobTrouble(self: *Runtime, due: *const media_jobs.Due, trouble: agent.MediaJobEvidence) bool {
+        return media_jobs.noteTrouble(self, due, trouble);
+    }
+
     pub fn beginMediaJobFetch(self: *Runtime, due: *const media_jobs.Due, now_ms: u64, now_unix_ms: ?u64) bool {
         return media_jobs.beginFetch(self, due, now_ms, now_unix_ms);
     }
@@ -4165,8 +4169,8 @@ pub const Runtime = struct {
         return shared_changes.follow(self, task_id, told, max_title_bytes, text);
     }
 
-    pub fn keepTaskUnshared(self: *Runtime, task_id: u64) bool {
-        return shared_changes.keepUnshared(self, task_id);
+    pub fn keepTaskUnshared(self: *Runtime, task_id: u64, checkpoints: ?*checkpoint_store.FileStore) shared_changes.KeptAlone {
+        return shared_changes.keepUnshared(self, task_id, checkpoints);
     }
 
     pub fn leaveLargeCopy(self: *Runtime, task_id: u64, let_go_as: task_sharing.ContentId) bool {
@@ -5475,10 +5479,11 @@ pub const Runtime = struct {
         return changed;
     }
 
-    /// Before any Session: marks each Task whose checkpoint is gone or
-    /// damaged, then deletes the blobs no record names. One Task's checkpoint
-    /// never decides about another's, and a damaged blob stays with its
-    /// record until the Task is deleted.
+    /// Before any Session: checks the few checkpoints this start decides
+    /// something from, then deletes the blobs no record names. Any other is
+    /// read, whole, when its Task goes on: the window waits for this. One
+    /// Task's checkpoint never decides about another's, and a damaged blob
+    /// stays with its record until the Task is deleted.
     pub fn reconcileCheckpointStoreNoFail(
         self: *Runtime,
         store: *checkpoint_store.FileStore,
@@ -5488,18 +5493,16 @@ pub const Runtime = struct {
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
             const record = if (task.durable.checkpoint) |*value| value else continue;
-            const anchor: task_state.CheckpointAnchor = if (store.verify(record.blob)) |_| .available else |err| switch (err) {
-                error.BlobMissing => .blob_missing,
-                error.BlobMismatch => .blob_mismatch,
-                // Not read now says nothing about it: the Task reads it
-                // again when it goes on.
-                else => .available,
-            };
-            if (anchor == task.durable.checkpoint_anchor) continue;
+            if (!checkpointDecidesAtStart(task)) continue;
+            // Not read now says nothing about it: the Task reads it again
+            // when it goes on.
+            const anchor: task_state.CheckpointAnchor = if (store.verify(record.blob)) |_| .available else |err| task_state.CheckpointAnchor.ofFailure(err) orelse .available;
+            changed = changed or anchor != task.durable.checkpoint_anchor;
             task.durable.checkpoint_anchor = anchor;
-            changed = true;
-            // It held no turn: the Task can start its conversation afresh.
+            // It held no turn: the Task can start its conversation afresh. The
+            // mark may be one a restore left in the last run.
             if (anchor != .available and coversNothing(task)) {
+                changed = true;
                 record.deinit(self.allocator);
                 task.durable.checkpoint = null;
             }
@@ -5519,7 +5522,6 @@ pub const Runtime = struct {
     pub fn cleanupFileChangeStoreNoFail(
         self: *Runtime,
         store: *file_change_store.FileStore,
-        max_bytes: usize,
     ) void {
         var reference_count: usize = 0;
         for (self.tasks) |entry| {
@@ -5558,7 +5560,7 @@ pub const Runtime = struct {
         }
         const unrestored = self.unrestoredTaskIds(self.allocator) catch return;
         defer self.allocator.free(unrestored);
-        store.cleanupOrphans(self.allocator, references, max_bytes, self.owned_task_floor, unrestored) catch return;
+        store.cleanupOrphans(self.allocator, references, self.owned_task_floor, unrestored) catch return;
     }
 
     fn syncCheckpointPostprocess(
@@ -7553,6 +7555,7 @@ fn redactTaskProjection(
         }
         for (run.outputs.items) |*output| {
             output.redacted = effects.redact(output.locator, credential) or output.redacted;
+            if (output.renamed) |*renamed| renamed.redacted = effects.redact(renamed.from, credential) or renamed.redacted;
         }
         if (task_state.terminalPayload(run)) |terminal| {
             const mutable = @constCast(terminal);
@@ -8154,6 +8157,22 @@ pub fn checkpointMutationPending(
 
 pub fn freshConversationAllowed(task: *const task_state.Task) bool {
     return task_policy.opensWithoutCheckpoint(task) or (task.durable.checkpoint == null and coversNothing(task));
+}
+
+/// Whether the start asks if this Task's checkpoint is whole: one marked gone
+/// or damaged may be back, one that holds no turn is dropped when it is not
+/// whole, and a shared conversation nothing confirmed goes by it
+/// (`unmadeSharedSessions`).
+fn checkpointDecidesAtStart(task: *const task_state.Task) bool {
+    if (task.durable.checkpoint_anchor != .available or coversNothing(task)) return true;
+    return awaitsConfirmation(task);
+}
+
+/// Whether anything was said in a shared conversation nothing confirmed that
+/// the shared directory holds.
+fn awaitsConfirmation(task: *const task_state.Task) bool {
+    const binding = task.durable.shared.bindingConst() orelse return false;
+    return !binding.published and !binding.deleting and task_policy.anythingSaid(task);
 }
 
 /// Whether no Run or compaction is in the conversation a checkpoint holds.
@@ -8937,7 +8956,10 @@ pub fn deinitRun(
     for (run.file_changes) |*entry| if (entry.*) |*change|
         deinitFileChange(self, effects, change);
     if (run.file_changes.len != 0) self.allocator.free(run.file_changes);
-    for (run.outputs.items) |output| releaseProjectedSlice(self, effects, output.locator);
+    for (run.outputs.items) |output| {
+        releaseProjectedSlice(self, effects, output.locator);
+        if (output.renamed) |renamed| releaseProjectedSlice(self, effects, renamed.from);
+    }
     run.outputs.deinit(self.allocator);
     self.allocator.free(run.updated_outputs);
     run.media_jobs.deinit(self.allocator);
@@ -15772,10 +15794,10 @@ test "a Task the user keeps in MetaWork alone holds no message back for the inpu
     defer runtime.tasks[0] = null;
     // Not while the shared copy may still be there.
     task.sharing = .{ .viewer = .{} };
-    try std.testing.expect(!runtime.keepTaskUnshared(task.durable.id));
+    try std.testing.expectEqual(.refused, runtime.keepTaskUnshared(task.durable.id, null));
     try std.testing.expect(runs[0].?.unsent_input != null);
     task.sharing.viewer.remote = .deleted;
-    try std.testing.expect(runtime.keepTaskUnshared(task.durable.id));
+    try std.testing.expectEqual(.kept, runtime.keepTaskUnshared(task.durable.id, null));
     try std.testing.expectEqual(null, runs[0].?.unsent_input);
     try std.testing.expectEqual(0, runtime.pending_input_bytes);
     // What was said stays, and is edited there.
@@ -15984,23 +16006,108 @@ test "what was still under way about a shared copy does not share a Task again t
     try std.testing.expectEqual(task_sharing.State.closed, task.sharing);
 }
 
+/// Writes a blob of `bytes` as the Task's checkpoint.
+fn writeTestCheckpoint(store: *checkpoint_store.FileStore, task_id: u64, bytes: []const u8) !checkpoint_store.Identity {
+    var digest: [checkpoint_store.digest_bytes]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    var writer = try store.begin(task_id, bytes.len);
+    defer writer.deinit();
+    try writer.write(bytes);
+    return writer.commit(1, digest, bytes.len);
+}
+
+test "the start reads only the checkpoints it decides something from" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    var store = try checkpoint_store.FileStore.init(std.testing.io, root);
+    defer store.deinit();
+    const Committed = struct {
+        fn commit(context: *anyopaque, _: ?task_persistence.CheckpointPersistenceOverride) CheckpointCommit {
+            const count: *usize = @ptrCast(@alignCast(context));
+            count.* += 1;
+            return .committed;
+        }
+        fn delete(_: *anyopaque, _: checkpoint_store.Identity) void {}
+    };
+    const Case = enum { ordinary, marked, holds_no_turn, marked_and_holds_no_turn, unconfirmed };
+    for (std.enums.values(Case)) |case| for ([_]bool{ true, false }) |whole| {
+        errdefer std.debug.print("{t}, whole: {}\n", .{ case, whole });
+        const marked = case == .marked or case == .marked_and_holds_no_turn;
+        const holds_no_turn = case == .holds_no_turn or case == .marked_and_holds_no_turn;
+        var commits: usize = 0;
+        var runtime = try Runtime.init(allocator, 1);
+        defer runtime.deinitStorage();
+        var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(1, "one")};
+        runs[0].?.coverage = if (holds_no_turn) .excluded else .covered;
+        var task = taskWithRuns(&runs);
+        const identity = try writeTestCheckpoint(&store, 1, "kept conversation");
+        defer store.deleteTask(1);
+        if (!whole) {
+            const name = try std.fmt.allocPrint(allocator, "1/1-{s}.ckpt", .{std.fmt.bytesToHex(identity.digest, .lower)});
+            defer allocator.free(name);
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "other conversation" });
+        }
+        task.durable.checkpoint = .{
+            .blob = identity,
+            .session = .{ .logical_session_id = try allocator.dupe(u8, "0123456789abcdef01234567"), .last_run_id = 1, .last_compact_id = 0, .model = try allocator.dupe(u8, "m"), .message_count = 2 },
+            .anchor = .{ .terminal = .{ .run = 1 }, .binding_epoch = 1 },
+        };
+        defer if (task.durable.checkpoint) |*record| record.deinit(allocator);
+        // Marked as the restore that found it damaged left it.
+        const before: task_state.CheckpointAnchor = if (marked) .blob_mismatch else .available;
+        task.durable.checkpoint_anchor = before;
+        if (case == .unconfirmed) task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+        defer task.durable.shared.deinit(allocator);
+        runtime.tasks[0] = &task;
+        defer runtime.tasks[0] = null;
+
+        runtime.reconcileCheckpointStoreNoFail(&store, .{ .context = &commits, .commit_fn = Committed.commit, .delete_fn = Committed.delete });
+
+        const expected: task_state.CheckpointAnchor = if (whole or case == .ordinary) .available else .blob_mismatch;
+        try std.testing.expectEqual(expected, task.durable.checkpoint_anchor);
+        const dropped = !whole and holds_no_turn;
+        try std.testing.expectEqual(@intFromBool(dropped or before != expected), commits);
+        // One that held no turn is dropped, so its Task starts afresh.
+        try std.testing.expectEqual(!dropped, task.durable.checkpoint != null);
+        try std.testing.expectEqual(dropped, freshConversationAllowed(&task));
+    };
+}
+
 test "a shared copy nobody can open any more is left only where a checkpoint takes its place" {
-    var runtime = try Runtime.init(std.testing.allocator, 1);
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    var store = try checkpoint_store.FileStore.init(std.testing.io, root);
+    defer store.deinit();
+    const whole = try writeTestCheckpoint(&store, 1, "kept conversation");
+    var gone = whole;
+    gone.generation = 2;
+    var runtime = try Runtime.init(allocator, 1);
     defer runtime.deinitStorage();
-    for ([_]struct { remote: task_sharing.machine.Remote, checkpoint: bool, left: bool }{
-        .{ .remote = .too_large, .checkpoint = true, .left = true },
-        .{ .remote = .too_large, .checkpoint = false, .left = false },
-        .{ .remote = .free, .checkpoint = true, .left = false },
-        .{ .remote = .unobserved, .checkpoint = true, .left = false },
-        .{ .remote = .deleted, .checkpoint = false, .left = true },
+    for ([_]struct { remote: task_sharing.machine.Remote, checkpoint: enum { whole, marked, gone }, left: shared_changes.KeptAlone }{
+        .{ .remote = .too_large, .checkpoint = .whole, .left = .kept },
+        .{ .remote = .too_large, .checkpoint = .marked, .left = .refused },
+        // Nothing had read it: it is marked, and the copy is not left for it.
+        .{ .remote = .too_large, .checkpoint = .gone, .left = .checkpoint_lost },
+        .{ .remote = .free, .checkpoint = .whole, .left = .refused },
+        .{ .remote = .unobserved, .checkpoint = .whole, .left = .refused },
+        .{ .remote = .deleted, .checkpoint = .marked, .left = .kept },
     }) |case| {
-        errdefer std.debug.print("{t}, checkpoint: {}\n", .{ case.remote, case.checkpoint });
+        errdefer std.debug.print("{t}, checkpoint: {t}\n", .{ case.remote, case.checkpoint });
         var large: LargeCopy = undefined;
         try large.init(&runtime);
         defer large.deinit(&runtime);
         large.task.sharing.viewer.remote = case.remote;
-        if (!case.checkpoint) large.task.durable.checkpoint_anchor = .blob_missing;
-        try std.testing.expectEqual(case.left, runtime.keepTaskUnshared(1));
+        large.task.durable.checkpoint.?.blob = if (case.checkpoint == .gone) gone else whole;
+        if (case.checkpoint == .marked) large.task.durable.checkpoint_anchor = .blob_missing;
+        try std.testing.expectEqual(case.left, runtime.keepTaskUnshared(1, &store));
+        try std.testing.expectEqual(case.left == .kept, large.task.durable.shared != .shared);
+        if (case.left == .checkpoint_lost) try std.testing.expectEqual(.blob_missing, large.task.durable.checkpoint_anchor);
         // The user asked for it, and is told nothing.
         try std.testing.expect(!large.task.sharing_outgrown);
     }

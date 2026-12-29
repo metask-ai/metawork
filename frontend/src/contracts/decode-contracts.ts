@@ -1,6 +1,7 @@
 import type {
   ConversationOutputView,
   LeftMediaCounts,
+  OutputView,
   ProjectPinResult,
   SearchCursor,
   TaskPinnedResult,
@@ -508,6 +509,7 @@ const workspaceAuthorizations = [
   "available",
   "removing",
   "reauthorization_required",
+  "checking",
 ] as const;
 const workspaceKinds = ["manual", "automatic"] as const;
 const bindingAvailabilities = ["available", "unavailable"] as const;
@@ -4267,16 +4269,24 @@ function decodeRunOutputs(value: unknown, path: string): RunView["outputs"] {
   return value.map((raw, index) => {
     const itemPath = `${path}[${index}]`;
     const updated = Object.hasOwn(record(raw, itemPath), "updated");
-    const item = object(
-      raw,
-      itemPath,
-      updated
-        ? [...presentOutputFields(raw, itemPath), "updated"]
-        : presentOutputFields(raw, itemPath),
-    );
+    const renamed = Object.hasOwn(record(raw, itemPath), "replyPath");
+    const item = object(raw, itemPath, [
+      ...presentOutputFields(raw, itemPath),
+      ...(updated ? ["updated"] : []),
+      ...(renamed ? ["replyPath"] : []),
+    ]);
     if (updated && item.updated !== true)
       fail(itemPath, "invalid output update flag");
-    const output = decodeOutputFields(item, itemPath);
+    const output: OutputView = decodeOutputFields(item, itemPath);
+    if (renamed) {
+      output.replyPath = stringValue(item.replyPath, `${itemPath}.replyPath`);
+      if (
+        output.redacted ||
+        output.replyPath === output.displayPath ||
+        !outputPathValid(output.replyPath)
+      )
+        fail(itemPath, "invalid output reply path");
+    }
     if (!updated && ++own > maxOutputsPerRun) fail(path, "too many outputs");
     if (ids.has(output.id))
       fail(itemPath, "invalid or repeated output identity");
@@ -4343,23 +4353,23 @@ function decodeOutputFields(item: Record<string, unknown>, itemPath: string) {
     ...open,
   };
 }
+function outputPathValid(path: string): boolean {
+  return (
+    path.length > 0 &&
+    new TextEncoder().encode(path).length <= 512 &&
+    !/[\u0000-\u001f\u007f\\:<>"|?*]/.test(path) &&
+    !path
+      .split("/")
+      .some(
+        (part) => !part || part === "." || part === ".." || /[. ]$/.test(part),
+      )
+  );
+}
 /// Where an output is and whether the Host opens it.
 function decodeOutputPath(item: Record<string, unknown>, itemPath: string) {
   const displayPath = stringValue(item.displayPath, `${itemPath}.displayPath`);
   const redacted = booleanValue(item.redacted, `${itemPath}.redacted`);
-  if (
-    redacted
-      ? displayPath !== ""
-      : displayPath.length === 0 ||
-        new TextEncoder().encode(displayPath).length > 512 ||
-        /[\u0000-\u001f\u007f\\:<>"|?*]/.test(displayPath) ||
-        displayPath
-          .split("/")
-          .some(
-            (part) =>
-              !part || part === "." || part === ".." || /[. ]$/.test(part),
-          )
-  )
+  if (redacted ? displayPath !== "" : !outputPathValid(displayPath))
     fail(itemPath, "invalid output display path");
   if (redacted && Object.hasOwn(item, "open"))
     fail(itemPath, "a hidden output cannot be opened");

@@ -284,6 +284,68 @@ test("closing the menu gives the focus back to the conversation, not to a link i
   );
 });
 
+// WebKit leaves nothing selected as the menu takes the focus; jsdom leaves a
+// caret and Chromium the selection.
+function clearSelectionOnFocus(t) {
+  const { focus } = dom.window.HTMLElement.prototype;
+  t.mock.method(dom.window.HTMLElement.prototype, "focus", function (options) {
+    focus.call(this, options);
+    document.getSelection().removeAllRanges();
+  });
+}
+const selected = () => document.getSelection().toString();
+
+test("Escape leaves the text selected, and the menu opens on it again", async (t) => {
+  clearSelectionOnFocus(t);
+  render(withI18n(createElement(Harness, { onAdd() {} })));
+  const words = choose("selected words");
+  await rightClick(words);
+  assert.equal(selected(), "", "the open menu has the focus");
+  await act(async () =>
+    fireEvent.keyDown(document.activeElement, { key: "Escape" }),
+  );
+  await waitFor(() => assert.equal(selected(), "selected words"));
+  assert.ok(!menuOpen(), "the menu is still open");
+  await rightClick(words);
+  assert.ok(menuOpen(), "the menu opens on the selection it gave back");
+});
+
+test("a press outside only closes the menu, and leaves the text selected", async (t) => {
+  clearSelectionOnFocus(t);
+  render(withI18n(createElement(Harness, { onAdd() {} })));
+  await rightClick(choose("selected words"));
+  assert.equal(selected(), "", "the open menu has the focus");
+  await act(async () => {
+    fireEvent.pointerDown(document.body);
+    fireEvent.mouseDown(document.body);
+    fireEvent.click(document.body);
+  });
+  await waitFor(() => assert.equal(selected(), "selected words"));
+  assert.ok(!menuOpen(), "the menu is still open");
+});
+
+test("nothing is selected again after an add or a new render of the text", async (t) => {
+  clearSelectionOnFocus(t);
+  const closings = {
+    add: () =>
+      fireEvent.click(screen.getByRole("menuitem", { name: "Add to chat" })),
+    rendered: () => {
+      textNode(document.body, "selected").replaceData(0, 8, "other");
+      fireEvent.keyDown(document.activeElement, { key: "Escape" });
+    },
+  };
+  for (const [name, close] of Object.entries(closings)) {
+    render(withI18n(createElement(Harness, { onAdd() {} })));
+    await rightClick(choose("selected words"));
+    assert.ok(menuOpen(), `${name}: the menu opens`);
+    await act(async () => close());
+    await waitFor(() => assert.ok(!menuOpen(), `${name}: still open`));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+    assert.equal(selected(), "", name);
+    cleanup();
+  }
+});
+
 test("a file link keeps its own menu, and text that is not quoted can only be copied", async () => {
   let own = 0;
   render(

@@ -164,6 +164,8 @@ pub const TaskFacts = struct {
     binding: ?BindingFacts,
     /// The Task's own Workspace and epoch, as Workspace answers a Run.
     workspace: WorkspaceRun,
+    /// Whether nobody knows yet if the directory of that Workspace is there.
+    workspace_checking: bool = false,
     /// The history writer cannot take this Task's work now.
     history_blocked: bool,
     /// The history writer lets a Session be detached for a checkpoint now.

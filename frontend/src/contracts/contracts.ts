@@ -1364,6 +1364,8 @@ export type OutputView = {
   open?: FileOpenKind;
   id: string;
   displayPath: string;
+  // What the reply calls the file, where a later turn renamed it.
+  replyPath?: string;
   kind: OutputKind | null;
   anchor: PresentationAnchor | null;
   sizeBytes: string | null;
@@ -2647,7 +2649,8 @@ export type WorkspaceView = {
   displayName: string;
   canonicalRoot: string;
   redacted: boolean;
-  authorization: "available" | "removing" | "reauthorization_required";
+  authorization:
+    "available" | "removing" | "reauthorization_required" | "checking";
   lastRemovalFailure: "task_close_failed" | null;
   recentOrder: string;
   signals: {

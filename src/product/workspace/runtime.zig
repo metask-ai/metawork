@@ -38,7 +38,9 @@ pub fn automaticPathStrictlyWithin(parent: []const u8, child: []const u8) bool {
 
 pub const Kind = enum { manual, automatic };
 pub const OpenIntent = enum { directory, project };
-pub const Authorization = enum { available, removing, reauthorization_required };
+/// `checking`: chosen in an earlier launch, and not found again yet. Nothing
+/// may use the directory before it is `available`.
+pub const Authorization = enum { available, removing, reauthorization_required, checking };
 pub const RemovalFailure = enum { none, task_close_failed };
 pub const RemovalState = enum { close_failed, pending, ready };
 
@@ -47,6 +49,33 @@ pub const Signals = struct {
     attention: u32 = 0,
     failed_or_interrupted: u32 = 0,
 };
+
+/// Where a check of a chosen directory stands. Any disk may take tens of
+/// seconds to answer, so Product Control asks away from the main thread.
+const Check = enum { none, wanted, asked };
+
+/// What a check is about; an answer about an earlier epoch or generation is
+/// about another choice.
+pub const CheckSubject = union(enum) {
+    workspace: struct { id: u64, epoch: u64 },
+    /// The generation of the Automatic Workspace root's setting.
+    automatic_root: u64,
+};
+
+pub const CheckRequest = struct { subject: CheckSubject, path: []const u8 };
+
+/// Finds a directory the person chose in an earlier launch: still there, still
+/// a directory, still at its own path. It is not opened: macOS can hold an open
+/// until the person answers whether MetaWork may use the folder. Whether it can
+/// be read shows on use.
+pub fn findChosenDirectory(io: std.Io, path: []const u8) anyerror!void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const canonical = buffer[0..try std.Io.Dir.realPathFileAbsolute(io, path, &buffer)];
+    // A saved selection authorizes its exact directory, not a new symlink target.
+    if (!automaticPathEqual(canonical, path)) return error.InvalidWorkspace;
+    const stat = try std.Io.Dir.cwd().statFile(io, canonical, .{});
+    if (stat.kind != .directory) return error.NotDir;
+}
 
 pub const TrustInput = union(enum) {
     explicitly_trusted,
@@ -215,6 +244,10 @@ const Record = struct {
     projection_redacted: bool = false,
     trust: Trust,
     authorization: Authorization = .available,
+    check: Check = .none,
+    /// While `removing`: whether it was `available`, so that a removal that
+    /// fails authorizes nothing that was not.
+    was_available: bool = false,
     last_removal_failure: RemovalFailure = .none,
     visible: bool = true,
     recent_order: u64,
@@ -329,6 +362,9 @@ pub const Runtime = struct {
     /// Why the Automatic Workspace root became unavailable without anyone
     /// asking, for Product Control to record once.
     root_failure: ?RootFailure = null,
+    automatic_root_check: Check = .none,
+    /// The check of the root has taken too long for Settings to wait on.
+    automatic_root_late: bool = false,
     /// Whether the directories in the history are the ones a person chose. Not
     /// in an automation build: it opens every directory as a temporary one, and
     /// the history does not say so.
@@ -430,8 +466,8 @@ pub const Runtime = struct {
         var root = switch (settings.configuration.?.mode) {
             .system_default => self.openAutomaticRoot(path, .system_default, &cause),
             // The first Task that needs a directory in it opens it.
-            .custom => if (self.findChosenDirectory(path)) |canonical|
-                AutomaticRoot.unopened(self.io, self.allocator, canonical)
+            .custom => if (self.allocator.dupeZ(u8, path)) |chosen|
+                AutomaticRoot.unopened(self.io, self.allocator, chosen)
             else |err|
                 err,
         } catch |err| {
@@ -441,6 +477,7 @@ pub const Runtime = struct {
         };
         defer root.deinit();
         self.replaceAutomaticRoot(&root);
+        if (settings.configuration.?.mode == .custom) self.automatic_root_check = .wanted;
     }
 
     pub fn validateRestoredAutomaticRoot(self: *Runtime) void {
@@ -475,7 +512,7 @@ pub const Runtime = struct {
             .generation = settings.generation,
             .mode = if (path != null) if (configuration) |value| value.mode else null else null,
             .canonical_root = path,
-            .health = settings.health,
+            .health = if (self.automatic_root_late) .path_unavailable else settings.health,
             .can_choose = store_available,
             .can_reset = store_available and self.automatic_root_system_path != null and
                 (configuration == null or configuration.?.mode != .system_default or settings.health != .ready),
@@ -562,6 +599,13 @@ pub const Runtime = struct {
         self.automatic_root_configuration.health = .path_unavailable;
     }
 
+    /// Whether nobody knows yet if the root the person chose is still there. No
+    /// Task gets a directory in it until then, and that it has none is no
+    /// reason to change a plan.
+    pub fn automaticRootChecking(self: *const Runtime) bool {
+        return self.automatic_root_check != .none;
+    }
+
     pub fn automaticRootAvailable(self: *const Runtime) bool {
         return self.automatic_allocator != null;
     }
@@ -624,12 +668,19 @@ pub const Runtime = struct {
         const replacement = automatic_root.Allocator.init(root);
         if (self.automatic_allocator) |*current| current.deinit();
         self.automatic_allocator = replacement;
+        self.forgetAutomaticRootCheck();
+    }
+
+    fn forgetAutomaticRootCheck(self: *Runtime) void {
+        self.automatic_root_check = .none;
+        self.automatic_root_late = false;
     }
 
     fn disableAutomaticRoot(self: *Runtime) void {
         for (self.pending_automatic) |pending| std.debug.assert(pending == null);
         if (self.automatic_allocator) |*current| current.deinit();
         self.automatic_allocator = null;
+        self.forgetAutomaticRootCheck();
     }
 
     fn reserveSlot(self: *Runtime) std.mem.Allocator.Error!usize {
@@ -809,6 +860,18 @@ pub const Runtime = struct {
             return error.WorkspaceUnavailable;
         if (fact.epoch != expected_epoch) return error.WorkspaceEpochMismatch;
         return taskAuthorityFromFacts(fact);
+    }
+
+    /// Whether the directory of this Workspace is still looked for.
+    pub fn checking(self: *const Runtime, id: u64, epoch: u64) bool {
+        const fact = self.facts(id) orelse return false;
+        return fact.authorization == .checking and fact.epoch == epoch;
+    }
+
+    /// Whether a message may be taken for a Task here: also while the
+    /// directory is looked for, and then it waits and uses nothing of it.
+    pub fn taskInputAuthority(self: *const Runtime, id: u64, expected_epoch: u64) Error!void {
+        if (!self.checking(id, expected_epoch)) _ = try self.taskRunAuthority(id, expected_epoch);
     }
 
     pub fn recoveryBinding(self: *const Runtime, id: u64) ?TaskAuthority {
@@ -1110,6 +1173,7 @@ pub const Runtime = struct {
             .previous_failure = record.last_removal_failure,
         };
         record.epoch = preparation.epoch;
+        record.was_available = record.authorization == .available;
         record.authorization = .removing;
         record.last_removal_failure = .none;
         return preparation;
@@ -1141,7 +1205,14 @@ pub const Runtime = struct {
         const index = self.findIndex(id) orelse unreachable;
         const record = &self.records[index].?;
         std.debug.assert(record.authorization == .removing);
-        record.authorization = .available;
+        keepAfterRemoval(record);
+    }
+
+    /// Its removal failed. What was not `available` before is looked for again:
+    /// an answer that came meanwhile was about the epoch before.
+    fn keepAfterRemoval(record: *Record) void {
+        record.authorization = if (record.was_available) .available else .checking;
+        record.check = if (record.was_available) .none else .wanted;
         record.last_removal_failure = .task_close_failed;
     }
 
@@ -1151,10 +1222,7 @@ pub const Runtime = struct {
         if (!removalPending(record)) return false;
         switch (state) {
             .pending => return false,
-            .close_failed => {
-                record.authorization = .available;
-                record.last_removal_failure = .task_close_failed;
-            },
+            .close_failed => keepAfterRemoval(record),
             .ready => {
                 record.authorization = .reauthorization_required;
                 record.visible = false;
@@ -1205,6 +1273,8 @@ pub const Runtime = struct {
         allocation_allowed: bool,
     ) Error!PreparedAutomaticWorkspace {
         if (!allocation_allowed) return error.WorkspaceIdentityUntrusted;
+        // Opening it could hold the main thread for as long as the check.
+        if (self.automaticRootChecking()) return error.WorkspaceUnavailable;
         const allocator = if (self.automatic_allocator) |*value| value else return error.WorkspaceUnavailable;
         var cause: ?anyerror = null;
         allocator.open(&cause) catch |err| switch (err) {
@@ -1365,38 +1435,65 @@ pub const Runtime = struct {
         removed.active = false;
     }
 
-    fn restoredAuthorization(self: *Runtime, fact: RestoreFact) Error!Authorization {
-        if (fact.kind == .automatic) return .available;
-        if (!fact.visible or !std.fs.path.isAbsolute(fact.canonical_root))
-            return .reauthorization_required;
-        const canonical = self.findChosenDirectory(fact.canonical_root) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .reauthorization_required,
+    /// The next directory to look for, by `cursor` from 0.
+    pub fn nextWantedCheck(self: *const Runtime, cursor: *usize) ?CheckRequest {
+        while (cursor.* < self.records.len) {
+            defer cursor.* += 1;
+            const record = &(self.records[cursor.*] orelse continue);
+            if (record.check == .wanted)
+                return .{ .subject = .{ .workspace = .{ .id = record.id, .epoch = record.epoch } }, .path = record.canonical_root };
+        }
+        if (cursor.* > self.records.len) return null;
+        cursor.* += 1;
+        if (self.automatic_root_check != .wanted) return null;
+        return .{ .subject = .{ .automatic_root = self.automatic_root_configuration.generation }, .path = self.automaticRootPath() orelse return null };
+    }
+
+    pub fn noteCheckAsked(self: *Runtime, subject: CheckSubject) void {
+        switch (subject) {
+            .workspace => |workspace| self.records[self.findIndex(workspace.id) orelse return].?.check = .asked,
+            .automatic_root => self.automatic_root_check = .asked,
+        }
+    }
+
+    /// Takes the answer: what stopped the directory from being found, or null.
+    /// False when it is about nothing any more.
+    pub fn settleCheck(self: *Runtime, subject: CheckSubject, failure: ?anyerror, storage: Storage) bool {
+        switch (subject) {
+            .workspace => |workspace| {
+                const record = &self.records[self.findIndex(workspace.id) orelse return false].?;
+                if (record.epoch != workspace.epoch or record.check == .none) return false;
+                record.check = .none;
+                // Chosen again meanwhile, or on its way out.
+                if (record.authorization != .checking and record.authorization != .reauthorization_required) return false;
+                record.authorization = if (failure == null) .available else .reauthorization_required;
+                // One a person chose and still has is trusted as before. One
+                // only taken off the project list is too: it stays a working
+                // directory.
+                if (failure == null and self.restores_chosen and record.trust == .temporary) {
+                    storage.free(record.trust.temporary);
+                    record.trust = .explicitly_trusted;
+                }
+            },
+            .automatic_root => |generation| {
+                if (generation != self.automatic_root_configuration.generation or self.automatic_root_check == .none) return false;
+                self.forgetAutomaticRootCheck();
+                const err = failure orelse return true;
+                self.root_failure = .{ .stage = .open, .err = err };
+                self.markAutomaticRootUnavailable();
+            },
+        }
+        return true;
+    }
+
+    /// Whoever waits is told that a directory still looked for is not
+    /// available now. Nothing is decided by it: the answer counts whenever it
+    /// comes.
+    pub fn stopWaitingForChecks(self: *Runtime) void {
+        for (self.records) |*entry| if (entry.*) |*record| {
+            if (record.authorization == .checking) record.authorization = .reauthorization_required;
         };
-        self.allocator.free(canonical);
-        return .available;
-    }
-
-    /// Finds a directory the person chose in an earlier launch, for the
-    /// caller to free: still there, still a directory, still at its own path.
-    /// It is not opened. The main thread asks this before the main window
-    /// exists, and macOS can hold an open until the person answers whether
-    /// MetaWork may use the folder. Whether it can be read shows on use.
-    fn findChosenDirectory(self: *const Runtime, path: []const u8) ![:0]u8 {
-        const canonical = try std.Io.Dir.realPathFileAbsoluteAlloc(self.io, path, self.allocator);
-        errdefer self.allocator.free(canonical);
-        // A saved selection authorizes its exact directory, not a new symlink target.
-        if (!automaticPathEqual(canonical, path)) return error.InvalidWorkspace;
-        const stat = try std.Io.Dir.cwd().statFile(self.io, canonical, .{});
-        if (stat.kind != .directory) return error.NotDir;
-        return canonical;
-    }
-
-    /// Whether a restored directory is one a person chose and still has. One
-    /// that was only taken off the project list is: it stays a working
-    /// directory, and the history keeps it as it does one that was never there.
-    fn stillChosen(self: *const Runtime, fact: RestoreFact, authorization: Authorization) bool {
-        return self.restores_chosen and fact.kind == .manual and fact.visible and authorization == .available;
+        self.automatic_root_late = self.automatic_root_check != .none;
     }
 
     pub fn restore(
@@ -1406,15 +1503,15 @@ pub const Runtime = struct {
     ) Error!void {
         if (fact.project_pinned and !fact.project_entry) return error.InvalidWorkspace;
         const target = try self.reserveSlot();
-        const authorization = try self.restoredAuthorization(fact);
+        const look = fact.kind == .manual and fact.visible and std.fs.path.isAbsolute(fact.canonical_root);
         const canonical_root = try storage.copy(fact.canonical_root, self.max_workspace_bytes);
         errdefer storage.free(canonical_root);
         const projected_root = try storage.copy(fact.canonical_root, self.max_workspace_bytes);
         errdefer storage.free(projected_root);
         const display_name = try storage.copy(fact.display_name, self.max_workspace_bytes);
         errdefer storage.free(display_name);
-        const temporary = if (self.stillChosen(fact, authorization)) null else try storage.copy(fact.canonical_root, self.max_workspace_bytes);
-        errdefer if (temporary) |root| storage.free(root);
+        const temporary = try storage.copy(fact.canonical_root, self.max_workspace_bytes);
+        errdefer storage.free(temporary);
         self.records[target] = .{
             .id = fact.id,
             .kind = fact.kind,
@@ -1424,8 +1521,9 @@ pub const Runtime = struct {
             .projected_root_len = projected_root.len,
             .display_name_storage = display_name,
             .display_name_len = display_name.len,
-            .trust = if (temporary) |root| .{ .temporary = root } else .explicitly_trusted,
-            .authorization = authorization,
+            .trust = .{ .temporary = temporary },
+            .authorization = if (fact.kind == .automatic) .available else if (look) .checking else .reauthorization_required,
+            .check = if (look) .wanted else .none,
             .visible = fact.visible,
             .recent_order = fact.recent_order,
             .project_entry = fact.project_entry,
@@ -1591,6 +1689,12 @@ pub const testing = if (builtin.is_test) struct {
 
     pub fn invalidateAutomaticRoot(runtime: *Runtime) void {
         runtime.markAutomaticRootUnavailable();
+    }
+
+    /// As a start with a root the person chose, once it has been asked about.
+    pub fn askAboutAutomaticRoot(runtime: *Runtime) CheckSubject {
+        runtime.automatic_root_check = .asked;
+        return .{ .automatic_root = runtime.automatic_root_configuration.generation };
     }
 
     pub const OwnedRecord = struct {
@@ -2007,7 +2111,17 @@ fn testRestoredTrust(fact: RestoreFact, restores_chosen: bool) !std.meta.Tag(Tru
     defer runtime.deinit(storage);
     runtime.restores_chosen = restores_chosen;
     try runtime.restore(fact, storage);
+    // Until it is found, a directory is trusted no more than for one Task.
+    try std.testing.expectEqual(.temporary, std.meta.activeTag(runtime.facts(fact.id).?.trust));
+    testAnswerChecks(&runtime, std.testing.io, storage);
     return runtime.facts(fact.id).?.trust;
+}
+
+/// Looks for every directory that is wanted, as Product Control does.
+fn testAnswerChecks(runtime: *Runtime, io: std.Io, storage: Storage) void {
+    var cursor: usize = 0;
+    while (runtime.nextWantedCheck(&cursor)) |wanted|
+        _ = runtime.settleCheck(wanted.subject, if (findChosenDirectory(io, wanted.path)) |_| null else |err| err, storage);
 }
 
 test "a directory a person chose is trusted as before after a restart, and no other one is" {
@@ -2057,7 +2171,74 @@ fn testRestoredAuthorization(io: std.Io, canonical_root: []const u8) !Authorizat
         .project_entry = true,
         .recent_order = 1,
     }, storage);
+    try std.testing.expectEqual(Authorization.checking, runtime.facts(7).?.authorization);
+    testAnswerChecks(&runtime, io, storage);
     return runtime.facts(7).?.authorization;
+}
+
+test "only an answer about the directory as it is now makes it available, whenever it comes" {
+    var context: u8 = 0;
+    const storage: Storage = .{
+        .context = &context,
+        .copy_fn = testStorageCopy,
+        .project_fn = testStorageProject,
+        .free_fn = testStorageFree,
+        .redact_fn = testStorageRedact,
+    };
+    const Step = enum { none, waited, removal_failed, chosen_again };
+    for (std.enums.values(Step)) |step| for ([_]?anyerror{ null, error.FileNotFound }) |failure| {
+        errdefer std.debug.print("{t}, {?}\n", .{ step, failure });
+        var runtime = try Runtime.init(std.testing.allocator, std.testing.io, 1, std.Io.Dir.max_path_bytes, .{});
+        defer runtime.deinit(storage);
+        try runtime.restore(.{ .id = 7, .epoch = 1, .kind = .manual, .canonical_root = "/chosen", .display_name = "chosen", .visible = true, .project_entry = true, .project_pinned = true, .recent_order = 1 }, storage);
+        var cursor: usize = 0;
+        const first = runtime.nextWantedCheck(&cursor) orelse return error.TestUnexpectedResult;
+        runtime.noteCheckAsked(first.subject);
+        cursor = 0;
+        try std.testing.expect(runtime.nextWantedCheck(&cursor) == null);
+        try std.testing.expectError(error.WorkspaceUnavailable, runtime.taskRunAuthority(7, 1));
+        try runtime.taskInputAuthority(7, 1);
+        var epoch: u64 = 1;
+        var subject = first.subject;
+        switch (step) {
+            .none => {},
+            .waited => {
+                runtime.stopWaitingForChecks();
+                try std.testing.expectEqual(Authorization.reauthorization_required, runtime.facts(7).?.authorization);
+            },
+            .removal_failed => {
+                var removal = try runtime.prepareRemoval(7, 1);
+                runtime.commitRemoval(&removal);
+                epoch = 2;
+                // The answer that comes meanwhile is about the epoch before.
+                try std.testing.expect(!runtime.settleCheck(first.subject, null, storage));
+                try std.testing.expect(runtime.applyRemovalState(7, .close_failed));
+                try std.testing.expectEqual(Authorization.checking, runtime.facts(7).?.authorization);
+                cursor = 0;
+                subject = (runtime.nextWantedCheck(&cursor) orelse return error.TestUnexpectedResult).subject;
+                runtime.noteCheckAsked(subject);
+            },
+            .chosen_again => {
+                const record = &runtime.records[runtime.findIndex(7).?].?;
+                storage.free(record.trust.temporary);
+                record.trust = .explicitly_trusted;
+                record.authorization = .available;
+            },
+        }
+        try std.testing.expectEqual(step != .chosen_again, runtime.settleCheck(subject, failure, storage));
+        const fact = runtime.facts(7).?;
+        const found = failure == null or step == .chosen_again;
+        try std.testing.expectEqual(if (found) Authorization.available else .reauthorization_required, fact.authorization);
+        try std.testing.expectEqual(if (found) std.meta.Tag(TrustFact).explicitly_trusted else .temporary, std.meta.activeTag(fact.trust));
+        try std.testing.expect(fact.epoch == epoch and fact.visible and fact.project_entry and fact.project_pinned);
+        try std.testing.expect(!runtime.settleCheck(subject, null, storage));
+        // One that was available stays so when its removal fails.
+        if (!found) continue;
+        var removal = try runtime.prepareRemoval(7, epoch);
+        runtime.commitRemoval(&removal);
+        runtime.failRemovalStart(7);
+        try std.testing.expectEqual(Authorization.available, runtime.facts(7).?.authorization);
+    };
 }
 
 /// As above, with every directory refused and none asked for.

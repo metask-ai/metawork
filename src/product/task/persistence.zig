@@ -1132,6 +1132,11 @@ pub const OutputWire = struct {
     size_bytes: ?u64,
     sha256: ?[]const u8,
     redacted: bool,
+    /// Absent before migration 45.
+    renamed: ?Renamed = null,
+
+    /// What it was called before a later Run, `run_id`, first renamed it.
+    pub const Renamed = struct { from: []const u8, run_id: u64 };
 
     const Current = struct {
         id: []const u8,
@@ -1141,6 +1146,7 @@ pub const OutputWire = struct {
         size_bytes: ?u64,
         sha256: ?[]const u8,
         redacted: bool,
+        renamed: ?Renamed = null,
     };
 
     /// One of the two shapes, each read strictly: a record that names `kind`
@@ -1157,7 +1163,7 @@ pub const OutputWire = struct {
         strict.ignore_unknown_fields = false;
         if (value.object.contains("kind") or value.object.contains("anchor")) {
             const current = try std.json.innerParseFromValue(Current, allocator, value, strict);
-            return .{ .id = current.id, .locator = current.locator, .kind = current.kind, .anchor = current.anchor, .size_bytes = current.size_bytes, .sha256 = current.sha256, .redacted = current.redacted };
+            return .{ .id = current.id, .locator = current.locator, .kind = current.kind, .anchor = current.anchor, .size_bytes = current.size_bytes, .sha256 = current.sha256, .redacted = current.redacted, .renamed = current.renamed };
         }
         const legacy = try std.json.innerParseFromValue(legacy_outputs.Delivery, allocator, value, strict);
         return .{ .id = legacy.id, .locator = legacy.locator, .kind = null, .anchor = null, .size_bytes = legacy.size_bytes, .sha256 = legacy.sha256, .redacted = legacy.redacted };
@@ -1192,6 +1198,7 @@ fn projectOutputs(allocator: std.mem.Allocator, run: *const task_state.RunRecord
             .size_bytes = if (output.digest) |value| value.size_bytes else null,
             .sha256 = digest,
             .redacted = output.redacted,
+            .renamed = if (output.renamed) |renamed| (if (output.redacted or renamed.redacted) null else .{ .from = renamed.from, .run_id = renamed.run_id }) else null,
         };
         count += 1;
     }
@@ -1221,9 +1228,13 @@ fn validateOutputs(outputs: []const OutputWire) error{Invalid}!void {
         } else if (kind != task_state.OutputKind.image and kind != task_state.OutputKind.video) return error.Invalid;
         if (kind == null and output.sha256 == null) return error.Invalid;
         if (output.redacted) {
-            if (output.locator.len != 0) return error.Invalid;
+            if (output.locator.len != 0 or output.renamed != null) return error.Invalid;
         } else {
             agent.validateOutputPath(output.locator) catch return error.Invalid;
+        }
+        if (output.renamed) |renamed| {
+            if (renamed.run_id == 0) return error.Invalid;
+            agent.validateOutputPath(renamed.from) catch return error.Invalid;
         }
         for (outputs[0..index]) |previous| {
             if (std.mem.eql(u8, previous.id, output.id)) return error.Invalid;
@@ -3325,6 +3336,8 @@ fn restoreOutputs(projection: RestoreProjection, task_id: u64, wire: RunWire) Re
     try outputs.ensureTotalCapacityPrecise(projection.allocator, wire.outputs.len);
     for (wire.outputs) |output| {
         const locator = try projection.copy(output.locator, agent.OutputReceipt.max_path_bytes);
+        errdefer projection.free(locator);
+        const from = if (output.renamed) |renamed| try projection.copy(renamed.from, agent.OutputReceipt.max_path_bytes) else null;
         outputs.appendAssumeCapacity(.{
             .id = outputIdentity(16, output.id) catch unreachable,
             .locator = locator,
@@ -3332,6 +3345,7 @@ fn restoreOutputs(projection: RestoreProjection, task_id: u64, wire: RunWire) Re
             .anchor = output.anchor,
             .digest = if (output.sha256) |digest| .{ .size_bytes = output.size_bytes.?, .sha256 = outputIdentity(32, digest) catch unreachable } else null,
             .redacted = output.redacted or !std.mem.eql(u8, locator, output.locator),
+            .renamed = if (output.renamed) |renamed| .{ .from = from.?, .run_id = renamed.run_id, .redacted = !std.mem.eql(u8, from.?, renamed.from) } else null,
         });
     }
     try legacy_outputs.appendGenerated(projection, task_id, wire, &outputs);
@@ -3339,7 +3353,10 @@ fn restoreOutputs(projection: RestoreProjection, task_id: u64, wire: RunWire) Re
 }
 
 fn deinitRestoredOutputs(projection: RestoreProjection, outputs: *std.ArrayList(task_state.OutputRecord)) void {
-    for (outputs.items) |output| projection.free(output.locator);
+    for (outputs.items) |output| {
+        projection.free(output.locator);
+        if (output.renamed) |renamed| projection.free(renamed.from);
+    }
     outputs.deinit(projection.allocator);
 }
 
@@ -7917,7 +7934,19 @@ test "Output metadata validates identities, kinds, bytes, safe locators, redacti
         values[0].locator = path;
         try std.testing.expectError(error.Invalid, validateOutputs(&values));
     }
+    values[0].locator = "成果/report-v1.docx";
+    values[0].renamed = .{ .from = "成果/report.docx", .run_id = 2 };
+    try validateOutputs(&values);
+    for ([_]OutputWire.Renamed{ .{ .from = "../x", .run_id = 2 }, .{ .from = "***/x", .run_id = 2 }, .{ .from = "x", .run_id = 0 } }) |renamed| {
+        values[0].renamed = renamed;
+        try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    }
+    // A hidden output has no name of any time.
+    values[0].renamed = .{ .from = "x", .run_id = 2 };
     values[0].redacted = true;
+    values[0].locator = "";
+    try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    values[0].renamed = null;
     values[0].locator = "masked";
     try std.testing.expectError(error.Invalid, validateOutputs(&values));
     values[0].locator = "";
@@ -7954,6 +7983,8 @@ test "An output record reads in the current shape or, strictly, in the shape wri
         \\[{"id":"01010101010101010101010101010101","locator":"x","kind":"file","size_bytes":4,"sha256":"ab","redacted":false}]
         ,
         \\[{"id":"01010101010101010101010101010101","locator":"x","kind":"file","anchor":null,"size_bytes":4,"sha256":"ab","redacted":false,"generated":true}]
+        ,
+        \\[{"id":"01010101010101010101010101010101","locator":"x","kind":"file","anchor":null,"size_bytes":4,"sha256":"ab","redacted":false,"renamed":{"from":"y","run_id":2,"extra":1}}]
         ,
     }) |text| {
         try std.testing.expect(std.meta.isError(std.json.parseFromSliceLeaky([]OutputWire, arena.allocator(), text, .{ .ignore_unknown_fields = true })));

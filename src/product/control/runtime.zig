@@ -45,6 +45,7 @@ const shared_page = @import("shared_page.zig");
 const title_job = @import("title_job.zig");
 const shared_change_job = @import("shared_change_job.zig");
 const media_fetch = @import("media_fetch.zig");
+const workspace_checks = @import("workspace_checks.zig");
 const permission_review = @import("product_permission_review");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const attachment_staging = @import("product_attachment_staging");
@@ -1040,6 +1041,8 @@ pub const Configuration = struct {
     turn_start_wake: ?turn_start.Wake = null,
     /// Runs while an ended Run has a file to fetch (media_fetch.zig).
     media_fetch_timer: media_fetch.Timer = .{},
+    /// How the directories chosen in earlier launches are looked for.
+    workspace_checks: workspace_checks.Configuration = .{},
     /// Once a second while a Task has a shared Session (shared_holder.zig).
     shared_session_timer: shared_holder.Timer = .{},
     /// For quitting while a call about a shared conversation does not end.
@@ -2242,6 +2245,7 @@ pub const Runtime = struct {
     automatic_title_jobs: title_job.Jobs = .{},
     shared_change_jobs: shared_change_job.Jobs = .{},
     media_fetch: media_fetch.Lane = .{},
+    workspace_checks: workspace_checks.Lane = .{},
     mcp: ?mcp_runtime.Runtime = null,
 
     pub fn init(
@@ -2521,6 +2525,7 @@ pub const Runtime = struct {
             .history_writer = .{ .timer = configuration.history_readback_timer, .health = task_persistence_health },
             .shared_holder = .{ .timer = configuration.shared_session_timer, .end_execution = configuration.end_execution },
             .media_fetch = .{ .timer = configuration.media_fetch_timer },
+            .workspace_checks = .{ .configuration = configuration.workspace_checks },
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
             .inbox = .init(allocator),
@@ -2584,6 +2589,7 @@ pub const Runtime = struct {
                 }
             }
         }
+        workspace_checks.begin(&control);
         control.workspace.validateRestoredAutomaticRoot();
         control.recordAutomaticRootFailure();
         control.task_persistence.restore_fn = null;
@@ -2696,7 +2702,7 @@ pub const Runtime = struct {
     pub const ReferenceTarget = control_files.ReferenceTarget;
     const PreviewProjection = control_files.PreviewProjection;
 
-    fn workspaceStorage(self: *Runtime) product_workspace.Storage {
+    pub fn workspaceStorage(self: *Runtime) product_workspace.Storage {
         return .{
             .context = self,
             .copy_fn = copyWorkspaceStorage,
@@ -2869,7 +2875,7 @@ pub const Runtime = struct {
         return self.skill.exportPackage(install_id, absolute_destination);
     }
     pub fn automaticWorkspacesAvailable(self: *const Runtime) bool {
-        return self.workspace.automaticRootAvailable() and
+        return self.workspace.automaticRootAvailable() and !self.workspace.automaticRootChecking() and
             self.skill.identitySourceTrusted();
     }
 
@@ -3452,7 +3458,7 @@ pub const Runtime = struct {
         }, self.skillProjectionBudget());
     }
 
-    fn updateBoundSkillWorkspace(self: *Runtime, workspace: product_workspace.Facts) void {
+    pub fn updateBoundSkillWorkspace(self: *Runtime, workspace: product_workspace.Facts) void {
         self.skill.updateWorkspaceAuthority(workspace.id, workspace.epoch, workspaceSkillCatalogAuthorized(workspace), self.skillProjectionBudget());
     }
 
@@ -4388,7 +4394,7 @@ pub const Runtime = struct {
     /// at start or when a Task first needed a directory in it: Settings shows
     /// it as unavailable, and this is the record of why.
     /// New Tasks still run in the Workspaces the user picks.
-    fn recordAutomaticRootFailure(self: *Runtime) void {
+    pub fn recordAutomaticRootFailure(self: *Runtime) void {
         const failure = self.workspace.takeRootFailure() orelse return;
         const sink = self.log_sink orelse return;
         const root = self.workspace.automaticRootView(false).canonical_root;
@@ -4596,6 +4602,7 @@ pub const Runtime = struct {
         defer self.reapTaskInputResources();
         if (!self.task_runtime.releaseWorkspaceSessions(workspace_id, self.taskRuntimeOperationEffects())) {
             self.workspace.failRemovalStart(workspace_id);
+            workspace_checks.begin(self);
             const restored = self.workspace.facts(workspace_id) orelse unreachable;
             self.updateBoundSkillWorkspace(restored);
             self.history_writer.commitProjection();
@@ -5585,7 +5592,7 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
         const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
-        _ = try self.workspace.taskRunAuthority(workspace_id, workspace_epoch);
+        try self.workspace.taskInputAuthority(workspace_id, workspace_epoch);
         var staged: StagedTaskInput = .{};
         defer if (staged.borrow) |*borrow| borrow.rollback();
         const task_input = try self.borrowTaskInput(task_id, input, &staged, false);
@@ -5719,7 +5726,7 @@ pub const Runtime = struct {
             return false;
         };
         const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
-        _ = self.workspace.taskRunAuthority(workspace_id, workspace_epoch) catch |err| {
+        self.workspace.taskInputAuthority(workspace_id, workspace_epoch) catch |err| {
             self.task_runtime.noteInputRejected(task_id, .office_continue, err);
             return false;
         };
@@ -5810,7 +5817,7 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
         const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
-        _ = try self.workspace.taskRunAuthority(workspace_id, workspace_epoch);
+        try self.workspace.taskInputAuthority(workspace_id, workspace_epoch);
         var effects = self.inputOperationEffects(task_id);
         effects.limits.rejected_size = rejected_size;
         effects.input_catalog = try self.workspaceCatalog(workspace_id);
@@ -5829,7 +5836,7 @@ pub const Runtime = struct {
     fn receiveHistoryInput(self: *Runtime, task_id: u64, operation_id: []const u8, input: task_runtime.RunInput, original: []const u8, rejected_size: ?*@FieldType(SendInputResult, "size_limit")) Error!void {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
-        _ = try self.workspace.taskRunAuthority(workspace_id, self.task_runtime.taskWorkspaceEpoch(task_id).?);
+        try self.workspace.taskInputAuthority(workspace_id, self.task_runtime.taskWorkspaceEpoch(task_id).?);
         var effects = self.inputOperationEffects(task_id);
         effects.limits.rejected_size = rejected_size;
         effects.input_catalog = try self.workspaceCatalog(workspace_id);
@@ -5841,7 +5848,7 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
         const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
-        _ = try self.workspace.taskRunAuthority(workspace_id, workspace_epoch);
+        try self.workspace.taskInputAuthority(workspace_id, workspace_epoch);
         var staged: StagedTaskInput = .{};
         defer if (staged.borrow) |*borrow| borrow.rollback();
         const task_input = try self.borrowTaskInput(task_id, input, &staged, original != null);
@@ -6607,6 +6614,8 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
         if (self.history_writer.untaken()) return error.TaskPersistenceUnavailable;
+        // Claimed now, it would be a run that failed.
+        if (self.workspace.automaticRootChecking()) return error.WorkspaceUnavailable;
         const authority = self.scheduleAuthority();
         self.schedule.runNow(
             id,
@@ -6695,6 +6704,11 @@ pub const Runtime = struct {
     /// The timer behind fetching what ended Runs were not given fired.
     pub fn onMediaFetchTimer(self: *Runtime) void {
         media_fetch.onTimer(self);
+    }
+
+    /// The wait for the directories chosen in earlier launches is over.
+    pub fn onWorkspaceCheckTimer(self: *Runtime) void {
+        workspace_checks.onTimer(self);
     }
 
     /// The history writer's readback timer fired.
@@ -7165,14 +7179,21 @@ pub const Runtime = struct {
     }
 
     /// Goes on in MetaWork alone with a Task whose shared copy was deleted
-    /// elsewhere.
+    /// elsewhere, or can be opened by nobody any more.
     pub fn keepTaskUnshared(self: *Runtime, task_id: u64) Error!void {
         self.syncLifecycle();
-        if (!self.task_runtime.keepTaskUnshared(task_id)) return error.TaskBusy;
-        _ = shared_tasks.send(self, task_id, .unshared);
+        const outcome = self.task_runtime.keepTaskUnshared(task_id, self.checkpoint_store);
+        switch (outcome) {
+            .refused => return error.TaskBusy,
+            .kept => _ = shared_tasks.send(self, task_id, .unshared),
+            .checkpoint_lost => {},
+        }
         self.history_writer.noteDurableChange();
         self.history_writer.commitProjection();
         self.bumpRevision();
+        // It stays shared, and the next view says there is nothing to go on
+        // from.
+        if (outcome == .checkpoint_lost) return error.TaskBusy;
     }
 
     /// What a look at a Task's shared copy says of its title and archive mark.
@@ -8349,6 +8370,7 @@ pub const Runtime = struct {
         self.shutdownPermissionReviews();
         self.shutdownAutomaticTitleJobs();
         media_fetch.shutdown(self);
+        workspace_checks.shutdown(self);
         self.shutdownAttachmentStagingExecutor();
         self.shutdownFilePreviewExecutor();
         self.shutdownFileChangeExecutor();
@@ -8491,6 +8513,9 @@ pub const Runtime = struct {
     ) task_runtime.ProjectionAuthority {
         const self: *Runtime = @ptrCast(@alignCast(context));
         var authority = self.observeTaskRecoveryAuthority(query);
+        // What is sent while the directory is looked for waits for the answer,
+        // so the Task takes it.
+        if (self.workspace.checking(query.workspace_id, query.workspace_epoch)) authority.workspace_identity_exact = true;
         authority.reasoning_effort = self.taskReasoningEffort(query.task_id);
         return authority;
     }
@@ -8974,6 +8999,12 @@ pub const Runtime = struct {
             self.history_writer.setHealth(.degraded, .unknown);
         self.task_runtime.recordLoadInterruptions(recovered.value.tasks);
         try self.data_root_relocations.adopt(self.allocator, recovered.relocations);
+        // The window waits for all of the start. This line parts the time the
+        // projects' directories and the Tasks took from the clean-up's.
+        if (self.log_sink) |sink| sink.record(.info, .@"task.history_restored", .{
+            .tasks = self.task_runtime.taskCount(),
+            .projects = self.workspace.count(.manual),
+        });
     }
 
     fn retainRestoredWorkspace(self: *Runtime, recovered: *const task_persistence.RecoveredState, index: usize) Error!void {
@@ -9007,10 +9038,7 @@ pub const Runtime = struct {
     fn cleanupFileChangeStoreNoFail(self: *Runtime) void {
         if (self.history_writer.health != .ready) return;
         const store = self.file_change_store orelse return;
-        self.task_runtime.cleanupFileChangeStoreNoFail(
-            store,
-            self.limits.max_file_change_diff_bytes,
-        );
+        self.task_runtime.cleanupFileChangeStoreNoFail(store);
     }
 
     /// A Task's attachments go with it. Their directory outlives it only when
@@ -9741,6 +9769,7 @@ pub const Runtime = struct {
                 .ready => .ready,
             };
             if (self.workspace.applyRemovalState(id, state)) {
+                if (state == .close_failed) workspace_checks.begin(self);
                 const updated = self.workspace.facts(id) orelse unreachable;
                 self.updateBoundSkillWorkspace(updated);
                 changed = true;
@@ -14834,7 +14863,10 @@ test "Task state round trip restores product history without fabricating a Sessi
             },
         );
         defer terminal_restore.deinit();
-        try std.testing.expectEqual(0, records.count);
+        // Nothing was cut short, so only the restore itself is told.
+        try std.testing.expectEqual(1, records.count);
+        try records.expect(0, .@"task.history_restored", .info, .{ .tasks = 1, .projects = 1 });
+        records.count = 0;
         const terminal_task = terminal_restore.testTask(3) orelse
             return error.TestUnexpectedResult;
         const terminal_run = findRun(terminal_task.durable.runs, 7) orelse
@@ -14996,7 +15028,9 @@ test "Task state round trip restores product history without fabricating a Sessi
         },
     );
     defer restored.deinit();
-    try std.testing.expectEqual(2, records.count);
+    // The clean-up comes after the last of these.
+    try std.testing.expectEqual(3, records.count);
+    try records.expect(2, .@"task.history_restored", .info, .{ .tasks = 1, .projects = 1 });
     try records.expect(1, .@"task.runs_interrupted_on_load", .warn, .{ .count = 1, .origin = "unknown" });
     try records.expect(0, .@"run.finished", .@"error", .{ .task_id = 3, .run_id = 7, .outcome = "interrupted", .cause = null, .interruption = "previous_exit", .origin = "unknown", .provider_retries = null, .permission_asks = null, .permission_auto_allowed = null });
     const task = restored.testTask(3) orelse return error.TestUnexpectedResult;
@@ -17239,6 +17273,38 @@ test "Scheduled Task holds while another account's catalog is current and runs o
     try std.testing.expectEqual(@as(?u64, 2_000), fixture.clock.armed_at);
     fixture.control.onScheduledTaskTimer();
     try std.testing.expectEqual(@as(u64, 2_000), fixture.stored(id).last_occurrence.?.planned_at_unix_seconds);
+}
+
+test "a plan that is due waits for the automatic root to be found, and only an answer stops it" {
+    for ([_]?anyerror{ null, error.FileNotFound }) |failure| {
+        errdefer std.debug.print("{?}\n", .{failure});
+        var fixture: MetaskScheduleFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        try fixture.loadCatalog("token-a");
+        const id = try fixture.schedule();
+        const subject = product_workspace.testing.askAboutAutomaticRoot(&fixture.control.workspace);
+        const commits = fixture.persistence.commits;
+        fixture.clock.now = 2_100;
+        for (0..2) |_| {
+            fixture.control.onScheduledTaskTimer();
+            try std.testing.expectError(error.WorkspaceUnavailable, fixture.control.runScheduledTaskNow(id, fixture.stored(id).epoch));
+            try std.testing.expect(!fixture.control.automaticWorkspacesAvailable());
+            try std.testing.expect(fixture.stored(id).enabled and fixture.stored(id).health == .ready);
+            try std.testing.expect(fixture.stored(id).last_occurrence == null);
+            // The wait is over: Settings says so, and nothing else changes.
+            fixture.control.onWorkspaceCheckTimer();
+            try std.testing.expectEqual(.path_unavailable, fixture.control.automaticWorkspaceRootConfiguration().health);
+        }
+        try std.testing.expectEqual(commits, fixture.persistence.commits);
+        try std.testing.expect(fixture.control.workspace.settleCheck(subject, failure, fixture.control.workspaceStorage()));
+        fixture.control.syncLifecycle();
+        if (failure == null) {
+            try std.testing.expectEqual(@as(?u64, 2_000), fixture.clock.armed_at);
+            fixture.control.onScheduledTaskTimer();
+            try std.testing.expectEqual(@as(u64, 2_000), fixture.stored(id).last_occurrence.?.planned_at_unix_seconds);
+        } else try std.testing.expectEqual(product_schedule.Health.needs_attention, fixture.stored(id).health);
+    }
 }
 
 test "a Metask catalog that drops the bound model disables nothing until a plan is due" {
@@ -22120,7 +22186,7 @@ test "Runtime snapshot budget includes JSON escaping and structural overhead" {
     try std.testing.expect(snapshot.len > controls.len * 5);
 }
 
-test "the longest entry of a Run's output fits its snapshot allowance beside its path" {
+test "the longest entry of a Run's output fits its snapshot allowance beside its paths" {
     var control = try testRuntime();
     defer control.deinit();
     var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
@@ -22136,13 +22202,23 @@ test "the longest entry of a Run's output fits its snapshot allowance beside its
 
     const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
     defer std.testing.allocator.free(storage);
-    const snapshot = try control.writeAggregateFixture(storage);
-    const start = std.mem.indexOf(u8, snapshot, "\"outputs\":[").? + "\"outputs\":[".len;
-    const entry = snapshot[start..][0..std.mem.indexOfScalar(u8, snapshot[start..], ']').?];
-    for ([_][]const u8{ "\"updated\":true", "\"open\":\"default_app\"", "\"contentVersion\":\"ffffffffffffffff\"" }) |field|
-        try std.testing.expect(std.mem.indexOf(u8, entry, field) != null);
-    // One more byte separates it from the next entry.
-    try std.testing.expect(entry.len - path.len + 1 <= control_limits.output_snapshot_overhead);
+    for ([_][]const u8{ "", "old.docx" }) |from| {
+        if (from.len != 0) {
+            output.renamed = .{ .from = &.{}, .run_id = 8 };
+            try control.replaceTracked(&output.renamed.?.from, from, from.len);
+        }
+        const snapshot = try control.writeAggregateFixture(storage);
+        const start = std.mem.indexOf(u8, snapshot, "\"outputs\":[").? + "\"outputs\":[".len;
+        const entry = snapshot[start..][0..std.mem.indexOfScalar(u8, snapshot[start..], ']').?];
+        for ([_][]const u8{ "\"updated\":true", "\"open\":\"default_app\"", "\"contentVersion\":\"ffffffffffffffff\"" }) |field|
+            try std.testing.expect(std.mem.indexOf(u8, entry, field) != null);
+        try std.testing.expectEqual(from.len != 0, std.mem.indexOf(u8, entry, "\"replyPath\"") != null);
+        // Of the bytes set aside for a path's every byte, one is written. Two
+        // paths have at least one each.
+        const spare: usize = if (from.len == 0) 0 else 2 * (control_limits.json_string_expansion - 1);
+        // One more byte separates it from the next entry.
+        try std.testing.expect(entry.len - path.len - from.len + 1 <= control_limits.output_snapshot_overhead + spare);
+    }
 }
 
 test "production pending UI concurrency fits the snapshot store with file changes" {
@@ -29755,6 +29831,131 @@ test "renamed outputs stay one output each, in their turn, in later turns and af
         try std.testing.expectEqualStrings("generated-images/final.png", restored.task_runtime.outputFileReference(3, run_id, @splat(1)).?.locator);
 }
 
+/// Begins the next turn of Task 3 as one that is about to end.
+fn beginTestLaterRun(control: *Runtime, id: u64) !*task_test_state.RunRecord {
+    const task = control.testTask(3).?;
+    task.runtime.active_run_id = 0;
+    const slot = try control.reserveRunRecord(task, .{ .text = "go on" });
+    const run = &task.durable.runs[slot].?;
+    run.id = id;
+    run.route_id = task.runtime.routeId();
+    run.agent_handoff.store(.finishing, .release);
+    task.runtime.active_run_id = id;
+    task.runtime.active_operation = .{ .run = id };
+    return run;
+}
+
+fn endTestLaterRun(control: *Runtime, id: u64) !void {
+    try finishTestRun(control, 3, id);
+    finalizeTestTerminalEvents(control);
+}
+
+/// The outputs of each of Task 3's Runs, as the Renderer is given them.
+fn readTestRunOutputs(control: *Runtime, allocator: std.mem.Allocator) ![]const u8 {
+    var parsed = try readTestConversationOutputs(control, .{ .task_id = 3 });
+    defer parsed.deinit();
+    var outputs: std.json.ObjectMap = .empty;
+    defer outputs.deinit(std.testing.allocator);
+    for (parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items) |run|
+        try outputs.put(std.testing.allocator, run.object.get("id").?.string, run.object.get("outputs").?);
+    return std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = outputs }, .{});
+}
+
+test "each reply keeps what its Run called an output that later turns renamed, after a restart too" {
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var history = TestTaskPersistence{ .storage = storage };
+    var limits = testLimits();
+    limits.max_runs_per_task = 3;
+    const expected = std.mem.trimEnd(u8, contract_fixture.renamed_outputs, "\r\n");
+    {
+        var control = try testRuntimeWithLimits(limits, .{ .task_persistence = history.capability(null) });
+        defer control.deinit();
+        try recordTestOutput(&control, @splat(1), "report.md");
+        try recordTestOutput(&control, @splat(2), "report-v2.md");
+        try endTestLaterRun(&control, 7);
+
+        // Two turns pass the name on: report.md becomes report-v1.md, and then
+        // report-v2.md becomes report.md. Each changes the other file too.
+        for ([_]u64{ 8, 9 }, [_][2]?[]const u8{ .{ "report.md", "report-v1.md" }, .{ "report-v2.md", "report.md" } }, [_]u8{ 2, 1 }) |id, renamed, changed| {
+            const run = try beginTestLaterRun(&control, id);
+            try setTestMissingOutputs(run, &.{renamed});
+            run.updated_outputs = try std.testing.allocator.dupe(task_test_state.UpdatedOutput, &.{.of(std.fmt.bytesToHex(@as([16]u8, @splat(changed)), .lower), .{ .size_bytes = 50, .sha256 = @splat(5) })});
+            const given = findRun(control.testTask(3).?.durable.runs, 8).?.projection_content_version;
+            try endTestLaterRun(&control, id);
+            // A reply that only updated the one renamed shows it too, and is
+            // given to the Renderer again.
+            if (id == 9) try std.testing.expect(findRun(control.testTask(3).?.durable.runs, 8).?.projection_content_version > given);
+        }
+        const shown = try readTestRunOutputs(&control, std.testing.allocator);
+        defer std.testing.allocator.free(shown);
+        try std.testing.expectEqualStrings(expected, shown);
+        try std.testing.expect(control.projection_bytes <= control.limits.max_projection_bytes);
+        try TestSupport.commitTaskHistory(&control);
+    }
+    var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, limits, .{
+        .task_persistence = history.capability(storage[0..history.len]),
+    });
+    defer restored.deinit();
+    const again = try readTestRunOutputs(&restored, std.testing.allocator);
+    defer std.testing.allocator.free(again);
+    try std.testing.expectEqualStrings(expected, again);
+
+    // A credential found in the earlier name takes the name, and not the file.
+    try std.testing.expect(restored.redactAllProductProjectionsNoFail("report-v2"));
+    restored.invalidateProjectionSecurity();
+    const cleaned = try readTestRunOutputs(&restored, std.testing.allocator);
+    defer std.testing.allocator.free(cleaned);
+    try std.testing.expect(std.mem.indexOf(u8, cleaned, "report-v2") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cleaned, "\"replyPath\""));
+    try std.testing.expectEqual(std.mem.count(u8, expected, "\"displayPath\":\"report.md\""), std.mem.count(u8, cleaned, "\"displayPath\":\"report.md\""));
+    try TestSupport.commitTaskHistory(&restored);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "report-v2") == null);
+    var reopened = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, limits, .{
+        .task_persistence = history.capability(storage[0..history.len]),
+    });
+    defer reopened.deinit();
+    const kept = try readTestRunOutputs(&reopened, std.testing.allocator);
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings(cleaned, kept);
+}
+
+test "an output leaves its path to the file that took it, in the turn that showed both and in those before" {
+    // In the first the turn before showed quote.md; in the second this turn did.
+    for ([_]bool{ true, false }) |earlier| {
+        var control = try testRuntime();
+        defer control.deinit();
+        if (earlier) try recordTestOutput(&control, @splat(1), "quote.md");
+        try endTestLaterRun(&control, 7);
+        const run = try beginTestLaterRun(&control, 8);
+        var shown = try testEnvelope(3, 8, "{\"tool_result\":{\"id\":\"show\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"\",\"is_error\":false}}");
+        defer shown.deinit();
+        try attachTestReceipts(&shown, &.{ try testOutputReceipt(2, "quote.md", 7, .file), try testOutputReceipt(3, "quote-a.md", 42, .file) });
+        try control.applyEvent(&shown);
+        try setTestMissingOutputs(run, &.{.{ "quote.md", "quote-a.md" }});
+        @constCast(run.execution.?.missing_outputs.items)[0].of = if (earlier) .earlier_runs else .ended_run;
+        try endTestLaterRun(&control, 8);
+        const Expected = struct { run: u64, path: []const u8, id: u8, name: ?[]const u8 = null, size: u64 };
+        const expected: []const Expected = if (earlier) &.{
+            .{ .run = 7, .path = "quote-a.md", .id = 1, .name = "quote.md", .size = 42 },
+            .{ .run = 8, .path = "quote.md", .id = 2, .size = 7 },
+            .{ .run = 8, .path = "quote-a.md", .id = 3, .size = 42 },
+            // One output, under the identity and in the place it had first.
+        } else &.{.{ .run = 8, .path = "quote-a.md", .id = 2, .size = 42 }};
+        var index: usize = 0;
+        for (control.testTask(3).?.durable.runs) |*slot| if (slot.*) |*owner| for (owner.outputs.items) |*output| {
+            const wanted = expected[index];
+            index += 1;
+            try std.testing.expectEqual(wanted.run, owner.id);
+            try std.testing.expectEqualStrings(wanted.path, output.locator);
+            try std.testing.expectEqual(@as([16]u8, @splat(wanted.id)), output.id);
+            try std.testing.expectEqual(wanted.size, output.digest.?.size_bytes);
+            try std.testing.expectEqualStrings(wanted.name orelse "", output.nameAsRunEnded(owner.id) orelse "");
+        };
+        try std.testing.expectEqual(expected.len, index);
+    }
+}
+
 test "late credential discovery revokes Output locators in current and durable projections" {
     var storage: [256 * 1024]u8 = undefined;
     var history = TestTaskPersistence{ .storage = &storage };
@@ -30335,7 +30536,7 @@ fn waitMediaTestEventDuringLifecycle(control: *Runtime, event: *const std.Io.Eve
 }
 
 const MediaFetchHarness = struct {
-    const Answer = enum { pending, done, unreachable_gateway, unknown_job, failed, refused_file, unwritable, temp_file_missing, held, held_query, held_file };
+    const Answer = enum { pending, done, unreachable_gateway, unknown_job, failed, refused_download, refused_file, unwritable, temp_file_missing, held, held_query, held_failure, held_file };
     const Workspace = enum(u8) { present, missing, blocked, replaced_by_file, held };
 
     main_thread_id: std.Thread.Id,
@@ -30503,6 +30704,8 @@ const MediaFetchHarness = struct {
                 .credential = .{ .context = self, .read_fn = readCredential },
                 .transport = self.transport(),
                 .output = .{ .context = self, .commit_fn = save },
+                // What a look waits before it downloads, on the real clock.
+                .poll_interval_ms = 1,
             },
             .credential_generation = self.generation,
             .context = self,
@@ -30574,6 +30777,7 @@ const MediaFetchHarness = struct {
             _ = self.queries.fetchAdd(1, .acq_rel);
             const id = request.url["https://video.example.test/v1/videos/".len..];
             self.last_job_mutex.lockUncancelable(std.testing.io);
+            self.last_job = @splat(0);
             @memcpy(self.last_job[0..id.len], id);
             self.last_job_mutex.unlock(std.testing.io);
             const answer: Answer = if (self.pending_id) |pending_id| if (std.mem.eql(u8, pending_id, id)) .pending else self.answer else self.answer;
@@ -30586,15 +30790,21 @@ const MediaFetchHarness = struct {
                     self.release.waitUncancelable(std.testing.io);
                     break :held "completed";
                 },
+                .held_failure => {
+                    self.entered.set(std.testing.io);
+                    self.release.waitUncancelable(std.testing.io);
+                    return error.ReadFailed;
+                },
                 .pending => "in_progress",
                 .failed => "failed",
-                .done, .refused_file, .unwritable, .temp_file_missing, .held_file => "completed",
+                .done, .refused_download, .refused_file, .unwritable, .temp_file_missing, .held_file => "completed",
             };
             const body = std.fmt.bufPrint(buffer, "{{\"id\":\"{s}\",\"status\":\"{s}\"}}", .{ id, status }) catch return error.ResponseTooLarge;
             return .{ .status = 200, .body = body };
         };
         std.debug.assert(std.mem.endsWith(u8, request.url, "/content"));
         _ = self.downloads.fetchAdd(1, .acq_rel);
+        if (self.answer == .refused_download) return .{ .status = 429, .body = "" };
         var reader: std.Io.Reader = .fixed(if (self.answer == .refused_file) "<html>not a video</html>" else "\x00\x00\x00\x18ftypisom rest of the video");
         stream.receive_fn(stream.context, "video/mp4", null, &reader);
         return .{ .status = 200, .body = "" };
@@ -30792,6 +31002,62 @@ test "media fetch: fifth ready video starts as soon as a download place opens" {
     try harness.settle(&control);
     try std.testing.expectEqual([3]usize{ 0, 5, 5 }, harness.requests());
     try std.testing.expectEqual(@as(usize, 5), control.testTask(3).?.durable.runs[0].?.outputs.items.len);
+}
+
+test "media fetch: four looks slower than the interval leave their places to the video behind them" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .held_failure };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    defer harness.release.set(std.testing.io);
+    try harness.start(&control);
+    for ([_][]const u8{ "video_one", "video_two", "video_three", "video_four", "video_five" }) |id| try harness.submitted(id);
+    try harness.finish(&control);
+    for (0..5_000) |_| {
+        control.syncLifecycle();
+        if (harness.queries.load(.acquire) == 4) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestTimeout;
+    harness.now_ms += 31_000;
+    harness.release.set(std.testing.io);
+    try harness.settle(&control);
+    // Only the fifth was asked about next.
+    try std.testing.expectEqual([3]usize{ 0, 5, 0 }, harness.requests());
+    try std.testing.expectEqualStrings("video_five", std.mem.sliceTo(&harness.last_job, 0));
+}
+
+test "media fetch: the log says once why a video did not come, and again when that changes" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .unreachable_gateway };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var records: TestRunLog = .{ .only = .@"host_tool.failed" };
+    var configuration = harness.configuration(&history, null);
+    configuration.log_sink = records.sink();
+    var control = try testRuntimeWith(configuration);
+    defer control.deinit();
+    try harness.start(&control);
+    try harness.submitted("video_one");
+    try harness.finish(&control);
+    try harness.settle(&control);
+    for (0..3) |_| try harness.tick(&control, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 4, 0 }, harness.requests());
+    // Still being made is no failure.
+    harness.answer = .pending;
+    try harness.tick(&control, 30_000);
+    try std.testing.expectEqual(1, records.count);
+    harness.answer = .refused_download;
+    for (0..3) |_| try harness.tick(&control, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 8, 3 }, harness.requests());
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(0, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "download_failed", .origin = "unknown", .transport_error = "connect", .attempts = 0 });
+    try records.expect(1, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "download_failed", .origin = "external_service", .http_status = 429, .attempts = 1 });
+    harness.answer = .done;
+    try harness.tick(&control, 30_000);
+    try std.testing.expectEqual(@as(usize, 1), control.testTask(3).?.durable.runs[0].?.outputs.items.len);
+    try std.testing.expectEqual(2, records.count);
 }
 
 test "media fetch: missing Workspace still expires at 24 hours and a file in its place fails normally" {
@@ -33775,14 +34041,16 @@ const McpCooldownControlHarness = struct {
         try std.testing.expectEqual(@as(u8, 5), mcp_testing.state(mcp).refresh_failures);
     }
 
+    /// Until the Task takes a new Run at once: its last one is over, and the
+    /// worker has let go of its leases. It lets go after the terminal is
+    /// published, and an input sent before that waits in the queue.
     fn waitUntilTaskIdle(self: *@This(), task_id: u64) !void {
         var wait = beginTestControlWait(&self.control);
-        while (self.control.task_runtime.taskRunInProgress(task_id)) {
+        while (true) : (try wait.next()) {
             try self.control.drainAgentEvents();
-            if (!self.control.task_runtime.taskRunInProgress(task_id)) break;
-            try wait.next();
+            const task = self.control.testTask(task_id) orelse return error.TestUnexpectedResult;
+            if (!self.control.task_runtime.taskRunInProgress(task_id) and !task.runtime.worker_leases.hasLive()) return;
         }
-        try self.control.drainAgentEvents();
     }
 
     fn runPrepared(self: *@This(), task_id: u64, input: TaskRunInput, expected_enqueues: ?usize) !u64 {

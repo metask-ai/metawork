@@ -1658,7 +1658,7 @@ fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const ta
             if (std.mem.eql(u8, &value.id, &hex)) break true;
         } else false;
         const left = task_policy.leftContent(run, output).?;
-        try writeOutputRecord(writer, text, canonical.id, output, .{ .kind = left.kind, .digest = left.digest }, .{ .updated = updated }, file_open);
+        try writeOutputRecord(writer, text, canonical.id, output, .{ .kind = left.kind, .digest = left.digest }, .{ .updated = updated, .reply_path = output.nameAsRunEnded(run.id) }, file_open);
         output_count += 1;
     }
     var first_observation = output_count == 0;
@@ -1674,7 +1674,7 @@ fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const ta
         } else {
             const output = task_policy.outputByIdentity(task, id) orelse continue;
             if (!first_observation) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            try writeOutputRecord(writer, text, output.id, output, .{ .kind = output.kind, .digest = task_policy.latestOutputContent(task, output, run.id) }, .{ .updated = true, .elsewhere = true }, file_open);
+            try writeOutputRecord(writer, text, output.id, output, .{ .kind = output.kind, .digest = task_policy.latestOutputContent(task, output, run.id) }, .{ .updated = true, .elsewhere = true, .reply_path = output.nameAsRunEnded(run.id) }, file_open);
             first_observation = false;
         }
     }
@@ -1710,6 +1710,8 @@ const OutputPlacement = struct {
     updated: bool = false,
     /// An earlier Run's output listed with this Run: it has no place here.
     elsewhere: bool = false,
+    /// What the reply calls it, where a later Run renamed it.
+    reply_path: ?[]const u8 = null,
 };
 
 /// One output, whatever made it: its kind and place say how it shows. The
@@ -1726,6 +1728,10 @@ fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, o
         writer.print(",\"open\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, if (hidden) "" else output.locator);
+    if (placement.reply_path) |path| if (!hidden and !text.containsSensitive(path)) {
+        writer.writeAll(",\"replyPath\":") catch return error.SnapshotTooLarge;
+        try text.writeJson(writer, path);
+    };
     if (content.kind) |kind|
         writer.print(",\"kind\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge
     else
@@ -3579,6 +3585,7 @@ test "Product view process tool kinds and in-flight groups match the Renderer fi
         segment: std.json.Value,
         connectorSegment: std.json.Value,
         connectorTool: std.json.Value,
+        stoppedTool: std.json.Value,
         skillTool: std.json.Value,
     }, allocator, @import("task_view_fixture").process_tools, .{});
     defer fixture.deinit();
@@ -3653,6 +3660,25 @@ test "Product view process tool kinds and in-flight groups match the Renderer fi
     const connector_tool = try std.json.Stringify.valueAlloc(allocator, fixture.value.connectorTool, .{});
     defer allocator.free(connector_tool);
     try std.testing.expectEqualStrings(connector_tool, writer.buffered());
+
+    // What a generation stopped with its Run answered, as AgentCore wraps it.
+    const video: ToolProjection = .{
+        .route_digest = agent.toolRouteDigest("video-1"),
+        .id = @constCast("video-1"),
+        .name = @constCast("GenerateVideo"),
+        .order = 2,
+        .after_output_count = 1,
+        .input = @constCast("{\"prompt\":\"a paper boat\"}"),
+        .progress = &.{},
+        .content = @constCast("{\"error\":{\"code\":\"other\",\"category\":\"system_error\",\"detail\":\"{\\\"status\\\":\\\"outcome_unknown\\\"}\",\"recoverable\":true}}"),
+        .state = .failed,
+        .is_error = true,
+    };
+    writer = std.Io.Writer.fixed(&storage);
+    try writeToolPageEntry(&writer, text.projection(), &video, null, false);
+    const stopped_tool = try std.json.Stringify.valueAlloc(allocator, fixture.value.stoppedTool, .{});
+    defer allocator.free(stopped_tool);
+    try std.testing.expectEqualStrings(stopped_tool, writer.buffered());
 
     // A single call names the same Skill in the live step, group and record.
     var skill: ToolProjection = .{

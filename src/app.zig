@@ -1537,6 +1537,14 @@ const App = struct {
                     }
                     return;
                 }
+                if (timer.id == app_platform.workspace_check_timer_id) {
+                    if (self.control) |control| {
+                        control.onWorkspaceCheckTimer();
+                        if (self.dispatcher) |dispatcher|
+                            try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
                 if (timer.id == app_platform.history_readback_timer_id) {
                     if (self.control) |control| {
                         control.onHistoryReadbackTimer();
@@ -2329,6 +2337,15 @@ pub fn run(init: std.process.Init) !void {
             .enabled = true,
             .arm_after = app_platform.Adapter.armMediaFetchTimer,
             .cancel = app_platform.Adapter.cancelMediaFetchTimer,
+        },
+        .workspace_checks = .{
+            .background = true,
+            .timer = .{
+                .context = &app.platform,
+                .enabled = true,
+                .arm_after = app_platform.Adapter.armWorkspaceCheckTimer,
+                .cancel = app_platform.Adapter.cancelWorkspaceCheckTimer,
+            },
         },
         .end_execution = .{ .context = &app, .end_fn = App.endExecution },
         .shared_session_timer = .{
@@ -3495,6 +3512,34 @@ test "Application file delivery follows a renamed output past a copy of it" {
     // The turn showed the copy, and not the file under its new name.
     try files.read("quote-backup.md");
     try files.expect(renamed, renamed);
+}
+
+test "Application file delivery follows a renamed output whose old name another file took" {
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    const dir = files.tmp.dir;
+    try files.show(&.{"quote.md"});
+    try dir.rename("workspace/quote.md", dir, "workspace/quote-a.md", std.testing.io);
+    try dir.writeFile(std.testing.io, .{ .sub_path = "workspace/quote.md", .data = "another client" });
+    try files.read("quote-a.md");
+    const renamed: DeliveredFiles.Expected = &.{.{ "quote.md", "quote-a.md" }};
+    try files.find(files.shown.items, &.{}, renamed);
+    try files.find(files.shown.items[1..], files.tracked.items[0..1], renamed);
+}
+
+test "Application file delivery leaves an output where it is when an edit keeps the old file as a backup" {
+    const io = std.testing.io;
+    var files = try DeliveredFiles.init();
+    defer files.deinit();
+    const dir = files.tmp.dir;
+    // `sed -i.bak`: the backup has the number and the bytes that were shown.
+    try files.show(&.{"quote.md"});
+    try dir.rename("workspace/quote.md", dir, "workspace/quote.md.bak", io);
+    try dir.writeFile(io, .{ .sub_path = "workspace/quote.md", .data = "the latest" });
+    try files.expect(&.{}, &.{});
+    // Shown again, the latest is what the turn has at the path.
+    try files.read("quote.md");
+    try files.find(files.shown.items[1..], files.tracked.items[0..1], &.{});
 }
 
 test "Application file delivery does not take a copy left behind for the output" {

@@ -154,6 +154,7 @@ const control_fields = [_]Field{
     .{ .name = "automatic_title_jobs", .type_name = "completion.auxiliary.Jobs(title_job.Work,8)", .category = .lane },
     .{ .name = "shared_change_jobs", .type_name = "completion.auxiliary.Jobs(shared_change_job.Work,4)", .category = .lane },
     .{ .name = "media_fetch", .type_name = "media_fetch.Lane", .category = .lane },
+    .{ .name = "workspace_checks", .type_name = "workspace_checks.Lane", .category = .lane },
     .{ .name = "mcp", .type_name = "?runtime.Runtime", .category = .facade },
 };
 
@@ -403,6 +404,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "syncMediaJobs", .category = .other },
     .{ .name = "nextMediaJob", .category = .other },
     .{ .name = "markMediaJobLooked", .category = .other },
+    .{ .name = "noteMediaJobTrouble", .category = .other },
     .{ .name = "beginMediaJobFetch", .category = .other },
     .{ .name = "mediaInspectionFailed", .category = .other },
     .{ .name = "resolveMediaInspectionFailure", .category = .other },

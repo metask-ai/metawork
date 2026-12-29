@@ -682,6 +682,8 @@ pub const FakeCore = struct {
     /// The current fixture lifetime has admitted a Run input after copying
     /// its context block. `reset` clears this before a restored scenario.
     run_input_received: Reached = .{},
+    /// How many Runs have come into Core since `reset`, their input taken in.
+    runs_entered: std.atomic.Value(u32) = .init(0),
     session_destroy_probe: ?struct { context: *anyopaque, observe_fn: *const fn (*anyopaque) void } = null,
     session_destroy_failures: usize = 0,
     permission_mode_updates: usize = 0,
@@ -962,6 +964,29 @@ pub const FakeCore = struct {
             const entered = session.running;
             session.unlock();
             if (entered) return;
+        }
+        unreachable;
+    }
+
+    /// Returns once `count` Runs have come into Core, whichever Sessions they
+    /// are in. Product shows a Run as running before it gets there.
+    pub fn waitRunsEntered(self: *FakeCore, count: u32) void {
+        while (true) {
+            const entered = self.runs_entered.load(.acquire);
+            if (entered >= count) return;
+            fixtureIo().futexWaitUncancelable(u32, &self.runs_entered.raw, entered);
+        }
+    }
+
+    /// Returns once a live Session's compaction is in Core. Product shows it
+    /// as compacting before that, and one cancelled in between never gets there.
+    pub fn waitCompactEntered(self: *FakeCore) void {
+        for (&self.sessions) |*session| {
+            session.lock();
+            defer session.unlock();
+            if (!session.in_use or session.destroyed) continue;
+            while (!session.compacting) session.wait();
+            return;
         }
         unreachable;
     }
@@ -2940,6 +2965,8 @@ pub fn sessionRunInput(
     session.broadcast();
     session.unlock();
     fake_core.run_input_received.mark();
+    _ = fake_core.runs_entered.fetchAdd(1, .release);
+    fixtureIo().futexWake(u32, &fake_core.runs_entered.raw, std.math.maxInt(u32));
     if (continues_history) {
         fake_core.lock();
         defer fake_core.unlock();
@@ -3494,7 +3521,12 @@ pub fn sessionAbort(
 }
 
 pub fn bufferRelease(out: ?*wire.OwnedBytesV1) callconv(.c) void {
-    if (out) |value| value.* = .{ .ptr = null, .len = 0 };
+    if (out) |value| {
+        // Every Run reads this. Tests count the releases of what they provoke.
+        const listing = value.ptr == @constCast(no_jobs.ptr);
+        value.* = .{ .ptr = null, .len = 0 };
+        if (listing) return;
+    }
     fake_core.lock();
     fake_core.buffer_releases += 1;
     fake_core.unlock();
@@ -4015,10 +4047,19 @@ const fake_transcript_api = wire.TranscriptApiV1{
     .import_progress = unopenedJsonRequest,
 };
 
+/// No command of a fake Run goes to the background.
+const no_jobs = "{\"revision\":1,\"changed\":true,\"shell\":[],\"scheduled\":[],\"agent\":[]}";
+
+fn listNoJobs(_: ?*wire.SessionHandle, _: wire.BytesViewV1, out_result: ?*wire.OwnedBytesV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    out_result.?.* = .{ .ptr = @constCast(no_jobs.ptr), .len = no_jobs.len };
+    out_error.?.* = .{ .ptr = null, .len = 0 };
+    return wire.STATUS_OK;
+}
+
 const fake_jobs_api = wire.JobsApiV1{
     .struct_size = @sizeOf(wire.JobsApiV1),
     .reserved0 = 0,
-    .list = unopenedSessionJsonRequest,
+    .list = listNoJobs,
     .describe = unopenedSessionJsonRequest,
     .cancel = unopenedSessionJsonRequest,
     .take_due = unopenedSessionJsonRequest,

@@ -65,8 +65,13 @@ export function mediaCall(tool: ToolView): MediaCall {
     .filter(({ path }) => path);
   if (tool.state === "running")
     return { order: tool.order, state: "generating", files, reason: null };
-  const result = resultFields(tool.content);
-  if (result.status === "cancelled")
+  // A failed call's record wraps what the tool answered; the Host unwraps it.
+  const result = resultFields(tool.errorDetail ?? tool.content);
+  // The Host names why an outcome is unknown, unless the turn was stopped.
+  if (
+    result.status === "cancelled" ||
+    (result.status === "outcome_unknown" && result.reason === undefined)
+  )
     return { order: tool.order, state: "stopped", files, reason: null };
   if (tool.state === "completed" && !tool.isError)
     return { order: tool.order, state: "saved", files, reason: null };

@@ -31,7 +31,11 @@ import {
   AttachmentThumbnail,
   type AttachmentThumbnailLoader,
 } from "../../components/AttachmentThumbnail.tsx";
-import { runFileReferenceLinks } from "../../stores/run-file-references.ts";
+import {
+  replyFilePath,
+  replyOutput,
+  runFileReferenceLinks,
+} from "../../stores/run-file-references.ts";
 import { runMessage } from "../../stores/run-input.ts";
 import { resolveWorkspaceFileLink } from "../../stores/workspace-file-links.ts";
 import {
@@ -2682,32 +2686,45 @@ const RunExchange = memo(function RunExchange({
       />
     );
   const runLinks = runFileReferenceLinks(run);
-  /** Opens by its path; the menu acts on the Run's reference, if it has one. */
-  const fileLink = (path: string, reference?: RunFileLink): ReplyFileLink => {
+  /**
+   * Opens the reply's output of that path, which a later turn may have renamed,
+   * or else the path. The menu acts on that output, on the Run's reference to
+   * the path if it has one, or on the path.
+   */
+  const fileLink = (name: string, reference?: RunFileLink): ReplyFileLink => {
     if (!onPreviewWorkspaceFile || !workspaceIdentity)
       return {
         unavailable: t("file_preview.link_unavailable.workspace_unavailable"),
       };
+    const output = replyOutput(run, name);
+    const path = output?.displayPath ?? name;
+    const file = output
+      ? menuFile(
+          { kind: "output", taskId, runId: run.id, outputId: output.id },
+          path,
+          { openable: output.open !== undefined },
+        )
+      : menuFile(
+          reference?.path === name
+            ? {
+                kind: "reference",
+                taskId,
+                runId: run.id,
+                fileReferenceId: reference.id,
+              }
+            : { kind: "workspace", taskId, ...workspaceIdentity, path },
+          path,
+        );
     return {
       label: t("file_preview.open", { path }),
       onOpen: (opener) => onPreviewWorkspaceFile(taskId, path, opener),
-      file: menuFile(
-        reference
-          ? {
-              kind: "reference",
-              taskId,
-              runId: run.id,
-              fileReferenceId: reference.id,
-            }
-          : { kind: "workspace", taskId, ...workspaceIdentity, path },
-        path,
-      ),
+      file,
     };
   };
   const references = new Map(
     [...runLinks].map(([text, reference]) => [
       text,
-      fileLink(reference.path, reference),
+      fileLink(replyFilePath(run, text, reference), reference),
     ]),
   );
   const localLinks: ReplyLocalLinks = (destination) => {
@@ -2716,11 +2733,7 @@ const RunExchange = memo(function RunExchange({
       return {
         unavailable: t(`file_preview.link_unavailable.${link.reason}`),
       };
-    const reference = runLinks.get(link.path);
-    return fileLink(
-      link.path,
-      reference?.path === link.path ? reference : undefined,
-    );
+    return fileLink(link.path, runLinks.get(link.path));
   };
   const disclosureKey = `${taskId}:${run.id}`;
   const expandedToolIds =

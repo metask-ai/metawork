@@ -465,6 +465,7 @@ fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const p
     if (task.model_intent_prepared or task.model_choice_waits) return waitStep(self, task_id, index, .model_selection_preparing);
     if (task.approval_change != null) return waitStep(self, task_id, index, .approval_mode_change);
     if (facts.history_blocked) return waitStep(self, task_id, index, .history_blocked);
+    if (facts.workspace_checking) return waitStep(self, task_id, index, .workspace_checking);
     // `sharing` opens the conversation and gives the message back if it has to.
     if (task_policy.sharedInputWaits(task)) return waitStep(self, task_id, index, .session_recovering);
     if (task.input_submissions.items[index].edited_run_id != null and self.editWaitsForSharedTail(task)) return waitStep(self, task_id, index, .session_recovering);
