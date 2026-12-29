@@ -2,7 +2,7 @@
 
 本文写顶层的事：分成哪几块、谁能依赖谁、哪些跑在哪个进程、出故障时怎么办、跨模块的安全边界，外部依赖怎么用，以及源码放在哪里。只写从代码里看不出来的约束和原因。
 
-产品做什么见[产品需求](requirements.md)，界面见 [UI 设计规范](ui-design.md)，产品内部的规则见 [Product 架构](product-architecture.md)，接口见 [Renderer Bridge 合同](renderer-bridge-contract.md)，内核见 [AgentCore 集成契约](agentcore-integration.md)和 [AgentCore ABI v1 合同](agentcore-abi-v1.md)，独立的模型调用见 [Completion 架构](completion-architecture.md)，存储引擎见 [Storage 架构](storage-architecture.md)。已验证到什么程度见[验证规范](validation.md)。
+产品做什么见[产品需求](requirements.md)，界面见 [UI 设计规范](ui-design.md)，产品内部的规则见 [Product 架构](product-architecture.md)，接口见 [Renderer Bridge 合同](renderer-bridge-contract.md)，内核见 [AgentCore 集成契约](agentcore-integration.md)，独立的模型调用见 [Completion 架构](completion-architecture.md)，存储引擎见 [Storage 架构](storage-architecture.md)。已验证到什么程度见[验证规范](validation.md)。
 
 ## 1. 技术决策与非目标
 
