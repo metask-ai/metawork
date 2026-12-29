@@ -100,16 +100,6 @@ pub const Subject = union(enum) {
         return self == .draft_attachment or self == .task_attachment;
     }
 
-    /// Only an identity the reply plays in place is read as a video. A path
-    /// in the file tree or a plain link shows one the way it shows any file it
-    /// cannot show.
-    fn video(self: Subject, _: file_target.Location) VideoRule {
-        return switch (self) {
-            .file => |target| if (target == .output) .recognized else .none,
-            .directory, .draft_attachment, .task_attachment => .none,
-        };
-    }
-
     fn clone(self: Subject, allocator: std.mem.Allocator) std.mem.Allocator.Error!Subject {
         return switch (self) {
             .file => |target| .{ .file = try target.clone(allocator) },
@@ -292,9 +282,6 @@ pub const Executor = struct {
     }
 };
 
-/// How an MP4 is recognized for a subject: by its content, for an output.
-const VideoRule = enum { none, recognized };
-
 /// The major brands of an MP4 a video element plays. HEIC, AVIF, QuickTime and
 /// M4A open with the same box, so the box alone says nothing.
 const video_brands = [_]*const [4]u8{ "isom", "iso2", "iso4", "iso5", "iso6", "mp41", "mp42", "avc1", "M4V ", "dash", "MSNV" };
@@ -303,18 +290,11 @@ const HeaderKind = enum { image, image_limit, animated_image, video, audio, unsu
 
 /// The one decision about which way a file is read, from its first bytes and
 /// its size. What those bytes promise is checked when the whole file is read.
-fn classifyHeader(header: []const u8, size: u64, video: VideoRule) HeaderKind {
-    const boxed = header.len >= min_video_bytes and size <= max_video_bytes and std.mem.eql(u8, header[4..8], "ftyp");
-    switch (video) {
-        .none => {},
-        .recognized => if (boxed) for (video_brands) |brand| {
-            if (std.mem.eql(u8, header[8..12], brand)) return .video;
-        },
-    }
+fn classifyHeader(header: []const u8, size: u64) HeaderKind {
+    if (header.len >= min_video_bytes and size <= max_video_bytes and std.mem.eql(u8, header[4..8], "ftyp"))
+        for (video_brands) |brand| if (std.mem.eql(u8, header[8..12], brand)) return .video;
     if (header.len >= 21 and std.mem.eql(u8, header[0..4], "RIFF") and std.mem.eql(u8, header[8..16], "WEBPVP8X") and header[20] & 2 != 0)
         return .animated_image;
-    // Every identity plays audio in place; unlike a video, it needs no more
-    // room than a line.
     if (size <= max_audio_bytes and audio_format.recognize(header) != null) return .audio;
     if (isImage(header)) return if (size > max_derive_source_bytes) .image_limit else .image;
     return .text;
@@ -326,7 +306,7 @@ fn classifyHeader(header: []const u8, size: u64, video: VideoRule) HeaderKind {
 pub const OutputKind = enum { image, video, audio, file };
 
 pub fn outputKind(header: []const u8, size: u64) OutputKind {
-    return switch (classifyHeader(header, size, .recognized)) {
+    return switch (classifyHeader(header, size)) {
         .image, .image_limit => .image,
         .video => .video,
         .audio => .audio,
@@ -598,7 +578,7 @@ const Job = struct {
         const header_len: usize = @intCast(@min(before.size, header.len));
         const header_read = file.readPositionalAll(self.lane.io, header[0..header_len], 0) catch |err|
             return self.fail(.failed, .read, err);
-        const kind = classifyHeader(header[0..header_read], before.size, self.subject.video(self.location));
+        const kind = classifyHeader(header[0..header_read], before.size);
         // A thumbnail is only ever of an image; any other file has none.
         if (self.mode == .thumbnail and kind != .image and kind != .image_limit and kind != .animated_image) {
             self.state = .unsupported;
@@ -606,7 +586,7 @@ const Job = struct {
         }
         switch (kind) {
             .image => {},
-            .text, .audio => if (self.subject.storeOwned()) {
+            .text, .audio, .video => if (self.subject.storeOwned()) {
                 // An attachment original was classified as an image when it was
                 // staged. If it no longer looks like one it has changed
                 // underneath us, and this source must never fall through to
@@ -615,8 +595,9 @@ const Job = struct {
                 return .completed;
             } else if (kind == .audio) {
                 self.audio = audio_format.recognize(header[0..header_read]).?;
+            } else {
+                self.video = kind == .video;
             },
-            .video => self.video = true,
             .unsupported => {
                 self.state = .unsupported;
                 return .completed;
@@ -2038,24 +2019,13 @@ test "file preview describes every file as previewing it would turn out" {
             .file => |value| if (value.previewable) .text else .opaque_file,
         }));
 
-        // A card that is not played or shown in place opens the Workspace tab
-        // of the same file. Whether it may be clicked is whether that tab
-        // would show anything.
+        // Its tab reads the same file by its path, and shows the same.
         const tab = try lane.read(.deliver, test_workspace, root, sample.name);
-        if (description.kind == .file)
-            try std.testing.expectEqual(tab.state == .ready, description.kind.file.previewable);
-        try std.testing.expectEqual(tab.state == .ready, sample.kind == .image or sample.kind == .audio or sample.kind == .text);
-        // Only an identity played in place is read as a video at all. Audio
-        // plays under any.
-        try std.testing.expect(!tab.video);
+        try std.testing.expectEqual(sample.kind != .opaque_file, tab.state == .ready);
+        try std.testing.expectEqual(sample.kind == .video, tab.video);
         try std.testing.expectEqual(sample.kind == .audio, tab.audio != null);
         const listed = try lane.read(.describe, test_workspace, root, sample.name);
-        const shown: bool = switch (listed.description.?.kind) {
-            .image, .audio => true,
-            .video => return error.TestUnexpectedResult,
-            .file => |value| value.previewable,
-        };
-        try std.testing.expectEqual(tab.state == .ready, shown);
+        try std.testing.expectEqualDeep(description, listed.description.?);
     }
     try std.testing.expectEqual(@as(usize, 0), lane.lane.image_count);
     try std.testing.expectEqual(@as(usize, 0), lane.lane.source_bytes);

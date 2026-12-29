@@ -24,7 +24,7 @@ test("conversation file choices keep same-name uploads distinct and deduplicate 
       submittedAtUnixMs: id,
       output: {
         commentary: [],
-        response: "Use reports/quote.xlsx",
+        response: "Use reports/quote.xlsx and elsewhere.txt",
         responseKind: "final",
       },
       submission: null,
@@ -33,7 +33,15 @@ test("conversation file choices keep same-name uploads distinct and deduplicate 
         { id: "o", displayPath: "reports/quote.xlsx", redacted: false },
       ],
       fileReferences: {
-        links: [{ id: "r", displayPath: "reports/quote.xlsx" }],
+        links: [
+          {
+            id: "r",
+            displayPath: "reports/quote.xlsx",
+            path: "reports/quote.xlsx",
+          },
+          // Read outside the Workspace: the text names it, and opens nothing.
+          { id: "e", displayPath: "elsewhere.txt", path: "" },
+        ],
       },
     };
   }
@@ -41,6 +49,7 @@ test("conversation file choices keep same-name uploads distinct and deduplicate 
   task.runs[1].fileReferences.links.push({
     id: "hidden",
     displayPath: "never-mentioned.txt",
+    path: "never-mentioned.txt",
   });
   const files = conversationFiles(task);
   assert.equal(files.length, 3);

@@ -378,6 +378,11 @@ export type FileReferenceView = {
   title: string;
   displayPath: string;
 };
+/** A file the text of a reply may name by its display path. */
+export type RunFileLink = FileReferenceView & {
+  /** Where it is in the Workspace; empty when it cannot be opened by name. */
+  path: string;
+};
 export type PreviewMediaType = "image/png" | "image/jpeg" | "image/webp";
 export type WorkspaceDirectory = {
   state: "ready" | "busy" | "missing" | "restricted" | "error";
@@ -808,7 +813,7 @@ export type ThinkingView = {
  * `linksComplete` is false when some paths were left out.
  */
 export type RunFileReferences = {
-  links: FileReferenceView[];
+  links: RunFileLink[];
   linksComplete: boolean;
 };
 export type RunProcessPage = {

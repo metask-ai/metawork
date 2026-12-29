@@ -231,7 +231,7 @@ Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者�
 
 当前开放的思考块携带 `thinkingLive = { order, tail, startedAtMs }`。tail 为已脱敏的 UTF-8 末尾窗口，至多 8 KiB。同一待定段或续写中的文字尚未归类时，思考锚定在已提交的说明之后、最终正文之前。final 之后实际发生的组保留在正文之后。呈现方式见 [UI 设计规范](ui-design.md#72-agent-对话渲染机制)。
 
-taskPage 与 historyPage 中的 Run 另精确发布 `fileReferences = { links, linksComplete }`，条目与 Tool `fileRefs[]` 同形：`links` 是带 displayPath 的引用，从最新记录起按 displayPath 去重，最新在前；显示路径含已知凭据的引用不进入 `links`，因为隐藏凭据后两条不同路径可能读起来一样；源文本合计至多 256 KiB，有路径因此被略去时 `linksComplete = false`。正文中的文件链接只从 `fileReferences` 解析，不等待 Tool 页；成果的位置由 `outputs` 给出。
+taskPage 与 historyPage 中的 Run 另精确发布 `fileReferences = { links, linksComplete }`，条目是 Tool `fileRefs[]` 的形状加 `path`：`links` 是带 displayPath 的引用，从最新记录起按 displayPath 去重，最新在前；显示路径含已知凭据的引用不进入 `links`，因为隐藏凭据后两条不同路径可能读起来一样；源文本合计至多 256 KiB，有路径因此被略去时 `linksComplete = false`。`path` 是这个文件在工作区里的相对路径，与读取 `reference` 身份用同一个函数算出、守同一条路径规则。文件在工作区外、`path` 含已知凭据，或同一个 displayPath 指向不同位置的文件时，`path` 为空：工作区外的文件只以文件名显示，Renderer 不能从 displayPath 推算位置。正文中的文件名只从 `fileReferences` 解析，不等待 Tool 页；`path` 为空的条目不做成链接，但仍参与重名判断，说不清是哪个文件的名字不做成链接。成果的位置由 `outputs` 给出。
 
 Tool 的 `approvalRequestId` 必填且 nullable，指向这次调用请求批准的那条 `uiHistory` 记录（其 `requestId`），不论放行还是没执行；只用于显示，不参与授权。对应关系只取自 AgentCore 权限请求里的 `tool_call_id`：Host 用它认出上报的那次调用，并把那次调用的序号存进这条记录，重启后仍然成立。没有问过的调用为 null。[迁移 0040](product-architecture.md#43-workbench-历史存储) 以前写下的记录没有序号，Host 不推断，对应的调用也为 null。
 
@@ -431,7 +431,7 @@ Scheduled Task projection 每项另带 `admission`，精确取 `runnable | waiti
 | 事实 | reference | output | workspace |
 | --- | --- | --- | --- |
 | Task 不存在或正在删除 | `missing` | `missing` | `restricted` |
-| Task 正在关闭 | 不影响 | 不影响 | `restricted` |
+| Task 正在关闭 | 不影响 | 不影响 | 不影响 |
 | Run 不存在或已被取代、引用或成果不存在 | `missing` | `missing` | — |
 | 采用的工作区 | Task 记录的 id、epoch 与根 | 同 reference | 请求的 id 与 epoch；工作区不存在为 `missing`，epoch 与当前不符或不属于该 Task 为 `restricted` |
 | 工作区未授权，或 epoch、根与当前不一致 | `restricted` | `restricted` | `restricted` |
@@ -512,7 +512,7 @@ Host 上的图片从开始读取到副本释放，合计最多 2 份 / 20 MiB（
 
 Renderer 用 `fetch` 一次取完图片，随即释放副本，再以本地 blob URL 交给实际 `<img>` 解码；取不到，或字节数与 `sizeBytes` 不符，按读取失败处理；实际 `decode()` 完成前保持 loading。安全代次变化清除已交付资源；还在展示的待发图片缩略图和打开的附件查看器随即按新代次重新读取一次，转录里的图片随正文重新挂载，都不当作失败；传输中的 `stale_security` 只在观察到更新的 canonical epoch 并重新授权后最多重试一次。关闭、跨 Task、引用/连接失效、内联预览离开保留区域都会取消并释放；打开的标签允许保留 bytes，刷新和关闭后重开重新读取，不建立跨 Task、跨连接或磁盘缓存。模型图片输入准备不属于此协议，继续保持原有策略。
 
-Tool `fileRefs[]`（及 Run `fileReferences` 的条目）精确包含 `{ id, title, displayPath }`，不带来源标记；Host 生成的媒体由 Run `outputs` 给出，该引用的 id 与它登记的成果 id 相同，成果改名后 `displayPath` 不再相同，按 id 对应；更早的历史没有这层对应，按 `displayPath`。AgentCore 可能提供的 kind/range 只可作为 Host 内部历史事实，不进入当前 Renderer wire，Renderer 也不得将其解释为 Files Changed。
+Tool `fileRefs[]` 精确包含 `{ id, title, displayPath }`，Run `fileReferences` 的条目另有 `path`，都不带来源标记；Host 生成的媒体由 Run `outputs` 给出，该引用的 id 与它登记的成果 id 相同，成果改名后 `displayPath` 不再相同，按 id 对应；更早的历史没有这层对应，按 `displayPath`。AgentCore 可能提供的 kind/range 只可作为 Host 内部历史事实，不进入当前 Renderer wire，Renderer 也不得将其解释为 Files Changed。
 
 #### 预览地址
 
@@ -529,7 +529,7 @@ Tool `fileRefs[]`（及 Run `fileReferences` 的条目）精确包含 `{ id, tit
 
 #### MP4 preview
 
-Renderer 通过同一个 `metawork.files.preview` 以 `output` 身份请求视频，Host 按当前 Workspace 授权读取 16 字节至 64 MiB 的 MP4，检查容器标识并对完整字节执行有界凭据检查。`output` 身份按内容识别 MP4，Host 生成的视频也一样：16 字节至 64 MiB、`ftyp` 容器，且主品牌为 `isom`、`iso2`、`iso4`、`iso5`、`iso6`、`mp41`、`mp42`、`avc1`、`M4V `、`dash`、`MSNV` 之一；HEIC、AVIF 与 QuickTime 也是 `ftyp`，不算视频；M4A 是音频（见下节）。`workspace` 身份和普通引用不识别视频，MP4 走文本判定，结果为 `unsupported`。文件变化、缺失、受限或格式不支持分别使用既有预览状态。
+Renderer 通过同一个 `metawork.files.preview` 请求视频，Host 按当前 Workspace 授权读取 16 字节至 64 MiB 的 MP4，检查容器标识并对完整字节执行有界凭据检查。`reference`、`output`、`workspace` 三种身份都按内容识别 MP4，Host 生成的视频也一样：16 字节至 64 MiB、`ftyp` 容器，且主品牌为 `isom`、`iso2`、`iso4`、`iso5`、`iso6`、`mp41`、`mp42`、`avc1`、`M4V `、`dash`、`MSNV` 之一；HEIC、AVIF 与 QuickTime 也是 `ftyp`，不算视频；M4A 是音频（见下节）。消息附件只有图片能预览，内容是 MP4 时为 `unsupported`。文件变化、缺失、受限或格式不支持分别使用既有预览状态。
 
 成功响应沿用空正文的 `ready` shape，额外且精确携带 `video: { address, mediaType, sizeBytes, version, securityEpoch }`，其中 mediaType 固定为 `video/mp4`，其余字段与图片相同。Renderer 把地址直接交给播放器，不先收完整个文件。Host 同时只有一份视频、音频或 Office 文档整份读入，视频和音频从读取到写完副本为止，[Office 文档](#office-document-preview)到副本释放为止；这时又来一份就回答 `busy`。交付之后由副本供播放，没有期限，暂停多久都能接着播，也不再占在途名额；视频和音频合计最多 4 份，再多回答 `error` 并带 `reason: "capacity"`。离开保留区域、Task 或引用失效、断连及安全代次改变时释放副本；Renderer 的释放请求没有送达就再发一次。地址与副本都不持久化。
 

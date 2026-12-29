@@ -185,7 +185,7 @@ export function conversationFiles(
               runId: run.id,
               fileReferenceId: ref.id,
             },
-            ref.displayPath,
+            ref.path,
             run.submittedAtUnixMs,
           ),
         );

@@ -1682,7 +1682,6 @@ export const zhCN: Record<MessageId, string> = {
   "tool.duration_ms": "{count} 毫秒",
   "tool.output_shortened": "过长的详细内容已缩短",
   "privacy.sensitive_hidden": "敏感值已隐藏",
-  "file_preview.title": "文件预览",
   "file_preview.state.capacity": "同时打开的预览太多，请关闭一些后重试",
   "file_preview.state.image_limit": "图片太大，无法在应用内预览",
   "file_preview.state.animated_image": "仅支持静态图片预览",

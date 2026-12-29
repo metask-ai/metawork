@@ -4017,6 +4017,7 @@ fn wireAgentCore(
     product_control_contract_fixture.addOption([]const u8, "output_save", @embedFile("frontend/src/contracts/__fixtures__/output-save.fixture"));
     product_control_contract_fixture.addOption([]const u8, "file_changes", @embedFile("frontend/src/contracts/__fixtures__/file-changes.fixture"));
     product_control_contract_fixture.addOption([]const u8, "output_action", @embedFile("frontend/src/contracts/__fixtures__/output-action.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "run_file_links", @embedFile("frontend/src/contracts/__fixtures__/run-file-links.fixture"));
     product_control_contract_fixture.addOption([]const u8, "run_output", @embedFile("frontend/src/contracts/__fixtures__/run-output.fixture"));
     product_control_contract_fixture.addOption([]const u8, "history_unconfirmed", @embedFile("frontend/src/contracts/__fixtures__/history-unconfirmed.fixture"));
     product_control_contract_fixture.addOption([]const u8, "refused_meanwhile", @embedFile("frontend/src/contracts/__fixtures__/refused-meanwhile.fixture"));

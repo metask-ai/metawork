@@ -67,11 +67,6 @@ export function taskPanelTabLabels(tabs: TaskPanelTab[]): Map<string, string> {
         break;
       }
     }
-    const identical = peers.filter(
-      (candidate) => candidate.displayPath === tab.displayPath,
-    );
-    if (identical.length > 1)
-      label = `${label} · ${identical.findIndex((candidate) => candidate.tabId === tab.tabId) + 1}`;
     labels.set(tab.tabId, label);
   }
   return labels;
