@@ -48,7 +48,7 @@ CI 不由标签触发。同一 PR 的新推送取消它尚未结束的旧运行�
 
 无签名打包作业执行发布使用的同一组打包脚本：Windows x64 先安装固定版本的 NSIS，再执行 `npm run package:windows -- x64 --signing none`；macOS arm64 在 `macos-26` 镜像上执行 `npm run package:macos -- arm64 --signing none`，该镜像默认的 Xcode 是 26 或更高版本，SDK 编译图标需要它，与测试作业故意落后一档的 `macos-15` 不构成漂移。两个平台共同覆盖 AgentCore 平台包版本校验、ReleaseSafe 构建、AgentCore 运行资源 staging 与复核；Windows 另外覆盖 automation isolation、主包禁入内容、用固定编译器产出安装器并度量其摘要与字节，macOS 另外覆盖 SDK 的图标编译、最低系统版本、托盘图标身份、单架构检查、Mach-O section 比对与 .app 结构验证。安装器字节数只上报到 run summary，不作断言。Windows 安装器相关 PR 和发布标签还在同一 x64 作业验证真实 Inno 安装迁移（含别的应用的 WebView2 进程在运行时）、跨卷 profile、进程占用、快捷方式与卸载；已发布的正式版 0.3.9 安装包（大小和 SHA-256 钉在脚本里）装在自选目录后，用本次的安装包不带 `/D` 静默原地升级，核对仍装在原目录、`app` 与本次构建的安装镜像逐文件一致、开始菜单、`metawork://`、卸载项、数据目录和界面状态不变、只剩一个卸载项且默认目录里没有第二份、卸载项写着发布者，0.3.9 全程不启动；退役开发身份的 0.3.x NSIS 安装时，用同一镜像另打的旧身份安装包覆盖各种目录与中断情形，用已发布的 0.3.7、0.3.8 安装包验证静默装进原目录被拒、旧版运行中返回 2、就地运行其签名的旧卸载程序，并在退役一份用过的 0.3.8 之后启动一次正式版（这时 Account 和反馈服务的域名在 hosts 里指向 0.0.0.0，自动上报关闭，不向线上服务发任何请求），核对它在真实凭据管理器上搬走 Account 的凭据并完成身份迁移；向导预选目录和交互重试由创建者最后确认。生产签名、公证和 DMG 由发布机验证；Windows arm64 与 macOS x64 仍只在发布 tag 上由 [Release](../.github/workflows/release.yml) 的打包作业覆盖，macOS 13.0 最低系统与完整分发矩阵的缺口不因此关闭。
 
-Node、Native 与打包作业从 `node_modules` 取目标的 [npm 平台包](agentcore-abi-v1.md#11-官方发布来源与手动更新)，按 resolved target 检查已安装版本。校验或安装失败使对应作业失败。
+Node、Native 与打包作业从 `node_modules` 取目标的 [npm 平台包](agentcore-integration.md#14-版本安装与升级)，按 resolved target 检查已安装版本。校验或安装失败使对应作业失败。
 
 Node、Native 与打包作业共用 Zig 依赖包缓存。Native 编译缓存按平台、工具链、依赖和提交号区分，恢复时取同一平台、工具链和依赖下最新的一份，因此缓存随 `main` 逐次前进。推送到 `main` 时，若缓存恢复步骤成功且本提交还没有保存过，Native 测试图成功或失败（含单测超时）后均保存编译缓存。作业取消或测试步骤跳过时跳过保存。Zig 不清理自己的缓存，逐次保存会让缓存越来越大，所以 `main` 恢复到的缓存超过平台上限（`ci.yml` 矩阵里的 `native-cache-limit-mib`）时先清空，从零编译一次，再保存新的一份。每次运行在 run summary 里报告恢复的大小和运行后的大小。PR 的 Native 作业只读恢复。打包作业每次从零编译。缓存未命中时由正常验证入口准备依赖并编译。四个作业还共用按平台与 lock 区分的 node_modules 缓存：命中时跳过 `npm ci`（该命令会先删除已安装目录再安装，跳过才能用上恢复结果），未命中或没有该缓存步骤时照常安装。
 
@@ -162,7 +162,7 @@ Native SDK binding 的定向入口为 `zig build test-sdk-consumption`，复用�
 
 AgentCore runtime assets 的验证必须覆盖 manifest declaration、执行文件和许可证缺失/篡改、构建和 runtime package 部署，以及不依赖开发机外部 rg 的真实 Glob/Grep。source-free probe 显式绑定候选 bundle 自带的 rg；桌面 vertical 验证 Host 同目录部署，不能让环境中的 rg 掩盖漏包。
 
-各平台的依赖身份以根 `package-lock.json` 为准，ABI 接受语义见 [AgentCore ABI v1 合同](agentcore-abi-v1.md)。更新 Core 后须以新安装的包重新运行相关探针和目标平台 vertical，记录实际版本；各目标的证据独立取得。
+各平台的依赖身份以根 `package-lock.json` 为准，怎么锁定和升级见 [AgentCore 集成契约](agentcore-integration.md#14-版本安装与升级)。更新 Core 后须以新安装的包重新运行相关探针和目标平台 vertical，记录实际版本；各目标的证据独立取得。
 
 当前 AgentCore 系统时钟异常路径尚未完整满足“读取失败时明确报告日期未知”：POSIX 时钟读取失败可能以零 Unix time 继续生成日期。该上游缺口暂不阻塞 Core 日期上下文消费，不通过 Host 时钟、日期 fallback 或平行注入补齐；修复与异常路径回归归 AgentCore 发布方，正常请求、恢复和 Host 传参验证仍必须通过。
 
