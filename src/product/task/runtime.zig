@@ -8775,7 +8775,7 @@ pub fn hasWaitingInputs(task: *const task_state.Task) bool {
 
 /// A message the user inserted into this Run that has not joined it yet:
 /// it may still change what the Run does. A message queued for the next Run
-/// does not (docs/product-architecture.md §2.2).
+/// does not (docs/product-architecture.md §3).
 pub fn hasInsertingInputs(task: *const task_state.Task, run_id: u64) bool {
     for (task.input_submissions.items) |record| if (record.state == .waiting and record.delivery.insertsInto(run_id)) return true;
     return false;

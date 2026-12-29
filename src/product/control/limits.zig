@@ -1,7 +1,7 @@
 //! Product Control's limits: what each collection may hold, the durable
 //! budgets a Session opens with, what restore admits, and the internal
 //! snapshot's byte budget built from them
-//! (docs/product-architecture.md §2.2). Moved out of runtime.zig unchanged.
+//! (docs/product-architecture.md §1.2). Moved out of runtime.zig unchanged.
 
 const std = @import("std");
 const builtin = @import("builtin");
