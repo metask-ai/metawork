@@ -3017,6 +3017,47 @@ test "every position recorded before checkpoints counted their messages is dropp
     try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{alone}));
 }
 
+test "a goal's round keeps the message it works for, and rows from before there were goals read as they did" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    var state = try history.fixture(a);
+    const runs = try a.alloc(history.wire.RunWire, 2);
+    for (runs, 0..) |*run, index| {
+        run.* = state.tasks[0].runs[0];
+        run.id += index;
+        run.generation += index;
+        run.input = .{ .kind = "text", .text = "/goal Sum up", .skill_id = null, .catalog_revision = null, .invocation_name = null, .display_name = null, .argument_values = null, .redacted = false };
+    }
+    runs[1].submission = null;
+    runs[1].tools = &.{};
+    runs[1].file_changes = &.{};
+    runs[1].additional_inputs = &.{};
+    runs[1].input.kind = "goal";
+    runs[1].input.text = null;
+    runs[1].input.goal_run_id = runs[0].id;
+    state.tasks[0].next_run_generation += 1;
+    state.tasks[0].runs = runs;
+    state.tasks[0].checkpoint.?.session.last_run_id = runs[1].id;
+    {
+        const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer db.destroy() catch unreachable;
+        var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+        defer repo.deinit();
+        var tx = try repo.prepare(state, .{}, @splat(1));
+        defer tx.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+        const older: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET input_json=json_remove(input_json,'$.goal_run_id') WHERE json_extract(input_json,'$.kind')='text'" } };
+        try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{older}));
+    }
+    const again = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer again.destroy() catch unreachable;
+    try expectSame(a, again.capability(), state);
+}
+
 test "a checkpoint written before its Conversation was measured has no size, and one written since keeps it whole" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();

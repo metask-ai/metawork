@@ -513,7 +513,7 @@ pub fn compileSkillInput(input: RunInput, selection: ?task_state.SkillSelection,
     if (!skill.enabled) return error.SkillUnavailable;
     const selection_revision = current.selection_revision orelse return error.CatalogUnavailable;
     return switch (input) {
-        .text, .quoted, .retry => unreachable,
+        .text, .quoted, .retry, .goal => unreachable,
         .skill => |value| {
             if (!std.mem.eql(u8, &intent.argument_shape, &product_skill.catalog.argumentShape(skill)))
                 return error.InvalidSkillArguments;
@@ -570,6 +570,7 @@ pub fn checkInputBudget(sink: ?log.Sink, task_id: u64, run_id: ?u64, input: agen
         .recovery => |recovery| recovery.text.len + recovery.note.len + agent.recovery_note_label.len,
         // Nothing is sent: the Conversation already holds the turn.
         .continue_history => 0,
+        .goal => |objective| objective.len,
         .skill => |skill| blk: {
             var size: u64 = skill.skill_id.len + skill.catalog_revision.len;
             for (skill.argument_values) |arg| size += arg.len;
@@ -614,6 +615,7 @@ pub fn validateRunInput(
 ) RunError!agent.RunInput {
     return switch (input) {
         .retry => .continue_history,
+        .goal => |objective| .{ .goal = objective },
         .text => |value| .{ .text = value },
         .quoted => |messages| .{ .text = try task_state.quote.render(arena, messages) },
         .multimodal => |multimodal| blk: {
@@ -728,6 +730,7 @@ pub fn copyRunInput(
 ) RunError!task_state.RunInputRecord {
     return switch (input) {
         .retry => .retry,
+        .goal => .{ .goal = .{ .run_id = (task.goal orelse return error.InvalidInput).run_id } },
         .text => |value| blk: {
             if (value.len > effects.limits.max_user_message_bytes)
                 return error.ProjectionCapacity;

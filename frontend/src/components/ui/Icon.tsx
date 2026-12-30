@@ -65,6 +65,7 @@ import {
   SquareArrowUp,
   SquarePen,
   Sunrise,
+  Target,
   Terminal,
   TriangleAlert,
   Trash2,
@@ -150,6 +151,7 @@ type IconName =
   | "play"
   | "pause"
   | "radar"
+  | "goal"
   | "sunrise"
   | "report";
 
@@ -230,6 +232,7 @@ const icons: Record<IconName, LucideIcon> = {
   play: Play,
   pause: Pause,
   radar: Radar,
+  goal: Target,
   sunrise: Sunrise,
   report: MessageSquareWarning,
 };

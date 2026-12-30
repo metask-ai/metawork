@@ -1101,7 +1101,13 @@ export type RunInputView =
   | {
       /** The Run sent a failed turn's request again: it holds no message. */
       kind: "retry";
+    }
+  | {
+      /** The Run went on toward the Task's goal by itself: nor does this. */
+      kind: "goal";
     };
+/** An input the user sent. */
+export type SentInputView = Exclude<RunInputView, { kind: "goal" }>;
 export type RunInputSkillView = {
   skillId: string;
   catalogRevision: string;
@@ -1930,7 +1936,7 @@ export type InputSubmission = {
 export type WaitingInputView = {
   inputSize?: InputSizeLimit;
   submission: InputSubmission;
-  input: RunInputView;
+  input: SentInputView;
   state: "waiting" | "failed" | "cancelled" | "interrupted";
   reason: SendInputReason | null;
   /** Non-null while the message is in the queue, which an edit never is. */
@@ -1975,6 +1981,25 @@ export const taskActionBlockers = [
   "unavailable",
 ] as const;
 export type TaskActionBlocker = (typeof taskActionBlockers)[number];
+
+export const goalStops = [
+  "no_action",
+  "limit",
+  "unfinished",
+  "pending",
+  "paused",
+] as const;
+
+/** What the Task works toward by itself, until the app closes. */
+export type TaskGoalView = {
+  objective: string;
+  /** Rounds that began by themselves since the user last said to go on. */
+  rounds: number;
+  maxRounds: number;
+  /** Why it goes on no further; null while it does. */
+  stopped: (typeof goalStops)[number] | null;
+  resumable: boolean;
+};
 
 export const modelInputBlockers = [
   "binding_unavailable",
@@ -2206,6 +2231,7 @@ export type TaskView = {
     reason: SendInputReason | null;
   };
   inputSubmissions: WaitingInputView[];
+  goal?: TaskGoalView;
   approvalMode: ApprovalMode;
   approvalRevision: string;
   availableApprovalModes: ApprovalMode[];

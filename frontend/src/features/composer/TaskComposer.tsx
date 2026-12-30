@@ -24,6 +24,7 @@ import type { ComposerDrafts } from "./hooks/drafts.ts";
 import { useModelMenu } from "./hooks/model-menu.ts";
 import type { MembershipPage, ModelMenuActions } from "./ModelSelector.tsx";
 import { automaticWorkspaceOptionId } from "./WorkspaceContextSelector.tsx";
+import { GoalLine } from "./GoalLine.tsx";
 import { MessageQueue } from "./MessageQueue.tsx";
 import {
   firstInsertableQueuedMessage,
@@ -188,6 +189,7 @@ export function TaskComposer({
     setDraftWorkspaceById,
     refreshComposerSkillCatalog,
     runSlashCommand,
+    controlGoal,
     fileReferenceAllowed,
     chooseConversationFile,
     slashCommands,
@@ -268,6 +270,7 @@ export function TaskComposer({
   const membershipFeedback = statuses.entries["account:membership:model-menu"];
   const queued =
     activeTask && !newTaskDraftActive ? queuedMessages(activeTask) : [];
+  const shownGoal = (!newTaskDraftActive && activeTask?.goal) || null;
   const nextInsertableQueued = firstInsertableQueuedMessage(queued);
   const queueShortcutEnabled =
     !composerLocked && !(appMutationDisabled || workspaceChoosing);
@@ -561,21 +564,32 @@ export function TaskComposer({
             : null
         }
         stopDisabled={submission.stopDisabled}
+        goal={shownGoal}
+        onGoalControl={controlGoal}
         queue={
-          <MessageQueue
-            messages={queued}
-            sending={submission.queued}
-            draft={currentComposerDraft}
-            draftOf={queuedMessageDraft}
-            shortcutEnabled={queueShortcutEnabled}
-            historyUnconfirmed={
-              snapshot.capabilities.taskHistoryPersistenceHealth ===
-              "outcome_unknown"
-            }
-            onAction={(message, action) => {
-              if (activeTask) void queueAction(activeTask, message, action);
-            }}
-          />
+          <>
+            {shownGoal && (
+              <GoalLine
+                goal={shownGoal}
+                disabled={bridgeUnavailable || composerLocked}
+                onControl={controlGoal}
+              />
+            )}
+            <MessageQueue
+              messages={queued}
+              sending={submission.queued}
+              draft={currentComposerDraft}
+              draftOf={queuedMessageDraft}
+              shortcutEnabled={queueShortcutEnabled}
+              historyUnconfirmed={
+                snapshot.capabilities.taskHistoryPersistenceHealth ===
+                "outcome_unknown"
+              }
+              onAction={(message, action) => {
+                if (activeTask) void queueAction(activeTask, message, action);
+              }}
+            />
+          </>
         }
         queueing={Boolean(
           activeTask && !newTaskDraftActive && taskOperationInFlight,

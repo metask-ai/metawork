@@ -1517,7 +1517,7 @@ export const enUS = {
   "queue.insert_blocker.not_waiting": "This message is no longer queued",
   "queue.insert_blocker.rewind": "An edited message cannot be inserted",
   "queue.insert_blocker.unsupported_input":
-    "Messages with attachments or a skill go with the next run",
+    "Messages with attachments, a skill or a goal go with the next run",
   "queue.insert_blocker.no_run":
     "No run is in progress; this message starts the next one",
   "queue.insert_blocker.skill_run": "A skill is running and takes no messages",
@@ -1905,6 +1905,34 @@ export const enUS = {
   "slash.command.compact": "Compact context",
   "slash.command.compact_help":
     "Compact this task's conversation without starting a new Run.",
+  "slash.command.goal": "Set a goal",
+  "slash.command.goal_help":
+    "Describe the result you want. The AI keeps going, up to 10 more rounds.",
+  "goal.label": "Goal",
+  "goal.round": "Continuing toward the goal",
+  "goal.progress": "Continued {rounds}/{max}",
+  "goal.resume": "Continue goal",
+  "goal.end": "End goal",
+  "goal.stopped.no_action":
+    "This round took no action. It may be done, or waiting for your answer.",
+  "goal.stopped.limit": "Continued 10 times, the limit for one go.",
+  "goal.stopped.unfinished":
+    "The last round didn't finish, or you declined a step, so it didn't continue.",
+  "goal.stopped.pending":
+    "A video, background command or download is still pending, so it didn't continue.",
+  "goal.stopped.paused": "Paused.",
+  "goal.note.empty": "Write the goal after /goal, then send.",
+  "goal.note.too_long":
+    "A goal can have up to 4,000 characters. Make it shorter.",
+  "goal.note.unsupported":
+    'MetaWork doesn\'t support this yet. Use "/goal" and your goal to set one, /goal stop to end it, or /goal resume to continue.',
+  "goal.note.none": "There's no goal right now.",
+  "goal.note.active": "The goal is already in progress.",
+  "goal.note.busy":
+    "Something is still in progress. Continue the goal once it ends.",
+  "goal.note.unfinished":
+    'The last round didn\'t finish. Use "Retry" or "Continue" below it first.',
+  "goal.note.failed": "That didn't work. Try again.",
   "slash.catalog_refresh_failed": "The Skill catalog could not be refreshed.",
   "tool.input": "Input",
   "tool.progress": "Progress",

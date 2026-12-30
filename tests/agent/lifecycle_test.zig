@@ -632,6 +632,37 @@ test "only a continue Core refused before admission leaves its Session usable af
     }
 }
 
+test "a goal is given to Core before its Run is asked for, and one Core does not take asks for none" {
+    for ([_]struct { status: u32, usable: bool }{
+        .{ .status = wire.STATUS_OK, .usable = true },
+        .{ .status = wire.STATUS_RESOURCE_LIMIT, .usable = true },
+        .{ .status = wire.STATUS_BUSY, .usable = true },
+        .{ .status = wire.STATUS_INVALID_STATE, .usable = false },
+    }) |case| {
+        fake_core.reset();
+        const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
+        defer {
+            runtime.shutdown() catch unreachable;
+            runtime.deinit();
+        }
+        const session = try openSession(runtime);
+        fake_core.goal_status = case.status;
+        const id = try session.prepareRun(.{ .goal = "Sum up every file" });
+        var run = try session.beginRun(id);
+        var terminal = run.execute();
+        run.deinit();
+        defer terminal.deinit();
+        const taken = case.status == wire.STATUS_OK;
+        try std.testing.expectEqual(@intFromBool(taken), fake_core.goal_runs);
+        try std.testing.expectEqualStrings(if (taken) "Sum up every file" else "", fake_core.goal);
+        try std.testing.expectEqual(if (taken) null else @as(?lifecycle.TerminalFailure, .abi_status), terminal.failure);
+        // Nothing of it is in the Conversation, so nothing is there to take up.
+        try std.testing.expectEqual(!taken and case.usable, terminal.refused_before_admission);
+        try std.testing.expectEqual(if (case.usable) lifecycle.SessionDisposition.reusable else .poisoned, terminal.session_disposition_at_completion);
+        try session.close(.session_close);
+    }
+}
+
 test "Stop and close deliver once at admission after stale or preflight refusal" {
     const Work = struct {
         session: *lifecycle.Session,

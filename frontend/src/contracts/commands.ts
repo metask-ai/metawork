@@ -149,6 +149,7 @@ export const commands = {
   recoverRun: "metawork.tasks.recover",
   restartExecution: "metawork.execution.restart",
   stop: "metawork.tasks.stop",
+  controlGoal: "metawork.tasks.controlGoal",
   setApprovalMode: "metawork.tasks.setApprovalMode",
   selectTaskModel: "metawork.tasks.selectModel",
   setTaskReasoningEffort: "metawork.tasks.setReasoningEffort",

@@ -672,6 +672,11 @@ pub const FakeCore = struct {
     selected_skill_block_storage: [512]u8 = undefined,
     /// Runs admitted with `RUN_INPUT_CONTINUE_HISTORY` (#701).
     continue_history_runs: usize = 0,
+    /// What a goal is answered with, and the last one that was taken.
+    goal_status: u32 = wire.STATUS_OK,
+    goal_storage: [256]u8 = undefined,
+    goal: []const u8 = "",
+    goal_runs: usize = 0,
     /// The next Run is refused with this status before it is admitted, as
     /// real Core refuses one it cannot take: no event, its id unused and the
     /// Conversation as it was.
@@ -2913,7 +2918,7 @@ pub fn sessionRunInput(
                 );
             fake_core.unlock();
         },
-        wire.RUN_INPUT_CONTINUE_HISTORY => if (typed_input.text.len != 0 or typed_input.skill_id.len != 0 or
+        wire.RUN_INPUT_CONTINUE_HISTORY, wire.RUN_INPUT_GOAL_CONTINUATION => if (typed_input.text.len != 0 or typed_input.skill_id.len != 0 or
             typed_input.catalog_revision.len != 0 or typed_input.arguments_json.len != 0 or
             typed_input.parts != null or typed_input.part_count != 0)
         {
@@ -2928,6 +2933,7 @@ pub fn sessionRunInput(
     const continues_history = typed_input.kind_code == wire.RUN_INPUT_CONTINUE_HISTORY;
     fake_core.lock();
     fake_core.run_calls += 1;
+    if (typed_input.kind_code == wire.RUN_INPUT_GOAL_CONTINUATION) fake_core.goal_runs += 1;
     const refusal = fake_core.refuse_next_run_before_admission;
     fake_core.refuse_next_run_before_admission = null;
     const rejected_credential = fake_core.rejected_credential_digest;
@@ -3761,8 +3767,19 @@ fn unopenedSessionJson(_: ?*wire.SessionHandle, _: ?*wire.OwnedBytesV1, _: ?*wir
     @panic("MetaWork must not call Goal or Team entries");
 }
 
-fn unopenedGoalSet(_: ?*wire.SessionHandle, _: ?*const wire.GoalSetV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
-    @panic("MetaWork must not set a Goal");
+fn goalSet(_: ?*wire.SessionHandle, request: ?*const wire.GoalSetV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    const goal = request.?;
+    if (goal.struct_size != @sizeOf(wire.GoalSetV1) or goal.token_budget != 0) return wire.STATUS_INVALID_ARGUMENT;
+    fake_core.lock();
+    defer fake_core.unlock();
+    if (fake_core.goal_status != wire.STATUS_OK) {
+        diagnostic(out_error);
+        return fake_core.goal_status;
+    }
+    const objective = sdk.borrowedBytes(goal.objective) catch return wire.STATUS_INVALID_ARGUMENT;
+    @memcpy(fake_core.goal_storage[0..objective.len], objective);
+    fake_core.goal = fake_core.goal_storage[0..objective.len];
+    return wire.STATUS_OK;
 }
 
 fn unopenedGoalUpdate(_: ?*wire.SessionHandle, _: ?*const wire.GoalUpdateV1, _: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -3777,7 +3794,7 @@ const fake_goal_api = wire.GoalApiV1{
     .struct_size = @sizeOf(wire.GoalApiV1),
     .reserved0 = 0,
     .get = unopenedSessionJson,
-    .set = unopenedGoalSet,
+    .set = goalSet,
     .update = unopenedGoalUpdate,
     .clear = unopenedGoalClear,
 };

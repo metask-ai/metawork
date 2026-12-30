@@ -386,6 +386,20 @@ pub fn build(b: *std.Build) void {
     const model_retry_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-model-retry", .root_module = model_retry_cases }));
     b.step("test-model-retry", "Run canonical Core and Product retry of a failed model request against a local provider").dependOn(&model_retry_tests.step);
     artifacts.tests.step.dependOn(&model_retry_tests.step);
+    const goal_options = b.addOptions();
+    goal_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the goal provider fixture"));
+    goal_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/goal_provider.mjs"));
+    const goal_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/goal_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    goal_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    goal_cases.addOptions("goal_options", goal_options);
+    const goal_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-goal", .root_module = goal_cases }));
+    b.step("test-goal", "Run a goal and what ends it over canonical Core and Product against a local provider").dependOn(&goal_tests.step);
+    artifacts.tests.step.dependOn(&goal_tests.step);
     const edit_after_restore_options = b.addOptions();
     edit_after_restore_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the edit after restore provider fixture"));
     edit_after_restore_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/edit_after_restore_provider.mjs"));
@@ -4008,6 +4022,7 @@ fn wireAgentCore(
     product_control_contract_fixture.addOption([]const u8, "renamed_outputs", @embedFile("frontend/src/contracts/__fixtures__/renamed-outputs.fixture"));
     product_control_contract_fixture.addOption([]const u8, "history_unconfirmed", @embedFile("frontend/src/contracts/__fixtures__/history-unconfirmed.fixture"));
     product_control_contract_fixture.addOption([]const u8, "refused_meanwhile", @embedFile("frontend/src/contracts/__fixtures__/refused-meanwhile.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "task_goal", @embedFile("frontend/src/contracts/__fixtures__/task-goal.fixture"));
     product_control_contract_fixture.addOption([]const u8, "messages_returned", @embedFile("frontend/src/contracts/__fixtures__/messages-returned.fixture"));
     product_control_contract_fixture.addOption([]const u8, "shared_folder", @embedFile("frontend/src/contracts/__fixtures__/shared-folder.fixture"));
     product_control_contract_fixture.addOption([]const u8, "product_view", @embedFile("frontend/src/contracts/__fixtures__/product-view.fixture"));

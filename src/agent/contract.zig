@@ -215,6 +215,7 @@ pub const Status = sdk.Status;
 pub const StopReason = sdk.StopReason;
 pub const TerminalReceipts = control.TerminalReceipts;
 pub const TerminalResult = control.TerminalResult;
+pub const BackgroundCommands = control.BackgroundCommands;
 pub const TerminationSignal = control.TerminationSignal;
 pub const TerminationRequestResult = control.TerminationRequestResult;
 pub const core_manifest_sha256 = core_identity.manifest_sha256;

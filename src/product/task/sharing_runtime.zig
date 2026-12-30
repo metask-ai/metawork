@@ -8,6 +8,7 @@ const agent = @import("metawork_agent_contract");
 const task_state = @import("product_task_state");
 const task_policy = @import("product_task_policy");
 const input_queue = @import("input_queue.zig");
+const goal = @import("goal.zig");
 const recovery_job = @import("product_task_recovery_job");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -413,6 +414,10 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
         try binding.setOwn(allocator, turns.content_id.slice(), result.own_count, turns.last_digest);
     if (result.drop_segments) task.durable.foreign_segments.clearRetainingCapacity();
     task.durable.foreign_segments.appendSliceAssumeCapacity(result.segments);
+    // Others went on from here, or back: the user looks at that first.
+    if (result.drop_segments or for (result.segments) |segment| {
+        if (segment.kind != .interrupted_run) break true;
+    } else false) _ = goal.stop(self, task, .paused);
     for (result.marks) |mark| if (task_state.findRun(task.durable.runs, mark.run)) |run| {
         run.shared_copy = mark.copy;
         run.noteProjectionChange();
@@ -429,7 +434,8 @@ fn inputDigest(run: *const task_state.RunRecord) ?[32]u8 {
     return switch (run.input) {
         .text => |text| if (text.redacted or text.quotes.len != 0) null else agent.saved_session.textInputDigest(text.value),
         .multimodal => |media| if (media.redacted or media.quotes.len != 0 or media.skill != null or hasFile(media.attachments)) null else agent.saved_session.textInputDigest(media.text orelse ""),
-        .retry, .skill => null,
+        // AgentCore writes a goal's round itself: that one is known by its place.
+        .retry, .goal, .skill => null,
     };
 }
 

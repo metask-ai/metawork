@@ -104,6 +104,7 @@ import {
   insertNotices,
   withdrawInputReasons,
   stopInputReasons,
+  goalStops,
   deleteInputReasons,
   executionRestartOutcomes,
   type DeleteInputResult,
@@ -111,6 +112,8 @@ import {
   type SendInputResult,
   type InputSubmission,
   type WaitingInputView,
+  type SentInputView,
+  type TaskGoalView,
   type WaitingInputQueue,
   type InsertInputResult,
   type InterruptInputResult,
@@ -717,6 +720,11 @@ function nullableEnum<const T extends readonly string[]>(
 ): T[number] | null {
   return value === null ? null : enumValue(value, path, values);
 }
+/** A goal's round is never told before its Run. */
+function decodeSentInput(value: unknown, path: string): SentInputView {
+  const input = decodeRunInput(value, path);
+  return input.kind === "goal" ? fail(path, "unexpected goal round") : input;
+}
 function decodeRunInput(value: unknown, path: string): RunInputView {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     fail(path, "expected object");
@@ -725,8 +733,9 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
     "skill",
     "multimodal",
     "retry",
+    "goal",
   ] as const);
-  if (kind === "retry") {
+  if (kind === "retry" || kind === "goal") {
     object(value, path, ["kind"]);
     return { kind };
   }
@@ -5593,6 +5602,22 @@ function decodeTaskSharingRow(value: unknown, path: string): TaskSharingRow {
     product: enumValue(item.product, `${path}.product`, sharedProducts),
   };
 }
+function decodeTaskGoal(value: unknown, path: string): TaskGoalView {
+  const item = object(value, path, [
+    "objective",
+    "rounds",
+    "maxRounds",
+    "stopped",
+    "resumable",
+  ]);
+  return {
+    objective: stringValue(item.objective, `${path}.objective`),
+    rounds: countValue(item.rounds, `${path}.rounds`),
+    maxRounds: countValue(item.maxRounds, `${path}.maxRounds`),
+    stopped: nullableEnum(item.stopped, `${path}.stopped`, goalStops),
+    resumable: booleanValue(item.resumable, `${path}.resumable`),
+  };
+}
 function decodeTask(
   value: unknown,
   path: string,
@@ -5613,6 +5638,7 @@ function decodeTask(
     ...(Object.hasOwn(record(value, path), "sessionCloseRetryAvailable")
       ? ["sessionCloseRetryAvailable"]
       : []),
+    ...(Object.hasOwn(record(value, path), "goal") ? ["goal"] : []),
     ...(Object.hasOwn(record(value, path), "modelInputBlocker")
       ? ["modelInputBlocker"]
       : []),
@@ -6091,7 +6117,7 @@ function decodeTask(
           ? { retryAvailable: true as const }
           : {}),
         submission: decodeInputSubmission(entry.submission, `${p}.submission`),
-        input: decodeRunInput(entry.input, `${p}.input`),
+        input: decodeSentInput(entry.input, `${p}.input`),
         state,
         reason,
         queue: decodeWaitingInputQueue(entry.queue, `${p}.queue`, state),
@@ -6245,6 +6271,9 @@ function decodeTask(
     inputReady: booleanValue(item.inputReady, `${path}.inputReady`),
     ...(item.sessionCloseRetryAvailable === true
       ? { sessionCloseRetryAvailable: true as const }
+      : {}),
+    ...(Object.hasOwn(item, "goal")
+      ? { goal: decodeTaskGoal(item.goal, `${path}.goal`) }
       : {}),
     ...(Object.hasOwn(item, "modelInputBlocker")
       ? {

@@ -3027,6 +3027,39 @@ test("a retry's Run says only that it is one, and its manifest excerpt is empty"
   assert.equal(decodeAppSnapshot(view).taskPage.runManifest[0].excerpt, "");
 });
 
+test("a goal is what the Host tells of it, and its rounds are Runs without a message", () => {
+  const goals = hostFixture("task-goal");
+  const value = endedFixture("failed", terminal("failed", "agent_failure"));
+  const task = value.tasks[0];
+  assert.equal("goal" in decodeAppSnapshot(value).tasks[0], false);
+  for (const goal of goals) {
+    task.goal = goal;
+    assert.deepEqual(decodeAppSnapshot(value).tasks[0].goal, goal);
+  }
+  for (const wrong of [
+    null,
+    { ...goals[0], stopped: "done" },
+    { ...goals[0], runId: "1" },
+    { ...goals[0], rounds: -1 },
+  ]) {
+    task.goal = wrong;
+    assert.throws(() => decodeAppSnapshot(value));
+  }
+  delete task.goal;
+  task.runs[0].input = { kind: "goal" };
+  assert.deepEqual(decodeAppSnapshot(value).tasks[0].runs[0].input, {
+    kind: "goal",
+  });
+  task.runs[0].input = { kind: "goal", text: "" };
+  assert.throws(() => decodeAppSnapshot(value), /input: expected keys/);
+  // One that waits is nobody's message, and is never told.
+  task.runs[0].input = { kind: "retry" };
+  task.inputSubmissions = hostFixture("messages-returned").slice(0, 1);
+  decodeAppSnapshot(value);
+  task.inputSubmissions[0].input = { kind: "goal" };
+  assert.throws(() => decodeAppSnapshot(value), /unexpected goal round/);
+});
+
 test("a Run's recovery is the Host's offer to retry or continue, or why a lost turn cannot be, and only for an ended turn", () => {
   const value = endedFixture("interrupted", {
     ...terminal("interrupted", "session_close"),

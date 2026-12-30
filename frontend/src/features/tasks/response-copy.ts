@@ -33,6 +33,7 @@ export function runInputClipboardText(input: RunInputView): string {
         .filter(Boolean)
         .join(" ");
     case "retry":
+    case "goal":
       return "";
   }
 }

@@ -933,10 +933,22 @@ fn writeReviewIntent(runs: []const ?task_state.RunRecord, run: *const task_state
     try writer.writeAll(try reviewIntent(request.words(), &root_buffer));
     try room.write(request.words().quoted(), writer);
     var quotes = request.words().quoted().len;
-    const earlier = request.turns();
-    for (earlier[0 .. earlier.len - 1]) |turn| {
-        const adopted = task_policy.adoptedInputs(turn) catch return error.ReviewIntentUnavailable;
-        for (adopted.items()) |record| quotes += try writeAddedInstruction(record, room, writer);
+    if (goalMessage(&request)) |first| {
+        // What the user said since the goal was set, in order, as far as it
+        // still counts. What AgentCore writes for a round is none of it.
+        for (runs) |*entry| if (entry.*) |*turn| {
+            if (turn.id >= run.id or !inGoalIntent(first, turn)) continue;
+            if (turn != first and turn.input.isMessage()) {
+                try writer.writeAll(added_instruction);
+                try writer.writeAll(try reviewIntent(&turn.input, &root_buffer));
+                try room.write(turn.input.quoted(), writer);
+                quotes += turn.input.quoted().len;
+            }
+            quotes += try writeAdopted(turn, room, writer);
+        };
+    } else {
+        const earlier = request.turns();
+        for (earlier[0 .. earlier.len - 1]) |turn| quotes += try writeAdopted(turn, room, writer);
     }
     for (1..@as(usize, adopted_count) + 1) |sequence| {
         const record = for (run.additional_inputs) |*entry| {
@@ -948,16 +960,40 @@ fn writeReviewIntent(runs: []const ?task_state.RunRecord, run: *const task_state
     return quotes;
 }
 
+/// The Run of the message that set the goal `request` works on, if it does.
+fn goalMessage(request: *const task_policy.RequestTurns) ?*const task_state.RunRecord {
+    const turns = request.turns();
+    return if (turns.len > 1 and turns[1].input == .goal) turns[0] else null;
+}
+
+/// Whether what the user said for `turn` is part of the intent of a goal set
+/// by `first`. A message that was replaced, that the model never had, or that
+/// left the shared conversation is not.
+fn inGoalIntent(first: *const task_state.RunRecord, turn: *const task_state.RunRecord) bool {
+    if (turn == first) return true;
+    return turn.id > first.id and turn.superseded_by_run_id == null and task_policy.turnTakenIn(turn) and
+        turn.shared_copy != .rewound and turn.shared_copy != .left_out;
+}
+
+fn writeAdopted(turn: *const task_state.RunRecord, room: *quote.ReviewRoom, writer: *std.Io.Writer) !usize {
+    const adopted = task_policy.adoptedInputs(turn) catch return error.ReviewIntentUnavailable;
+    var quotes: usize = 0;
+    for (adopted.items()) |record| quotes += try writeAddedInstruction(record, room, writer);
+    return quotes;
+}
+
+const added_instruction = "\n\n[Additional user instruction]\n";
+
 fn writeAddedInstruction(record: *const task_state.AdditionalInput, room: *quote.ReviewRoom, writer: *std.Io.Writer) !usize {
-    try writer.writeAll("\n\n[Additional user instruction]\n");
+    try writer.writeAll(added_instruction);
     try writer.writeAll(record.text);
     try room.write(record.quotes, writer);
     return record.quotes.len;
 }
 
 pub fn historicalReviewMessageCount(run: *const task_state.RunRecord) usize {
-    // A retry has no message of its own.
-    var count: usize = @intFromBool(run.input != .retry);
+    // A retry or a goal's round has no message of its own.
+    var count: usize = @intFromBool(run.input.isMessage());
     for (run.additional_inputs) |entry| if (entry) |record| {
         if (record.state == .adopted) count += 1;
     };
@@ -985,7 +1021,7 @@ pub fn writeReviewHistoryGroup(writer: *std.Io.Writer, run: *const task_state.Ru
     defer std.crypto.secureZero(u8, &root_buffer);
     try writer.print("{{\"run_id\":\"{d}\",\"messages\":[", .{run.id});
     var separated = false;
-    if (run.input != .retry) {
+    if (run.input.isMessage()) {
         try writeHistoricalReviewMessage(writer, text, try reviewIntent(&run.input, &root_buffer), run.input.quoted(), secrets);
         separated = true;
     }
@@ -1029,13 +1065,17 @@ fn mayHoldUnseenMessages(task: *const task_state.Task) bool {
 /// out of it.
 pub fn appendReviewHistory(task: *const task_state.Task, current_id: u64, text: TextProjection, secrets: []const []const u8, writer: *std.Io.Writer, input: *permission_review.Input) !void {
     const runs = task.durable.runs;
+    // From the message that set a goal on, the intent has all that counts:
+    // what it left out is no authorization here either.
+    const request = if (task_state.findRunConst(runs, current_id)) |run| task_policy.requestTurns(runs, run) else null;
+    const goal = if (request) |*value| goalMessage(value) else null;
     var current: ?usize = null;
     for (runs, 0..) |*entry, index| if (entry.*) |*run| {
         if (run.id == current_id) {
             current = index;
             break;
         }
-        if (!task_policy.runProjected(task, run)) continue;
+        if (!task_policy.runProjected(task, run) or toldByGoal(goal, run)) continue;
         input.omitted_user_messages += historicalReviewMessageCount(run);
     };
     var index = current orelse return error.ReviewIntentUnavailable;
@@ -1049,7 +1089,7 @@ pub fn appendReviewHistory(task: *const task_state.Task, current_id: u64, text: 
     while (index > 0) {
         index -= 1;
         const run = if (runs[index]) |*value| value else continue;
-        if (historicalReviewMessageCount(run) == 0 or !task_policy.runProjected(task, run)) continue;
+        if (historicalReviewMessageCount(run) == 0 or !task_policy.runProjected(task, run) or toldByGoal(goal, run)) continue;
         const selected = history_buffer.len - start;
         const separator: usize = if (selected > 0) 1 else 0;
         if (selected + separator + 2 >= capacity) break;
@@ -1074,13 +1114,17 @@ pub fn appendReviewHistory(task: *const task_state.Task, current_id: u64, text: 
     input.user_history_json = writer.buffer[begin..writer.end];
 }
 
+fn toldByGoal(goal: ?*const task_state.RunRecord, run: *const task_state.RunRecord) bool {
+    return if (goal) |first| run.id >= first.id else false;
+}
+
 /// Only explicit user-selected input metadata is included. Skill instructions,
 /// attachment contents, quotes and Tool output do not become authorization
 /// evidence.
 pub fn reviewIntent(input: *const task_state.RunInputRecord, buffer: []u8) ![]const u8 {
     var writer = std.Io.Writer.fixed(buffer);
     switch (input.*) {
-        .retry => return error.ReviewIntentUnavailable,
+        .retry, .goal => return error.ReviewIntentUnavailable,
         .text => |value| return value.value,
         .skill => |value| std.json.Stringify.value(.{
             .kind = "explicit_skill_selection",
@@ -1543,8 +1587,8 @@ pub const UserHosts = struct {
             const run = if (entry.*) |*value| value else continue;
             if (!task_policy.runProjected(task, run)) continue;
             switch (run.input) {
-                // The Run it retries is read for itself.
-                .retry => {},
+                // The Run it retries, or whose goal it works on, is read for itself.
+                .retry, .goal => {},
                 .text => |text| self.scan(text.value),
                 .multimodal => |multimodal| if (multimodal.text) |text| self.scan(text),
                 .skill => |skill| for (skill.argument_values) |value| self.scan(value),

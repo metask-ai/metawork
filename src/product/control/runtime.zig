@@ -5590,6 +5590,8 @@ pub const Runtime = struct {
         _ = self.syncLifecycleFacts();
         const outcome = self.task_runtime.stopQueuedInput(task_id, operation_id);
         if (outcome != .stopped) return outcome;
+        // A goal that waited for the message goes on.
+        _ = self.change_notifier.notify();
         if (!self.turn_start_closed) self.turn_start_reads.cancelInput(task_id, operation_id);
         self.rearmTurnStartTimerNoFail();
         self.reapTaskInputResources();
@@ -5606,6 +5608,8 @@ pub const Runtime = struct {
         _ = self.syncLifecycleFacts();
         const outcome = self.task_runtime.withdrawInput(task_id, operation_id, self.taskRuntimeReleaseEffects());
         if (outcome != .withdrawn) return outcome;
+        // A goal that waited for the message goes on.
+        _ = self.change_notifier.notify();
         if (!self.turn_start_closed) self.turn_start_reads.cancelInput(task_id, operation_id);
         self.rearmTurnStartTimerNoFail();
         self.reapTaskInputResources();
@@ -5714,7 +5718,7 @@ pub const Runtime = struct {
     fn retainedTaskInput(input: task_runtime.RunInput, ids: *[product_attachment.max_files_per_message]u64) TaskRunInput {
         return switch (input) {
             // No copy of a recovery is kept to resend (`retainRetryInput`).
-            .retry => unreachable,
+            .retry, .goal => unreachable,
             .text => |value| .{ .text = value },
             .quoted => |messages| .{ .quoted = messages },
             .skill => |skill| .{ .skill = .{
@@ -5955,6 +5959,18 @@ pub const Runtime = struct {
             staged.external.accept();
         }
         if (original) |id| self.task_runtime.finishRetrySubmission(task_id, id, submission);
+    }
+
+    /// The user goes on with a goal that stopped, or ends it. False when that
+    /// is not offered now, and then nothing changed.
+    // guard: reentry-root
+    pub fn controlTaskGoal(self: *Runtime, task_id: u64, action: task_runtime.Runtime.GoalAction) bool {
+        _ = self.syncLifecycleFacts();
+        if (self.shutting_down or !self.task_runtime.goalCommand(task_id, action, self.run_clock.nowUnixMs())) return false;
+        self.advanceTaskInputs();
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+        return true;
     }
 
     /// Every queued message stays in the record as stopped, each with its one
@@ -33141,6 +33157,47 @@ test "Product view queued recovery failure preserves the shared Session blocker 
     try std.testing.expectEqualStrings(wanted, writer.buffered());
     try std.testing.expectEqual(.session_releasing, task_policy_testing.refusalReason(error.SessionReleasing));
     try std.testing.expectEqual(.session_capacity, task_policy_testing.refusalReason(error.SessionCapacity));
+}
+
+test "a goal is told as the independent Renderer fixture has it, and a round that waits is not told" {
+    const allocator = std.testing.allocator;
+    var control = try testRuntime();
+    defer control.deinit();
+    const task = control.testTask(3).?;
+    const run = &task.durable.runs[0].?;
+    const kept = run.input;
+    run.input = .{ .text = .{ .value = @constCast("/goal 逐份摘成一张表") } };
+    defer run.input = kept;
+    // The fixture's Run ended well and was saved.
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_publication.store(.published, .release);
+    run.terminal_observed = true;
+    run.event_stream_finalized = true;
+    run.coverage = .covered;
+    task.runtime.active_operation = .none;
+    task.goal = .{ .run_id = run.id, .objective = try allocator.dupe(u8, "not shown: the record is"), .judged_run_id = run.id };
+    const before = task.input_submissions.items.len;
+    var output: [96 * 1024]u8 = undefined;
+    var told: std.Io.Writer.Allocating = .init(allocator);
+    defer told.deinit();
+    try told.writer.writeByte('[');
+    for ([_]struct { u8, ?@TypeOf(task.goal.?.stopped.?) }{ .{ 3, null }, .{ 1, .no_action }, .{ 10, .limit }, .{ 2, .unfinished }, .{ 2, .pending }, .{ 2, .paused } }, 0..) |case, index| {
+        task.goal.?.rounds, task.goal.?.stopped = case;
+        control.bumpRevision();
+        // What waits begins by itself; the user is only told of the goal.
+        if (case[1] == null) try std.testing.expect(control.task_runtime.advanceGoals(1000)) else try std.testing.expectEqual(before, task.input_submissions.items.len);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, try control.writeViewFixture(&output, .{ .task_id = 3 }), .{});
+        defer parsed.deinit();
+        const shown = parsed.value.object.get("taskPage").?.object.get("task").?.object;
+        try std.testing.expectEqual(before, shown.get("inputSubmissions").?.array.items.len);
+        if (index != 0) try told.writer.writeByte(',');
+        try std.json.Stringify.value(shown.get("goal").?, .{}, &told.writer);
+        if (case[1] == null) try std.testing.expect(control.task_runtime.stopInputs(3));
+    }
+    try told.writer.writeByte(']');
+    try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.task_goal, "\r\n"), told.written());
+    try std.testing.expect(control.controlTaskGoal(3, .end));
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&output, .{ .task_id = 3 }), "\"goal\":") == null);
 }
 
 test "messages given back for a model that was not taken are told as the independent Renderer fixture has them" {

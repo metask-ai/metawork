@@ -630,6 +630,9 @@ pub const RunInputRecord = union(enum) {
     /// the user wrote. `recovery_source_run_id` names the Run whose turn it
     /// takes up, and `task_policy.requestTurns` finds the words.
     retry,
+    /// A round toward a goal: nothing the user wrote either. `run_id` names
+    /// the Run of the message that set it.
+    goal: struct { run_id: u64 },
     text: struct {
         value: []u8,
         quotes: []quote.Record = &.{},
@@ -657,9 +660,26 @@ pub const RunInputRecord = union(enum) {
     /// not a title, a search, a site the user wrote or an instruction.
     pub fn quoted(self: *const RunInputRecord) []const quote.Record {
         return switch (self.*) {
-            .retry => &.{},
+            .retry, .goal => &.{},
             inline else => |value| value.quotes,
         };
+    }
+
+    /// The words a title is made of: of a message that sets a goal, the goal.
+    pub fn titleText(self: *const RunInputRecord) ?[]const u8 {
+        return switch (self.*) {
+            .text => |text| Goal.objectiveOf(text.value) orelse text.value,
+            .multimodal => |media| {
+                const text = media.text orelse return null;
+                return if (media.skill == null) Goal.objectiveOf(text) orelse text else text;
+            },
+            .skill, .retry, .goal => null,
+        };
+    }
+
+    /// Whether the user wrote it.
+    pub fn isMessage(self: *const RunInputRecord) bool {
+        return self.* != .retry and self.* != .goal;
     }
 };
 
@@ -697,6 +717,8 @@ pub const RunInput = union(enum) {
     /// Sends the last request to the model service again. Only a recovery
     /// command makes one (`input_queue.receiveRecovery`).
     retry,
+    /// Works on toward this objective. Only a goal begins one (`goal.zig`).
+    goal: []const u8,
     /// A message without quotes.
     text: []const u8,
     /// A message that quotes earlier text, or several merged into one turn
@@ -721,7 +743,7 @@ pub const RunInput = union(enum) {
     /// The exact Skill selection this input makes, if any.
     pub fn skillReference(self: RunInput) ?SkillReference {
         return switch (self) {
-            .text, .quoted, .retry => null,
+            .text, .quoted, .retry, .goal => null,
             .skill => |skill| .{
                 .skill_id = skill.skill_id,
                 .catalog_revision = skill.catalog_revision,
@@ -767,14 +789,14 @@ pub const OwnedRunInput = struct {
     pub fn cloneSelected(allocator: std.mem.Allocator, input: RunInput, budget: usize, selection: ?SkillSelection) error{ OutOfMemory, ProjectionCapacity }!OwnedRunInput {
         var length: usize = 0;
         const quoted: []const quote.Quote = switch (input) {
-            .retry, .text, .quoted => &.{},
+            .retry, .goal, .text, .quoted => &.{},
             inline .skill, .multimodal => |value| value.quotes,
         };
         var quote_count = quoted.len;
         for (quoted) |value| length = std.math.add(usize, length, value.text.len) catch return error.ProjectionCapacity;
         switch (input) {
             .retry => {},
-            .text => |text| length = text.len,
+            .text, .goal => |text| length = text.len,
             .quoted => |messages| for (messages) |message| {
                 length = std.math.add(usize, length, message.text.len) catch return error.ProjectionCapacity;
                 for (message.quotes) |value| length = std.math.add(usize, length, value.text.len) catch return error.ProjectionCapacity;
@@ -809,6 +831,7 @@ pub const OwnedRunInput = struct {
         for (quotes[0..quoted.len], quoted) |*target, value| target.* = .{ .source = value.source, .text = copy(bytes, &offset, value.text) };
         const owned: RunInput = switch (input) {
             .retry => .retry,
+            .goal => |objective| .{ .goal = copy(bytes, &offset, objective) },
             .text => |text| .{ .text = copy(bytes, &offset, text) },
             .quoted => |values| blk: {
                 var next: usize = 0;
@@ -872,6 +895,54 @@ pub const OwnedRunInput = struct {
         allocator.free(self.messages);
         allocator.free(self.quotes);
         self.* = undefined;
+    }
+};
+
+/// What the user asked to be reached, round after round (`goal.zig`).
+pub const Goal = struct {
+    pub const max_rounds = 10;
+    pub const max_objective_codepoints = 4000;
+    const prefix = "/goal ";
+
+    pub const Stop = enum {
+        /// A round used no tool: it may be done, or wait for an answer.
+        no_action,
+        limit,
+        /// A turn did not end well or was not saved, the user declined a
+        /// step, or something of theirs or the next round could not go out.
+        unfinished,
+        /// A video, a background command or the Office download is not over.
+        pending,
+        /// The user stopped, or the conversation went on elsewhere.
+        paused,
+    };
+
+    /// The Run of the message that set it.
+    run_id: u64,
+    /// As the user wrote it. Shown and reviewed only from that Run's record.
+    objective: []u8,
+    /// Rounds that began since the user last said to go on.
+    rounds: u8 = 0,
+    stopped: ?Stop = null,
+    /// The newest Run whose end was looked at.
+    judged_run_id: u64,
+
+    /// The objective a message's text names. The Renderer sends every way to
+    /// write the command in this one form.
+    pub fn objectiveOf(text: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, text, prefix)) return null;
+        const objective = std.mem.trim(u8, text[prefix.len..], " \t\r\n");
+        const length = std.unicode.utf8CountCodepoints(objective) catch return null;
+        return if (length == 0 or length > max_objective_codepoints) null else objective;
+    }
+
+    pub fn setBy(input: RunInput) ?[]const u8 {
+        return objectiveOf(switch (input) {
+            .text => |text| text,
+            .quoted => |messages| if (messages.len == 1) messages[0].text else return null,
+            .multimodal => |media| if (media.skill == null) media.text else return null,
+            .skill, .retry, .goal => return null,
+        });
     }
 };
 
@@ -1918,6 +1989,8 @@ pub const RunRecord = struct {
     input_continuation_schedule_gate: bool = false,
     input_continuation_binding_epoch: u64 = 0,
     input_continuation_failure: ?SendInputReason = null,
+    /// `agent.TerminalResult.background_commands`. Runtime-only.
+    background_commands: agent.BackgroundCommands = .none,
     next_input_id: u64 = 1,
     /// Worker writes before publishing terminal; readers require that publication.
     completed_input_counts: ?agent.InputCounts = null,
@@ -2587,6 +2660,8 @@ pub const Task = struct {
     /// The Office request a Run of this Task raised. Runtime-only: after a
     /// restart the user asks again (office_request.zig).
     office_request: ?OfficeRequest = null,
+    /// Runtime-only: after a restart the user sets it again.
+    goal: ?Goal = null,
     /// The ManageScheduledTasks request waiting on a card or the reviewer,
     /// and what Control worked out for it. Runtime-only.
     scheduled_tasks_call: ?ScheduledTasksCall = null,

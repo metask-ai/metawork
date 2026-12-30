@@ -138,6 +138,7 @@ const command = {
   recover: "metawork.tasks.recover",
   compact: "metawork.tasks.compact",
   sendInput: "metawork.tasks.sendInput",
+  controlGoal: "metawork.tasks.controlGoal",
 };
 /** What drafts and files send, which only a test that asks for it answers. */
 const fileCommand = {
@@ -1949,6 +1950,56 @@ test("a retry that is stopped says nothing: its turn offers it again", async (ct
   assert.equal(composerInput().value, "");
 });
 
+test("a round toward the goal that reads the folder first is stopped there, though it is no message", async (ctx) => {
+  const [goal] = hostFixture("task-goal");
+  const app = await renderReading(ctx, {
+    setup: (task) => {
+      task.runs = [finishedRun({ id: "9" })];
+      task.goal = goal;
+    },
+  });
+  await app.reads("goal-9-4");
+  fireEvent.click(app.cancelButton());
+  await app.sent(fileCommand.stopInput);
+  assert.deepEqual(app.named(fileCommand.stopInput)[0][1], {
+    taskId: "3",
+    operationId: "goal-9-4",
+  });
+  await app.stopped("goal-9-4", null, []);
+  assert.equal(composerInput().value, "");
+  assert.equal(app.named(fileCommand.deleteInput).length, 0);
+});
+
+test("an earlier message that is edited sets a goal as a new one does, and any other /goal cannot be sent", async (ctx) => {
+  const app = await renderReading(ctx, {
+    setup: (task) => {
+      const input = { kind: "text", text: "/goal Sum up", redacted: false };
+      task.runs = [finishedRun({ id: "9", input, editAdmitted: true })];
+    },
+  });
+  fireEvent.click(await screen.findByRole("button", { name: t("input.edit") }));
+  const editor = await screen.findByRole("textbox", { name: t("input.edit") });
+  const send = () => document.querySelector(".run-input-edit-send");
+  for (const [text, note] of [
+    ["/goal", "empty"],
+    ["/goal stop", "unsupported"],
+  ]) {
+    fireEvent.change(editor, { target: { value: text } });
+    assert.ok(send().disabled, text);
+    assert.equal(
+      document.querySelector(".run-input-edit-notice").textContent,
+      t(`goal.note.${note}`),
+    );
+  }
+  fireEvent.change(editor, { target: { value: "/Goal set Sum up all" } });
+  fireEvent.click(send());
+  await app.sent(fileCommand.editInput);
+  assert.equal(
+    app.named(fileCommand.editInput)[0][1].input.text,
+    "/goal Sum up all",
+  );
+});
+
 test("messages stopped one after the other come back in the order they were sent, before what was typed since", async (ctx) => {
   const messages = [
     waitingMessage("a", "first"),
@@ -2076,4 +2127,137 @@ test("the ring opens a panel that compacts, holds it back for the reason `/compa
     expectedBindingEpoch: app.task.binding.epoch,
   });
   await until(() => panel() === null, "the panel closes with it");
+});
+
+test("a goal shows how far it is or why it stopped, and offers what the Host says it may do", async (ctx) => {
+  const goals = hostFixture("task-goal");
+  const app = await renderApp(ctx, {
+    setup: (task) => {
+      const asked = finishedRun();
+      asked.input = { kind: "text", text: "/goal Sum up", redacted: false };
+      const round = finishedRun({ input: { kind: "goal" } });
+      round.id = String(BigInt(asked.id) + 1n);
+      task.runs = [asked, round];
+      task.goal = goals[0];
+    },
+  });
+  const line = () => document.querySelector(".composer-goal");
+  const button = (name) =>
+    [...line().querySelectorAll("button")].find(
+      (one) => one.textContent === t(name),
+    );
+  await until(() => line() !== null, "the goal");
+  assert.equal(
+    line().querySelector(".composer-goal-status").textContent,
+    t("goal.progress", { rounds: 3, max: 10 }),
+  );
+  assert.ok(line().textContent.includes(goals[0].objective));
+  assertNotShown(button("goal.resume") ?? null, "Continue goal");
+  // The round has no message of its own: one line says what it is.
+  assert.equal(document.querySelectorAll(".conversation-goal-round").length, 1);
+  for (const goal of goals.slice(1)) {
+    app.task.goal = goal;
+    await app.publish();
+    await until(
+      () => line().textContent.includes(t(`goal.stopped.${goal.stopped}`)),
+      goal.stopped,
+    );
+  }
+  fireEvent.click(button("goal.resume"));
+  await app.sent(command.controlGoal);
+  // One answer at a time.
+  assert.ok(button("goal.end").disabled);
+  await app.answer(command.controlGoal, { taskId: "3", accepted: true });
+  fireEvent.click(button("goal.end"));
+  await app.answer(command.controlGoal, { taskId: "3", accepted: true });
+  assert.deepEqual(
+    app.named(command.controlGoal).map(([, payload]) => payload),
+    [
+      { taskId: "3", action: "resume" },
+      { taskId: "3", action: "end" },
+    ],
+  );
+  delete app.task.goal;
+  await app.publish();
+  assertNotShown(line(), "the goal");
+});
+
+test("/goal in the Composer sets a goal, does what its buttons do, or says why nothing was sent", async (ctx) => {
+  const [active, stopped] = hostFixture("task-goal");
+  const app = await renderApp(ctx, {
+    setup: (task) => {
+      task.runs = [finishedRun()];
+    },
+  });
+  const type = (value) =>
+    fireEvent.change(composerInput(), { target: { value } });
+  const send = () => fireEvent.keyDown(composerInput(), { key: "Enter" });
+  const says = (note) =>
+    until(
+      () =>
+        [...document.querySelectorAll(".composer-attachment-notice")].some(
+          (notice) => notice.textContent === t(`goal.note.${note}`),
+        ),
+      note,
+    );
+  // The menu puts the command in the draft; the goal is still to be written.
+  type("/go");
+  fireEvent.click(await screen.findByRole("option", { name: /Set a goal/ }));
+  assert.equal(composerInput().value, "/goal ");
+  send();
+  await says("empty");
+  for (const [text, note] of [
+    ["/goal stop", "none"],
+    ["/goal resume", "none"],
+    ["/goal status", "unsupported"],
+    [`/goal ${"x".repeat(4001)}`, "too_long"],
+  ]) {
+    type(text);
+    send();
+    await says(note);
+    assert.equal(composerInput().value, text);
+  }
+  app.task.goal = active;
+  await app.publish();
+  type("/goal run");
+  send();
+  await says("active");
+  app.task.goal = { ...stopped, resumable: false };
+  await app.publish();
+  type("/goal  run");
+  send();
+  await says("unfinished");
+  assert.equal(app.named(command.controlGoal).length, 0);
+
+  app.task.goal = stopped;
+  await app.publish();
+  type(" /goal RESUME ");
+  send();
+  await app.sent(command.controlGoal);
+  // Something else happened first: the draft stays.
+  await app.answer(command.controlGoal, { taskId: "3", accepted: false });
+  await says("failed");
+  send();
+  await app.answer(command.controlGoal, { taskId: "3", accepted: true });
+  await until(() => composerInput().value === "", "the draft to go");
+  type("/goal clear");
+  send();
+  await app.sent(command.controlGoal, 3);
+  // What was written before the answer came is not what was sent.
+  type("Next question");
+  assert.deepEqual(app.named(command.controlGoal)[2][1], {
+    taskId: "3",
+    action: "end",
+  });
+  await app.answer(command.controlGoal, { taskId: "3", accepted: true });
+  assert.equal(composerInput().value, "Next question");
+  assert.equal(app.named(command.sendInput).length, 0);
+
+  type("/Goal set Sum up every file");
+  send();
+  await app.sent(command.sendInput);
+  assert.deepEqual(app.named(command.sendInput)[0][1].input, {
+    kind: "text",
+    text: "/goal Sum up every file",
+  });
 });

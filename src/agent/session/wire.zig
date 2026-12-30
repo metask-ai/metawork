@@ -99,6 +99,9 @@ pub fn extendedObservation(event: sdk.DecodedCoreEvent) ?ExtendedObservation {
             // sends one when it compacts by itself without a summary, which
             // `auto_compact` reports. No flag closes it.
             .notification,
+            // Once a Session had a goal, every Run in it reports the goal's
+            // usage as it ends. Product counts rounds, not usage.
+            .goal_updated,
             => .dropped,
             else => null,
         },
@@ -156,7 +159,6 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
             .diag_cache_break,
             .diag_continuation,
             .diag_run_end,
-            .goal_updated,
             // Opened only by the teamwork preview, which RuntimeConfigV1.preview
             // leaves off.
             .teamwork_snapshot,
@@ -179,6 +181,7 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
             .tasks_changed,
             .session_title_updated,
             .notification,
+            .goal_updated,
             => true,
             .environment_fault => |fault| validUtf8(&.{ fault.tool, fault.code, fault.detail }),
             .input_adopted => true,
@@ -415,9 +418,8 @@ test "a permission request carries the MCP server and the reason AgentCore names
     }
 }
 
-test "AgentCore unopened Goal, teamwork and diagnostic callback events are refused" {
+test "AgentCore unopened teamwork and diagnostic callback events are refused" {
     for ([_][]const u8{
-        "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1,\"updated_at_ms\":1}}",
         "{\"diag_breaker_tripped\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"same_err_count\":3}}",
         "{\"teamwork_snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}",
         "{\"teamwork_event\":{\"change\":{\"kind\":\"phase\",\"from\":\"approved\",\"to\":\"implementing\"},\"snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}}",
@@ -441,6 +443,7 @@ test "opened extended observations decode and say how the Session treats them" {
         "{\"policy_decision\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"id\":\"tool-1\",\"tool\":\"Bash\",\"decision\":\"allow\",\"source\":\"permission_chain\",\"allowed\":true}}",
         "{\"notification\":{\"message\":\"Older messages were dropped from the model's context without a summary.\"}}",
         "{\"session_title_updated\":{\"session_id\":\"0123456789abcdef01234567\",\"title\":\"Fix it\",\"display_label\":\"Fix it\",\"title_source\":\"auto\"}}",
+        "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1,\"updated_at_ms\":1}}",
     }) |encoded| {
         var parsed = try decodeCoreEvent(std.testing.allocator, encoded);
         defer parsed.deinit();
