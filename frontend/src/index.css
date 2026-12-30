@@ -11291,7 +11291,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 .task-instructions-fact code {
-  max-width: 240px;
+  max-width: 100%;
   overflow: hidden;
   color: var(--ui-content-muted);
   font-family: var(--font-mono);
