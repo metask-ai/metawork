@@ -27,6 +27,14 @@ Object.defineProperty(globalThis, "navigator", {
   configurable: true,
   value: dom.window.navigator,
 });
+// jsdom has no frames: a video has one as it loads.
+Object.assign(dom.window.HTMLVideoElement.prototype, {
+  requestVideoFrameCallback(read) {
+    this.addEventListener("loadeddata", read, { once: true });
+    return 1;
+  },
+  cancelVideoFrameCallback() {},
+});
 
 const { act, cleanup, fireEvent, render, screen, waitFor } =
   await import("./renderer-testing-library.mjs");

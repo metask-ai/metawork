@@ -17267,8 +17267,10 @@ function previewImageFixture(data) {
 const generatedPng =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8k8AAAAASUVORK5CYII=";
 
+/** Returns the video of each frame read, in order. */
 function mockVideoCanvas(ctx) {
   const canvas = window.HTMLCanvasElement.prototype;
+  const read = [];
   // The logo can draw its displacement map on the first render in this test.
   ctx.mock.method(canvas, "getContext", function () {
     return {
@@ -17277,12 +17279,14 @@ function mockVideoCanvas(ctx) {
       }),
       putImageData() {},
       drawImage: (source) => {
+        if (source.tagName === "VIDEO") read.push(source.src);
         this.of = source.tagName === "VIDEO" ? source.src : source.of;
       },
     };
   });
   // No encoded map to decode in jsdom, just as when getContext returns null.
   ctx.mock.method(canvas, "toDataURL", () => "");
+  return read;
 }
 
 function mockVideoPlayback(ctx) {
@@ -17294,12 +17298,32 @@ function mockVideoPlayback(ctx) {
   };
 }
 
-function loadVideoFrame(video, width = 1280, height = 720) {
+// jsdom has no frames: a video has one when a test shows it.
+const videoFrames = new WeakMap();
+Object.assign(dom.window.HTMLVideoElement.prototype, {
+  requestVideoFrameCallback(read) {
+    videoFrames.set(this, read);
+    return 1;
+  },
+  cancelVideoFrameCallback() {
+    videoFrames.delete(this);
+  },
+});
+function showVideoFrame(video) {
+  const read = videoFrames.get(video);
+  videoFrames.delete(video);
+  read?.();
+}
+function sizeVideo(video, width = 1280, height = 720) {
   Object.defineProperties(video, {
     videoWidth: { value: width },
     videoHeight: { value: height },
   });
+}
+function loadVideoFrame(video, width, height) {
+  sizeVideo(video, width, height);
   fireEvent.loadedData(video);
+  showVideoFrame(video);
 }
 
 function videoPreviewResult(ctx, id) {
@@ -17651,13 +17675,11 @@ test("a generated video grid shows every cover as a tile and lets the keyboard o
 });
 
 test("a generated video can play while earlier covers are still loading", async (ctx) => {
-  const { reply, user, requests, panel } = await renderVideoReply(ctx, [
-    "wave",
-    "lake",
-    "river",
-    "rain",
-    "sea",
-  ]);
+  const names = ["wave", "lake", "river", "rain", "sea"];
+  const { reply, user, requests, panel, loadCover } = await renderVideoReply(
+    ctx,
+    names,
+  );
   const buttons = reply.querySelectorAll(
     ".reply-video-group.reply-media-grid .reply-video-open",
   );
@@ -17673,15 +17695,18 @@ test("a generated video can play while earlier covers are still loading", async 
     assert.equal(video?.src, "blob:video-sea");
     return video;
   });
-  loadVideoFrame(player, 720, 1280);
-  await waitFor(() => assert.ok(buttons[4].querySelector("canvas")));
-  assert.equal(
-    requests.filter((r) => r.target.outputId === videoOutputId("sea")).length,
-    1,
-  );
+  await act(async () => loadVideoFrame(player, 720, 1280));
   await user.keyboard("{Escape}");
   await waitFor(() => assert.ok(document.activeElement === buttons[4]));
   assert.equal(panel.dataset.rightPanelOpen, "false");
+  // The covers go on in their order, that of the one played among them.
+  for (const name of names) await loadCover(name);
+  assert.deepEqual(
+    requests
+      .filter((r) => r.target.outputId === videoOutputId("sea"))
+      .map((r) => r.options.priority),
+    ["interactive", "prefetch"],
+  );
 });
 
 test("the side panel lists the Host's generated videos as outputs and keeps its preview when the lightbox opens", async (ctx) => {
@@ -18829,6 +18854,128 @@ for (const [name, surface, others] of [
       assert.equal(result.release.mock.callCount(), 1);
   });
 }
+
+function videoCovers(ctx, surface) {
+  ctx.mock.method(window.HTMLMediaElement.prototype, "pause", () => {});
+  const frames = mockVideoCanvas(ctx);
+  const reads = [];
+  const load = async (target) => {
+    const result = videoPreviewResult(ctx, target.outputId);
+    reads.push(result);
+    return result;
+  };
+  const page = () =>
+    localizedView(
+      surface([videoOutput("wave", "1"), videoOutput("lake", "1")], {
+        load,
+        loadPreview: load,
+      }),
+    );
+  const { container, rerender } = render(page());
+  return {
+    reads,
+    frames,
+    again: () => rerender(page()),
+    tile: (index) => container.querySelectorAll(".reply-video")[index],
+  };
+}
+for (const [name, surface] of Object.entries(outputSurfaces)) {
+  test(`${name} reads a video's cover once the video has loaded and has a frame, whichever is first`, async (ctx) => {
+    const { reads, frames, again, tile } = videoCovers(ctx, surface);
+    await act(async () => {});
+    for (const [index, order] of [
+      ["loaded", "frame"],
+      ["frame", "loaded"],
+    ].entries()) {
+      const video = tile(index).querySelector("video");
+      sizeVideo(video);
+      const steps = {
+        loaded: () => fireEvent.loadedData(video),
+        frame: () => showVideoFrame(video),
+      };
+      await act(async () => steps[order[0]]());
+      assert.equal(frames.length, index, `it was read on "${order[0]}" alone`);
+      // What came first is not forgotten as the page is drawn again.
+      again();
+      await act(async () => steps[order[1]]());
+      assert.deepEqual(frames.slice(index), [video.src]);
+      assert.equal(tile(index).querySelector("canvas")?.of, video.src);
+      assert.equal(reads[index].release.mock.callCount(), 1);
+    }
+    assert.equal(reads.length, 2);
+  });
+
+  test(`${name} gives up on a video that shows no frame in 15 seconds of view`, async (ctx) => {
+    const { setTimeout: start, clearTimeout: stop } = window;
+    const deadlines = new Map();
+    let last = 0;
+    ctx.mock.method(window, "setTimeout", (run, delay, ...rest) => {
+      if (delay !== 15000) return start.call(window, run, delay, ...rest);
+      deadlines.set(--last, run);
+      return last;
+    });
+    ctx.mock.method(window, "clearTimeout", (id) => {
+      if (!deadlines.delete(id)) stop.call(window, id);
+    });
+    let visibility = "visible";
+    ctx.mock.getter(
+      window.Document.prototype,
+      "visibilityState",
+      () => visibility,
+    );
+    const turn = (state) =>
+      act(async () => {
+        visibility = state;
+        fireEvent(document, new window.Event("visibilitychange"));
+      });
+    const { reads, tile } = videoCovers(ctx, surface);
+    await act(async () => {});
+    const video = tile(0).querySelector("video");
+    sizeVideo(video);
+    await act(async () => fireEvent.loadedData(video));
+    const waiting = deadlines.size;
+    assert.ok(waiting > 0, "it is waited for without end");
+
+    // Out of view the page may stand still: that time is not the video's.
+    await turn("hidden");
+    assert.equal(deadlines.size, 0);
+    await turn("visible");
+    assert.equal(deadlines.size, waiting);
+    assert.equal(reads[0].release.mock.callCount(), 0);
+
+    await act(async () => [...deadlines.values()][0]());
+    assert.equal(reads[0].release.mock.callCount(), 1);
+    assert.ok(!tile(0).querySelector("video, canvas"));
+    // The next one gets its turn.
+    const next = tile(1).querySelector("video");
+    await act(async () => loadVideoFrame(next));
+    assert.equal(tile(1).querySelector("canvas")?.of, next.src);
+  });
+}
+
+test("a video opened while its cover is read makes room for the player, and has its cover read once closed", async (ctx) => {
+  ctx.mock.method(window.HTMLMediaElement.prototype, "play", async () => {});
+  const { reads, tile } = videoCovers(ctx, outputSurfaces["a reply"]);
+  const held = () =>
+    reads
+      .filter((read) => !read.release.mock.callCount())
+      .map((read) => read.video.src)
+      .sort();
+  await act(async () => {});
+  const [wave] = held();
+  await act(async () =>
+    fireEvent.click(tile(0).querySelector(".reply-video-open")),
+  );
+  // Few are held at once: the player's, and the next cover.
+  const lake = reads.at(-1).video.src;
+  assert.notEqual(lake, wave);
+  assert.deepEqual(held(), [wave, lake].sort());
+
+  await userEvent.setup({ document }).keyboard("{Escape}");
+  await waitFor(() => assert.deepEqual(held(), [wave]));
+  await act(async () => loadVideoFrame(tile(0).querySelector("video")));
+  assert.equal(tile(0).querySelector("canvas")?.of, wave);
+});
 
 test("a picture that takes over in the file panel was decoded out of sight, with nothing blank between", async () => {
   const settled = [];

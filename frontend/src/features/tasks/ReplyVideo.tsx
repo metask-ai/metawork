@@ -19,6 +19,7 @@ import { MediaLightboxPopup } from "../../components/MediaLightboxPopup.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
+import { useEventCallback } from "../../components/ui/useEventCallback.ts";
 import { DescribedFileCard } from "./DescribedFileCard.tsx";
 import { fileName } from "./FileCard.tsx";
 import { itemSlots, navigateMedia, type MediaSlot } from "./media-grid.ts";
@@ -117,6 +118,60 @@ function capture(video: HTMLVideoElement, cover = false) {
   return frame;
 }
 
+/**
+ * Reads a video once it has loaded and has a frame, or has loaded without a
+ * picture. `loadeddata` alone may come before the frame: a draw then leaves the
+ * canvas clear, and in WebKit holds the window for a second. The frame is asked
+ * for as the video mounts, as Chromium no longer answers a paused one later.
+ * `fail` is called when neither comes in 15 seconds in view.
+ */
+function useFirstFrame(
+  read: (video: HTMLVideoElement) => void,
+  fail?: () => void,
+) {
+  const onRead = useEventCallback(read);
+  const onFail = useEventCallback(fail);
+  return useCallback(
+    (video: HTMLVideoElement | null) => {
+      if (!video) return;
+      let loaded = false;
+      let drawn = false;
+      const settle = () => {
+        if (loaded && (drawn || !video.videoWidth)) onRead(video);
+      };
+      const onLoaded = () => {
+        loaded = true;
+        settle();
+      };
+      const frame = video.requestVideoFrameCallback(() => {
+        drawn = true;
+        settle();
+      });
+      video.addEventListener("loadeddata", onLoaded);
+      // Only time in view counts: out of view the page may stand still, and
+      // as it goes on a timer can be due before the frame.
+      let timer: number | undefined;
+      const watch = () => {
+        window.clearTimeout(timer);
+        if (document.visibilityState === "visible")
+          timer = window.setTimeout(() => onFail?.(), 15000);
+      };
+      if (onFail) {
+        watch();
+        document.addEventListener("visibilitychange", watch);
+      }
+      return () => {
+        window.clearTimeout(timer);
+        document.removeEventListener("visibilitychange", watch);
+        video.removeEventListener("loadeddata", onLoaded);
+        video.cancelVideoFrameCallback(frame);
+        video.pause();
+      };
+    },
+    [onRead, onFail],
+  );
+}
+
 function CoverFrame({ frame }: { frame: Still }) {
   const draw = useCallback(
     (canvas: HTMLCanvasElement | null) => {
@@ -158,22 +213,23 @@ function VideoStill({
     visible && (!frame || stale) ? load : undefined,
   );
   const shown = stale && source.failed ? undefined : frame;
+  const video = useFirstFrame((el) => {
+    const still = capture(el);
+    if (still) publish?.(still);
+    else source.fail?.();
+  }, source.fail);
   return (
     <span className="reply-video-still" ref={root} aria-hidden="true">
       {shown && <CoverFrame frame={shown} />}
       {source.media ? (
         <video
+          ref={video}
           hidden={!!shown}
           muted
           playsInline
           preload="auto"
           disablePictureInPicture
           src={source.media.src}
-          onLoadedData={(event) => {
-            const still = capture(event.currentTarget);
-            if (still) publish?.(still);
-            else source.fail?.();
-          }}
           onError={source.fail}
         />
       ) : (
@@ -391,16 +447,9 @@ function useVideoCovers(
     else if (count > 1) remember(id, "error");
   };
   useEffect(() => {
-    if (!pending) return;
-    if (source.failed) {
+    if (pending && source.failed)
       remember(pending, source.asCard ? "file" : "error");
-      return;
-    }
-    if (!source.media) return;
-    // A damaged file must not prevent later previews from loading.
-    const timer = window.setTimeout(() => remember(pending, "error"), 15000);
-    return () => window.clearTimeout(timer);
-  }, [pending, source.media, source.failed, source.asCard, remember]);
+  }, [pending, source.failed, source.asCard, remember]);
 
   return {
     covers,
@@ -408,10 +457,6 @@ function useVideoCovers(
     pending,
     source,
   };
-}
-
-function pauseOnUnmount(el: HTMLVideoElement | null) {
-  if (el) return () => el.pause();
 }
 
 function playSelected(el: HTMLVideoElement | null) {
@@ -435,6 +480,7 @@ function VideoCover({
   source,
   failed,
   onReady,
+  onFrame,
   onOpen,
 }: {
   item: ReplyVideoItem;
@@ -445,12 +491,15 @@ function VideoCover({
   source?: ReturnType<typeof usePlaybackSource>;
   failed: boolean;
   onReady: (el: HTMLVideoElement) => void;
+  onFrame: (el: HTMLVideoElement) => void;
   onOpen: () => void;
 }) {
   const { t } = useI18n();
   const trigger = useFileMenuTrigger(
     menuFile(item.target, item.displayPath, { openable: item.openable }),
   );
+  // A damaged file must not prevent later covers from loading.
+  const video = useFirstFrame(onFrame, strip ? source?.fail : undefined);
   const ratio = size ? size.width / size.height : 16 / 9;
   // The player can request a grouped video before its lazy cover is ready.
   const canOpen = !failed && (strip || !!size);
@@ -474,7 +523,7 @@ function VideoCover({
         {frame && <CoverFrame frame={frame} />}
         {source?.media && (
           <video
-            ref={pauseOnUnmount}
+            ref={video}
             muted
             playsInline
             preload="auto"
@@ -596,9 +645,9 @@ function VideoGallery({
         source={strip ? (pending === key ? coverSource : undefined) : source}
         failed={strip ? cover === "error" : source.failed}
         onReady={(el) => {
-          snapshot(key, el);
           if (!strip && video) setReady({ video, size: videoSize(el) });
         }}
+        onFrame={(el) => snapshot(key, el)}
         onOpen={() => {
           select(index);
           setDrawn(undefined);
@@ -675,14 +724,7 @@ function VideoGallery({
                                 size: videoSize(event.currentTarget),
                               })
                             }
-                            onLoadedData={(event) => {
-                              setDrawn(video);
-                              if (
-                                strip &&
-                                covers.get(keys[selected])?.id !== id
-                              )
-                                snapshot(id, event.currentTarget);
-                            }}
+                            onLoadedData={() => setDrawn(video)}
                             onError={source.fail}
                             {...trigger}
                           />
