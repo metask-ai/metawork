@@ -40,6 +40,14 @@ Object.defineProperty(globalThis, "navigator", {
 if (!HTMLElement.prototype.scrollIntoView)
   HTMLElement.prototype.scrollIntoView = () => undefined;
 dom.window.HTMLMediaElement.prototype.pause = () => undefined;
+// jsdom has no frames: a video has one as it loads.
+Object.assign(dom.window.HTMLVideoElement.prototype, {
+  requestVideoFrameCallback(read) {
+    this.addEventListener("loadeddata", read, { once: true });
+    return 1;
+  },
+  cancelVideoFrameCallback() {},
+});
 
 const { act, cleanup, fireEvent, render, screen, waitFor, within } =
   await import("./renderer-testing-library.mjs");
