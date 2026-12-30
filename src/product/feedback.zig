@@ -109,7 +109,7 @@ pub const Submission = struct {
     /// carries.
     crash: bool = false,
     /// Sent by MetaWork on its own, under the user's automatic reporting
-    /// setting: no account, no logs, no session and no description.
+    /// setting: no logs, no session and no description.
     automatic: bool = false,
     /// The Task, and Run, the user reported from.
     task_id: ?u64 = null,

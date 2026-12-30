@@ -541,9 +541,9 @@ export const enUS = {
     "The previous launch's version, process ID, and start time. When a crash was recorded, the report also includes the fault type, code addresses, and IDs of the interrupted task and run.",
   "report.automatic_errors_shared": "Every report includes",
   "report.automatic_errors_shared_fields":
-    "MetaWork and AgentCore versions, build type, operating system, and processor architecture.",
+    "MetaWork and AgentCore versions, build type, operating system, and processor architecture. When you are signed in, also your Metask account.",
   "report.automatic_errors_excluded":
-    "Diagnostic reports do not include the original error message, conversation content, logs, or account details.",
+    "Diagnostic reports do not include the original error message, conversation content, or logs.",
   "report.attach_recent_session":
     "Attach a Task’s full conversation, including tool inputs and outputs",
   "report.no_session": "Don't attach",

@@ -4118,9 +4118,9 @@ pub const Session = struct {
             _ = runtime.media_job_results_outstanding.fetchSub(1, .acq_rel);
         };
         var download: media_job.DownloadEvidence = .{};
-        var reason: ?image_generation.Reason = null;
-        const outcome = self.performMediaJob(tool, &@field(self, jobs), arguments, &download, &reason);
-        const encoded = media_job.result(tool, allocation, outcome, reason) catch return self.failHostCallback();
+        var facts: media_job.Facts = .{};
+        const outcome = self.performMediaJob(tool, &@field(self, jobs), arguments, &download, &facts);
+        const encoded = media_job.result(tool, allocation, outcome, facts) catch return self.failHostCallback();
         if (outcome == .saved) self.holdSavedOutput(tool.name, outcome.saved.pathView(), encoded);
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         transferred = true;
@@ -4177,14 +4177,14 @@ pub const Session = struct {
     /// jobs. Once a call of the Run submitted a job whose file it did not
     /// get, later calls of the tool are not sent rather than submit another
     /// that may be charged again.
-    fn performMediaJob(self: *Session, comptime tool: media_job.Tool, jobs: *MediaJobs, arguments: wire.BytesViewV1, download: *media_job.DownloadEvidence, reason: *?image_generation.Reason) MediaJobOutcome {
+    fn performMediaJob(self: *Session, comptime tool: media_job.Tool, jobs: *MediaJobs, arguments: wire.BytesViewV1, download: *media_job.DownloadEvidence, facts: *media_job.Facts) MediaJobOutcome {
         if (arguments.len > tool.maxArgumentsBytes()) return .{ .failed = .invalid_arguments };
         const bytes = sdk.borrowedBytes(arguments) catch return .{ .failed = .invalid_arguments };
         const runtime = self.agent_runtime;
         const allocator = runtime.allocator;
-        const prompt = media_job.prompt(tool, allocator, bytes) catch |err|
+        var asked = media_job.parse(tool, allocator, bytes) catch |err|
             return .{ .failed = if (err == error.OutOfMemory) .capacity else .invalid_arguments };
-        defer allocator.free(prompt);
+        defer allocator.free(asked.prompt);
         self.lock();
         if (self.generationsEndedLocked()) {
             self.unlock();
@@ -4196,9 +4196,16 @@ pub const Session = struct {
         };
         if (jobs.uncertain) {
             self.unlock();
-            reason.* = .previous_outcome_unknown;
+            facts.reason = .previous_outcome_unknown;
             return .{ .failed = .not_sent };
         }
+        // Before the call takes a place among the Run's files.
+        if (tool.shaped) asked.seconds = media_job.chooseLength(&input.lengths, asked.seconds) catch |err| {
+            self.unlock();
+            if (err == error.InvalidArguments) return .{ .failed = .invalid_arguments };
+            facts.* = .{ .reason = .duration_unsupported, .lengths = input.lengths };
+            return .{ .failed = .not_sent };
+        };
         if (self.generated >= contract.max_generated_outputs_per_run) {
             self.unlock();
             return .{ .failed = .capacity };
@@ -4208,7 +4215,7 @@ pub const Session = struct {
             .deadline_ns = std.Io.Timestamp.now(runtime.io, .awake).nanoseconds + media_job.timeout_ns,
             .io = runtime.io,
         };
-        defer reason.* = call.reason;
+        defer facts.* = .{ .reason = call.reason, .seconds = call.seconds, .ratio = call.ratio };
         jobs.calls.append(&call.node);
         self.generated += 1;
         self.unlock();
@@ -4226,7 +4233,7 @@ pub const Session = struct {
             call.finished.store(true, .release);
             watchdog.join();
         }
-        const outcome = media_job.perform(tool, allocator, input, prompt, &call, download);
+        const outcome = media_job.perform(tool, allocator, input, asked, &call, download);
         settled = switch (outcome) {
             .saved => .saved,
             .failed => |failure| if (failure == .provider_rejected) .refused else .other,

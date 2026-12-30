@@ -485,9 +485,9 @@ export const zhCN: Record<MessageId, string> = {
     "上次运行的版本、进程号和启动时间。如有崩溃记录，还会附上故障类型、代码地址，以及被中断的任务和运行编号。",
   "report.automatic_errors_shared": "每份报告都包含",
   "report.automatic_errors_shared_fields":
-    "MetaWork 和 AgentCore 的版本、构建类型、操作系统和处理器架构。",
+    "MetaWork 和 AgentCore 的版本、构建类型、操作系统和处理器架构；登录后还包含你的 Metask 账号。",
   "report.automatic_errors_excluded":
-    "错误消息原文、对话内容、日志和账号信息都不会随诊断报告发送。",
+    "错误消息原文、对话内容和日志都不会随诊断报告发送。",
   "report.attach_recent_session": "附上任务的完整会话（含工具输入和输出）",
   "report.no_session": "不附会话",
   "report.session_task": "任务 {id}",

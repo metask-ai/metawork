@@ -1733,6 +1733,7 @@ pub const OwnedMediaJobExecution = struct {
             .endpoint = candidate.endpoint,
             .source = candidate.selection.source_id,
             .model = candidate.selection.model_id,
+            .lengths = if (candidate.video_lengths) |lengths| lengths.* else @splat(@splat(0)),
             .credential = self.authorization.reader() orelse return null,
             .transport = self.transport,
             .output = self.output,
