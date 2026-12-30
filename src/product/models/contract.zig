@@ -864,7 +864,7 @@ pub const CustomModelRemoveCommand = struct {
 /// The shortest and the longest of each stretch of lengths a video model
 /// makes, in whole seconds; a length on its own is both. Zeros follow the
 /// last. All zeros: the model list does not say.
-pub const VideoLengths = [16][2]u16;
+pub const VideoLengths = [32][2]u16;
 
 /// A prepared media target. Its bearer was read through Models' Metask
 /// credential port for this preparation; Models keeps no copy of it.

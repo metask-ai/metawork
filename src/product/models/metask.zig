@@ -2043,7 +2043,7 @@ test "a video model's lengths are read apart: whatever they are, the rest of the
         .{ .limits = "{\"minSeconds\":4,\"maxSeconds\":15,\"durationSeconds\":5}", .lengths = &.{} },
         .{ .limits = "{\"durationSeconds\":[5,\"10\"]}", .lengths = &.{} },
         .{ .limits = "{\"durationSeconds\":[5,0]}", .lengths = &.{} },
-        .{ .limits = "{\"durationSeconds\":[" ++ "5," ** 16 ++ "5]}", .lengths = &.{} },
+        .{ .limits = "{\"durationSeconds\":[" ++ "5," ** 32 ++ "5]}", .lengths = &.{} },
         // Longer than any value the list itself takes.
         .{ .limits = "\"" ++ "9" ** 4096 ++ "\"", .lengths = &.{} },
     }) |case| {

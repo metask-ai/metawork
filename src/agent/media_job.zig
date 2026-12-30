@@ -22,7 +22,7 @@ pub const max_download_retries = 3;
 /// The shortest and the longest of each stretch of lengths a model makes, in
 /// whole seconds; a length on its own is both. Zeros follow the last. All
 /// zeros: the model list does not say.
-pub const Lengths = [16][2]u16;
+pub const Lengths = [32][2]u16;
 /// The longest the gateway takes, whichever the model.
 const max_seconds = 600;
 pub const default_seconds = 5;
@@ -348,9 +348,9 @@ fn describe(allocator: std.mem.Allocator, body: []const u8, call: *images.Call) 
         .float => |value| value,
         else => 0,
     };
-    // To the hundredth, and none a video here could not have.
-    const rounded = @round(seconds * 100) / 100;
-    if (rounded > 0 and rounded < 100_000) call.seconds = rounded;
+    // No video here is as short or as long as anything outside this, and the
+    // result has room for whatever is in it.
+    if (seconds >= 0.1 and seconds < 100_000) call.seconds = seconds;
     if (parsed.value.ratio != .string) return;
     var sides = std.mem.splitScalar(u8, parsed.value.ratio.string, ':');
     const width = std.fmt.parseInt(u16, sides.first(), 10) catch return;

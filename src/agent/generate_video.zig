@@ -165,7 +165,7 @@ test "GenerateVideo asks for the length and shape of the call, and tells of the 
             .body = "{\"model\":\"fixture-video\",\"input\":{\"prompt\":\"a black screen\"},\"parameters\":{\"duration\":10,\"resolution\":\"720p\",\"ratio\":\"9:16\"}}",
         },
         // It made another one.
-        .{ .said = ",\"seconds\":5.041667,\"ratio\":\"21:9\"", .told = "\"duration_seconds\":5.04,\"aspect_ratio\":\"21:9\"," },
+        .{ .said = ",\"seconds\":5.041667,\"ratio\":\"21:9\"", .told = "\"duration_seconds\":5.041667,\"aspect_ratio\":\"21:9\"," },
         .{ .said = ",\"seconds\":5", .told = "\"duration_seconds\":5," },
         .{ .said = ",\"ratio\":\"1:1\"", .told = "\"aspect_ratio\":\"1:1\"," },
         .{ .said = ",\"seconds\":null,\"ratio\":\"\"", .told = "" },
@@ -173,6 +173,7 @@ test "GenerateVideo asks for the length and shape of the call, and tells of the 
         .{ .said = ",\"seconds\":\"5\",\"ratio\":169", .told = "" },
         .{ .said = ",\"seconds\":-5,\"ratio\":\"adaptive\"", .told = "" },
         .{ .said = ",\"seconds\":1e300,\"ratio\":\"0:9\"", .told = "" },
+        .{ .said = ",\"seconds\":1e-300,\"ratio\":\"9\"", .told = "" },
         .{ .said = ",\"seconds\":{\"a\":1},\"ratio\":\"16:9:1\"", .told = "" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case.said});
@@ -221,7 +222,7 @@ test "GenerateVideo names the lengths there are, and its longest results fit" {
     _ = try media_job.result(tool, &buffer, .{ .failed = .not_sent }, .{ .reason = .duration_unsupported, .lengths = @splat(.{ full - 1, full }) });
     const max_path_bytes = @typeInfo(@FieldType(media_job.Receipt, "path")).array.len;
     const path = "a" ** (max_path_bytes - tool.extension.len) ++ tool.extension;
-    _ = try media_job.result(tool, &buffer, .{ .saved = try .init(path, media_job.max_file_bytes) }, .{ .seconds = 99_999.99, .ratio = .{ full, full } });
+    _ = try media_job.result(tool, &buffer, .{ .saved = try .init(path, media_job.max_file_bytes) }, .{ .seconds = 99_999.123456789012, .ratio = .{ full, full } });
 }
 
 test "GenerateVideo submits again after a concurrency refusal and names what a refusal says" {
