@@ -2,8 +2,9 @@
 // begins toward the goal uses one tool while `tools <count>` lasts, and none
 // after that. A message that says "Deny me" asks to write a file, and one that
 // says "Background" leaves a command running; any other is answered at once.
-// Between `hold` and `release` no turn toward the goal is answered. Each line
-// on stdin is answered with a line saying what was asked so far.
+// Between `hold` and `release` no turn toward the goal is answered, and
+// `arrived` is answered once one is held. Each line on stdin is answered with a
+// line saying what was asked so far.
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
@@ -17,6 +18,10 @@ let messages = 0;
 let objective = "";
 let calls = 0;
 let held = null;
+let awaited = false;
+
+const report = () =>
+  process.stdout.write(JSON.stringify({ rounds, messages, objective }) + "\n");
 
 const server = createServer((request, response) => {
   const chunks = [];
@@ -49,8 +54,11 @@ const server = createServer((request, response) => {
       response.writeHead(200, { "content-type": "text/event-stream" });
       response.end(reply);
     };
-    if (goal && held) held.push(answer);
-    else answer();
+    if (goal && held) {
+      held.push(answer);
+      if (awaited) report();
+      awaited = false;
+    } else answer();
   });
 });
 
@@ -63,7 +71,8 @@ commands.on("line", (line) => {
     for (const answer of held ?? []) answer();
     held = null;
   }
-  process.stdout.write(JSON.stringify({ rounds, messages, objective }) + "\n");
+  if (command === "arrived" && !held?.length) awaited = true;
+  else report();
 });
 commands.on("close", () => {
   server.closeAllConnections();

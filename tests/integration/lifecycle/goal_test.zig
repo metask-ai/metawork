@@ -119,6 +119,18 @@ fn configureProvider(control: *control_api.Runtime, endpoint: []const u8) !void 
     try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = id, .model_id = model }).accepted);
 }
 
+/// Keeps one of the executor's workers until it is released.
+const Worker = struct {
+    released: std.atomic.Value(bool) = .init(false),
+
+    fn execute(context: *anyopaque) void {
+        const self: *Worker = @ptrCast(@alignCast(context));
+        while (!self.released.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+
+    fn cancel(_: *anyopaque) void {}
+};
+
 const Rig = struct {
     tmp: std.testing.TmpDir,
     root: [:0]u8,
@@ -236,6 +248,20 @@ const Rig = struct {
         try std.testing.expectEqual(.accepted, (try self.control.sendInput(operation_id, task_id, .{ .text = text })).outcome);
     }
 
+    /// Waits until the goal's message is a Run, or with `rounds` that round.
+    /// Whether Core has it is another matter: a worker may not even have
+    /// picked it up.
+    fn begins(self: *Rig, task_id: u64, rounds: usize) !void {
+        const task = self.control.testTask(task_id).?;
+        var wait = self.wakes.begin();
+        // Looked at before a pass too: one pass may end this Run and begin the
+        // next.
+        while (true) : (try wait.next()) for ([_]bool{ false, true }) |passed| {
+            if (passed) try self.turn();
+            if (task.goal) |goal| if (goal.rounds == rounds and task.runtime.active_operation == .run) return;
+        };
+    }
+
     /// Waits until the goal has stopped and nothing of the Task's goes on.
     fn stopped(self: *Rig, task_id: u64) !state.Goal.Stop {
         const task = self.control.testTask(task_id).?;
@@ -332,7 +358,7 @@ test "a goal goes on by itself until a round uses no tool, and what the user say
     try rig.provider.expectRounds(13);
 }
 
-test "Stop ends the round that goes on and no other begins" {
+test "a round the model has is taken up from its own card once it was stopped, and no other begins" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -341,19 +367,43 @@ test "Stop ends the round that goes on and no other begins" {
     try rig.provider.tell("tools 100\n");
     try rig.provider.tell("hold\n");
     try rig.send(task_id, "set", "/goal Go on for ever");
-    var began = rig.wakes.begin();
-    while (true) : (try began.next()) {
-        try rig.turn();
-        if (task.goal) |goal| if (goal.rounds == 1 and task.runtime.active_operation == .run) break;
-    }
+    try rig.begins(task_id, 1);
+    // That says nothing of Core. The request it made does.
+    try rig.provider.tell("arrived\n");
     try rig.control.stopTask(task_id);
     try rig.provider.tell("release\n");
     try std.testing.expectEqual(.paused, try rig.stopped(task_id));
     try rig.expectNothingMore(task_id, 2);
-    // The round was cut short: its own card takes it up first.
+    // It was cut short, and may have done something.
     try std.testing.expect(!rig.control.controlTaskGoal(task_id, .@"resume"));
     try std.testing.expect(rig.control.controlTaskGoal(task_id, .end));
     try std.testing.expect(task.goal == null);
+    try rig.provider.expectRounds(1);
+}
+
+test "a round stopped before Core has it leaves nothing behind, and the goal goes on at once when the user says so" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create(.full_access);
+    // The one worker is taken from the message's Run on, so the round waits
+    // for it.
+    var worker: Worker = .{};
+    defer worker.released.store(true, .release);
+    try rig.send(task_id, "set", "/goal Go on for ever");
+    try rig.begins(task_id, 0);
+    try rig.control.executor.enqueue(.{ .identity = &worker, .context = &worker, .execute_fn = Worker.execute, .cancel_fn = Worker.cancel });
+    try rig.begins(task_id, 1);
+    try rig.control.stopTask(task_id);
+    try std.testing.expectEqual(.paused, try rig.stopped(task_id));
+    try rig.expectNothingMore(task_id, 2);
+    worker.released.store(true, .release);
+    try rig.provider.expectRounds(0);
+
+    try std.testing.expect(rig.control.controlTaskGoal(task_id, .@"resume"));
+    try std.testing.expectEqual(.no_action, try rig.stopped(task_id));
+    try rig.expectNothingMore(task_id, 3);
+    try rig.provider.expectRounds(1);
 }
 
 test "a declined step stops the goal, and what waited goes out all the same" {
