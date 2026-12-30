@@ -105,11 +105,16 @@ function withParallelCalls(body, calls) {
   return events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
 }
 // The whole create request, byte for byte: seedance-2.0-fast's parameters,
-// lowercase resolution, no audio field.
+// lowercase resolution, no audio field. "video-lengths" asks for a length and
+// a shape: first a length the model list rules out, then one it allows.
+const askedLengths = [30, 10];
 const videoCreateBody = JSON.stringify({
   model: "seedance-2.0-fast",
   input: { prompt: "A black screen" },
-  parameters: { duration: 5, resolution: "720p", ratio: "16:9" },
+  parameters:
+    mode === "video-lengths"
+      ? { duration: askedLengths[1], resolution: "720p", ratio: "9:16" }
+      : { duration: 5, resolution: "720p", ratio: "16:9" },
 });
 // The whole audio request: the gateway refuses any field besides these.
 const audioCreateBody = JSON.stringify({
@@ -319,6 +324,7 @@ const server = createServer(async (request, response) => {
             id,
             status: "completed",
             metadata: { url: "https://ignored.invalid/clip.mp4" },
+            ...(mode === "video-lengths" && { seconds: 10.04, ratio: "9:16" }),
           }),
         );
       }
@@ -1197,7 +1203,7 @@ const server = createServer(async (request, response) => {
       if (
         !video ||
         JSON.stringify(Object.keys(video.input_schema.properties)) !==
-          '["prompt"]' ||
+          '["prompt","duration_seconds","aspect_ratio"]' ||
         video.input_schema.properties.prompt.type !== "string" ||
         video.input_schema.additionalProperties !== false ||
         JSON.stringify(video.input_schema.required) !== '["prompt"]'
@@ -1211,7 +1217,10 @@ const server = createServer(async (request, response) => {
           (part) => part.type === "tool_use" && part.name === "GenerateVideo",
         );
       const requestAgain =
-        mode.startsWith("video-repeat") && videoCalls.length === 1;
+        (mode.startsWith("video-repeat") || mode === "video-lengths") &&
+        videoCalls.length === 1;
+      if (mode === "video-lengths" && results.length)
+        trace({ kind: "video_tool_result", result: results[0].content });
       if (mode.startsWith("video-repeat-") && results.length) {
         if (results.length !== 1 || !results[0].is_error)
           throw Error("expected one failed video tool call");
@@ -1263,7 +1272,13 @@ const server = createServer(async (request, response) => {
                 "anthropic",
                 payload.messages.length,
                 "GenerateVideo",
-                { prompt: "A black screen" },
+                {
+                  prompt: "A black screen",
+                  ...(mode === "video-lengths" && {
+                    duration_seconds: askedLengths[videoCalls.length],
+                    aspect_ratio: "9:16",
+                  }),
+                },
               ),
               mode === "video-product-pair" ? 2 : 1,
             ),

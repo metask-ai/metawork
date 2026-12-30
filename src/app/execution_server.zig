@@ -1753,6 +1753,7 @@ const RunEffects = struct {
             .endpoint = try arena.dupe(u8, value.endpoint),
             .source = try arena.dupe(u8, value.source),
             .model = try arena.dupe(u8, value.model),
+            .lengths = value.lengths,
         };
     }
 
@@ -1791,6 +1792,7 @@ const RunEffects = struct {
             .endpoint = value.endpoint,
             .source = value.source,
             .model = value.model,
+            .lengths = value.lengths,
             .credential = .{ .context = side, .read_fn = readCredential },
             .transport = .{ .context = side, .perform_fn = perform },
             .output = .{ .context = side, .commit_fn = switch (tool) {

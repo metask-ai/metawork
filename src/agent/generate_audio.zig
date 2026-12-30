@@ -33,11 +33,11 @@ pub const tool: media_job.Tool = .{
 };
 
 /// The gateway refuses a request with any field it does not know.
-fn jobBody(allocator: std.mem.Allocator, model: []const u8, prompt: []const u8) std.mem.Allocator.Error![]u8 {
+fn jobBody(allocator: std.mem.Allocator, model: []const u8, asked: media_job.Request) std.mem.Allocator.Error![]u8 {
     return std.json.Stringify.valueAlloc(allocator, .{
         .model = model,
         .generation_mode = "audio_generation",
-        .prompt = prompt,
+        .prompt = asked.prompt,
         .response_format = "mp3",
     }, .{});
 }
@@ -75,15 +75,15 @@ test "GenerateAudio counts the prompt in characters, as the gateway does" {
     for ([_][]const u8{ "a", "声", "🎧" }) |text| {
         const longest = try Arguments.of(text, max_prompt_characters);
         defer allocator.free(longest);
-        const value = try media_job.prompt(tool, allocator, longest);
+        const value = (try media_job.parse(tool, allocator, longest)).prompt;
         defer allocator.free(value);
         try std.testing.expectEqual(text.len * max_prompt_characters, value.len);
         const longer = try Arguments.of(text, max_prompt_characters + 1);
         defer allocator.free(longer);
-        try std.testing.expectError(error.InvalidArguments, media_job.prompt(tool, allocator, longer));
+        try std.testing.expectError(error.InvalidArguments, media_job.parse(tool, allocator, longer));
     }
-    for ([_][]const u8{ "", "{}", "{\"prompt\":\" \\n\"}", "{\"prompt\":1}", "{\"prompt\":\"a\",\"duration\":3}", "{\"prompt\":\"a\",\"prompt\":\"b\"}" }) |arguments|
-        try std.testing.expectError(error.InvalidArguments, media_job.prompt(tool, allocator, arguments));
+    for ([_][]const u8{ "", "{}", "{\"prompt\":\" \\n\"}", "{\"prompt\":1}", "{\"prompt\":\"a\",\"duration\":3}", "{\"prompt\":\"a\",\"duration_seconds\":5}", "{\"prompt\":\"a\",\"duration_seconds\":null}", "{\"prompt\":\"a\",\"aspect_ratio\":\"16:9\"}", "{\"prompt\":\"a\",\"prompt\":\"b\"}" }) |arguments|
+        try std.testing.expectError(error.InvalidArguments, media_job.parse(tool, allocator, arguments));
 }
 
 /// Metask and the file server a finished job names, answering as scripted.
@@ -237,8 +237,8 @@ const Fixture = struct {
             .io = io,
         };
         self.call = &call;
-        const outcome = media_job.perform(tool, std.testing.allocator, input, "say hello", &call, evidence);
-        return .{ .outcome = outcome, .sent = call.sent, .text = try media_job.result(tool, buffer, outcome, call.reason) };
+        const outcome = media_job.perform(tool, std.testing.allocator, input, .{ .prompt = "say hello" }, &call, evidence);
+        return .{ .outcome = outcome, .sent = call.sent, .text = try media_job.result(tool, buffer, outcome, .{ .reason = call.reason, .seconds = call.seconds, .ratio = call.ratio }) };
     }
 };
 

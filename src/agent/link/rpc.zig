@@ -240,6 +240,8 @@ pub const MediaJobRun = struct {
     endpoint: []const u8,
     source: []const u8,
     model: []const u8,
+    /// Since revision 33.
+    lengths: contract.media_job.Lengths,
 };
 
 pub const HttpRequest = struct {

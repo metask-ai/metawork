@@ -861,6 +861,11 @@ pub const CustomModelRemoveCommand = struct {
     expected_catalog_generation: u64,
 };
 
+/// The shortest and the longest of each stretch of lengths a video model
+/// makes, in whole seconds; a length on its own is both. Zeros follow the
+/// last. All zeros: the model list does not say.
+pub const VideoLengths = [32][2]u16;
+
 /// A prepared media target. Its bearer was read through Models' Metask
 /// credential port for this preparation; Models keeps no copy of it.
 pub const MediaCandidateInput = struct {
@@ -868,6 +873,8 @@ pub const MediaCandidateInput = struct {
     endpoint: []const u8,
     bearer: []const u8,
     catalog_generation: u64,
+    /// Null when the model list does not say.
+    video_lengths: ?*const VideoLengths,
 };
 
 pub const MediaPreparation = union(enum) {
@@ -1006,30 +1013,30 @@ pub const SecretBuffer = struct {
     }
 };
 
+/// Owns its bytes for as long as it holds any.
 const OwnedBuffer = struct {
     allocator: std.mem.Allocator = undefined,
     bytes: []u8 = &.{},
-    owned: bool = false,
 
     fn initOwned(allocator: std.mem.Allocator, bytes: []u8) OwnedBuffer {
         std.debug.assert(bytes.len > 0);
-        return .{ .allocator = allocator, .bytes = bytes, .owned = true };
+        return .{ .allocator = allocator, .bytes = bytes };
     }
 
     fn take(self: *OwnedBuffer) OwnedBuffer {
-        std.debug.assert(self.owned);
+        std.debug.assert(self.bytes.len > 0);
         const result = self.*;
         self.* = .{};
         return result;
     }
 
     fn view(self: *const OwnedBuffer) []const u8 {
-        std.debug.assert(self.owned);
+        std.debug.assert(self.bytes.len > 0);
         return self.bytes;
     }
 
     fn deinit(self: *OwnedBuffer) void {
-        if (!self.owned) return;
+        if (self.bytes.len == 0) return;
         self.allocator.free(self.bytes);
         self.* = .{};
     }
@@ -1045,6 +1052,9 @@ pub const OwnedMediaCandidate = struct {
     secret: SecretBuffer,
     catalog_generation: u64,
     credential_generation: u64 = 0,
+    /// Apart from the candidate, and only when the model list says them: every
+    /// Run's record has room for a candidate of each kind.
+    video_lengths: ?*const VideoLengths = null,
 
     pub fn copy(
         allocator: std.mem.Allocator,
@@ -1068,6 +1078,15 @@ pub const OwnedMediaCandidate = struct {
         };
     }
 
+    /// Once, on a new candidate. It is still the caller's when this fails.
+    pub fn keepVideoLengths(self: *OwnedMediaCandidate, lengths: VideoLengths) std.mem.Allocator.Error!void {
+        std.debug.assert(self.video_lengths == null);
+        if (lengths[0][0] == 0) return;
+        const kept = try self.model.allocator.create(VideoLengths);
+        kept.* = lengths;
+        self.video_lengths = kept;
+    }
+
     pub fn input(self: *const OwnedMediaCandidate) MediaCandidateInput {
         return .{
             .selection = .{ .source_id = metask_source_id, .model_id = self.model.view() },
@@ -1078,20 +1097,25 @@ pub const OwnedMediaCandidate = struct {
             },
             .bearer = self.secret.view(),
             .catalog_generation = self.catalog_generation,
+            .video_lengths = self.video_lengths,
         };
     }
 
     pub fn take(self: *OwnedMediaCandidate) OwnedMediaCandidate {
+        defer self.video_lengths = null;
         return .{
             .kind = self.kind,
             .model = self.model.take(),
             .secret = self.secret.take(),
             .catalog_generation = self.catalog_generation,
             .credential_generation = self.credential_generation,
+            .video_lengths = self.video_lengths,
         };
     }
 
     pub fn deinit(self: *OwnedMediaCandidate) void {
+        if (self.video_lengths) |lengths| self.model.allocator.destroy(lengths);
+        self.video_lengths = null;
         self.secret.deinit();
         self.model.deinit();
         self.catalog_generation = 0;
@@ -1729,6 +1753,12 @@ test "image candidate owns borrowed inputs and zeroes moved credentials" {
     var bearer = "lease-secret".*;
     var candidate = try OwnedMediaCandidate.copy(observing.allocator(), .image, &model, &bearer, 7);
     candidate.credential_generation = 9;
+    var lengths: VideoLengths = @splat(@splat(0));
+    // A model list that does not say takes no room.
+    try candidate.keepVideoLengths(lengths);
+    try std.testing.expectEqual(null, candidate.input().video_lengths);
+    lengths[0] = .{ 4, 15 };
+    try candidate.keepVideoLengths(lengths);
     observing.observe(candidate.secret.bytes);
     @memset(&model, 'x');
     @memset(&bearer, 0);
@@ -1736,6 +1766,8 @@ test "image candidate owns borrowed inputs and zeroes moved credentials" {
     candidate.deinit();
     // The credential's Account generation moves with it.
     try std.testing.expectEqual(@as(u64, 9), moved.credential_generation);
+    try std.testing.expectEqual(null, candidate.video_lengths);
+    try std.testing.expectEqual(lengths, moved.input().video_lengths.?.*);
     try std.testing.expectEqualStrings("image-model", moved.input().selection.model_id);
     try std.testing.expectEqualStrings(metask_source_id, moved.input().selection.source_id);
     try std.testing.expectEqualStrings(metask_images_generations_url, moved.input().endpoint);
@@ -1750,6 +1782,7 @@ test "image candidate owns borrowed inputs and zeroes moved credentials" {
         fn run(allocator: std.mem.Allocator) !void {
             var owned = try OwnedMediaCandidate.copy(allocator, .image, "image", "secret", 7);
             defer owned.deinit();
+            try owned.keepVideoLengths(@splat(.{ 5, 5 }));
         }
     }.run, .{});
 }
