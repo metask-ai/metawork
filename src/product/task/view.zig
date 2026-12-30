@@ -1487,17 +1487,28 @@ fn writeMemoryUse(writer: *std.Io.Writer, used: ?task_state.MemoryUse) std.Io.Wr
     }
 }
 
+/// Whether the turn the edit `refused` was to replace is out of the Conversation
+/// all the same. It comes back with the checkpoint made before the edit
+/// (`task_state.excludeRunFromConversation`), except in a shared conversation,
+/// where taking it back is what others see too, and in one that went on without
+/// it before it was shared no longer.
+fn replacedTurnGone(task: *const task_state.Task, refused: *const task_state.RunRecord) bool {
+    // An edit takes out the turns behind the one it names as well.
+    var edited: ?*const task_state.RunRecord = null;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        if (run.superseded_by_run_id == refused.id and (edited == null or run.id < edited.?.id)) edited = run;
+    };
+    const turn = edited orelse return false;
+    return task.durable.shared.bindingConst() != null or task_policy.turnOutsideShared(task, turn) != null;
+}
+
 /// A message AgentCore did not take in: `returned` while its text is still to
-/// go back into the input, and `goBackTo` the message to edit when an earlier
-/// one is in the way. The turn an edit was to replace comes back with the
-/// checkpoint made before it (`task_state.excludeRunFromConversation`), except
-/// in a shared conversation, where taking it back is what others see too:
-/// `replacedTurnGone`.
+/// go back into the input, which it does in a shared conversation only
+/// (`task_policy.returnedInput`), and `goBackTo` the message to edit when an
+/// earlier one is in the way.
 fn writeRefusedInput(writer: *std.Io.Writer, task: *const task_state.Task, run: *const task_state.RunRecord, kind: task_state.RefusedInput) Error!void {
-    const gone = task.durable.shared.bindingConst() != null and for (task.durable.runs) |*entry| {
-        if (entry.*) |*other| if (other.superseded_by_run_id == run.id) break true;
-    } else false;
-    writer.print(",\"refusedInput\":{{\"kind\":\"{t}\",\"returned\":{},\"replacedTurnGone\":{},\"goBackTo\":", .{ kind, run.unsent_input != null and run.submission != null, gone }) catch return error.SnapshotTooLarge;
+    const returned = task_policy.returnedInput(task, run) != null and run.unsent_input != null and run.submission != null;
+    writer.print(",\"refusedInput\":{{\"kind\":\"{t}\",\"returned\":{},\"replacedTurnGone\":{},\"goBackTo\":", .{ kind, returned, replacedTurnGone(task, run) }) catch return error.SnapshotTooLarge;
     if (task_policy.unansweredMessage(task, run)) |id|
         writer.print("\"{d}\"}}", .{id}) catch return error.SnapshotTooLarge
     else
@@ -1539,7 +1550,7 @@ pub fn writeRun(
     writer.print(",\"forgotten\":{},\"contextCompacted\":{}", .{ task_policy.turnForgotten(task, run), run.context_compacted }) catch return error.SnapshotTooLarge;
     if (task_policy.turnOutsideShared(task, run)) |why|
         writer.print(",\"leftConversation\":\"{t}\"", .{why}) catch return error.SnapshotTooLarge;
-    if (task_policy.returnedInput(task, run)) |kind| try writeRefusedInput(writer, task, run, kind);
+    if (run.refusedInput()) |kind| try writeRefusedInput(writer, task, run, kind);
     writer.writeAll(",\"elapsedMs\":") catch return error.SnapshotTooLarge;
     if (task_state.runElapsedMs(run, now_ms)) |elapsed|
         writer.print("\"{d}\"", .{elapsed}) catch return error.SnapshotTooLarge

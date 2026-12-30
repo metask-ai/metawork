@@ -14731,8 +14731,14 @@ test "the context last measured is shown with no Session, and goes on with every
     try expectShownContext(scenario, null);
 }
 
-/// What a view says of a Run whose message AgentCore did not take in, if
-/// anything. The caller's.
+/// What a view says of a Run whose message AgentCore did not take in.
+fn expectRefusedShown(scenario: *ReviewScenario, run_id: u64, expected: []const u8) !void {
+    const shown = (try refusedInputShown(scenario, run_id)) orelse return error.TestExpectedRefusal;
+    defer std.testing.allocator.free(shown);
+    try std.testing.expectEqualStrings(expected, shown);
+}
+
+/// The same, if it says anything. The caller's.
 fn refusedInputShown(scenario: *ReviewScenario, run_id: u64) !?[]u8 {
     const storage = try std.testing.allocator.alloc(u8, 512 * 1024);
     defer std.testing.allocator.free(storage);
@@ -14769,8 +14775,12 @@ test "a message AgentCore finds too long is no turn: it stays where it is to be 
         try std.testing.expect(editableTurn(scenario, run_id));
         // It was never known, so it is not said to be forgotten.
         try std.testing.expect(!task_policy.turnForgotten(task, run));
-        // The one text there is stays with it: none goes back into the input.
-        try std.testing.expectEqual(null, try refusedInputShown(scenario, run_id));
+        // It says why it was not sent. The one text there is stays with it: none
+        // goes back into the input.
+        try expectRefusedShown(scenario, run_id, switch (plan) {
+            .message_too_long => "{\"kind\":\"message_too_long\",\"returned\":false,\"replacedTurnGone\":false,\"goBackTo\":null}",
+            else => "{\"kind\":\"earlier_message_too_long\",\"returned\":false,\"replacedTurnGone\":false,\"goBackTo\":null}",
+        });
         try std.testing.expect(run.unsent_input == null);
         try std.testing.expectEqual(.not_stopped, scenario.control.deleteTaskInput(scenario.task_id, "far-too-long"));
 
@@ -14798,7 +14808,8 @@ test "an edit that is too long leaves the turn it was to replace in the Conversa
         if (run.terminal_payload.model_error) |failure| std.debug.print("{s}\n", .{failure.detail.view().message});
         return error.TestExpectedRefusal;
     }
-    try std.testing.expectEqual(null, try refusedInputShown(scenario, refused));
+    // The Conversation is as it was, and is said to be.
+    try expectRefusedShown(scenario, refused, "{\"kind\":\"message_too_long\",\"returned\":false,\"replacedTurnGone\":false,\"goBackTo\":null}");
     // Core had taken the second turn back already. The next message starts from
     // the checkpoint made before that.
     try expectShownTurns(scenario, &.{ "first", "second", "far-too-long" });
@@ -14950,7 +14961,8 @@ test "behind a message that was too long, the way out is the first one no answer
         const run = task_state.findRun(task.durable.runs, run_id).?;
         try std.testing.expectEqual(.earlier_message_too_long, run.refusedInput().?);
         try std.testing.expectEqual(@as(?u64, stuck), task_policy.unansweredMessage(task, run));
-        try std.testing.expectEqual(null, try refusedInputShown(scenario, run_id));
+        var expected: [128]u8 = undefined;
+        try expectRefusedShown(scenario, run_id, try std.fmt.bufPrint(&expected, "{{\"kind\":\"earlier_message_too_long\",\"returned\":false,\"replacedTurnGone\":false,\"goBackTo\":\"{d}\"}}", .{stuck}));
     }
     try std.testing.expect(editableTurn(scenario, stuck));
 

@@ -12373,6 +12373,7 @@ test "an edit that is too long comes back in a shared conversation, and says tha
     try rig.chooseNarrowModel(task_id);
     const id = rig.binding(task_id).?.session_id;
     try rig.say(task_id, "Turn 01");
+    const first = Rig.latestRun(rig.task(task_id));
     try rig.say(task_id, "Turn 02");
     const second = Rig.latestRun(rig.task(task_id));
     try std.testing.expectEqual(.accepted, (try rig.host.control.editTaskInput("edit-too-long", task_id, second, .{ .text = "Turn 03 " ++ too_long })).outcome);
@@ -12381,6 +12382,33 @@ test "an edit that is too long comes back in a shared conversation, and says tha
     // Others see the rewind too, so it is not undone.
     try rig.expectRefusedShown(task_id, refused, "{\"kind\":\"message_too_long\",\"returned\":true,\"replacedTurnGone\":true,\"goBackTo\":null}");
     try rig.expectConversation(&id, &.{"Turn 01"});
+
+    // Once the Task went on without that turn it stays gone, also when it
+    // shares nothing any more. No text comes back from then on.
+    _ = try rig.watch(task_id, Rig.canSend);
+    try rig.say(task_id, "Turn 04");
+    const content_id = try allocator.dupe(u8, rig.binding(task_id).?.own.?.content_id);
+    defer allocator.free(content_id);
+    rig.close();
+    const deleted = rig.deleteElsewhere(&id, content_id);
+    try rig.open();
+    try deleted;
+    _ = try rig.watch(task_id, struct {
+        fn gone(shown: *const Shown) bool {
+            return shown.state == .deleted;
+        }
+    }.gone);
+    try rig.host.control.keepTaskUnshared(task_id);
+    try std.testing.expectEqual(null, rig.binding(task_id));
+    try rig.expectRefusedShown(task_id, refused, "{\"kind\":\"message_too_long\",\"returned\":false,\"replacedTurnGone\":true,\"goBackTo\":null}");
+    try rig.say(task_id, "Turn 05");
+    try rig.expectLastTurns("Turn 01,Turn 04,Turn 05");
+
+    // An edit made from here on is seen by nobody else. The turn it was to
+    // replace comes back, whatever an earlier edit took out behind it.
+    const last = Rig.latestRun(rig.task(task_id));
+    try std.testing.expectEqual(.accepted, (try rig.host.control.editTaskInput("edit-alone", task_id, first, .{ .text = "Turn 06 " ++ too_long })).outcome);
+    try rig.expectRefusedShown(task_id, try rig.failedRun(task_id, last), "{\"kind\":\"message_too_long\",\"returned\":false,\"replacedTurnGone\":false,\"goBackTo\":null}");
 }
 
 test "behind a message that was too long for its model, the way out of a shared conversation is the first one no answer followed" {
@@ -12526,6 +12554,8 @@ test "a message that was too long takes nothing of what others wrote with it, on
     try rig.host.control.keepTaskUnshared(task_id);
     try std.testing.expectEqual(null, rig.binding(task_id));
 
+    // It still says why it was not sent, and its text stays where it is.
+    try rig.expectRefusedShown(task_id, refused, "{\"kind\":\"message_too_long\",\"returned\":false,\"replacedTurnGone\":false,\"goBackTo\":null}");
     // Here it would be edited where it is, and that is no longer its own place.
     for ([_][]const u8{ "edit-refused", "edit-after-restart" }) |operation_id| {
         try std.testing.expectEqual(null, policy.returnedInput(rig.task(task_id), rig.runOf(task_id, refused)));
