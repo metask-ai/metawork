@@ -94,6 +94,7 @@ const ModelEntry = struct {
     protocol: ?contract.Protocol = null,
     image_generation: bool = false,
     video_generation: bool = false,
+    video_lengths: contract.VideoLengths = @splat(@splat(0)),
     audio_generation: bool = false,
     /// What a dialogue model offers to choose; nothing for any other.
     reasoning: contract.ReasoningEffortChoices = .{},
@@ -304,6 +305,10 @@ pub const CatalogSession = struct {
 
     pub fn selectVideoModel(self: *const CatalogSession, preferred: []const u8) ?[]const u8 {
         return self.selectModel(preferred, ModelEntry.generatesVideos);
+    }
+
+    pub fn videoLengths(self: *const CatalogSession, model_id: []const u8) contract.VideoLengths {
+        return if (self.findModel(model_id)) |index| self.models.items[index].video_lengths else @splat(@splat(0));
     }
 
     pub fn selectAudioModel(self: *const CatalogSession, preferred: []const u8) ?[]const u8 {
@@ -733,6 +738,7 @@ const ModelWire = struct {
     max_input_tokens: std.json.Value = .null,
     max_tokens: std.json.Value = .null,
     capabilities: ?ModelCapabilitiesWire = null,
+    generation_limits: GenerationLimitsWire = .{},
     vip_locked: std.json.Value = .null,
     min_vip_level: std.json.Value = .null,
 
@@ -747,6 +753,49 @@ const ModelWire = struct {
         for (text) |byte| if (!std.ascii.isDigit(byte)) return .{};
         const level = std.fmt.parseInt(u8, text, 10) catch return .{};
         return .{ .min_level = if (level == 0 or level > contract.VipLock.max_level) null else level };
+    }
+};
+
+/// What a model can be asked to make, kept as its own bytes and decoded
+/// apart: nothing in it can fail the list it came in.
+const GenerationLimitsWire = struct {
+    bytes: []const u8 = "null",
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !GenerationLimitsWire {
+        // Moves to where the value begins.
+        _ = try source.peekNextTokenType();
+        const start = source.cursor;
+        try source.skipValue();
+        return .{ .bytes = source.input[start..source.cursor] };
+    }
+
+    /// The fixed lengths when the model has some, else the range. Whatever
+    /// cannot be read or makes no sense says nothing: the gateway decides.
+    fn videoLengths(self: GenerationLimitsWire, allocator: std.mem.Allocator) Error!contract.VideoLengths {
+        const unsaid: contract.VideoLengths = @splat(@splat(0));
+        const parsed = std.json.parseFromSlice(struct {
+            minSeconds: std.json.Value = .null,
+            maxSeconds: std.json.Value = .null,
+            durationSeconds: std.json.Value = .null,
+        }, allocator, self.bytes, .{ .ignore_unknown_fields = true }) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else unsaid;
+        defer parsed.deinit();
+        var lengths = unsaid;
+        const fixed: []const std.json.Value = switch (parsed.value.durationSeconds) {
+            .null => &.{},
+            .array => |values| values.items,
+            else => return unsaid,
+        };
+        if (fixed.len > lengths.len) return unsaid;
+        for (fixed, lengths[0..fixed.len]) |value, *length| length.* = @splat(seconds(value) orelse return unsaid);
+        if (fixed.len > 0) return lengths;
+        lengths[0] = .{ seconds(parsed.value.minSeconds) orelse return unsaid, seconds(parsed.value.maxSeconds) orelse return unsaid };
+        return if (lengths[0][0] <= lengths[0][1]) lengths else unsaid;
+    }
+
+    fn seconds(value: std.json.Value) ?u16 {
+        if (value != .integer or value.integer < 1) return null;
+        return std.math.cast(u16, value.integer);
     }
 };
 
@@ -939,6 +988,7 @@ fn parseModels(
         const endpoints: ModelEndpointsWire = capabilities.endpoints orelse .{};
         entry.image_generation = supported(endpoints.images_generations);
         entry.video_generation = supported(endpoints.videos);
+        if (entry.video_generation) entry.video_lengths = try model.generation_limits.videoLengths(allocator);
         entry.audio_generation = supported(endpoints.audio_generations);
         if (!entry.image_generation and !entry.video_generation and !entry.audio_generation) {
             entry.protocol = endpoints.selectedProtocol() orelse continue;
@@ -1966,6 +2016,59 @@ test "catalog content is the same models with the same declarations, in any orde
         try TestSupport.loadCatalogResponse(&other, "principal", "token", body);
         try std.testing.expect(!current.sameContent(&other));
         try std.testing.expect(!other.sameContent(&current));
+    }
+}
+
+test "a video model's lengths are read apart: whatever they are, the rest of the list stands" {
+    const Case = struct { limits: []const u8, lengths: []const [2]u16 };
+    for ([_]Case{
+        .{ .limits = "", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":4,\"maxSeconds\":15}", .lengths = &.{.{ 4, 15 }} },
+        .{ .limits = " { \"maxSeconds\" : 8 , \"minSeconds\" : 8 , \"resolutions\" : [\"720p\"] } ", .lengths = &.{.{ 8, 8 }} },
+        // Fixed lengths go before the range.
+        .{ .limits = "{\"minSeconds\":5,\"maxSeconds\":10,\"durationSeconds\":[5,10]}", .lengths = &.{ .{ 5, 5 }, .{ 10, 10 } } },
+        .{ .limits = "{\"minSeconds\":5,\"maxSeconds\":10,\"durationSeconds\":[]}", .lengths = &.{.{ 5, 10 }} },
+        // Nothing that can be used.
+        .{ .limits = "null", .lengths = &.{} },
+        .{ .limits = "{}", .lengths = &.{} },
+        .{ .limits = "[4,15]", .lengths = &.{} },
+        .{ .limits = "\"4-15\"", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":4}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":\"4\",\"maxSeconds\":15}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":4.5,\"maxSeconds\":15}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":15,\"maxSeconds\":4}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":0,\"maxSeconds\":15}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":-4,\"maxSeconds\":99999999999999999999}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":4,\"minSeconds\":4,\"maxSeconds\":15}", .lengths = &.{} },
+        .{ .limits = "{\"minSeconds\":4,\"maxSeconds\":15,\"durationSeconds\":5}", .lengths = &.{} },
+        .{ .limits = "{\"durationSeconds\":[5,\"10\"]}", .lengths = &.{} },
+        .{ .limits = "{\"durationSeconds\":[5,0]}", .lengths = &.{} },
+        .{ .limits = "{\"durationSeconds\":[" ++ "5," ** 16 ++ "5]}", .lengths = &.{} },
+        // Longer than any value the list itself takes.
+        .{ .limits = "\"" ++ "9" ** 4096 ++ "\"", .lengths = &.{} },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.limits});
+        const field = if (case.limits.len == 0) "" else ",\"generation_limits\":";
+        const body = try std.fmt.allocPrint(std.testing.allocator,
+            \\{{"object":"list","has_more":false,"data":[
+            \\{{"id":"chat","object":"model","type":"model","capabilities":{{"endpoints":{{"messages":{{"supported":true}}}}}}{0s}{1s}}},
+            \\{{"id":"clip","object":"model","type":"model"{0s}{1s},"capabilities":{{"endpoints":{{"videos":{{"supported":true}}}}}}}},
+            \\{{"id":"plain","object":"model","type":"model","capabilities":{{"endpoints":{{"videos":{{"supported":true}}}}}}}}
+            \\]}}
+        , .{ field, case.limits });
+        defer std.testing.allocator.free(body);
+        var session = CatalogSession.init(std.testing.allocator);
+        defer session.deinit();
+        try TestSupport.loadCatalogResponse(&session, "principal", "token", body);
+        try std.testing.expectEqual(@as(usize, 3), session.models.items.len);
+        try std.testing.expectEqualStrings("clip", session.selectVideoModel("clip").?);
+        try std.testing.expect(session.hasModel("chat"));
+        var lengths: contract.VideoLengths = @splat(@splat(0));
+        // They are a video model's alone.
+        try std.testing.expectEqual(lengths, session.videoLengths("chat"));
+        try std.testing.expectEqual(lengths, session.videoLengths("plain"));
+        @memcpy(lengths[0..case.lengths.len], case.lengths);
+        try std.testing.expectEqual(lengths, session.videoLengths("clip"));
     }
 }
 

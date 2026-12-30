@@ -1213,14 +1213,16 @@ pub const Runtime = struct {
             .video => catalog.selectVideoModel(contract.metask_default_video_model),
             .audio => catalog.selectAudioModel(contract.metask_default_audio_model),
         };
+        const model = selected orelse return .{ .rejected = .model_not_found };
         var candidate = contract.OwnedMediaCandidate.copy(
             self.allocator,
             kind,
-            selected orelse return .{ .rejected = .model_not_found },
+            model,
             credential.token,
             self.metask.generation,
         ) catch |err| return .{ .rejected = if (err == error.OutOfMemory) .local_resource_exhausted else .invalid_provider };
         candidate.credential_generation = credential.generation;
+        candidate.video_lengths = catalog.videoLengths(model);
         return .{ .ready = candidate };
     }
 

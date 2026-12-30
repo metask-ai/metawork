@@ -861,6 +861,11 @@ pub const CustomModelRemoveCommand = struct {
     expected_catalog_generation: u64,
 };
 
+/// The shortest and the longest of each stretch of lengths a video model
+/// makes, in whole seconds; a length on its own is both. Zeros follow the
+/// last. All zeros: the model list does not say.
+pub const VideoLengths = [16][2]u16;
+
 /// A prepared media target. Its bearer was read through Models' Metask
 /// credential port for this preparation; Models keeps no copy of it.
 pub const MediaCandidateInput = struct {
@@ -868,6 +873,7 @@ pub const MediaCandidateInput = struct {
     endpoint: []const u8,
     bearer: []const u8,
     catalog_generation: u64,
+    video_lengths: VideoLengths,
 };
 
 pub const MediaPreparation = union(enum) {
@@ -1045,6 +1051,7 @@ pub const OwnedMediaCandidate = struct {
     secret: SecretBuffer,
     catalog_generation: u64,
     credential_generation: u64 = 0,
+    video_lengths: VideoLengths = @splat(@splat(0)),
 
     pub fn copy(
         allocator: std.mem.Allocator,
@@ -1078,6 +1085,7 @@ pub const OwnedMediaCandidate = struct {
             },
             .bearer = self.secret.view(),
             .catalog_generation = self.catalog_generation,
+            .video_lengths = self.video_lengths,
         };
     }
 
@@ -1088,6 +1096,7 @@ pub const OwnedMediaCandidate = struct {
             .secret = self.secret.take(),
             .catalog_generation = self.catalog_generation,
             .credential_generation = self.credential_generation,
+            .video_lengths = self.video_lengths,
         };
     }
 
@@ -1729,6 +1738,7 @@ test "image candidate owns borrowed inputs and zeroes moved credentials" {
     var bearer = "lease-secret".*;
     var candidate = try OwnedMediaCandidate.copy(observing.allocator(), .image, &model, &bearer, 7);
     candidate.credential_generation = 9;
+    candidate.video_lengths[0] = .{ 4, 15 };
     observing.observe(candidate.secret.bytes);
     @memset(&model, 'x');
     @memset(&bearer, 0);
@@ -1736,6 +1746,7 @@ test "image candidate owns borrowed inputs and zeroes moved credentials" {
     candidate.deinit();
     // The credential's Account generation moves with it.
     try std.testing.expectEqual(@as(u64, 9), moved.credential_generation);
+    try std.testing.expectEqual([2]u16{ 4, 15 }, moved.input().video_lengths[0]);
     try std.testing.expectEqualStrings("image-model", moved.input().selection.model_id);
     try std.testing.expectEqualStrings(metask_source_id, moved.input().selection.source_id);
     try std.testing.expectEqualStrings(metask_images_generations_url, moved.input().endpoint);

@@ -1674,6 +1674,7 @@ pub const OwnedMediaJobExecution = struct {
             .endpoint = candidate.endpoint,
             .source = candidate.selection.source_id,
             .model = candidate.selection.model_id,
+            .lengths = candidate.video_lengths,
             .credential = self.authorization.reader() orelse return null,
             .transport = self.transport,
             .output = self.output,

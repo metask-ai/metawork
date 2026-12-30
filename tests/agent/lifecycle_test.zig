@@ -2340,6 +2340,9 @@ const JobGateway = struct {
     first_create: enum { answered, not_sent, lost } = .answered,
     /// Answered create requests are held until this many have arrived.
     together: usize = 1,
+    lengths: @FieldType(lifecycle.MediaJobInput, "lengths") = @splat(@splat(0)),
+    /// What the last create request asked for.
+    duration: std.atomic.Value(u32) = .init(0),
     creates: std.atomic.Value(usize) = .init(0),
     answered: std.atomic.Value(usize) = .init(0),
     saved: std.atomic.Value(usize) = .init(0),
@@ -2349,6 +2352,11 @@ const JobGateway = struct {
         const self: *@This() = @ptrCast(@alignCast(context.?));
         if (request.method == .post) {
             const index = self.creates.fetchAdd(1, .acq_rel);
+            if (self.tool == .video) {
+                const asked = std.json.parseFromSlice(struct { parameters: struct { duration: u32 } }, std.testing.allocator, request.body, .{ .ignore_unknown_fields = true }) catch return error.Unexpected;
+                defer asked.deinit();
+                self.duration.store(asked.value.parameters.duration, .release);
+            }
             if (index == 0) switch (self.first_create) {
                 .answered => {},
                 .not_sent => {
@@ -2391,6 +2399,7 @@ const JobGateway = struct {
             .endpoint = if (self.tool == .video) "https://gateway.example.test/v1/videos" else "https://gateway.example.test/v1/audio/generations",
             .source = "fixture-source",
             .model = "fixture-model",
+            .lengths = self.lengths,
             .credential = .{ .context = self, .read_fn = credential },
             .transport = .{ .context = self, .perform_fn = perform },
             .output = .{ .context = self, .commit_fn = commit },
@@ -2452,6 +2461,54 @@ test "GenerateVideo and GenerateAudio submit again after a saved file and after 
 
 test "GenerateVideo and GenerateAudio do not submit again after a job whose outcome is unknown, and say why" {
     for ([_]@FieldType(JobGateway, "tool"){ .video, .audio }) |tool| try expectSecondJob(tool, .lost, .{ "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}", "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\"}" }, 1, 0);
+}
+
+test "GenerateVideo sends nothing for a length the model does not make, and the turn has lost nothing by it" {
+    var gateway: JobGateway = .{};
+    gateway.lengths[0] = .{ 4, 15 };
+    var network: ImageNoEffects = .{};
+    fake_core.reset();
+    fake_core.setNextPlan(.controlled);
+    const runtime = try lifecycle.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &fake_api, .{ .max_sessions = 1 }, .{ .transport = .{ .context = &network, .perform_fn = ImageNoEffects.perform } });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try openSession(runtime);
+    const id = try gateway.prepare(session, "clips of several lengths");
+    var work: ImageRunWork = .{ .session = session, .id = id };
+    const run_thread = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&work});
+    defer {
+        fake_core.releaseControlled();
+        run_thread.join();
+        work.result.?.deinit();
+    }
+    fake_core.waitRunEntered();
+    const unsupported = "{\"status\":\"not_sent\",\"reason\":\"duration_unsupported\",\"duration_seconds\":\"4-15\"}";
+    const Call = struct { arguments: []const u8, text: []const u8, duration: ?u32 = null };
+    var creates: usize = 0;
+    for ([_]Call{
+        .{ .arguments = "{\"prompt\":\"a clip\",\"duration_seconds\":3}", .text = unsupported },
+        .{ .arguments = "{\"prompt\":\"a clip\",\"duration_seconds\":16}", .text = unsupported },
+        .{ .arguments = "{\"prompt\":\"a clip\",\"aspect_ratio\":\"2:1\"}", .text = "{\"status\":\"invalid_arguments\"}" },
+        .{ .arguments = "{\"prompt\":\"a clip\",\"duration_seconds\":4}", .text = "{\"status\":\"saved\"", .duration = 4 },
+        .{ .arguments = "{\"prompt\":\"a clip\",\"duration_seconds\":1800}", .text = unsupported },
+        .{ .arguments = "{\"prompt\":\"a clip\",\"duration_seconds\":15}", .text = "{\"status\":\"saved\"", .duration = 15 },
+        .{ .arguments = "{\"prompt\":\"a clip\"}", .text = "{\"status\":\"saved\"", .duration = 5 },
+    }) |call| {
+        const held = session.generated;
+        var invocation: ToolInvocation = .{ .tool = gateway.coreTool(), .identity = imageIdentity(session, id), .arguments = call.arguments };
+        invocation.execute();
+        defer invocation.release();
+        try std.testing.expect(std.mem.startsWith(u8, try invocation.text(), call.text));
+        if (call.duration) |duration| {
+            creates += 1;
+            try std.testing.expectEqual(duration, gateway.duration.load(.acquire));
+        }
+        try std.testing.expectEqual(held + @intFromBool(call.duration != null), session.generated);
+        try std.testing.expectEqual(creates, gateway.creates.load(.acquire));
+    }
+    try std.testing.expect(!session.video_jobs.uncertain);
 }
 
 test "a video job whose outcome is unknown does not hold back an audio job" {

@@ -9,7 +9,7 @@ const images = @import("image_generation.zig");
 
 /// The file preview's limit on what it plays: whatever is saved can be shown.
 pub const max_file_bytes = 64 * 1024 * 1024;
-pub const result_bytes = delivery.Receipt.max_path_bytes * 6 + 128;
+pub const result_bytes = delivery.Receipt.max_path_bytes * 6 + 256;
 pub const timeout_ns = 11 * 60 * std.time.ns_per_s;
 /// DNS, TCP and TLS share at most 15 s of each request's budget.
 const connect_timeout_ms: u32 = 15_000;
@@ -18,6 +18,24 @@ const connect_timeout_ms: u32 = 15_000;
 /// its cap: 5, 10 and 20 s by default, 35 s in all, room for a file the
 /// gateway reports complete a few seconds before it can serve it.
 pub const max_download_retries = 3;
+
+/// The shortest and the longest of each stretch of lengths a model makes, in
+/// whole seconds; a length on its own is both. Zeros follow the last. All
+/// zeros: the model list does not say.
+pub const Lengths = [16][2]u16;
+/// The longest the gateway takes, whichever the model.
+const max_seconds = 600;
+pub const default_seconds = 5;
+
+pub const Ratio = enum { @"16:9", @"9:16", @"1:1", @"4:3", @"3:4" };
+
+/// What a call asks for.
+pub const Request = struct {
+    prompt: []const u8,
+    /// Null when the call names no length.
+    seconds: ?u32 = null,
+    ratio: Ratio = .@"16:9",
+};
 
 /// One tool whose generation is a job, fixed at compile time.
 pub const Tool = struct {
@@ -30,9 +48,12 @@ pub const Tool = struct {
     max_prompt_bytes: usize,
     /// In characters, where the gateway counts them.
     max_prompt_characters: ?usize = null,
+    /// Whether a call may name a length and a shape, which the finished job
+    /// then tells.
+    shaped: bool = false,
     /// What each status the gateway reports means. Any other is not an answer.
     states: std.StaticStringMap(State),
-    body_fn: *const fn (std.mem.Allocator, model: []const u8, prompt: []const u8) std.mem.Allocator.Error![]u8,
+    body_fn: *const fn (std.mem.Allocator, model: []const u8, Request) std.mem.Allocator.Error![]u8,
     delivery: Delivery,
     /// Judges what a download brings before any of it is saved. Reads no
     /// further than the first bytes, which stay in the reader.
@@ -49,7 +70,7 @@ pub const Tool = struct {
     pub const Acceptance = enum { accepted, refused, unread };
 
     pub fn maxArgumentsBytes(self: Tool) usize {
-        return self.max_prompt_bytes * 6 + 64;
+        return self.max_prompt_bytes * 6 + 256;
     }
 };
 
@@ -84,6 +105,7 @@ pub const Input = struct {
     source: []const u8,
     /// Only a submission names one.
     model: []const u8 = "",
+    lengths: Lengths = @splat(@splat(0)),
     credential: images.CredentialReader,
     transport: http.Transport,
     output: Output,
@@ -167,19 +189,27 @@ pub const Failure = union(enum) {
 };
 pub const Outcome = union(enum) { saved: Receipt, failed: Failure };
 
-const JsonText = struct {
-    value: []const u8,
+/// Taken only from its own kind of JSON value: a number in a string is none.
+fn Json(comptime T: type, comptime token: std.json.TokenType) type {
+    return struct {
+        value: T,
 
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !JsonText {
-        if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
-        return .{ .value = try std.json.innerParse([]const u8, allocator, source, options) };
-    }
-};
+        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+            if (try source.peekNextTokenType() != token) return error.UnexpectedToken;
+            return .{ .value = try std.json.innerParse(T, allocator, source, options) };
+        }
+    };
+}
+const JsonText = Json([]const u8, .string);
 
-/// The one argument of a tool: what to generate.
-pub fn prompt(comptime tool: Tool, allocator: std.mem.Allocator, arguments: []const u8) ![]u8 {
+/// What the arguments of a call ask for. The caller frees the prompt.
+pub fn parse(comptime tool: Tool, allocator: std.mem.Allocator, arguments: []const u8) !Request {
     if (arguments.len > tool.maxArgumentsBytes()) return error.InvalidArguments;
-    const parsed = std.json.parseFromSlice(struct { prompt: JsonText }, allocator, arguments, .{
+    const Arguments = if (tool.shaped)
+        struct { prompt: JsonText, duration_seconds: ?Json(u32, .number) = null, aspect_ratio: ?JsonText = null }
+    else
+        struct { prompt: JsonText };
+    const parsed = std.json.parseFromSlice(Arguments, allocator, arguments, .{
         .duplicate_field_behavior = .@"error",
         .max_value_len = tool.max_prompt_bytes,
     }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidArguments;
@@ -188,27 +218,77 @@ pub fn prompt(comptime tool: Tool, allocator: std.mem.Allocator, arguments: []co
     if (value.len > tool.max_prompt_bytes or std.mem.trim(u8, value, " \r\n\t").len == 0) return error.InvalidArguments;
     const characters = std.unicode.utf8CountCodepoints(value) catch return error.InvalidArguments;
     if (tool.max_prompt_characters) |limit| if (characters > limit) return error.InvalidArguments;
-    return allocator.dupe(u8, value);
+    var asked: Request = .{ .prompt = undefined };
+    if (tool.shaped) {
+        if (parsed.value.duration_seconds) |seconds| asked.seconds = seconds.value;
+        if (parsed.value.aspect_ratio) |ratio|
+            asked.ratio = std.meta.stringToEnum(Ratio, ratio.value) orelse return error.InvalidArguments;
+    }
+    asked.prompt = try allocator.dupe(u8, value);
+    return asked;
 }
 
-/// A failure names its `reason` beside its status when it has one.
-pub fn result(comptime tool: Tool, buffer: []u8, outcome: Outcome, reason: ?images.Reason) ![]const u8 {
+/// The length to submit: the one a call names, if the model makes it. Of a
+/// call that names none it is the default, or the nearest the model makes.
+pub fn chooseLength(lengths: *const Lengths, asked: ?u32) error{ InvalidArguments, Unsupported }!u32 {
+    const wanted = asked orelse default_seconds;
+    var nearest: ?u32 = null;
+    for (lengths) |stretch| {
+        if (stretch[0] == 0) break;
+        const made = std.math.clamp(wanted, stretch[0], stretch[1]);
+        if (nearest == null or distance(made, wanted) < distance(nearest.?, wanted)) nearest = made;
+    }
+    const made = nearest orelse return if (wanted >= 1 and wanted <= max_seconds) wanted else error.InvalidArguments;
+    return if (asked == null or made == wanted) made else error.Unsupported;
+}
+
+fn distance(a: u32, b: u32) u32 {
+    return @max(a, b) - @min(a, b);
+}
+
+/// What a result says beside its outcome.
+pub const Facts = struct {
+    /// A failure names its reason beside its status when it has one.
+    reason: ?images.Reason = null,
+    /// What the model makes, when that is why a call was not sent.
+    lengths: Lengths = @splat(@splat(0)),
+    /// Of a saved video, as the gateway says.
+    seconds: ?f64 = null,
+    ratio: ?[2]u16 = null,
+};
+
+pub fn result(comptime tool: Tool, buffer: []u8, outcome: Outcome, facts: Facts) ![]const u8 {
     var writer = std.Io.Writer.fixed(buffer);
+    var text_storage: [facts.lengths.len * ", 65535-65535".len]u8 = undefined;
+    var text = std.Io.Writer.fixed(&text_storage);
     switch (outcome) {
         .saved => |*receipt| {
             try receipt.validate();
             if (!std.mem.endsWith(u8, receipt.pathView(), tool.extension)) return error.InvalidReceipt;
             try std.json.Stringify.value(.{
                 .status = "saved",
+                .duration_seconds = facts.seconds,
+                .aspect_ratio = if (facts.ratio) |ratio| shape: {
+                    try text.print("{d}:{d}", .{ ratio[0], ratio[1] });
+                    break :shape text.buffered();
+                } else null,
                 .path = receipt.pathView(),
                 .media_type = tool.media_type,
                 .size_bytes = receipt.size_bytes,
-            }, .{}, &writer);
+            }, .{ .emit_null_optional_fields = false }, &writer);
         },
-        .failed => |failure| try std.json.Stringify.value(.{
-            .status = @tagName(failure),
-            .reason = if (reason) |value| @tagName(value) else null,
-        }, .{ .emit_null_optional_fields = false }, &writer),
+        .failed => |failure| {
+            for (facts.lengths) |stretch| {
+                if (stretch[0] == 0) break;
+                try text.print("{s}{d}", .{ if (text.end == 0) "" else ", ", stretch[0] });
+                if (stretch[1] != stretch[0]) try text.print("-{d}", .{stretch[1]});
+            }
+            try std.json.Stringify.value(.{
+                .status = @tagName(failure),
+                .reason = if (facts.reason) |value| @tagName(value) else null,
+                .duration_seconds = if (text.end != 0) text.buffered() else null,
+            }, .{ .emit_null_optional_fields = false }, &writer);
+        },
     }
     return writer.buffered();
 }
@@ -256,6 +336,26 @@ pub fn submitted(kind: Kind, allocator: std.mem.Allocator, response: http.Respon
         inline else => |known| Job.decode(comptime known.tool(), allocator, response.body),
     } catch return null;
     return if (job.state == .failed) null else job.id;
+}
+
+/// Keeps what a finished job says of its video. What it leaves out, or says
+/// in no way that can be read, stays unknown.
+fn describe(allocator: std.mem.Allocator, body: []const u8, call: *images.Call) void {
+    const parsed = std.json.parseFromSlice(struct { seconds: std.json.Value = .null, ratio: std.json.Value = .null }, allocator, body, .{ .ignore_unknown_fields = true }) catch return;
+    defer parsed.deinit();
+    const seconds: f64 = switch (parsed.value.seconds) {
+        .integer => |value| @floatFromInt(value),
+        .float => |value| value,
+        else => 0,
+    };
+    // To the hundredth, and none a video here could not have.
+    const rounded = @round(seconds * 100) / 100;
+    if (rounded > 0 and rounded < 100_000) call.seconds = rounded;
+    if (parsed.value.ratio != .string) return;
+    var sides = std.mem.splitScalar(u8, parsed.value.ratio.string, ':');
+    const width = std.fmt.parseInt(u16, sides.first(), 10) catch return;
+    const height = std.fmt.parseInt(u16, sides.rest(), 10) catch return;
+    if (width != 0 and height != 0) call.ratio = .{ width, height };
 }
 
 /// The address a finished job names for its file, copied into `storage`: the
@@ -330,8 +430,8 @@ fn fetchFile(input: Input, cancellation: *const http.Cancellation, url: []const 
 /// Sets `call.reason` beside the outcome: a call the deadline ended timed
 /// out, and so did one that lost track of a submitted job, unless the Run
 /// stopped it.
-pub fn perform(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, value: []const u8, call: *images.Call, evidence: *DownloadEvidence) Outcome {
-    var outcome = submit(tool, allocator, input, value, call, evidence);
+pub fn perform(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, asked: Request, call: *images.Call, evidence: *DownloadEvidence) Outcome {
+    var outcome = submit(tool, allocator, input, asked, call, evidence);
     // The deadline breaks a download off the way a stop does. Only the Run's
     // stop is one.
     if (outcome == .failed and outcome.failed == .cancelled and !call.stopped()) outcome = .{ .failed = .download_failed };
@@ -340,8 +440,8 @@ pub fn perform(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, 
     return outcome;
 }
 
-fn submit(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, value: []const u8, call: *images.Call, evidence: *DownloadEvidence) Outcome {
-    const body = tool.body_fn(allocator, input.model, value) catch return .{ .failed = .capacity };
+fn submit(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, asked: Request, call: *images.Call, evidence: *DownloadEvidence) Outcome {
+    const body = tool.body_fn(allocator, input.model, asked) catch return .{ .failed = .capacity };
     defer allocator.free(body);
     const buffer = allocator.alloc(u8, max_json_bytes) catch return .{ .failed = .capacity };
     defer {
@@ -399,6 +499,7 @@ fn follow(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, call:
         }
     }
     if (state == .failed) return .{ .failed = .provider_rejected };
+    if (tool.shaped) describe(allocator, answer, call);
     // The job is done and charged; downloading its file again creates and
     // charges nothing. Download again while the file may still be coming, its
     // server is busy, or the connection failed; stop at anything else.

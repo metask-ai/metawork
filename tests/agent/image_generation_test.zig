@@ -1748,15 +1748,15 @@ const image_product = struct {
             if (request.kind != .models or !std.mem.eql(u8, request.bearer orelse "", "synthetic-image-key")) return error.ProtocolFailed;
             _ = self.catalog_calls.fetchAdd(1, .monotonic);
             const job = struct {
-                fn body(comptime default_model: []const u8, comptime endpoint: []const u8) []const u8 {
-                    const capabilities = "\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"" ++ endpoint ++ "\":{\"supported\":true}}}}";
-                    return "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"fallback-media" ++ capabilities ++ ",{\"id\":\"" ++ default_model ++ capabilities ++ "]}";
+                fn body(comptime default_model: []const u8, comptime endpoint: []const u8, comptime limits: []const u8) []const u8 {
+                    const capabilities = "\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"" ++ endpoint ++ "\":{\"supported\":true}}}";
+                    return "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"fallback-media" ++ capabilities ++ "},{\"id\":\"" ++ default_model ++ capabilities ++ limits ++ "}]}";
                 }
             };
             const body = if (self.job_catalog == .video)
-                job.body(models.metask_default_video_model, "videos")
+                job.body(models.metask_default_video_model, "videos", ",\"generation_limits\":{\"minSeconds\":4,\"maxSeconds\":15}")
             else if (self.job_catalog == .audio)
-                job.body(models.metask_default_audio_model, "audio_generations")
+                job.body(models.metask_default_audio_model, "audio_generations", "")
             else if (self.fallback)
                 "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"fixture-image\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"images_generations\":{\"supported\":true}}}}]}"
             else
@@ -4927,6 +4927,57 @@ test "GenerateVideo canonical Product prepares an ordinary Run and presents its 
 
 test "GenerateVideo forwards create poll and download through the execution process" {
     try expectProductMediaJob(.video, true);
+}
+
+test "GenerateVideo keeps to the lengths the model list names across the execution process, and says what was made" {
+    var h: Harness = undefined;
+    try h.init("video-lengths", .{});
+    defer h.deinit();
+    var gateway: VideoGateway = .{ .harness = &h };
+    var product: MediaProduct = undefined;
+    try product.init(&h, .video, true, gateway.transport());
+    defer product.deinit();
+    const control = &product.control;
+    const task_id = try control.createTask(.{ .workspace_root = h.root, .trust = .{ .explicitly_trusted = {} }, .approval_mode = .full_access }, try image_product.control_api.TestSupport.fixtureModelSelection(control));
+    _ = try image_product.fixture_api.runPreparedTask(control, task_id, .{ .text = video_prompt });
+    const task = control.testTask(task_id).?;
+    const run = &task.durable.runs[0].?;
+    for (0..20_000) |_| {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive() and run.execution == null) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestUnexpectedResult;
+    const path = try onlyVideoPath(&h);
+    defer std.testing.allocator.free(path);
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+    // 30 s was never sent; the same turn then asked for 10 s and got it. The
+    // trace stores a result as an escaped string, and Core a failed one as
+    // the detail of its own error.
+    var results: [2][]const u8 = undefined;
+    var found: usize = 0;
+    var created_after: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "{\"kind\":\"video_create\"")) created_after = found;
+        if (!std.mem.startsWith(u8, line, "{\"kind\":\"video_tool_result\"")) continue;
+        if (found == results.len) return error.TestUnexpectedResult;
+        results[found] = line;
+        found += 1;
+    }
+    try std.testing.expectEqual(results.len, found);
+    try std.testing.expectEqual(@as(usize, 1), created_after);
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_create\""));
+    errdefer std.debug.print("{s}\n{s}\n", .{ results[0], results[1] });
+    var plain: [2][4096]u8 = undefined;
+    for (results, &plain) |line, *text| {
+        const length = std.mem.replacementSize(u8, line, "\\", "");
+        _ = std.mem.replace(u8, line, "\\", "", text);
+        @memset(text[length..], 0);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, &plain[0], "{\"status\":\"not_sent\",\"reason\":\"duration_unsupported\",\"duration_seconds\":\"4-15\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &plain[1], "{\"status\":\"saved\",\"duration_seconds\":10.04,\"aspect_ratio\":\"9:16\",\"path\":\"generated-videos/") != null);
 }
 
 test "GenerateAudio canonical Product prepares an ordinary Run in manual approval, asks nobody and makes its MP3 an audio output" {

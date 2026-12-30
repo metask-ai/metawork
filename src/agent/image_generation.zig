@@ -145,6 +145,9 @@ pub const Reason = enum {
     /// tool in the Run submitted a job whose outcome is unknown, which may
     /// still be charged.
     previous_outcome_unknown,
+    /// The model cannot make a video of the length the call names. Nothing
+    /// was sent.
+    duration_unsupported,
     /// The picture the call names is none the Run may send, or is no still
     /// PNG, JPEG or WebP, or its file is too large. Nothing was sent.
     path_denied,
@@ -514,6 +517,10 @@ pub const Call = struct {
     reason: ?Reason = null,
     /// Of the picture an image call saved, as it is shown.
     size: Size = .{ 0, 0 },
+    /// What the gateway says of the video a call had made: its length, and
+    /// its width to height.
+    seconds: ?f64 = null,
+    ratio: ?[2]u16 = null,
 
     pub fn watchdog(self: *Call) void {
         while (true) {
