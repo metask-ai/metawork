@@ -3,9 +3,16 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
-  draftWithReturned,
+  draftWithReturned as returnedWithFront,
   returnedMessages,
 } from "../frontend/src/features/composer/returned-messages.ts";
+
+/** The draft, and what it holds; `front` is for the next that comes back. */
+function draftWithReturned(...given) {
+  const next = returnedWithFront(...given);
+  if (next) delete next.front;
+  return next;
+}
 
 const record = (operationId, input, overrides = {}) => ({
   submission: { operationId },
@@ -308,4 +315,28 @@ test("a message comes back into the input as the Task's own rule puts it there",
     );
     assert.equal(result?.draft.text ?? typed, expected);
   }
+});
+
+test("what came back earlier stays ahead of what comes back now, unless it was changed since", () => {
+  const back = (value, held, given) =>
+    returnedWithFront([record("n", text(value))], draft(given), held);
+  const first = returnedWithFront([record("a", text("one"))], draft("typed"));
+  assert.equal(first.draft.text, "one\n\ntyped");
+  const second = back("two", first.front, first.draft.text);
+  assert.equal(second.draft.text, "one\n\ntwo\n\ntyped");
+  assert.equal(
+    back("three", second.front, second.draft.text).draft.text,
+    "one\n\ntwo\n\nthree\n\ntyped",
+  );
+  // Two messages that say the same are two messages.
+  assert.equal(
+    back("one", first.front, first.draft.text).draft.text,
+    "one\n\none\n\ntyped",
+  );
+  // Changed, or gone with a message sent since, nothing is known to be ahead.
+  for (const [given, expected] of [
+    ["ones\n\ntyped", "two\n\nones\n\ntyped"],
+    ["", "two"],
+  ])
+    assert.equal(back("two", first.front, given).draft.text, expected);
 });

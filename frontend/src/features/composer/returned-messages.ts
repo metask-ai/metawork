@@ -75,13 +75,16 @@ export function returnedMessages(
  * comes back first, and the draft says that its files are to be chosen again
  * until they are back too.
  *
- * A text the draft begins with already came back once, and the Host has not
- * let go of its copy: it is not put in twice.
+ * `front` is what this window put at the beginning of the draft before: while
+ * the draft still begins with it, what comes back now goes after it. A text the
+ * draft begins with otherwise already came back once, and the Host has not let
+ * go of its copy: it is not put in twice.
  */
 export function draftWithReturned(
   returned: readonly Returned[],
   draft: ComposerDraft,
-): { draft: ComposerDraft; operationIds: string[] } | null {
+  front = "",
+): { draft: ComposerDraft; operationIds: string[]; front: string } | null {
   // A Skill's draft holds arguments, not a text to write before.
   if (draft.kind === "skill") return null;
   const texts: string[] = [];
@@ -115,12 +118,13 @@ export function draftWithReturned(
     operationIds.push(submission.operationId);
   }
   if (operationIds.length === 0) return null;
+  const begins = (value: string, start: string) =>
+    value === start || value.startsWith(`${start}\n\n`);
+  const join = (...parts: string[]) => parts.filter(Boolean).join("\n\n");
+  const kept = front && begins(draft.text, front) ? front : "";
+  const rest = kept ? draft.text.slice(kept.length + 2) : draft.text;
   const before = texts.join("\n\n");
-  const isBack =
-    before === "" ||
-    draft.text === before ||
-    draft.text.startsWith(`${before}\n\n`);
-  const text = draft.text === "" ? before : `${before}\n\n${draft.text}`;
+  const isBack = before === "" || begins(rest, before);
   const marked: ComposerDraft =
     filesLeft && draft.kind === "text"
       ? { ...draft, attachmentsReloadRequired: true }
@@ -128,9 +132,10 @@ export function draftWithReturned(
   return {
     draft: {
       ...marked,
-      text: isBack ? draft.text : text,
+      text: isBack ? draft.text : join(kept, before, rest),
       quotes: [...quotes, ...typed],
     },
     operationIds,
+    front: join(kept, before),
   };
 }

@@ -769,6 +769,8 @@ export function useComposer(input: ComposerInput) {
     await client.tasks.deleteInput(taskId, operationId).catch(() => undefined);
   }
 
+  /** By Task, what this window put at the beginning of its draft. */
+  const returnedFront = useRef(new Map<string, string>());
   async function returnTurnStart(operationId: string) {
     if (!activeTask || bridgeUnavailable) return;
     const taskId = activeTask.id;
@@ -792,7 +794,12 @@ export function useComposer(input: ComposerInput) {
           ) === true;
     }
     if (!stopped) return;
-    const next = draftWithReturned([record], taskDrafts.getDraft(taskId));
+    const next = draftWithReturned(
+      [record],
+      taskDrafts.getDraft(taskId),
+      returnedFront.current.get(taskId),
+    );
+    if (next) returnedFront.current.set(taskId, next.front);
     if (!next) {
       observeLocalFeedback(
         `turn-start:${taskId}:${operationId}`,
@@ -852,8 +859,13 @@ export function useComposer(input: ComposerInput) {
     const waiting = returned.filter(
       (record) => !held.has(mark(record.submission.operationId)),
     );
-    const next = draftWithReturned(waiting, taskDrafts.getDraft(taskId));
+    const next = draftWithReturned(
+      waiting,
+      taskDrafts.getDraft(taskId),
+      returnedFront.current.get(taskId),
+    );
     if (!next) return;
+    returnedFront.current.set(taskId, next.front);
     for (const operationId of next.operationIds) held.add(mark(operationId));
     void (async () => {
       const recorded = await taskDrafts
