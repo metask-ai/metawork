@@ -3537,7 +3537,7 @@ pub const Runtime = struct {
         };
         // A direct Run has not reached Task's Skill preparation yet while its
         // local Reader is running. Keep the Workspace catalog it will use.
-        if (scope == .project and self.turn_start_reads.hasActiveWorkspaceWait(scope.project.workspace_id, self.turnStartNow())) return;
+        if (!self.turn_start_closed and scope == .project and self.turn_start_reads.hasActiveWorkspaceWait(scope.project.workspace_id, self.turnStartNow())) return;
         if (self.task_runtime.needsCurrentSkillCatalog(if (scope == .project) scope.project.workspace_id else null)) return;
         self.skill.releaseIdleCatalog(scope, self.skillProjectionBudget());
     }

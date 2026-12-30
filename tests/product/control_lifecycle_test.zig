@@ -23029,6 +23029,49 @@ test "a message sent without its project instructions goes without them, though 
     try std.testing.expect((try instructionProfileAt(0, next.id)).find("host:user-instructions-project") != null);
 }
 
+test "leaving while a Run waits for the working folder reads nothing of the readers it ended" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 4, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    var folder: SilentFolder = .{};
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), silent_folder_limits, folder.configure(files.home));
+    defer control.deinit();
+    defer folder.release.set(std.testing.io);
+    try installControlExecution(&control);
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(task_id).?;
+    const workspace_id = task.durable.workspace_id;
+    // The composer shows this folder's Skills.
+    _ = try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = task.durable.workspace_epoch } });
+    try settleWorkspaceSkillQueries(&control, workspace_id);
+    folder.hold(&control);
+    // An explicit Run command waits for the folder in no queue.
+    try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "first turn" }));
+    try folder.waitEntered();
+    // As the application leaves (`App.stop`, then `App.closeAfterRunner`).
+    control.revokeTurnStartWake();
+    control.beginShutdown();
+    control.clearSkillReaders();
+    control.shutdownExecutor();
+    control.syncLifecycle();
+    // The folder's Skills are still held for the Run that waits there.
+    var kept: usize = 0;
+    for (0..control.skill.catalogScopeCount()) |index| {
+        if (control.skill.retainedScopeAt(index)) |scope| if (scope == .project) {
+            kept += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 1), kept);
+    folder.release.set(std.testing.io);
+    _ = control.finishTurnStartAfterLink();
+    control.syncLifecycle();
+}
+
 test "turn start blocked project keeps global instructions after retry, bypass, second task, and global edit" {
     const Clock = struct {
         now_ms: std.atomic.Value(u64) = .init(10_000),
