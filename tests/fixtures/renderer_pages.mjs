@@ -47,7 +47,7 @@ try {
           read: await steps(run, group),
         });
       outcomes.push([
-        run.input.text,
+        run.input.text ?? run.input.kind,
         {
           page: latest ? "latest" : "earlier",
           phase: run.phase,

@@ -16,6 +16,7 @@ import type {
   ReasoningEffort,
   SkillCatalogView,
   TaskView,
+  TaskGoalView,
 } from "../../contracts/contracts.ts";
 import { maxDerivedSourceBytes } from "../../contracts/contracts.ts";
 import { maxMessageQuotes } from "../../contracts/message-quotes.ts";
@@ -63,6 +64,11 @@ import {
   type SlashCommandName,
   type SlashCommandState,
 } from "./slash.ts";
+import {
+  parseGoalCommand,
+  type GoalCommand,
+  type GoalNote,
+} from "../../contracts/goal-command.ts";
 import { WorkspaceContextSelector } from "./WorkspaceContextSelector.tsx";
 import { useComposerKeyboard } from "./useComposerKeyboard.ts";
 import { desktopPlatform } from "../../platform/keyboard.ts";
@@ -201,6 +207,8 @@ export function ComposerFooter({
   sendDisabledReason,
   onStop,
   onSlashCommand,
+  goal,
+  onGoalControl,
   onRefreshSkillCatalog,
   onOpenConnectors,
   onConfirmAccess,
@@ -306,7 +314,10 @@ export function ComposerFooter({
   queueing?: boolean;
   sendDisabledReason?: MessageId;
   onStop: () => void;
-  onSlashCommand: (command: SlashCommandName) => void;
+  onSlashCommand: (command: Exclude<SlashCommandName, "goal">) => void;
+  goal: TaskGoalView | null;
+  /** Whether the goal goes on, or is gone. */
+  onGoalControl: (action: "resume" | "end") => Promise<boolean>;
   onRefreshSkillCatalog: () => void;
   onOpenConnectors?: () => void;
   onConfirmAccess: () => void;
@@ -423,13 +434,53 @@ export function ComposerFooter({
   const draftProblem = draftSkillProblem(draft, skillCatalog);
 
   const draftWithinLimits = composerDraftWithinLimits(draft);
+  const goalCommand = selectedSkill ? null : parseGoalCommand(text);
+  const shownDraft = useRef({ draft, scope: draftScope });
+  shownDraft.current = { draft, scope: draftScope };
+  const [goalNote, setGoalNote] = useState<{
+    text: string;
+    note: GoalNote;
+  } | null>(null);
   const sendEnabled =
-    canSubmit && !attachmentBusy && slashInput === null && draftWithinLimits;
+    goalCommand && goalCommand.kind !== "set"
+      ? !composeDisabled && !attachmentActionsDisabled
+      : canSubmit &&
+        !attachmentBusy &&
+        slashInput === null &&
+        draftWithinLimits;
   const hasDraft = composerDraftHasContent(draft);
   const submitPrimary = (delivery: InputDelivery = "next_run") => {
     const input = textareaRef.current;
     if (input && !input.disabled) input.focus({ preventScroll: true });
-    onSubmit(delivery);
+    if (goalCommand && goalCommand.kind !== "set")
+      void runGoalCommand(goalCommand.kind);
+    else onSubmit(delivery);
+  };
+  /** Does what a `/goal` that sends nothing asks for, or says why not. */
+  const runGoalCommand = async (kind: Exclude<GoalCommand["kind"], "set">) => {
+    const note = async (): Promise<GoalNote | null> => {
+      if (kind !== "end" && kind !== "resume") return kind;
+      if (!goal) return "none";
+      if (kind === "resume" && !goal.resumable)
+        return goal.stopped === null
+          ? "active"
+          : runInFlight || queueing
+            ? "busy"
+            : "unfinished";
+      return (await onGoalControl(kind)) ? null : "failed";
+    };
+    const problem = await note();
+    if (problem) setGoalNote({ text, note: problem });
+    // What else the draft holds is still to be sent, and so is anything
+    // written since, here or for another Task.
+    const now = shownDraft.current;
+    if (
+      !problem &&
+      now.scope === draftScope &&
+      now.draft.kind !== "skill" &&
+      now.draft.text === text
+    )
+      onDraftChange({ ...now.draft, text: "" });
   };
   const removeSkill = () => {
     onDraftChange(draftWithoutSkill(draft));
@@ -552,6 +603,8 @@ export function ComposerFooter({
       if (candidate.kind === "skill") {
         placeCaretAfterSkill.current = true;
         onDraftChange(draftWithSkillCandidate(draft, candidate));
+      } else if (candidate.name === "goal") {
+        if (draft.kind !== "skill") onDraftChange({ ...draft, text: "/goal " });
       } else {
         onDraftChange(emptyComposerDraft());
         onSlashCommand(candidate.name);
@@ -1136,6 +1189,11 @@ export function ComposerFooter({
                 )}
               </Button>
             </div>
+          )}
+          {goalNote?.text === text && (
+            <p className="composer-attachment-notice" role="status">
+              {t(`goal.note.${goalNote.note}`)}
+            </p>
           )}
           {!draftWithinLimits && (
             <p className="composer-attachment-error" role="status">

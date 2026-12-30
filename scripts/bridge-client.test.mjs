@@ -1361,6 +1361,7 @@ test("queued and stopped message commands name the message, and Stop names only 
       reason: "not_stopped",
     },
     "metawork.tasks.stop": { taskId: "1", stopRequested: true },
+    "metawork.tasks.controlGoal": { taskId: "1", accepted: false },
   };
   const client = new BridgeClient({
     bridge: bridgeWith(async (command, payload) => {
@@ -1388,6 +1389,7 @@ test("queued and stopped message commands name the message, and Stop names only 
   // Every queued message stays in the record as stopped: Stop takes none
   // of them back to a draft.
   await client.tasks.stop("1");
+  assert.equal(await client.tasks.controlGoal("1", "resume"), false);
   assert.deepEqual(calls, [
     {
       command: "metawork.tasks.insertInput",
@@ -1406,7 +1408,13 @@ test("queued and stopped message commands name the message, and Stop names only 
       payload: { taskId: "1", operationId: "input-1" },
     },
     { command: "metawork.tasks.stop", payload: { taskId: "1" } },
+    {
+      command: "metawork.tasks.controlGoal",
+      payload: { taskId: "1", action: "resume" },
+    },
   ]);
+  answers["metawork.tasks.controlGoal"].taskId = "2";
+  await assert.rejects(client.tasks.controlGoal("1", "end"));
   // An answer about another message is not this one's.
   answers["metawork.tasks.withdrawInput"].operationId = "input-2";
   await assert.rejects(client.tasks.withdrawInput("1", "input-1"));

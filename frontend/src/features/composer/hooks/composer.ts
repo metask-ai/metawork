@@ -8,6 +8,7 @@ import type {
   RunInputSkillView,
   RunInputView,
   SendInputReason,
+  SentInputView,
   SkillCatalogView,
   SkillManagementView,
   TaskCreateReason,
@@ -105,6 +106,7 @@ type ComposerHost = {
     | "interruptWithInput"
     | "withdrawInput"
     | "stopInput"
+    | "controlGoal"
     | "deleteInput"
     | "sendInput"
   >;
@@ -819,13 +821,13 @@ export function useComposer(input: ComposerInput) {
       (candidate) => candidate.submission.operationId === operationId,
     );
     const key = `queue:${taskId}:${operationId}`;
-    if (
-      !taskId ||
-      !record ||
-      bridgeUnavailable ||
-      queueActions.current.has(key)
-    )
+    if (!taskId || bridgeUnavailable || queueActions.current.has(key)) return;
+    // A round toward the goal is no message: it has no text to give back.
+    if (!record) {
+      if (activeTask.goal)
+        await client.tasks.stopInput(taskId, operationId).catch(() => {});
       return;
+    }
     queueActions.current.add(key);
     const audience: StatusAudience = { scope: "task", taskId };
     const draftReady = taskDrafts.ready;
@@ -965,7 +967,7 @@ export function useComposer(input: ComposerInput) {
   }, [client, activeTask?.id, returnedKey, returnedReady]);
 
   function composerDraftFromRunInput(
-    input: RunInputView,
+    input: SentInputView,
   ): ComposerDraft | null {
     if (input.kind === "retry" || input.redacted) return null;
     const quotes = input.quotes ?? [];
@@ -1108,7 +1110,16 @@ export function useComposer(input: ComposerInput) {
     input.openNewTaskDraft();
     return "opened";
   }
-  function runSlashCommand(command: SlashCommandName) {
+  /** Goes on with the shown Task's goal, or ends it. */
+  async function controlGoal(action: "resume" | "end"): Promise<boolean> {
+    if (!activeTask || newTaskDraftActive || bridgeUnavailable) return false;
+    try {
+      return await client.tasks.controlGoal(activeTask.id, action);
+    } catch {
+      return false;
+    }
+  }
+  function runSlashCommand(command: Exclude<SlashCommandName, "goal">) {
     switch (command) {
       case "new":
         input.slash.newTask();
@@ -1440,6 +1451,7 @@ export function useComposer(input: ComposerInput) {
       composerDraftFromRunInput(message.input),
     refreshComposerSkillCatalog,
     runSlashCommand,
+    controlGoal,
     applyStarterPrompt,
     startWithSkill,
     fileReferenceAllowed,

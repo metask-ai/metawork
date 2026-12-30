@@ -9073,6 +9073,84 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 /* The Task's queue, right above the composer and as wide as it. */
+/* What the Task works toward by itself, above its queue. */
+.composer-goal {
+  display: flex;
+  width: min(100%, var(--content-measure));
+  margin: 0 auto 6px;
+  padding: 6px 6px 6px 12px;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+  background: var(--ui-surface-panel);
+}
+
+.composer-goal > svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--ui-content-muted);
+}
+
+/* The status goes beside the goal while there is room, and below it then. */
+.composer-goal-copy {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 12px;
+}
+
+.composer-goal-text,
+.composer-goal-status {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.composer-goal-text {
+  overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--text-body);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-goal-text strong {
+  margin-inline-end: 6px;
+  font-weight: 600;
+}
+
+.composer-goal-status {
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+}
+
+.composer-goal-actions {
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+
+/* A round toward the goal: no message, only where it begins. */
+.conversation-goal-round {
+  display: flex;
+  margin: 0;
+  align-items: center;
+  gap: 6px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  line-height: 1.5;
+}
+
+.conversation-goal-round svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
 .composer-queue {
   display: flex;
   width: min(100%, var(--content-measure));

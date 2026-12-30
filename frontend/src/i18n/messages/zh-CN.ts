@@ -1346,7 +1346,7 @@ export const zhCN: Record<MessageId, string> = {
   "queue.insert_blocker.not_waiting": "这条消息已经不在队列里",
   "queue.insert_blocker.rewind": "编辑重跑的消息不能插入",
   "queue.insert_blocker.unsupported_input":
-    "带附件或技能的消息只能在下一轮发送",
+    "带附件、技能或目标的消息只能在下一轮发送",
   "queue.insert_blocker.no_run":
     "现在没有正在运行的一轮，这条会直接作为下一轮发送",
   "queue.insert_blocker.skill_run": "正在运行的是技能，不能插入",
@@ -1685,6 +1685,29 @@ export const zhCN: Record<MessageId, string> = {
   "slash.command.new_help": "打开一个新的任务草稿。",
   "slash.command.compact": "压缩上下文",
   "slash.command.compact_help": "压缩本任务的对话，但不创建新的 Run。",
+  "slash.command.goal": "设定目标",
+  "slash.command.goal_help":
+    "写下要达成的结果，AI 会接着做，最多自动续 10 轮。",
+  "goal.label": "目标",
+  "goal.round": "朝目标继续",
+  "goal.progress": "自动续 {rounds}/{max} 轮",
+  "goal.resume": "继续目标",
+  "goal.end": "结束目标",
+  "goal.stopped.no_action":
+    "这一轮没有再动手，可能已经做完，也可能在等你回答。",
+  "goal.stopped.limit": "已自动续满 10 轮。",
+  "goal.stopped.unfinished": "上一轮没有完成，或有步骤被你拒绝，没有接着做。",
+  "goal.stopped.pending": "还有视频、后台命令或下载在等，没有接着做。",
+  "goal.stopped.paused": "已暂停。",
+  "goal.note.empty": "在 /goal 后面写上目标，再发送。",
+  "goal.note.too_long": "目标最多 4000 字，请写短一些。",
+  "goal.note.unsupported":
+    "MetaWork 暂不支持这个写法。可以用“/goal 目标”设定目标，用 /goal stop 结束，用 /goal resume 继续。",
+  "goal.note.none": "现在没有目标。",
+  "goal.note.active": "目标正在进行，不用再继续。",
+  "goal.note.busy": "现在还有事情在进行，等结束后再继续目标。",
+  "goal.note.unfinished": "上一轮没有完成，请先用那一轮下面的“重试”或“继续”。",
+  "goal.note.failed": "没有成功，请再试一次。",
   "slash.catalog_refresh_failed": "未能刷新技能目录。",
   "tool.input": "输入",
   "tool.progress": "进度",

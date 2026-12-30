@@ -107,8 +107,9 @@ function inputText(run: RunView) {
       ]
         .filter((part) => part)
         .join("\n");
-    // Its turn follows the one it retried, with no user line of its own.
+    // Its turn follows the one before, with no user line of its own.
     case "retry":
+    case "goal":
       return "";
   }
 }
@@ -169,7 +170,7 @@ export async function buildTranscript(
     messages.push({
       role: "user",
       blocks: [
-        ...quoted(run.input.kind === "retry" ? undefined : run.input.quotes),
+        ...quoted("quotes" in run.input ? run.input.quotes : undefined),
         ...text(inputText(run)),
       ],
     });

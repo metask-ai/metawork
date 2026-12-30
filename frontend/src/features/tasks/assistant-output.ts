@@ -638,6 +638,7 @@ export function deriveTaskReadingPlan(
       ),
     ...task.runs.flatMap((run) =>
       run.input.kind !== "retry" &&
+      run.input.kind !== "goal" &&
       run.submission?.anchorRunId &&
       ids.has(run.submission.anchorRunId) &&
       !additional.has(run.submission.operationId)

@@ -6312,6 +6312,55 @@ test "what MetaCodes wrote is still there after MetaWork went on and was started
     try std.testing.expectEqual(1, rig.task(task_id).durable.foreign_segments.items.len);
 }
 
+test "a round toward a goal stays MetaWork's own after a restart, and the goal pauses where others went on" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    try rig.say(task_id, "/goal Go on");
+    const stopped = struct {
+        fn by(task: *const state.Task, reason: state.Goal.Stop) bool {
+            const goal = task.goal orelse return false;
+            return goal.stopped == reason and task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive() and !Rig.reads(task);
+        }
+    }.by;
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (!stopped(rig.task(task_id), .no_action)) try rig.passSince(began, task_id, "the round to end");
+    const round = Rig.latestRun(rig.task(task_id));
+    try std.testing.expect(rig.runOf(task_id, round).input == .goal);
+    try expectPages(&rig, task_id, &.{ "latest Turn 01 completed", "latest /goal Go on completed", "latest goal completed" });
+
+    // Its message is AgentCore's, so only its place says whose it is.
+    try rig.expectAllOwn(task_id);
+    try rig.restart();
+    try rig.say(task_id, "Turn 02");
+    try rig.expectAllOwn(task_id);
+    try std.testing.expect(rig.runOf(task_id, round).input == .goal);
+    try std.testing.expectEqual(.saved, rig.runOf(task_id, round).shared_copy);
+    try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+    // The goal went with the application.
+    try std.testing.expect(rig.task(task_id).goal == null);
+
+    // One written elsewhere sets none here.
+    try rig.goOnElsewhere(&id, "/goal Turn 03");
+    _ = try rig.watch(task_id, struct {
+        fn latest(shown: *const Shown) bool {
+            return if (shown.content) |content| content.begins < content.total and shown.controls.send else false;
+        }
+    }.latest);
+    const current = rig.task(task_id);
+    try std.testing.expect(current.goal == null);
+    // Had a goal still gone on here, it would now wait for the user.
+    const latest = Rig.latestRun(current);
+    current.goal = .{ .run_id = latest, .objective = try rig.host.control.allocator.dupe(u8, "Go on"), .judged_run_id = latest };
+    try rig.say(task_id, "Turn 04");
+    try std.testing.expect(current.durable.foreign_segments.items.len > 0);
+    try std.testing.expectEqual(.paused, current.goal.?.stopped.?);
+    try std.testing.expect(rig.runOf(task_id, Rig.latestRun(current)).input == .text);
+}
+
 test "the conversation of an application that died is free, and nothing it saved is lost" {
     // At rest, and in the middle of a turn, which it then never saved.
     for ([_]bool{ false, true }) |answering| {

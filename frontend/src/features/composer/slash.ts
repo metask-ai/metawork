@@ -9,6 +9,7 @@ import {
   maxMessageQuotes,
   type MessageQuote,
 } from "../../contracts/message-quotes.ts";
+import { parseGoalCommand } from "../../contracts/goal-command.ts";
 
 /**
  * What the draft quotes, in every shape of it. Required, so that turning one
@@ -158,21 +159,28 @@ export function composerDraftWithinLimits(draft: ComposerDraft) {
   return bytes <= maxSkillRunInputBytes;
 }
 
+/** The words a draft without a Skill sends; null for a command. */
+export function messageText(text: string): string | null {
+  const goal = parseGoalCommand(text);
+  if (goal) return goal.kind === "set" ? goal.text : null;
+  return parseSlashInput(text) ? null : text;
+}
+
 export function composerDraftToRunInput(
   draft: ComposerDraft,
 ): TaskRunInput | null {
   const quotes = draft.quotes.length ? { quotes: [...draft.quotes] } : {};
-  if (draft.kind === "text")
-    return parseSlashInput(draft.text)
-      ? null
-      : { kind: "text", text: draft.text, ...quotes };
-  if (draft.kind === "multimodal")
-    return draft.attachments.length === 0 ||
-      (draft.skill === null && parseSlashInput(draft.text))
+  if (draft.kind === "text") {
+    const text = messageText(draft.text);
+    return text === null ? null : { kind: "text", text, ...quotes };
+  }
+  if (draft.kind === "multimodal") {
+    const text = draft.skill ? draft.text : messageText(draft.text);
+    return draft.attachments.length === 0 || text === null
       ? null
       : {
           kind: "multimodal",
-          text: draft.text,
+          text,
           attachmentTokens: draft.attachments.map(
             (attachment) => attachment.token,
           ),
@@ -183,6 +191,7 @@ export function composerDraftToRunInput(
           },
           ...quotes,
         };
+  }
   return {
     kind: "skill",
     skillId: draft.skillId,
@@ -423,7 +432,7 @@ export function isSkillDraftCurrent(
   );
 }
 
-export const slashCommandNames = ["new", "compact"] as const;
+export const slashCommandNames = ["new", "compact", "goal"] as const;
 
 export type SlashCommandName = (typeof slashCommandNames)[number];
 
@@ -459,6 +468,7 @@ export function resolveSlashCommandStates({
   );
 
   return slashCommandNames.map((name) => {
+    if (name === "goal") return { name, enabled: true, disabledReason: null };
     if (name === "new")
       return {
         name,
@@ -521,6 +531,8 @@ export function parseSlashInput(text: string): SlashInput | null {
   if (!match) return null;
   const token = match[1] ?? "";
   if (token.includes("/")) return null;
+  // The goal follows: nothing is left to choose.
+  if (match[2] !== undefined && parseGoalCommand(text)) return null;
   if (token.toLocaleLowerCase().startsWith("skill:"))
     return {
       query: token.slice("skill:".length),
@@ -556,8 +568,10 @@ export function resolveSlashCandidates({
 }): SlashCandidate[] {
   const candidates: SlashCandidate[] = [];
   const commandNames = new Set(commands.map((command) => command.name));
-  if (!input.explicitSkill && !skillsOnly) {
+  if (!input.explicitSkill) {
     for (const command of commands) {
+      // A goal takes attachments and quotes along; the others would not.
+      if (skillsOnly && command.name !== "goal") continue;
       if (!matches(input.query, command.name)) continue;
       if (input.tail.length > 0) continue;
       candidates.push({

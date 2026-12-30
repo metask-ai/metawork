@@ -531,6 +531,23 @@ export class TaskRequests {
         "Invalid task stop result",
       );
   }
+  /** Whether the goal goes on, or is gone; false when that was not offered. */
+  async controlGoal(
+    taskId: string,
+    action: "resume" | "end",
+  ): Promise<boolean> {
+    const item = object(
+      await this.#invoke(commands.controlGoal, { taskId, action }),
+      "$",
+      ["taskId", "accepted"],
+    );
+    if (item.taskId !== taskId || typeof item.accepted !== "boolean")
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Invalid goal result",
+      );
+    return item.accepted;
+  }
   /** The work sessions an inbox Task is linked to. */
   async handoffSessions(binding: string, account: string, referenced: string) {
     return decodeHandoffSessions(

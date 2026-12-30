@@ -210,6 +210,7 @@ try {
       await ask(`actOnShared ${action}`, () =>
         client.tasks.actOnShared(id, action),
       );
+    await ask("controlGoal", () => client.tasks.controlGoal(id, "resume"));
     await ask("stop", () => client.tasks.stop(id));
     await ask("the view after", async () => {
       const task = await page(id);

@@ -23,6 +23,7 @@ import {
   slashCommandNames,
   skillDraftFromCandidate,
 } from "../frontend/src/features/composer/slash.ts";
+import { parseGoalCommand } from "../frontend/src/contracts/goal-command.ts";
 
 const catalog = {
   availability: "ready",
@@ -244,7 +245,7 @@ test("a file counts as draft content and preserves the supplied message text", (
 });
 
 test("desktop Command registry is explicit and excludes CLI session controls", () => {
-  assert.deepEqual(slashCommandNames, ["new", "compact"]);
+  assert.deepEqual(slashCommandNames, ["new", "compact", "goal"]);
   for (const legacy of [
     "model",
     "status",
@@ -253,7 +254,6 @@ test("desktop Command registry is explicit and excludes CLI session controls", (
     "history",
     "retry",
     "clear",
-    "goal",
     "exit",
   ])
     assert.equal(slashCommandNames.includes(legacy), false);
@@ -274,6 +274,7 @@ test("Command availability is derived independently for new task and compact", (
         disabledReason: "already_new_task",
       },
       { name: "compact", enabled: false, disabledReason: "no_history" },
+      { name: "goal", enabled: true, disabledReason: null },
     ],
   );
 
@@ -288,6 +289,7 @@ test("Command availability is derived independently for new task and compact", (
     [
       { name: "new", enabled: true, disabledReason: null },
       { name: "compact", enabled: true, disabledReason: null },
+      { name: "goal", enabled: true, disabledReason: null },
     ],
   );
   assert.equal(
@@ -655,4 +657,98 @@ test("quotes are added after the draft's own, all of them or none", () => {
     refused: "too_long",
   });
   assert.ok(draftWithQuotes(typed, [quote("x".repeat(200 * 1024))]).draft);
+});
+
+test("/goal is read in one place: what sets a goal, what acts on it, and what MetaWork has nothing for", () => {
+  const read = (text) => parseGoalCommand(text);
+  for (const [text, goal] of [
+    ["/goal 把 80 份合同逐份摘成一张表", "把 80 份合同逐份摘成一张表"],
+    ["  /GOAL   Sum up\n every file \n", "Sum up\n every file"],
+    ["/goal set 目标", "目标"],
+    ["/goal SET sum up", "sum up"],
+    // Words that begin like a command are the goal itself.
+    ["/goal 运行报表整理", "运行报表整理"],
+    ["/goal stop the leak", "stop the leak"],
+    ["/goal clear out the inbox", "clear out the inbox"],
+    ["/goal complete the report", "complete the report"],
+    ["/goal run the report every page", "run the report every page"],
+    ["/goal run 5 checks", "run 5 checks"],
+    ["/goal resume writing", "resume writing"],
+    ["/goal status report for May", "status report for May"],
+    ["/goal view and compare both", "view and compare both"],
+    ["/goal help me plan", "help me plan"],
+    ["/goal block out the week", "block out the week"],
+    ["/goal budget for next year", "budget for next year"],
+    ["/goal editorial plan", "editorial plan"],
+    ["/goal settle the accounts", "settle the accounts"],
+    [`/goal ${"字".repeat(4000)}`, "字".repeat(4000)],
+  ])
+    assert.deepEqual(read(text), { kind: "set", text: `/goal ${goal}` });
+  for (const [kind, texts] of [
+    ["end", ["/goal stop", " /Goal  CLEAR ", "/goal complete\n"]],
+    ["resume", ["/goal run", "/goal Resume "]],
+    ["empty", ["/goal", "/goal  ", "/GOAL\n", "/goal set", "/goal set  "]],
+    ["too_long", [`/goal ${"😀".repeat(4001)}`]],
+    [
+      "unsupported",
+      [
+        ...["view", "status", "help", "pause", "blocked", "block"],
+        ...["edit", "edit 新的目标", "budget", "budget 200k", "budget none"],
+        ...["run 5", "RUN 12 "],
+      ].map((command) => `/goal ${command}`),
+    ],
+  ])
+    for (const text of texts) assert.deepEqual(read(text), { kind }, text);
+  for (const text of ["", "goal x", "/goals x", "/goal目标", "see /goal x"])
+    assert.equal(read(text), null, text);
+});
+
+test("only a /goal that sets one is sent, in the one form the Host reads, and with what goes along", () => {
+  const quotes = [{ source: "assistant", text: "use 8080" }];
+  const draft = (text) => ({ kind: "text", quotes, text });
+  assert.deepEqual(composerDraftToRunInput(draft(" /Goal set  sum up ")), {
+    kind: "text",
+    text: "/goal sum up",
+    quotes,
+  });
+  const file = {
+    token: "a".repeat(48),
+    kind: "file",
+    displayName: "a.txt",
+    sizeBytes: "1",
+  };
+  const withFile = draftWithAttachments(draft("/goal set sum up"), [file]);
+  assert.equal(composerDraftToRunInput(withFile).text, "/goal sum up");
+  // With a Skill the words are the Skill's, whatever they are.
+  const chosen = {
+    ...withFile,
+    skill: { skillId: "s", catalogRevision: "1", selectionRevision: "1" },
+  };
+  assert.equal(composerDraftToRunInput(chosen).text, "/goal set sum up");
+  for (const text of ["/goal", "/goal stop", "/goal run", "/goal status"]) {
+    assert.equal(composerDraftToRunInput(draft(text)), null);
+    assert.equal(composerDraftToRunInput({ ...withFile, text }), null);
+  }
+  // The menu names the command until the goal follows, files or not.
+  const menu = (text, skillsOnly) => {
+    const input = parseSlashInput(text);
+    return (
+      input &&
+      resolveSlashCandidates({
+        input,
+        commands: resolveSlashCommandStates({
+          newTaskDraftActive: true,
+          bridgeUnavailable: false,
+          taskMutationDisabled: false,
+          task: null,
+        }),
+        catalog,
+        skillsOnly,
+      }).map((candidate) => candidate.key)
+    );
+  };
+  assert.deepEqual(menu("/go", false), ["command:goal"]);
+  assert.deepEqual(menu("/goal", true), ["command:goal"]);
+  assert.equal(menu("/goal ", false), null);
+  assert.equal(menu("/goal sum up", false), null);
 });

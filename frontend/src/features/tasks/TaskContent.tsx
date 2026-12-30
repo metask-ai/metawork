@@ -51,6 +51,10 @@ import {
   type ReactNode,
 } from "react";
 import { maxDerivedSourceBytes } from "../../contracts/contracts.ts";
+import {
+  goalNoteMessageId,
+  parseGoalCommand,
+} from "../../contracts/goal-command.ts";
 import type { MessageQuote } from "../../contracts/message-quotes.ts";
 import { ConversationRail } from "./ConversationRail.tsx";
 import { TurnStartCard } from "./TurnStartCard.tsx";
@@ -71,6 +75,7 @@ import type {
   MessageIdentity,
   PendingUi,
   RunInputView,
+  SentInputView,
   RunEnvironmentFault,
   ExecutionStatus,
   RunManifest,
@@ -668,6 +673,9 @@ function RunInputEditor({
   const noticeId = useId();
   useAutosizeTextarea(editInput, text);
   const trimmed = text.trim();
+  // `/goal` is no command here, but a message that sets one reads the same.
+  const goal = parseGoalCommand(trimmed);
+  const message = goal?.kind === "set" ? goal.text : goal ? "" : trimmed;
   const locked = disabled || sending;
   return (
     <form
@@ -675,10 +683,10 @@ function RunInputEditor({
       data-reading-id={readingId}
       onSubmit={async (event) => {
         event.preventDefault();
-        if (locked || sendDisabled || !trimmed) return;
+        if (locked || sendDisabled || !message) return;
         setSending(true);
         try {
-          await onSend(trimmed);
+          await onSend(message);
         } finally {
           setSending(false);
         }
@@ -722,14 +730,18 @@ function RunInputEditor({
             size="sm"
             variant="primary"
             className="run-input-edit-send"
-            disabled={locked || sendDisabled || !trimmed}
+            disabled={locked || sendDisabled || !message}
           >
             {t("run.submit")}
           </Button>
         </div>
       </Composer>
       <p id={noticeId} className="run-input-edit-notice">
-        {t("input.edit_notice")}
+        {t(
+          goal && goal.kind !== "set"
+            ? goalNoteMessageId(goal.kind)
+            : "input.edit_notice",
+        )}
       </p>
     </form>
   );
@@ -741,7 +753,7 @@ function TaskInput({
   loadThumbnail,
   onOpenAttachment,
 }: {
-  input: Exclude<RunInputView, { kind: "retry" }>;
+  input: Exclude<SentInputView, { kind: "retry" }>;
   /// Absent for a message Product cannot address media for, which keeps every
   /// chip in it at the metadata form it has always had.
   media?: SentInputMedia;
@@ -1215,7 +1227,9 @@ export function TaskContent({
       .filter(
         (run) =>
           run.additionalInputs.length > 0 ||
-          (run.input.kind !== "retry" && !plan?.transferred.has(run.id)),
+          (run.input.kind !== "retry" &&
+            run.input.kind !== "goal" &&
+            !plan?.transferred.has(run.id)),
       )
       .at(-1)?.id ?? null;
   /** The message in the way may be on a page that is not loaded, or hold what
@@ -1274,6 +1288,17 @@ export function TaskContent({
       // A retry has no message: its reply follows the turn it retried.
       if (!taskId || run.input.kind === "retry") return null;
       const readingId = runMessageReadingId(run);
+      if (run.input.kind === "goal")
+        return (
+          <p
+            className="conversation-goal-round"
+            tabIndex={-1}
+            data-reading-id={readingId}
+          >
+            <Icon name="goal" />
+            <span>{t("goal.round")}</span>
+          </p>
+        );
       const editText =
         onEditInput && run.editAdmitted && canEdit
           ? editableRunText(run.input)
