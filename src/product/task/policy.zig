@@ -14,7 +14,7 @@ const automatic_title_max_codepoints: usize = 32;
 
 pub fn automaticTitleCandidate(input: *const task_state.RunInputRecord) ?[]const u8 {
     return switch (input.*) {
-        .retry => null,
+        .retry, .goal => null,
         .text => |text| firstAutomaticTitleLine(text.value),
         .multimodal => |multimodal| if (multimodal.text) |text|
             firstAutomaticTitleLine(text)
@@ -33,7 +33,7 @@ pub fn automaticTitleCandidate(input: *const task_state.RunInputRecord) ?[]const
 
 pub fn automaticTitleCompletionInput(input: *const task_state.RunInputRecord) ?[]const u8 {
     const value = switch (input.*) {
-        .retry => return null,
+        .retry, .goal => return null,
         .text => |text| text.value,
         .multimodal => |multimodal| multimodal.text orelse
             if (multimodal.attachments.len != 0)
@@ -1430,6 +1430,8 @@ pub fn insertBlocker(task: *const task_state.Task, record: *const task_state.Inp
     if (task.runtime.cancel_requested or run.pending_termination.load(.acquire) != .none) return .run_stopping;
     if (task_state.terminalPayload(run) != null or run.agent_handoff.load(.acquire) == .finishing) return .run_finishing;
     if (payload.input != .text and payload.input != .quoted) return .unsupported_input;
+    // A goal starts from a Run of its own message.
+    if (task_state.Goal.setBy(payload.input) != null) return .unsupported_input;
     if (run.input == .skill) return .skill_run;
     for (run.additional_inputs) |entry| if (entry == null) return null;
     return .capacity_reached;
@@ -1779,7 +1781,7 @@ pub fn editablePosition(
     run: *const task_state.RunRecord,
 ) EditablePosition {
     if (runSuperseded(task, run)) return .{ .unavailable = .superseded };
-    if (run.input == .retry) return .{ .unavailable = .no_message };
+    if (!run.input.isMessage()) return .{ .unavailable = .no_message };
     if (returnedInput(task, run) != null) return .{ .unavailable = .not_in_conversation };
     if (task_state.sharing.adoption.editBlock(run.id, run.shared_copy, task.durable.foreign_segments.items)) |block| return .{ .unavailable = switch (block) {
         .continued_elsewhere => .continued_elsewhere,
@@ -1977,7 +1979,7 @@ pub fn unansweredMessage(task: *const task_state.Task, refused: *const task_stat
         if (!turnTakenIn(run)) continue;
         if (!endedUnanswered(run, terminal)) return null;
         // A retry adds no message of its own.
-        if (run.input != .retry) first = run;
+        if (run.input.isMessage()) first = run;
     }
     const found = first orelse return null;
     return if (editablePosition(task, found) == .position) found.id else null;
@@ -2066,7 +2068,7 @@ fn retryRefused(task: *const task_state.Task, run: *const task_state.RunRecord) 
 }
 
 /// The turns that worked on one request of the user's, oldest first: the Run
-/// the user wrote it for, then every retry up to the Run asked about. Only
+/// the user wrote it for, then a goal's round and every retry up to the Run asked about. Only
 /// the first has the words; each of them may have taken in messages the user
 /// added. The one place a Run's request is looked up through its retries.
 pub const RequestTurns = struct {
@@ -2090,8 +2092,12 @@ pub fn requestTurns(runs: []const ?task_state.RunRecord, run: *const task_state.
     while (found.start != 0) {
         found.start -= 1;
         found.storage[found.start] = turn;
-        if (turn.input != .retry) return found;
-        turn = task_state.findRunConst(runs, turn.recovery_source_run_id orelse return null) orelse return null;
+        const source = switch (turn.input) {
+            .retry => turn.recovery_source_run_id orelse return null,
+            .goal => |goal| goal.run_id,
+            else => return found,
+        };
+        turn = task_state.findRunConst(runs, source) orelse return null;
     }
     return null;
 }
@@ -2542,7 +2548,7 @@ fn writeRecoveryRequest(input: *const task_state.RunInputRecord, sink: anytype) 
         },
         // An explicit Skill run is never continued with a note, and a retry
         // has no words: `requestTurns` never names one here.
-        .skill, .retry => return error.RequestUnavailable,
+        .skill, .retry, .goal => return error.RequestUnavailable,
     }
 }
 

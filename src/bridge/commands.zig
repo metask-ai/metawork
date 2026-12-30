@@ -153,6 +153,7 @@ pub const delete_input = "metawork.tasks.deleteInput";
 pub const recover_run = "metawork.tasks.recover";
 pub const restart_execution = "metawork.execution.restart";
 pub const stop = "metawork.tasks.stop";
+pub const control_goal = "metawork.tasks.controlGoal";
 pub const set_approval_mode = "metawork.tasks.setApprovalMode";
 pub const select_task_model = "metawork.tasks.selectModel";
 pub const set_task_reasoning_effort = "metawork.tasks.setReasoningEffort";
@@ -330,6 +331,7 @@ pub const product = [_][]const u8{
     recover_run,
     restart_execution,
     stop,
+    control_goal,
     set_approval_mode,
     select_task_model,
     set_task_reasoning_effort,

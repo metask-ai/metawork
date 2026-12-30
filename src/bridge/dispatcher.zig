@@ -845,6 +845,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.recover_run, .function = recoverRun },
             .{ .name = commands.restart_execution, .function = restartExecution },
             .{ .name = commands.stop, .function = stopTask },
+            .{ .name = commands.control_goal, .function = controlGoal },
             .{ .name = commands.release_attachment, .function = releaseAttachment },
             .{ .name = commands.begin_attachment_receive, .function = beginAttachmentReceive },
             .{ .name = commands.append_attachment_receive, .function = appendAttachmentReceive },
@@ -7118,6 +7119,24 @@ pub const Dispatcher = struct {
         try (try self.requireProductControl()).stopTask(task_id);
         self.notifyCommitted();
         return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"stopRequested\":true}}", .{task_id});
+    }
+
+    fn controlGoal(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        _ = self.delivery.connectedGeneration() orelse return error.NoConnection;
+        var parsed = try handlers.parseTaskGoalControl(invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId.value);
+        if (task_id == 0) return error.InvalidBridgePayload;
+        const accepted = (try self.requireProductControl()).controlTaskGoal(task_id, switch (parsed.value.action) {
+            .@"resume" => .@"resume",
+            .end => .end,
+        });
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"accepted\":{}}}", .{ task_id, accepted });
     }
 
     fn cancelTask(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {

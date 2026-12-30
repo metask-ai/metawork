@@ -5,6 +5,7 @@
 
 const task_events = @import("events.zig");
 const input_queue = @import("input_queue.zig");
+const task_goal = @import("goal.zig");
 pub const office_request = @import("office_request.zig");
 pub const recovery_runtime = @import("recovery_runtime.zig");
 const approval = @import("approval.zig");
@@ -2442,6 +2443,16 @@ pub const Runtime = struct {
         input_queue.cancelWaitingInputsForShutdown(self);
     }
 
+    pub const GoalAction = task_goal.Action;
+
+    pub fn advanceGoals(self: *Runtime, now_unix_ms: ?u64) bool {
+        return task_goal.advanceAll(self, now_unix_ms);
+    }
+
+    pub fn goalCommand(self: *Runtime, task_id: u64, action: GoalAction, now_unix_ms: ?u64) bool {
+        return task_goal.command(self, task_id, action, now_unix_ms);
+    }
+
     pub const WaitingInputScope = input_queue.WaitingInputScope;
 
     pub fn cancelWaitingInputs(self: *Runtime, task_id: u64, reason: SendInputReason, scope: WaitingInputScope) bool {
@@ -3095,6 +3106,7 @@ pub const Runtime = struct {
         const task = self.find(task_id) orelse return error.UnknownTask;
         const run_record = task_state.findRun(task.durable.runs, run_id) orelse
             return error.NoSuchRun;
+        if (origin == .user_cancel) _ = task_goal.stop(self, task, .paused);
         const continuation_cancelled = self.cancelInputContinuation(task_id, run_id, .continuation_cancelled);
         if (task_state.terminalPayload(run_record) != null) return continuation_cancelled;
         var access = task.runtime.acquireAccess() catch return error.TaskClosing;
@@ -4333,13 +4345,14 @@ pub const Runtime = struct {
     }
 
     /// Whether the Task goes on after this Run without the user: a later Run
-    /// already started, a message waits for its own Run, or a continuation
-    /// is pending.
+    /// already started, a message waits for its own Run, a continuation is
+    /// pending, or a goal has not stopped.
     fn workFollows(task: *const task_state.Task, run_id: u64) bool {
         switch (task.runtime.active_operation) {
             .run => |id| if (id != run_id) return true,
             .none, .compact, .restore => {},
         }
+        if (task.goal) |goal| if (goal.stopped == null) return true;
         return hasWaitingInputs(task) or inputContinuationSlot(task) != null;
     }
 
@@ -6155,6 +6168,7 @@ pub const Runtime = struct {
                 .model_input_blocker = metaskInput(task, external).blocker,
                 .session_close_retry_available = !external.shutting_down and canRetryFailedSessionClose(task),
                 .compact_blocker = compactBlocker(task, external.shutting_down, recovery, effects.checkpoint_health),
+                .goal_resumable = !external.shutting_down and task_goal.resumable(task),
                 .text = effects.text,
                 .output_path_validator = if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
                 .file_open = effects.fileOpen(external),
@@ -6548,6 +6562,7 @@ pub const Runtime = struct {
             .model_input_blocker = metaskInput(task, external).blocker,
             .session_close_retry_available = !external.shutting_down and canRetryFailedSessionClose(task),
             .compact_blocker = compactBlocker(task, external.shutting_down, recovery, effects.checkpoint_health),
+            .goal_resumable = !external.shutting_down and task_goal.resumable(task),
             .text = effects.text,
             .output_path_validator = if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
             .file_open = effects.fileOpen(external),
@@ -7403,11 +7418,11 @@ fn redactQuotes(quotes: []task_state.quote.Record, credential: []const u8, effec
 
 fn redactInputProjection(input: *task_state.RunInputRecord, credential: []const u8, effects: RedactionEffects) void {
     switch (input.*) {
-        .retry => {},
+        .retry, .goal => {},
         inline else => |*value| value.redacted = redactQuotes(value.quotes, credential, effects) or value.redacted,
     }
     switch (input.*) {
-        .retry => {},
+        .retry, .goal => {},
         .text => |*text| text.redacted = effects.redact(text.value, credential) or
             text.redacted,
         .multimodal => |*multimodal| {
@@ -8091,7 +8106,7 @@ pub fn deinitRunInput(
 ) void {
     releaseQuotes(self, effects, input.quoted());
     switch (input.*) {
-        .retry => {},
+        .retry, .goal => {},
         .text => |text| releaseProjectedSlice(self, effects, text.value),
         .multimodal => |multimodal| {
             if (multimodal.text) |text| releaseProjectedSlice(self, effects, text);
@@ -8517,7 +8532,7 @@ fn searchSource(task: *const task_state.Task, run_slot: usize, part: usize) ?Sea
     if (part == 0) return .{
         .content = switch (run.input) {
             // Nothing to match; the messages added to the Run still are.
-            .retry => .{ .plain = "" },
+            .retry, .goal => .{ .plain = "" },
             .text => |value| .{ .plain = value.value },
             else => .{ .input = &run.input },
         },
@@ -9071,6 +9086,7 @@ pub fn deinitTask(
     effects: ReleaseEffects,
 ) void {
     dropSharingJob(self.allocator, task);
+    task_goal.end(self, task);
     std.debug.assert(!task.runtime.worker_leases.hasLive());
     std.debug.assert(task.runtime.restore_job == null);
     if (task.runtime.parked_capabilities) |*inputs| {
@@ -17848,6 +17864,404 @@ test "what a retry may do next is the same after a restart" {
     var note: task_policy.RecoveryNoteBuffer = .{ .bytes = &storage };
     try task_policy.writeRecoveryNote(&third, lost, &note);
     try std.testing.expect(std.mem.indexOf(u8, note.written(), "- The user's request: deploy it\n") != null);
+}
+
+/// A Task whose first Run is the message that set a goal, and has ended well.
+const GoalFixture = struct {
+    runtime: Runtime,
+    task: task_state.Task,
+    runs: [16]?task_state.RunRecord,
+    ui: [1]?task_state.UiRecord,
+    tools: [1]?task_state.ToolView,
+    projection: InputTestProjection,
+
+    fn init(self: *GoalFixture) !void {
+        self.runtime = try Runtime.init(std.testing.allocator, 1);
+        self.task = testModelIntentTask();
+        self.runs = @splat(null);
+        self.ui = .{null};
+        self.tools = .{.{ .route_digest = @splat(1), .order = 1, .id = @constCast("tool"), .name = @constCast("Read"), .input = &.{}, .progress = &.{}, .content = &.{}, .state = .completed }};
+        self.projection = .{ .allocator = std.testing.allocator };
+        self.task.durable.runs = &self.runs;
+        self.task.durable.ui_history = &self.ui;
+        self.runtime.tasks[0] = &self.task;
+        self.ended(1).input = .{ .text = .{ .value = @constCast("/goal Sum up every file") } };
+        self.task.goal = .{ .run_id = 1, .objective = try std.testing.allocator.dupe(u8, "Sum up every file"), .judged_run_id = 0 };
+    }
+
+    fn deinit(self: *GoalFixture) void {
+        task_goal.end(&self.runtime, &self.task);
+        self.task.durable.runs = &.{};
+        self.task.durable.ui_history = &.{};
+        self.projection.clear(&self.runtime);
+        self.runtime.deinitStorage();
+    }
+
+    /// Puts the next Run in the record, ended well.
+    fn ended(self: *GoalFixture, id: u64) *task_state.RunRecord {
+        self.runs[id - 1] = office_request.completedRun(id);
+        return &self.runs[id - 1].?;
+    }
+
+    /// The round that waits begins as Run `id` and ends, with a tool used.
+    fn round(self: *GoalFixture, id: u64) !*task_state.RunRecord {
+        const items = self.task.input_submissions.items;
+        try std.testing.expectEqual(@as(usize, 1), items.len);
+        try std.testing.expect(items[0].input == .goal);
+        const run = self.ended(id);
+        run.input = .{ .goal = .{ .run_id = 1 } };
+        run.tools = &self.tools;
+        const effects = self.projection.effects();
+        self.runtime.finishWaitingInput(1, 0, id, null, effects.release);
+        return run;
+    }
+
+    fn advance(self: *GoalFixture) bool {
+        return self.runtime.advanceGoals(1000);
+    }
+
+    fn stopped(self: *const GoalFixture) ?task_state.Goal.Stop {
+        return self.task.goal.?.stopped;
+    }
+
+    fn waiting(self: *const GoalFixture) bool {
+        return hasWaitingInputs(&self.task);
+    }
+};
+
+test "a goal stops for what a turn left behind, the user's own turn included, and goes on after any other" {
+    const Case = struct {
+        name: []const u8,
+        change: *const fn (*GoalFixture, *task_state.RunRecord) void,
+        stop: ?task_state.Goal.Stop,
+    };
+    for ([_]Case{
+        .{ .name = "a message without a tool", .stop = null, .change = struct {
+            fn call(_: *GoalFixture, _: *task_state.RunRecord) void {}
+        }.call },
+        .{
+            .name = "failed",
+            .stop = .unfinished,
+            .change = struct {
+                fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
+                    run.terminal_payload.outcome = .failed;
+                    run.terminal_payload.cause = .provider_failure;
+                    // What did not end well comes before what is still to come.
+                    run.background_commands = .own;
+                }
+            }.call,
+        },
+        .{ .name = "stopped by the user", .stop = .paused, .change = struct {
+            fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
+                run.terminal_payload.outcome = .cancelled;
+                run.terminal_payload.cause = .user_cancel;
+            }
+        }.call },
+        .{ .name = "not saved", .stop = .unfinished, .change = struct {
+            fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
+                run.coverage = .pending;
+            }
+        }.call },
+        .{ .name = "saved in the shared copy only", .stop = null, .change = struct {
+            fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
+                run.coverage = .excluded;
+                run.shared_copy = .saved;
+            }
+        }.call },
+        .{ .name = "a step the user declined", .stop = .unfinished, .change = struct {
+            fn call(fixture: *GoalFixture, run: *task_state.RunRecord) void {
+                fixture.ui[0] = .{ .request_id = 1, .run_id = run.id, .kind = .permission, .state = .denied, .answered_by = .user };
+            }
+        }.call },
+        .{ .name = "a step the reviewer declined", .stop = null, .change = struct {
+            fn call(fixture: *GoalFixture, run: *task_state.RunRecord) void {
+                fixture.ui[0] = .{ .request_id = 1, .run_id = run.id, .kind = .permission, .state = .denied, .answered_by = .reviewer };
+            }
+        }.call },
+        .{ .name = "a command in the background, which keeps the turn from being saved", .stop = .pending, .change = struct {
+            fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
+                run.background_commands = .own;
+                run.coverage = .pending;
+            }
+        }.call },
+        .{ .name = "a command an earlier turn left", .stop = null, .change = struct {
+            fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
+                run.background_commands = .earlier;
+                run.coverage = .pending;
+            }
+        }.call },
+        .{ .name = "a turn the Conversation left out", .stop = .unfinished, .change = struct {
+            fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
+                run.background_commands = .earlier;
+                run.coverage = .excluded;
+            }
+        }.call },
+        .{ .name = "an Office download nobody answered", .stop = .pending, .change = struct {
+            fn call(fixture: *GoalFixture, run: *task_state.RunRecord) void {
+                fixture.task.office_request = .{ .run_id = run.id };
+            }
+        }.call },
+        .{ .name = "an Office download the user declined", .stop = null, .change = struct {
+            fn call(fixture: *GoalFixture, run: *task_state.RunRecord) void {
+                fixture.task.office_request = .{ .run_id = run.id, .state = .declined };
+            }
+        }.call },
+    }) |case| for ([_]bool{ false, true }) |of_round| {
+        errdefer std.debug.print("{s}, in a round: {}\n", .{ case.name, of_round });
+        var fixture: GoalFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const run = if (of_round) round: {
+            try std.testing.expect(fixture.advance());
+            break :round try fixture.round(2);
+        } else &fixture.runs[0].?;
+        case.change(&fixture, run);
+        try std.testing.expect(fixture.advance());
+        try std.testing.expectEqual(case.stop, fixture.stopped());
+        try std.testing.expectEqual(case.stop == null, fixture.waiting());
+        // Nothing but the user makes it go on.
+        if (case.stop != null) {
+            try std.testing.expect(!fixture.advance());
+            try std.testing.expect(!fixture.waiting());
+        }
+    };
+}
+
+test "a video that was not fetched holds a goal, and one that is lost does not" {
+    for ([_]bool{ false, true }) |lost| {
+        var fixture: GoalFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const run = &fixture.runs[0].?;
+        try run.media_jobs.append(std.testing.allocator, .{ .kind = .video, .id = undefined, .submitted_at_unix_ms = 1, .lost = lost });
+        defer run.media_jobs.deinit(std.testing.allocator);
+        try std.testing.expect(fixture.advance());
+        try std.testing.expectEqual(if (lost) null else task_state.Goal.Stop.pending, fixture.stopped());
+    }
+}
+
+test "a goal stops after a round without a tool and after ten rounds, and only the user has it go on" {
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for (0..task_state.Goal.max_rounds) |done| {
+        try std.testing.expect(fixture.advance());
+        try std.testing.expect(!fixture.advance());
+        // Counted once it begins, not while it waits.
+        try std.testing.expectEqual(done, fixture.task.goal.?.rounds);
+        _ = try fixture.round(done + 2);
+        try std.testing.expectEqual(done + 1, fixture.task.goal.?.rounds);
+    }
+    try std.testing.expect(!task_goal.resumable(&fixture.task));
+    try std.testing.expect(fixture.advance());
+    try std.testing.expectEqual(.limit, fixture.stopped().?);
+    // Neither a message nor what became of it changes that.
+    _ = fixture.ended(12);
+    try std.testing.expect(!fixture.advance());
+    try std.testing.expect(!fixture.waiting());
+
+    try std.testing.expect(fixture.runtime.goalCommand(1, .@"resume", 1000));
+    try std.testing.expectEqual(null, fixture.stopped());
+    try std.testing.expectEqual(0, fixture.task.goal.?.rounds);
+    try std.testing.expect(!fixture.runtime.goalCommand(1, .@"resume", 1000));
+    (try fixture.round(13)).tools = &.{};
+    try std.testing.expect(fixture.advance());
+    try std.testing.expectEqual(.no_action, fixture.stopped().?);
+    // Going on begins a round at once, though the last one used no tool.
+    try std.testing.expect(fixture.runtime.goalCommand(1, .@"resume", 1000));
+    try std.testing.expect(fixture.waiting());
+    try std.testing.expect(fixture.runtime.goalCommand(1, .end, 1000));
+    try std.testing.expect(fixture.task.goal == null and !fixture.waiting());
+    try std.testing.expect(!fixture.runtime.goalCommand(1, .end, 1000) and !fixture.runtime.goalCommand(1, .@"resume", 1000));
+}
+
+test "a goal goes on only from a turn that ended well and is in the Conversation" {
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try std.testing.expect(task_goal.stop(&fixture.runtime, &fixture.task, .paused));
+    const run = &fixture.runs[0].?;
+    try std.testing.expect(task_goal.resumable(&fixture.task));
+    run.terminal_payload.outcome = .failed;
+    try std.testing.expect(!task_goal.resumable(&fixture.task));
+    run.terminal_payload.outcome = .completed;
+    run.coverage = .excluded;
+    try std.testing.expect(!task_goal.resumable(&fixture.task));
+    run.coverage = .covered;
+    // A round that could not begin left nothing behind, and is no obstacle.
+    const refused = fixture.ended(2);
+    refused.input = .{ .goal = .{ .run_id = 1 } };
+    refused.terminal_payload.outcome = .failed;
+    refused.coverage = .excluded;
+    refused.core_handoff.store(.handed, .release);
+    try std.testing.expect(!task_goal.resumable(&fixture.task));
+    refused.core_handoff.store(.not_handed, .release);
+    try std.testing.expect(task_goal.resumable(&fixture.task));
+    fixture.task.runtime.active_operation = .{ .compact = 1 };
+    try std.testing.expect(!task_goal.resumable(&fixture.task));
+    fixture.task.runtime.active_operation = .none;
+    _ = try fixture.runtime.receiveInput(1, "A", .{ .text = "first" }, fixture.projection.effects());
+    try std.testing.expect(!task_goal.resumable(&fixture.task));
+}
+
+test "a step the user declined stops the goal, whatever ran since" {
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.ui[0] = .{ .request_id = 1, .run_id = 1, .kind = .permission, .state = .denied, .answered_by = .user };
+    // A message that waited ran before anybody looked.
+    _ = fixture.ended(2);
+    try std.testing.expect(fixture.advance());
+    try std.testing.expectEqual(.unfinished, fixture.stopped().?);
+}
+
+test "the user's message goes before a round, and Stop, a failure and an edit leave none behind" {
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const effects = fixture.projection.effects();
+    const items = &fixture.task.input_submissions;
+    try std.testing.expect(fixture.advance());
+    try std.testing.expectEqual(InputAction{ .start = 0 }, fixture.runtime.inputAction(1));
+    // Nobody sees it, and history keeps nothing of it.
+    try std.testing.expect(items.items[0].input == .goal and items.items[0].payload != null);
+
+    try std.testing.expectError(error.MissingInstruction, fixture.runtime.receiveInput(1, "none", .{ .text = " " }, effects));
+    try std.testing.expect(fixture.waiting());
+    _ = try fixture.runtime.receiveInput(1, "A", .{ .text = "Only the first ten" }, effects);
+    try std.testing.expectEqual(@as(usize, 1), items.items.len);
+    try std.testing.expectEqualStrings("A", items.items[0].submission.operationId());
+    try std.testing.expect(!fixture.advance());
+    try std.testing.expectEqual(null, fixture.stopped());
+    // Its Run ended, so the round comes again, and does not count twice.
+    fixture.runtime.finishWaitingInput(1, 0, fixture.ended(2).id, null, effects.release);
+    try std.testing.expect(fixture.advance());
+    try std.testing.expectEqual(0, fixture.task.goal.?.rounds);
+
+    // One that cannot begin is not tried again, nor kept to send again.
+    input_queue.failWaitingInput(&fixture.runtime, 1, 0, .{ .reason = .metask_authorization_required });
+    try std.testing.expectEqual(.unfinished, fixture.stopped().?);
+    try std.testing.expectEqual(@as(usize, 0), items.items.len);
+    try std.testing.expect(!fixture.advance());
+
+    try std.testing.expect(fixture.runtime.goalCommand(1, .@"resume", 1000));
+    try std.testing.expect(fixture.runtime.stopInputs(1));
+    try std.testing.expectEqual(.paused, fixture.stopped().?);
+    try std.testing.expectEqual(@as(usize, 0), items.items.len);
+    try std.testing.expect(!fixture.advance());
+    // One that waits is stopped by its own name as well, which only its
+    // Run's preparation tells, and nothing else can be done to it.
+    try std.testing.expect(fixture.runtime.goalCommand(1, .@"resume", 1000));
+    const name = items.items[0].submission;
+    try std.testing.expectEqual(.not_waiting, fixture.runtime.withdrawInput(1, name.operationId(), effects.release));
+    try std.testing.expectEqual(Runtime.StopInputOutcome.stopped, fixture.runtime.stopQueuedInput(1, name.operationId()));
+    try std.testing.expectEqual(.paused, fixture.stopped().?);
+    try std.testing.expectEqual(@as(usize, 0), items.items.len + fixture.runtime.retry_input_bytes + fixture.runtime.pending_input_bytes);
+    // Stop between two rounds, where nothing waits.
+    fixture.task.goal.?.stopped = null;
+    try std.testing.expect(fixture.runtime.stopInputs(1));
+    try std.testing.expectEqual(.paused, fixture.stopped().?);
+
+    // A message of the user's that could not go out stops it as well.
+    fixture.task.goal.?.stopped = null;
+    _ = try fixture.runtime.receiveInput(1, "B", .{ .text = "not that one" }, effects);
+    input_queue.failWaitingInput(&fixture.runtime, 1, 0, .{ .reason = .metask_authorization_required });
+    try std.testing.expectEqual(.unfinished, fixture.stopped().?);
+    try std.testing.expectEqual(.failed, items.items[0].state);
+}
+
+test "only a message of the user's sets a goal, and the next one replaces it" {
+    const Goal = task_state.Goal;
+    const long = "/goal " ++ "\u{76ee}" ** Goal.max_objective_codepoints;
+    try std.testing.expectEqual(3 * Goal.max_objective_codepoints, Goal.objectiveOf(long).?.len);
+    for ([_][]const u8{ long ++ "x", "/goal", "/goal ", "/goal  \n", "/goals x", "goal x", " /goal x", "see /goal x", "/goal \xff" }) |text|
+        try std.testing.expectEqual(null, Goal.objectiveOf(text));
+    const quotes = [_]task_state.quote.Quote{.{ .source = .assistant, .text = "/goal no" }};
+    try std.testing.expectEqualStrings("a b", Goal.setBy(.{ .text = "/goal  a b\n" }).?);
+    try std.testing.expectEqualStrings("yes", Goal.setBy(.{ .quoted = &.{.{ .text = "/goal yes", .quotes = &quotes }} }).?);
+    try std.testing.expectEqual(null, Goal.setBy(.{ .quoted = &.{.{ .text = "no", .quotes = &quotes }} }));
+    const reference: task_state.SkillReference = .{ .skill_id = "s", .catalog_revision = "r", .selection_revision = 1 };
+    try std.testing.expectEqualStrings("yes", Goal.setBy(.{ .multimodal = .{ .text = "/goal yes", .attachments = &.{}, .quotes = &.{} } }).?);
+    try std.testing.expectEqual(null, Goal.setBy(.{ .multimodal = .{ .text = "/goal no", .attachments = &.{}, .skill = reference, .quotes = &.{} } }));
+
+    var fixture: GoalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const effects = fixture.projection.effects();
+    try std.testing.expect(task_goal.stop(&fixture.runtime, &fixture.task, .paused));
+    _ = try fixture.runtime.receiveInput(1, "A", .{ .text = "/goal Another" }, effects);
+    // It has a Run of its own, and until that begins the goal is the old one.
+    fixture.task.runtime.active_operation = .{ .run = 1 };
+    fixture.runs[0].?.terminal_publication = .init(.open);
+    try std.testing.expectEqual(.unsupported_input, task_policy.insertBlocker(&fixture.task, &fixture.task.input_submissions.items[0]).?);
+    fixture.runs[0].?.terminal_publication = .init(.published);
+    fixture.task.runtime.active_operation = .none;
+    try std.testing.expectEqualStrings("Sum up every file", fixture.task.goal.?.objective);
+    fixture.runtime.finishWaitingInput(1, 0, fixture.ended(2).id, null, effects.release);
+    const goal = fixture.task.goal.?;
+    try std.testing.expectEqualStrings("Another", goal.objective);
+    try std.testing.expectEqual(2, goal.run_id);
+    try std.testing.expectEqual(null, goal.stopped);
+    // The turn that set it is judged like any other.
+    try std.testing.expect(fixture.advance());
+    try std.testing.expect(fixture.waiting());
+}
+
+test "the automatic reviewer reads a goal with what the user said since, and never AgentCore's words" {
+    var runs: [6]?task_state.RunRecord = undefined;
+    for (&runs, 1..) |*run, id| {
+        run.* = office_request.completedRun(id);
+        run.*.?.core_handoff.store(.handed, .release);
+    }
+    const said = struct {
+        fn by(run: *?task_state.RunRecord, text: []const u8) void {
+            run.*.?.input = .{ .text = .{ .value = @constCast(text) } };
+        }
+    }.by;
+    said(&runs[0], "Look at the build");
+    said(&runs[1], "/goal Clean every folder");
+    runs[2].?.input = .{ .goal = .{ .run_id = 2 } };
+    var added = [_]?task_state.AdditionalInput{.{ .id = 1, .after_output_count = 0, .operation_id_len = 0, .text = @constCast("but keep the logs"), .redacted = false, .state = .adopted, .sequence = 1 }};
+    runs[2].?.additional_inputs = &added;
+    said(&runs[3], "and nothing outside src");
+    runs[4].?.input = .{ .goal = .{ .run_id = 2 } };
+    // The round failed and the user had it tried again.
+    runs[5].?.input = .retry;
+    runs[5].?.recovery_source_run_id = 5;
+    var buffer: [task_permission.max_review_intent_bytes]u8 = undefined;
+    const intent = "/goal Clean every folder" ++
+        "\n\n[Additional user instruction]\nbut keep the logs" ++
+        "\n\n[Additional user instruction]\nand nothing outside src";
+    for (runs[4..]) |*run| try std.testing.expectEqualStrings(intent, try currentReviewIntent(&runs, &run.*.?, 0, &buffer));
+    // Told once: what came before the goal is all the history there is.
+    var projection = InputTestProjection{ .allocator = std.testing.allocator };
+    var storage: [permission_review.max_input_bytes]u8 = undefined;
+    var input: permission_review.Input = .{ .host = .{ .delegated = true, .constraints = "", .authorization = "" }, .user_intent = "", .request = .{ .tool_name = "Bash", .arguments_json = "{}", .working_directory = "" } };
+    var writer = std.Io.Writer.fixed(&storage);
+    try appendReviewHistory(&taskWithRuns(&runs), 6, projection.effects().text, &.{}, &writer, &input);
+    try std.testing.expectEqualStrings("[{\"run_id\":\"1\",\"messages\":[\"Look at the build\"]}]", input.user_history_json);
+    try std.testing.expectEqual(@as(usize, 0), input.omitted_user_messages);
+
+    // What was replaced, or never reached the model, authorizes nothing.
+    runs[3].?.superseded_by_run_id = 5;
+    const without = "/goal Clean every folder\n\n[Additional user instruction]\nbut keep the logs";
+    try std.testing.expectEqualStrings(without, try currentReviewIntent(&runs, &runs[4].?, 0, &buffer));
+    runs[3].?.superseded_by_run_id = null;
+    runs[3].?.core_handoff.store(.not_handed, .release);
+    try std.testing.expectEqualStrings(without, try currentReviewIntent(&runs, &runs[4].?, 0, &buffer));
+    // Nor does it come back as something the user said before.
+    writer = std.Io.Writer.fixed(&storage);
+    try appendReviewHistory(&taskWithRuns(&runs), 5, projection.effects().text, &.{}, &writer, &input);
+    try std.testing.expectEqualStrings("[{\"run_id\":\"1\",\"messages\":[\"Look at the build\"]}]", input.user_history_json);
+    // An added message nobody knows the fate of, a goal whose message is gone,
+    // and words that do not fit all leave the step to a person.
+    added[0].?.state = .unknown;
+    try std.testing.expectError(error.ReviewIntentUnavailable, currentReviewIntent(&runs, &runs[4].?, 0, &buffer));
+    added[0].?.state = .adopted;
+    var small: [32]u8 = undefined;
+    try std.testing.expectError(error.WriteFailed, currentReviewIntent(&runs, &runs[4].?, 0, &small));
+    runs[1] = null;
+    try std.testing.expectError(error.ReviewIntentUnavailable, currentReviewIntent(&runs, &runs[4].?, 0, &buffer));
 }
 
 test {

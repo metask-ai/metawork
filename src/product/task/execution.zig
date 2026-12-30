@@ -274,6 +274,7 @@ pub fn executeRun(context: *anyopaque) void {
     // Core had nothing to retry: the Conversation never held this Run, so
     // no checkpoint can be taken that ends with it.
     if (terminal.refused_before_admission) run.core_handoff.store(.not_handed, .release);
+    run.background_commands = terminal.background_commands;
     _ = commitAgentTerminal(job.projector, run, &terminal);
     // A message Core took nothing in of leaves the Conversation the last
     // checkpoint has. Where an edit took a turn back first, that checkpoint is

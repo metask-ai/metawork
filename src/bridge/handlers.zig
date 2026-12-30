@@ -619,6 +619,13 @@ pub fn parseTaskStop(payload: []const u8) !std.json.Parsed(TaskStop) {
     return parsePayloadWithLimit(TaskStop, payload, 1024);
 }
 
+/// The user goes on with a goal that stopped, or ends it.
+pub const TaskGoalControl = struct { taskId: WireText, action: enum { @"resume", end } };
+
+pub fn parseTaskGoalControl(payload: []const u8) !std.json.Parsed(TaskGoalControl) {
+    return parsePayloadWithLimit(TaskGoalControl, payload, 1024);
+}
+
 /// Retry or continue an ended turn (#701). `action` names what was offered.
 /// `text` is the message a continue shows, in the interface's language; a
 /// retry says nothing, so it is null.

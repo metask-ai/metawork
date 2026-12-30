@@ -244,6 +244,7 @@ pub const Input = struct {
     model_input_blocker: ?task_state.SendInputReason = null,
     session_close_retry_available: bool = false,
     compact_blocker: ?ActionBlocker,
+    goal_resumable: bool,
     text: TextProjection,
     output_path_validator: ?*const fn ([]const u8) error{InvalidOutputPath}!void = null,
     file_open: ?FileOpen = null,
@@ -512,7 +513,7 @@ fn writeModelError(writer: *std.Io.Writer, text: TextProjection, observation: ?*
 fn safeReadableInput(text: TextProjection, input: task_state.RunInputRecord) bool {
     return switch (input) {
         // Nothing was written, so nothing is withheld.
-        .retry => true,
+        .retry, .goal => true,
         .text => |value| !value.redacted and !text.containsSensitive(value.value),
         .multimodal => |value| blk: {
             if (value.redacted) break :blk false;
@@ -585,6 +586,23 @@ fn writeRecovery(writer: *std.Io.Writer, task: *const task_state.Task, run: *con
     }
 }
 
+/// The goal the Task works toward, or nothing at all. Its words are those of
+/// the message that set it, as that is shown.
+fn writeGoal(writer: *std.Io.Writer, task: *const task_state.Task, input: anytype) Error!void {
+    const goal = task.goal orelse return;
+    const run = task_state.findRunConst(task.durable.runs, goal.run_id) orelse return;
+    const text: []const u8 = switch (run.input) {
+        .text => |value| value.value,
+        .multimodal => |value| value.text orelse "",
+        .skill, .retry, .goal => "",
+    };
+    writer.writeAll(",\"goal\":{\"objective\":") catch return error.SnapshotTooLarge;
+    try input.text.writeJson(writer, task_state.Goal.objectiveOf(text) orelse "");
+    writer.print(",\"rounds\":{d},\"maxRounds\":{d},\"stopped\":", .{ goal.rounds, task_state.Goal.max_rounds }) catch return error.SnapshotTooLarge;
+    if (goal.stopped) |reason| jsonValue(writer, @tagName(reason)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.print(",\"resumable\":{}}}", .{input.goal_resumable}) catch return error.SnapshotTooLarge;
+}
+
 /// The breaker fault the view may show: none when its tool or code holds a
 /// credential.
 fn shownEnvironmentFault(text: TextProjection, payload: *const task_state.TerminalPayload) ?*const agent.EnvironmentFault {
@@ -614,7 +632,7 @@ fn writeEnvironmentFault(writer: *std.Io.Writer, fault: ?*const agent.Environmen
 /// start, so both read this one definition. `sink` takes `append([]const u8)`.
 pub fn appendReadableInput(input: *const task_state.RunInputRecord, sink: anytype) void {
     switch (input.*) {
-        .retry => {},
+        .retry, .goal => {},
         .text => |value| sink.append(value.value),
         .skill => |value| {
             sink.append("/");
@@ -820,7 +838,8 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
     writer.writeAll(",\"inputSubmissions\":[") catch return error.SnapshotTooLarge;
     var first_submission = true;
     for (task.input_submissions.items) |*record| {
-        if (task_state.submissionHasExecution(task, record.submission.operationId())) continue;
+        // A goal's round is nobody's message: its Run shows it once it begins.
+        if (record.input == .goal or task_state.submissionHasExecution(task, record.submission.operationId())) continue;
         if (!first_submission) writer.writeByte(',') catch return error.SnapshotTooLarge;
         first_submission = false;
         writer.writeAll("{\"submission\":") catch return error.SnapshotTooLarge;
@@ -840,6 +859,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         writer.writeByte('}') catch return error.SnapshotTooLarge;
     }
     writer.writeByte(']') catch return error.SnapshotTooLarge;
+    try writeGoal(writer, task, input);
     writer.writeAll(",\"projectId\":") catch return error.SnapshotTooLarge;
     if (task.durable.project_id) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.print(",\"workspaceId\":\"{d}\",\"permissionProfile\":\"{s}\",\"approvalMode\":\"{s}\",\"permissionReviewState\":\"{s}\",\"binding\":{{\"epoch\":\"{d}\",\"availability\":\"{s}\",\"protocol\":\"{s}\",\"model\":", .{
@@ -1258,6 +1278,7 @@ pub fn writePendingUi(
 pub fn writeInput(writer: *std.Io.Writer, text_projection: TextProjection, input: task_state.RunInputRecord, selection_revision: ?u64) Error!void {
     switch (input) {
         .retry => writer.writeAll("{\"kind\":\"retry\"}") catch return error.SnapshotTooLarge,
+        .goal => writer.writeAll("{\"kind\":\"goal\"}") catch return error.SnapshotTooLarge,
         .text => |text| {
             writer.writeAll("{\"kind\":\"text\",\"text\":") catch
                 return error.SnapshotTooLarge;

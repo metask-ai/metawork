@@ -1420,6 +1420,8 @@ pub const RunInputWire = struct {
     attachments: ?[]AttachmentWire = null,
     redacted: bool,
     quotes: ?[]const QuoteWire = null,
+    /// Only of a goal's round: the Run of the message that set the goal.
+    goal_run_id: ?u64 = null,
 };
 
 pub const AttachmentWire = struct {
@@ -2021,10 +2023,10 @@ fn segmentsFromWire(allocator: std.mem.Allocator, wire: []const ForeignSegmentWi
 }
 
 /// Whether history keeps this submission: not once a Run took it, and never
-/// a retry, which holds nothing the user wrote and would come back as an
-/// empty message. The turn it was for offers the retry again.
+/// a retry or a goal's round, which holds nothing the user wrote and would come
+/// back as an empty message. The turn a retry was for offers it again.
 fn submissionKept(task: *const task_state.Task, record: *const task_state.InputSubmission) bool {
-    return record.input != .retry and !task_state.submissionHasExecution(task, record.submission.operationId());
+    return record.input.isMessage() and !task_state.submissionHasExecution(task, record.submission.operationId());
 }
 
 fn projectInput(allocator: std.mem.Allocator, record: task_state.RunInputRecord) std.mem.Allocator.Error!RunInputWire {
@@ -2045,6 +2047,17 @@ fn projectInput(allocator: std.mem.Allocator, record: task_state.RunInputRecord)
             .argument_values = null,
             .attachments = null,
             .redacted = false,
+        },
+        .goal => |goal| .{
+            .kind = "goal",
+            .text = null,
+            .skill_id = null,
+            .catalog_revision = null,
+            .invocation_name = null,
+            .display_name = null,
+            .argument_values = null,
+            .redacted = false,
+            .goal_run_id = goal.run_id,
         },
         .text => |text| .{
             .kind = "text",
@@ -3218,6 +3231,7 @@ fn restoreRunInput(
     wire: RunInputWire,
 ) RestoreError!task_state.RunInputRecord {
     if (std.mem.eql(u8, wire.kind, "retry")) return .retry;
+    if (std.mem.eql(u8, wire.kind, "goal")) return .{ .goal = .{ .run_id = wire.goal_run_id orelse return error.TaskStoreCorrupt } };
     const quotes = try restoreQuotes(projection, wire.quotes);
     errdefer freeRestoredQuotes(projection, quotes);
     if (std.mem.eql(u8, wire.kind, "text")) return .{ .text = .{
@@ -3779,7 +3793,7 @@ fn deinitRestoredRunInput(
 ) void {
     freeRestoredQuotes(projection, input.quoted());
     switch (input.*) {
-        .retry => {},
+        .retry, .goal => {},
         .text => |text| projection.free(text.value),
         .multimodal => |multimodal| {
             if (multimodal.text) |text| projection.free(text);
@@ -4849,7 +4863,7 @@ fn validateTask(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !v
             record.blocking_task_id == 0) return error.Invalid;
         try validateRunInput(record.input, limits);
         // Never kept: the turn it was for offers it again (`submissionKept`).
-        if (std.mem.eql(u8, record.input.kind, "retry")) return error.Invalid;
+        if (oneOf(record.input.kind, &.{ "retry", "goal" })) return error.Invalid;
         for (task.input_submissions[0..index]) |previous| if (std.mem.eql(u8, previous.submission.operation_id, record.submission.operation_id)) return error.Invalid;
     }
     if (task.approval_revision == 0) return error.Invalid;
@@ -4888,6 +4902,11 @@ fn validateTask(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !v
             };
             if (!found) return error.Invalid;
         } else if (std.mem.eql(u8, run.input.kind, "retry")) return error.Invalid;
+        if (run.input.goal_run_id) |goal_run_id| {
+            for (task.runs[0..index]) |message| {
+                if (message.id == goal_run_id and message.id < run.id and oneOf(message.input.kind, &.{ "text", "multimodal" })) break;
+            } else return error.Invalid;
+        }
         if (run.execution_loss) |value| {
             const outcome = if (run.outcome) |name| parseEnum(task_state.RunOutcome, name) else null;
             const cause = if (run.cause) |name| parseEnum(task_state.RunCause, name) else null;
@@ -5316,7 +5335,9 @@ fn validRunTerminalState(phase: []const u8, outcome: ?[]const u8) bool {
 }
 
 fn validateRunInput(input: RunInputWire, limits: Limits) !void {
-    if (std.mem.eql(u8, input.kind, "retry")) {
+    const goal = std.mem.eql(u8, input.kind, "goal");
+    if (goal != (input.goal_run_id != null)) return error.Invalid;
+    if (goal or std.mem.eql(u8, input.kind, "retry")) {
         if (input.text != null or input.skill_id != null or input.catalog_revision != null or
             input.invocation_name != null or input.display_name != null or
             input.argument_values != null or input.attachments != null or input.redacted or input.quotes != null)
@@ -8307,6 +8328,52 @@ test "a continuation names an earlier Run of its own Task" {
     const written = try std.json.Stringify.valueAlloc(std.testing.allocator, names.value, .{});
     defer std.testing.allocator.free(written);
     try std.testing.expectEqualStrings("[\"Bash\",\"Write\"]", written);
+}
+
+test "a goal's round is kept as a Run that names the message, and never as a waiting message" {
+    const round: RunInputWire = .{ .kind = "goal", .text = null, .skill_id = null, .catalog_revision = null, .invocation_name = null, .display_name = null, .argument_values = null, .redacted = false, .goal_run_id = 1 };
+    var runs = [_]RunWire{ reviewTestRun(), reviewTestRun(), reviewTestRun() };
+    for (runs[1..], 2..) |*run, id| {
+        run.id = id;
+        run.generation = id;
+        run.input = round;
+    }
+    var task = reviewTestTask();
+    task.next_run_generation = 3;
+    task.runs = &runs;
+    try validateTask(std.testing.allocator, task, testLimits());
+    // As it is written and read again. Rows from before have no such field.
+    var memory: RestoreTestMemory = .{ .allocator = std.testing.allocator };
+    const projection = memory.projection();
+    var restored = try restoreRun(projection, 1, runs[2]);
+    defer deinitRestoredRun(projection, &restored);
+    try std.testing.expectEqual(1, restored.input.goal.run_id);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualDeep(round, (try projectRun(arena.allocator(), &restored)).input);
+    const written = try std.json.Stringify.valueAlloc(std.testing.allocator, round, .{});
+    defer std.testing.allocator.free(written);
+    const read = try std.json.parseFromSlice(RunInputWire, std.testing.allocator, written, .{});
+    defer read.deinit();
+    try std.testing.expectEqual(@as(?u64, 1), read.value.goal_run_id);
+    const older = try std.json.parseFromSlice(RunInputWire, std.testing.allocator, "{\"kind\":\"text\",\"text\":\"/goal x\",\"skill_id\":null,\"catalog_revision\":null,\"invocation_name\":null,\"display_name\":null,\"argument_values\":null,\"redacted\":false}", .{});
+    defer older.deinit();
+    try std.testing.expectEqual(@as(?u64, null), older.value.goal_run_id);
+    // It names an earlier message of the Task, and holds nothing else.
+    for ([_]?u64{ null, 0, 2, 3, 9 }) |id| {
+        runs[2].input.goal_run_id = id;
+        try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    }
+    runs[2].input = round;
+    runs[2].input.text = "x";
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    runs[2].input = runs[0].input;
+    runs[2].input.goal_run_id = 1;
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    runs[2].input = round;
+    var submissions = [_]InputSubmissionWire{.{ .submission = .{ .operation_id = "goal-2-7", .received_at_unix_ms = null, .anchor_run_id = null, .after_output_count = 0 }, .input = round, .state = "waiting" }};
+    task.input_submissions = &submissions;
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
 }
 
 test "a retry is kept as a Run with a source and nothing written, and never as a waiting message" {

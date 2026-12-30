@@ -11,6 +11,7 @@ const holding = @import("holding.zig");
 const task_permission = @import("permission.zig");
 const run_logging = @import("run_logging.zig");
 const office_request = @import("office_request.zig");
+const goal = @import("goal.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const ControlError = runtime.ControlError;
@@ -77,9 +78,10 @@ pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []
         .quoted => |messages| if (messages.len == 1) messages[0].text else return error.InvalidInput,
         .multimodal => |value| value.text,
         .skill, .retry => null,
+        .goal => return error.InvalidInput,
     };
     const quotes: []const task_state.quote.Quote = switch (input) {
-        .text, .retry => &.{},
+        .text, .retry, .goal => &.{},
         .quoted => |messages| messages[0].quotes,
         inline .skill, .multimodal => |value| value.quotes,
     };
@@ -124,6 +126,8 @@ pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []
         try takeRunPresentationOrder(task, task_state.findRun(task.durable.runs, id).?)
     else
         try task.durable.takePresentationOrder();
+    // Taken, it goes before a round that waits, which is always the last.
+    goal.withdrawRound(self, task);
     if (retired) |index| {
         var previous = task.input_submissions.orderedRemove(index);
         invalidateSubmissionBoundary(task, previous.submission);
@@ -201,6 +205,8 @@ pub fn receiveEditedInput(
     // adoption would put the edited text into the very turn the rewind is
     // about to drop.
     record.edited_run_id = run_id;
+    // What the goal rested on may be gone. The edited message may set one anew.
+    goal.end(self, task);
     // The declared impact of this mutation, applied to the half of the
     // queue Core already adopted: those messages went into the turn this
     // rewind removes, and their text comes back for an explicit resend
@@ -815,8 +821,8 @@ pub const WaitingInputScope = union(enum) {
 /// Freeze the current batch by changing its records, never a sticky Task flag.
 pub fn cancelWaitingInputs(self: *Runtime, task_id: u64, reason: SendInputReason, scope: WaitingInputScope) bool {
     const task = find(self, task_id) orelse return false;
+    var changed = goal.stop(self, task, goalStop(reason));
     task.skill_preparation = null;
-    var changed = false;
     for (task.input_submissions.items) |*record| {
         switch (scope) {
             .all => {},
@@ -853,7 +859,7 @@ pub fn invalidateSubmissionBoundary(task: *task_state.Task, submission: Submissi
 /// (docs/product-architecture.md §2.2, #701 §3).
 pub fn stopInputs(self: *Runtime, task_id: u64) bool {
     const task = find(self, task_id) orelse return false;
-    var changed = false;
+    var changed = goal.stop(self, task, .paused);
     task.skill_preparation = null;
     for (task.input_submissions.items) |*record| {
         if (record.state != .waiting) continue;
@@ -871,7 +877,7 @@ pub fn stopInputs(self: *Runtime, task_id: u64) bool {
 
 fn queuedIndexOf(task: *const task_state.Task, operation_id: []const u8) ?usize {
     for (task.input_submissions.items, 0..) |*record, index| {
-        if (task_policy.inQueue(record) and std.mem.eql(u8, record.submission.operationId(), operation_id)) return index;
+        if (task_policy.inQueue(record) and record.input != .goal and std.mem.eql(u8, record.submission.operationId(), operation_id)) return index;
     }
     return null;
 }
@@ -1025,6 +1031,11 @@ pub fn stopQueuedInput(self: *Runtime, task_id: u64, operation_id: []const u8) S
         break;
     };
     const record = &task.input_submissions.items[index];
+    // A round leaves nothing behind, and the user stopped what it was for.
+    if (record.input == .goal) {
+        _ = goal.stop(self, task, .paused);
+        return .stopped;
+    }
     stopWaitingInput(self, record);
     anchorAtTail(task, &record.submission);
     if (self.log_sink) |sink| sink.record(.info, .@"input.stopped", .{
@@ -1172,6 +1183,14 @@ pub fn recordContinuationFailed(self: *Runtime, task_id: u64, failure: InputFail
 /// continue the Run already answering.
 const InputFailureKind = enum { additional };
 
+/// What a goal stops for when a message, or its next round, could not go out.
+fn goalStop(reason: SendInputReason) task_state.Goal.Stop {
+    return switch (reason) {
+        .continuation_cancelled, .conversation_moved_on, .edit_continued_elsewhere => .paused,
+        else => .unfinished,
+    };
+}
+
 pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: InputFailure) void {
     const reason = failure.reason;
     const blocking_task_id = failure.blocking_task_id;
@@ -1180,6 +1199,13 @@ pub fn failWaitingInput(self: *Runtime, task_id: u64, index: usize, failure: Inp
     const record = pendingInput(self, task_id, index) orelse return;
     if (record.state != .waiting) return;
     const task = find(self, task_id).?;
+    // Nothing of a round is kept to send again.
+    if (record.input == .goal) {
+        self.recordInputFailed(task_id, failure, null);
+        _ = goal.stop(self, task, goalStop(reason));
+        return;
+    }
+    defer _ = goal.stop(self, task, goalStop(reason));
     task.skill_preparation = null;
     record.state = .failed;
     self.input_failure_changed = true;
@@ -1233,6 +1259,7 @@ pub fn finishWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u6
             additional.submission = record.submission;
         };
     } else {
+        goal.begun(self, task, run_id, record);
         invalidateSubmissionBoundary(task, record.submission);
         // A queued message opens its own Run and is shown at its start.
         // An edited message keeps the place of the turn it replaces.
@@ -1258,7 +1285,7 @@ pub fn finishWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u6
     // A continuation keeps no copy to resend: its own text says nothing
     // without the turn it continues, and that turn is offered again in its
     // place (#701, `task_policy.recoveryTarget`).
-    if (input_id == null and record.recovery == null and run.durable_budget != null and (!run.event_stream_finalized or run.retryableBudgetRefusal() or task_policy.returnedInput(task, run) != null)) {
+    if (input_id == null and record.recovery == null and record.input != .goal and run.durable_budget != null and (!run.event_stream_finalized or run.retryableBudgetRefusal() or task_policy.returnedInput(task, run) != null)) {
         run.unsent_input = record.payload;
         record.payload = null;
         // Task history now owns these files. A resend uses the very same
@@ -1268,8 +1295,9 @@ pub fn finishWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u6
         };
     }
     self.releaseSubmissionPayload(record);
+    // A round reserved nothing: it has no text to show.
+    if (input_id == null and record.input != .goal) effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
     deinitRunInput(self, effects, &record.input);
-    if (input_id == null) effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
     _ = task.input_submissions.orderedRemove(index);
 }
 
@@ -1623,7 +1651,7 @@ pub fn mergeInputContinuation(self: *Runtime, run: *task_state.RunRecord, max: u
         storage[count] = switch (raw.input) {
             .text => |text| .{ .text = text, .quotes = &.{} },
             .quoted => |messages| messages[0],
-            .skill, .multimodal, .retry => unreachable,
+            .skill, .multimodal, .retry, .goal => unreachable,
         };
         quoted = quoted or storage[count].quotes.len != 0;
         count += 1;
