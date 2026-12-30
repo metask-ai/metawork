@@ -7328,6 +7328,13 @@ pub const Runtime = struct {
         self.attachments.discardRetryInput(resource_id, task_id);
     }
 
+    fn discardInputAttachment(context: *anyopaque, task_id: u64, resource_id: u64) void {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        // One that cannot be deleted now stays with its owner, to be tried again.
+        self.attachments.settleTaskInput(resource_id, task_id, false) catch |err|
+            if (err != error.CleanupFailed) @panic("Task attachment ownership invariant violated");
+    }
+
     /// Consumes the canonical Agent event stream and owns the complete product
     /// terminal-publication barrier. This operation is main-loop-thread only.
     /// It remains valid after Executor and Agent Runtime shutdown, does not
@@ -9723,6 +9730,7 @@ pub const Runtime = struct {
             .retire_outside_task_fn = retireTaskRuntimeCredentialOutside,
             .release_projection_bytes_fn = releaseTaskRuntimeProjectionBytes,
             .discard_retry_attachment_fn = discardRetryAttachment,
+            .discard_input_attachment_fn = discardInputAttachment,
             .redaction = self.taskRedactionEffects(),
         };
     }

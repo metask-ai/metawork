@@ -21732,6 +21732,27 @@ test "waiting ordinary attachment messages exhaust stock before payload, Stop ke
     try std.testing.expect(try scenario.control.releaseAttachmentChecked(ready[0].id));
 }
 
+test "a queued message the user deletes gives back the space its files took" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buffer);
+    var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, path_buffer[0..path_len]);
+    defer store.deinit();
+    var configuration = productControlConfiguration();
+    configuration.attachment_store = &store;
+    const scenario = try ReviewScenario.initWithConfiguration(configuration);
+    defer scenario.deinit();
+    var descriptors: [2]product_control.AttachmentDescriptor = undefined;
+    const ready = try scenario.control.stageAttachments(&.{ .{ .display_name = "a.pdf", .bytes = "x" }, .{ .display_name = "b.pdf", .bytes = "y" } }, &descriptors);
+    const ids = [_]u64{ ready[0].id, ready[1].id };
+    try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("files", scenario.task_id, .{ .multimodal = .{ .text = "Inspect later", .attachment_ids = &ids } })).outcome);
+    try std.testing.expect(scenario.control.attachments.used_bytes != 0);
+    try std.testing.expectEqual(.withdrawn, scenario.control.withdrawTaskInput(scenario.task_id, "files"));
+    try std.testing.expectEqual(@as(usize, 0), scenario.control.attachments.used_bytes);
+    for (scenario.control.attachments.slots) |slot| try std.testing.expect(slot == null);
+}
+
 test "Task permission handoff reason is copied before cancellation invalidates the review" {
     const scenario = try ReviewScenario.init();
     defer scenario.deinit();

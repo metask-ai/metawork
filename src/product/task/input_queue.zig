@@ -886,7 +886,7 @@ fn waitingIndexOf(task: *const task_state.Task, operation_id: []const u8) ?usize
 }
 
 /// A queued message leaves the record entirely: it never ran, so nothing
-/// about it stays in the Conversation.
+/// about it stays in the Conversation, nor do its files.
 fn removeQueuedInput(self: *Runtime, task_id: u64, index: usize, effects: ReleaseEffects) void {
     const task = find(self, task_id) orelse return;
     // Its preparation ticket, if it was the head, belongs to no one now.
@@ -898,6 +898,9 @@ fn removeQueuedInput(self: *Runtime, task_id: u64, index: usize, effects: Releas
     invalidateSubmissionBoundary(task, record.submission);
     self.releaseSubmissionPayload(&record);
     self.releaseRetryInput(task_id, &record, effects);
+    if (effects.discard_input_attachment_fn) |discard| if (record.input == .multimodal) {
+        for (record.input.multimodal.attachments) |item| if (item.resource_id != 0) discard(effects.context, task_id, item.resource_id);
+    };
     deinitRunInput(self, effects, &record.input);
     effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
 }

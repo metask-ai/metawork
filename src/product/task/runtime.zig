@@ -768,6 +768,8 @@ pub const ReleaseEffects = struct {
     retire_outside_task_fn: *const fn (*anyopaque, []const u8, protocol.CredentialsScrubbed) void,
     release_projection_bytes_fn: *const fn (*anyopaque, usize) void,
     discard_retry_attachment_fn: ?*const fn (*anyopaque, u64, u64) void = null,
+    /// A file of a message that leaves the queue without a Run.
+    discard_input_attachment_fn: ?*const fn (*anyopaque, u64, u64) void = null,
     /// What Task scrubs its own projections with.
     redaction: RedactionEffects,
 

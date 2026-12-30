@@ -136,13 +136,14 @@ const TASK_CAPABILITIES = [
   // reserved stack, and on a refused start answers whether to defer it to a
   // later lifecycle pass (it arms its own timer, never calling back).
   "task/runtime.zig:CloseThreads",
-  // Only its two leaves: the projection bytes a release gives back, and the
-  // retry attachment Attachment discards. Schedule's release preparation and
+  // Only its leaves: the projection bytes a release gives back, and the files
+  // of a message that Attachment discards. Schedule's release preparation and
   // the retirement outside Task are counted: the first commits Schedule's
   // store, the second syncs the history store, whose maintenance scrubs Task
   // (G4 `history_scrub`).
   "task/runtime.zig:ReleaseEffects.release_projection_bytes_fn",
   "task/runtime.zig:ReleaseEffects.discard_retry_attachment_fn",
+  "task/runtime.zig:ReleaseEffects.discard_input_attachment_fn",
   "task/protocol.zig:CredentialSource",
   "task/execution.zig:Notifier",
   "task/execution.zig:RunTrace",
