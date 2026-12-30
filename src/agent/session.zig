@@ -323,6 +323,7 @@ const OwnedRunInput = union(enum) {
         block: sdk.types.ContextBlockV1,
     },
     continue_history,
+    goal: []u8,
     skill: struct {
         skill_id: []u8,
         catalog_revision: []u8,
@@ -365,6 +366,11 @@ const OwnedRunInput = union(enum) {
                 return .{ .recovery = .{ .storage = storage, .text_len = recovery.text.len, .block = block } };
             },
             .continue_history => .continue_history,
+            .goal => |objective| {
+                if (objective.len > sdk.types.MAX_GOAL_OBJECTIVE_BYTES_V1) return error.RunInputTooLarge;
+                if (objective.len == 0 or !std.unicode.utf8ValidateSlice(objective)) return error.InvalidRunInput;
+                return .{ .goal = try allocator.dupe(u8, objective) };
+            },
             .skill => |skill| {
                 if (skill.skill_id.len == 0 or skill.catalog_revision.len == 0 or
                     !std.unicode.utf8ValidateSlice(skill.skill_id) or
@@ -438,6 +444,7 @@ const OwnedRunInput = union(enum) {
             .text => |text| allocator.free(text),
             .recovery => |recovery| allocator.free(recovery.storage),
             .continue_history => {},
+            .goal => |objective| allocator.free(objective),
             .skill => |skill| {
                 allocator.free(skill.skill_id);
                 allocator.free(skill.catalog_revision);
@@ -2930,9 +2937,9 @@ pub const Session = struct {
                 .part_count = 0,
                 .reserved = [_]u64{0} ** 2,
             },
-            .continue_history => .{
+            .continue_history, .goal => .{
                 .struct_size = @sizeOf(wire.RunInputV1),
-                .kind_code = wire.RUN_INPUT_CONTINUE_HISTORY,
+                .kind_code = if (input.* == .goal) wire.RUN_INPUT_GOAL_CONTINUATION else wire.RUN_INPUT_CONTINUE_HISTORY,
                 .text = sdk.bytesView(""),
                 .skill_id = sdk.bytesView(""),
                 .catalog_revision = sdk.bytesView(""),
@@ -2962,7 +2969,10 @@ pub const Session = struct {
         };
         const session_api = self.agent_runtime.api.session();
         const constrained_entry = if (self.run_constraints_json != null) session_api.runInputConstrained() else null;
-        const status = if (constrained_entry) |run_constrained| constrained: {
+        // Set anew each time: Core's own copy may have gone with an older
+        // checkpoint. One it does not take leaves the Run unasked for.
+        const goal_status = if (input.* == .goal) self.setGoal(input.goal, &diagnostic) else wire.STATUS_OK;
+        const status = if (goal_status != wire.STATUS_OK) goal_status else if (constrained_entry) |run_constrained| constrained: {
             const constraints: wire.RunConstraintsV1 = .{
                 .struct_size = @sizeOf(wire.RunConstraintsV1),
                 .reserved0 = 0,
@@ -2991,6 +3001,7 @@ pub const Session = struct {
         while (self.abort_calls_in_progress != 0) self.wait();
         var closing = self.state == .closing;
         const continues_history = self.run_input.? == .continue_history;
+        const goal_refused = goal_status != wire.STATUS_OK;
         var completed_input = self.run_input.?;
         self.run_input = null;
         completed_input.deinit(self.agent_runtime.allocator);
@@ -3000,6 +3011,7 @@ pub const Session = struct {
         var failure: ?TerminalFailure = null;
         var durable_budget: ?DurableBudgetObservation = null;
         var refused_before_admission = false;
+        var background_commands: session_control.BackgroundCommands = .none;
         var saved_copy: session_control.SavedCopy = .none;
         if (!diagnostic_valid) {
             self.dependency_contract_failure = true;
@@ -3069,8 +3081,8 @@ pub const Session = struct {
                         .required_checkpoint_bytes = result.required_checkpoint_bytes,
                     };
                     failure = .abi_status;
-                    refused_before_admission = continues_history and
-                        self.continueRefusedBeforeAdmissionLocked(known_status, run_id);
+                    refused_before_admission = (goal_refused and disposition.? == .reusable) or
+                        (continues_history and self.continueRefusedBeforeAdmissionLocked(known_status, run_id));
                     if (disposition.? == .poisoned and !refused_before_admission) self.state = .poisoned;
                 }
             }
@@ -3122,6 +3134,11 @@ pub const Session = struct {
                 self.dependency_contract_failure = true;
             };
             closing = closing or self.state == .closing;
+        } else if (!self.dependency_contract_failure and typed_status == .ok) {
+            self.unlock();
+            background_commands = self.backgroundCommands(earlier_jobs);
+            self.lock();
+            closing = closing or self.state == .closing;
         }
         if (self.dependency_contract_failure) {
             failure = .dependency_contract;
@@ -3148,6 +3165,7 @@ pub const Session = struct {
         );
         terminal.permission_verification = verification;
         terminal.saved_copy = saved_copy;
+        terminal.background_commands = background_commands;
         if (terminal.failure == null) if (terminal.model_error) |*refusal| if (refusal.inputRefusal() != null) {
             self.left_out_run_id = refusal.run_id;
         };
@@ -3187,6 +3205,28 @@ pub const Session = struct {
             .refused => null,
             .contract_violation => error.ContractViolation,
         };
+    }
+
+    /// `earlier` was listed before this Run began.
+    fn backgroundCommands(self: *Session, earlier: ?std.json.Parsed(BackgroundJobs)) session_control.BackgroundCommands {
+        const now = (self.backgroundJobs() catch null) orelse return .own;
+        defer now.deinit();
+        var found: session_control.BackgroundCommands = .none;
+        for (now.value.shell) |command| if (std.mem.eql(u8, command.status, "running")) {
+            const before = earlier orelse return .own;
+            if (!before.value.has(command.id)) return .own;
+            found = .earlier;
+        };
+        return found;
+    }
+
+    /// Core's status for making `objective` the Session's goal, in place of
+    /// any other and without a budget.
+    fn setGoal(self: *Session, objective: []const u8, diagnostic: *wire.OwnedBytesV1) u32 {
+        var request = std.mem.zeroes(wire.GoalSetV1);
+        request.struct_size = @sizeOf(wire.GoalSetV1);
+        request.objective = sdk.bytesView(objective);
+        return self.agent_runtime.api.goal().set()(self.raw, &request, diagnostic);
     }
 
     fn stoppedByUserLocked(self: *const Session) bool {

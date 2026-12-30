@@ -37,9 +37,28 @@ const Blob = struct {
     }
 };
 
-fn onEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+fn onEvent(context: ?*anyopaque, run: ?*const wire.RunContextV1, event: wire.BytesViewV1) callconv(.c) u32 {
+    if (context) |goals| @as(*GoalEvents, @ptrCast(@alignCast(goals))).take(run.?.run_id, sdk.borrowedBytes(event) catch return wire.EVENT_CONTINUE);
     return wire.EVENT_CONTINUE;
 }
+
+/// What each Run said of the Session's goal, and whether it had ended by then.
+const GoalEvents = struct {
+    before_end: [4]usize = @splat(0),
+    after_end: [4]usize = @splat(0),
+    ended: [4]bool = @splat(false),
+
+    fn take(self: *GoalEvents, run_id: u64, event: []const u8) void {
+        if (std.mem.startsWith(u8, event, "{\"goal_updated\":")) {
+            (if (self.ended[run_id]) &self.after_end else &self.before_end)[run_id] += 1;
+        } else if (std.mem.startsWith(u8, event, "{\"run_state\":")) {
+            for ([_][]const u8{ "\"completed\"", "\"failed\"", "\"aborted\"" }) |end|
+                if (std.mem.indexOf(u8, event, end) != null) {
+                    self.ended[run_id] = true;
+                };
+        }
+    }
+};
 
 const Provider = struct {
     child: std.process.Child,
@@ -130,6 +149,7 @@ const Product = struct {
     place: *Place,
     api: sdk.Api,
     runtime: *wire.RuntimeHandle,
+    goals: ?*GoalEvents = null,
 
     fn init(place: *Place) !Product {
         const api = try sdk.Api.discover();
@@ -170,9 +190,10 @@ const Product = struct {
         return host;
     }
 
-    fn callbacks() wire.SessionCallbacksV1 {
+    fn callbacks(self: *const Product) wire.SessionCallbacksV1 {
         var value = std.mem.zeroes(wire.SessionCallbacksV1);
         value.struct_size = @sizeOf(wire.SessionCallbacksV1);
+        value.ctx = self.goals;
         value.on_event = onEvent;
         return value;
     }
@@ -192,7 +213,7 @@ const Product = struct {
             .fresh => config.new_session_id = sdk.bytesView(session_id),
             .transcript => config.saved_session_id = sdk.bytesView(session_id),
         }
-        const table = callbacks();
+        const table = self.callbacks();
         var session: ?*wire.SessionHandle = null;
         const status = self.api.session().create()(self.runtime, &config, &table, &session, null);
         return if (status == wire.STATUS_OK) .{ .session = session.? } else .{ .refused = status };
@@ -217,7 +238,7 @@ const Product = struct {
         outer.restore_config = &config;
         outer.restore_transcript = 1;
         outer.sync_gate_code = wire.SYNC_GATE_ON;
-        const table = callbacks();
+        const table = self.callbacks();
         var session: ?*wire.SessionHandle = null;
         var report = std.mem.zeroes(wire.OwnedBytesV1);
         const status = self.api.sessionControl().initialize().?(self.runtime, &outer, &table, &session, &report, null);
@@ -481,5 +502,48 @@ test "a save of its own that stopped halfway is completed, and a changed record 
         try std.testing.expectEqual(wire.STATUS_OK, metawork.run(opened.session, 3, "Turn 03"));
         try metawork.close(opened.session);
         try place.provider.expectTurns("Turn 01,Turn 02,Turn 03");
+    }
+}
+
+// What `/goal` rests on. Product counts on both: an ordinary Run of a Session
+// that has a goal ends as any other, and a Run Core wrote the message of has a
+// place of its own, which `adoption` knows for MetaWork's by that place.
+test "a Session with a goal reports it before each Run ends, and a goal Run is a turn of its own in the shared copy" {
+    const place = try Place.init();
+    defer place.deinit();
+    var metawork: Product = try .init(place);
+    defer metawork.deinit();
+    var goals: GoalEvents = .{};
+    metawork.goals = &goals;
+    const session = (try metawork.open(.fresh)).session;
+    try std.testing.expectEqualStrings("none", (try metawork.confirm(session, "none")).wrote.?);
+    try std.testing.expectEqual(wire.STATUS_OK, metawork.run(session, 1, "Turn 01"));
+
+    var goal = std.mem.zeroes(wire.GoalSetV1);
+    goal.struct_size = @sizeOf(wire.GoalSetV1);
+    goal.objective = sdk.bytesView("Turn 01, in every file");
+    try std.testing.expectEqual(wire.STATUS_OK, metawork.api.goal().set()(session, &goal, null));
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_GOAL_CONTINUATION;
+    var run_options = std.mem.zeroes(wire.RunOptionsV1);
+    run_options.struct_size = @sizeOf(wire.RunOptionsV1);
+    run_options.max_turns = 1;
+    // As MetaWork asks for every Run: the date leads the message.
+    run_options.time_context_code = wire.TIME_CONTEXT_SYSTEM;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, metawork.api.session().runInput()(session, 2, &input, &run_options, &result, null));
+    try std.testing.expectEqual(wire.STATUS_OK, metawork.run(session, 3, "Turn 03"));
+    try metawork.close(session);
+
+    try std.testing.expectEqualDeep(GoalEvents{ .before_end = .{ 0, 0, 1, 1 }, .ended = .{ false, true, true, true } }, goals);
+    var turns = (try saved_session.readTurns(allocator, metawork.api, metawork.runtime, place.workspace, session_id, 0)).?;
+    defer turns.deinit(allocator);
+    try std.testing.expectEqual(6, turns.count);
+    try std.testing.expectEqual(3, turns.turns.len);
+    for (turns.turns, [_]u64{ 0, 2, 4 }) |turn, at| {
+        try std.testing.expectEqual(at, turn.at);
+        // Null would be taken for somebody else's (`adoption.turnOf`).
+        try std.testing.expect(turn.input != null);
     }
 }

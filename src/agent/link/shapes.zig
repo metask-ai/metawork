@@ -231,6 +231,7 @@ pub const TerminalResult = struct {
     permission_verification: ?control.PermissionVerification = null,
     environment_fault: ?control.EnvironmentFault = null,
     refused_before_admission: bool = false,
+    background_commands: control.BackgroundCommands = .none,
     saved_copy: control.SavedCopy = .none,
 
     pub fn from(value: *const control.TerminalResult) TerminalResult {
@@ -261,6 +262,7 @@ pub const TerminalResult = struct {
             .permission_verification = value.permission_verification,
             .environment_fault = value.environment_fault,
             .refused_before_admission = value.refused_before_admission,
+            .background_commands = value.background_commands,
             .saved_copy = value.saved_copy,
         };
     }
@@ -305,6 +307,7 @@ pub const TerminalResult = struct {
             .permission_verification = self.permission_verification,
             .environment_fault = self.environment_fault,
             .refused_before_admission = self.refused_before_admission,
+            .background_commands = self.background_commands,
             .saved_copy = self.saved_copy,
         };
     }

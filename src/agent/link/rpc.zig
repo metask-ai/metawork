@@ -1102,6 +1102,22 @@ test "a recovery Run's message and note cross together" {
     try testing.expectEqualStrings("The previous turn ended before it finished.", value.input.recovery.note);
 }
 
+test "a goal Run crosses with its objective" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const bytes = try encodeRequest(.prepare_run, testing.allocator, 9, .{
+        .input = .{ .goal = "Summarize every contract" },
+        .mcp_manage = null,
+        .image = null,
+        .video = null,
+        .delivery = false,
+    });
+    defer testing.allocator.free(bytes);
+    const received = try decodeRequestHeader(bytes);
+    const value = try decodeRequest(.prepare_run, arena.allocator(), received.body);
+    try testing.expectEqualStrings("Summarize every contract", value.input.goal);
+}
+
 test "a Run that continues from history crosses with nothing but its kind" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1283,6 +1299,7 @@ test "a Run's terminal survives the trip with its interruption and lost events" 
         .controlled_callback_close = null,
         .model_error = null,
         .refused_before_admission = true,
+        .background_commands = .earlier,
     };
     const bytes = try encodeOk(.run_execute, testing.allocator, sent);
     defer testing.allocator.free(bytes);
@@ -1290,6 +1307,7 @@ test "a Run's terminal survives the trip with its interruption and lost events" 
     try testing.expectEqualStrings("cut", back.diagnostic);
     try testing.expect(back.event_delivery_lost);
     try testing.expect(back.refused_before_admission);
+    try testing.expectEqual(.earlier, back.background_commands);
     try testing.expectEqual(control.ExternalInterruption.session_close, back.termination_signal.?.interrupted);
     try testing.expectEqual(@as(?control.TerminalFailure, null), back.failure);
 }

@@ -570,6 +570,7 @@ pub fn checkInputBudget(sink: ?log.Sink, task_id: u64, run_id: ?u64, input: agen
         .recovery => |recovery| recovery.text.len + recovery.note.len + agent.recovery_note_label.len,
         // Nothing is sent: the Conversation already holds the turn.
         .continue_history => 0,
+        .goal => |objective| objective.len,
         .skill => |skill| blk: {
             var size: u64 = skill.skill_id.len + skill.catalog_revision.len;
             for (skill.argument_values) |arg| size += arg.len;

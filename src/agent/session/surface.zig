@@ -290,6 +290,9 @@ pub const RunInput = union(enum) {
     /// `RUN_INPUT_CONTINUE_HISTORY` (#701). It adds no message, so it carries
     /// nothing and takes no context block.
     continue_history,
+    /// Works on toward this objective: Core's `RUN_INPUT_GOAL_CONTINUATION`,
+    /// whose message Core writes from the goal it is given right before.
+    goal: []const u8,
 };
 
 pub const RecoveryInput = struct {
