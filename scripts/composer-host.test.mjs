@@ -79,6 +79,7 @@ for (const method of [
   "setPointerCapture",
   "releasePointerCapture",
   "scrollIntoView",
+  "scrollTo",
 ])
   HTMLElement.prototype[method] ??= () => {};
 HTMLElement.prototype.hasPointerCapture ??= () => false;
@@ -97,7 +98,7 @@ HTMLButtonElement.prototype.getBoundingClientRect = () => ({
 });
 globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
 
-const { act, cleanup, fireEvent, render, screen, waitFor } =
+const { act, cleanup, fireEvent, render, screen, waitFor, within } =
   await import("./renderer-testing-library.mjs");
 const { default: userEvent } = await import("@testing-library/user-event");
 const vite = await createServer({
@@ -147,6 +148,8 @@ const fileCommand = {
   cancelAdd: "metawork.attachments.cancelAdd",
   release: "metawork.attachments.release",
   deleteInput: "metawork.tasks.deleteInput",
+  stopInput: "metawork.tasks.stopInput",
+  editInput: "metawork.tasks.editInput",
 };
 
 function deferred() {
@@ -1631,6 +1634,343 @@ test("mixed batch with model_not_changed and missing-file marks returnedToDraft 
     deleted: true,
     reason: null,
   });
+});
+
+/** A message that waits; one that is to replace a turn stands in no queue. */
+const waitingMessage = (operationId, input, edit = false) => ({
+  submission: {
+    operationId,
+    receivedAtUnixMs: null,
+    presentationOrder: null,
+    anchorRunId: null,
+    afterOutputCount: 0,
+  },
+  input: typeof input === "string" ? textInput(input) : input,
+  state: "waiting",
+  reason: null,
+  queue: edit
+    ? null
+    : { phase: "queued", insertBlocker: "no_run", insertNotice: null },
+});
+const textInput = (text) => ({ kind: "text", text, redacted: false });
+const stoppedMessage = (record) => ({
+  ...record,
+  state: "cancelled",
+  queue: null,
+  retryAvailable: true,
+});
+
+const type = (value) =>
+  act(async () => fireEvent.change(composerInput(), { target: { value } }));
+
+/** The App with the messages of `setup` waiting for the working folder. */
+async function renderReading(ctx, { setup, tasks = [] }) {
+  const app = await renderApp(ctx, { files: true, setup });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks,
+    projects: [],
+    handoffs: [],
+  });
+  const cancelButton = () =>
+    document.querySelector(".turn-start-reading button");
+  /** Shows that `operationId` waits for the folder. */
+  const reads = async (operationId) => {
+    app.snapshot.turnStart = {
+      ...returnedTurnStart(operationId),
+      state: "reading",
+    };
+    await app.publish();
+    await until(cancelButton, "its cancel");
+  };
+  /** What the Host says of the stop, with what the next view then shows. */
+  const stopped = async (operationId, reason, records) => {
+    app.snapshot.turnStart = null;
+    app.task.inputSubmissions = records;
+    await app.answer(fileCommand.stopInput, {
+      taskId: "3",
+      operationId,
+      stopped: reason === null,
+      reason,
+    });
+    await app.publish();
+    await app.viewsRead();
+  };
+  /** The Host records each draft and lets go of each copy it is asked to. */
+  const recorded = async (writes, deletes) => {
+    await app.sent(fileCommand.draftsWrite, writes);
+    const { requestId } = app.named(fileCommand.draftsWrite).at(-1)[1];
+    await app.answer(fileCommand.draftsWrite, { requestId, outcome: "saved" });
+    await app.sent(fileCommand.deleteInput, deletes);
+    const { operationId } = app.named(fileCommand.deleteInput).at(-1)[1];
+    await app.answer(fileCommand.deleteInput, {
+      taskId: "3",
+      operationId,
+      deleted: true,
+      reason: null,
+    });
+    await app.viewsRead();
+  };
+  return { ...app, cancelButton, reads, stopped, recorded };
+}
+
+const quotes = [{ source: "assistant", text: "use port 3000" }];
+const editor = () => screen.queryByRole("textbox", { name: t("input.edit") });
+const send = () => act(async () => fireEvent.submit(editor().closest("form")));
+
+/** The App once the Host took an edit of Task 3's only turn. `sending` happens
+ * before its answer comes. */
+async function renderEdited(ctx, sending = async () => {}) {
+  const app = await renderReading(ctx, {
+    setup: (task) => {
+      task.runs = [
+        finishedRun({
+          id: "9",
+          editAdmitted: true,
+          input: { ...textInput("as it was"), quotes },
+        }),
+      ];
+    },
+  });
+  await type("a draft of its own");
+  const user = userEvent.setup({ document });
+  await user.click(screen.getByRole("button", { name: t("input.edit") }));
+  fireEvent.change(editor(), { target: { value: "with a key: secret" } });
+  await send();
+  const operationId = app.named(fileCommand.editInput)[0][1].operationId;
+  // The Host shows the message with what it must not show taken out.
+  const waiting = waitingMessage(
+    operationId,
+    { ...textInput("with a key: [redacted]"), redacted: true, quotes },
+    true,
+  );
+  await sending(app);
+  app.task.inputSubmissions = [waiting];
+  await app.answer(fileCommand.editInput, {
+    taskId: "3",
+    operationId,
+    outcome: "accepted",
+    reason: null,
+  });
+  await app.publish();
+  await app.viewsRead();
+  await until(() => editor() === null, "the editor is closed");
+  return { app, waiting, operationId };
+}
+
+for (const late of [false, true])
+  test(`what an edit said is forgotten once a credential was recognized ${late ? "before its answer" : "in between"}`, async (ctx) => {
+    const recognize = async (app) => {
+      await app.invalidateSecurity("7");
+      app.snapshot.securityEpoch = "7";
+      await app.publish();
+    };
+    const { app, waiting } = await renderEdited(
+      ctx,
+      late ? recognize : undefined,
+    );
+    if (!late) await recognize(app);
+    app.task.inputSubmissions = [stoppedMessage(waiting)];
+    await app.publish();
+    await app.viewsRead();
+    await screen.findByText("with a key: [redacted]");
+    assert.ok(editor() === null);
+  });
+
+test("an edit stopped before it begins goes back to its editor as it was written, its record stays with the Host until it is sent again, and the draft is left alone", async (ctx) => {
+  const { app, waiting, operationId } = await renderEdited(ctx);
+  await app.reads(operationId);
+  const writes = app.named(fileCommand.draftsWrite).length;
+  fireEvent.click(app.cancelButton());
+  await app.sent(fileCommand.stopInput);
+  await app.stopped(operationId, null, [stoppedMessage(waiting)]);
+  await until(() => editor() !== null, "the editor is open again");
+  assert.equal(editor().value, "with a key: secret");
+  assert.equal(
+    within(editor().closest("form")).getAllByRole("listitem").length,
+    1,
+  );
+  assert.equal(composerInput().value, "a draft of its own");
+  assert.equal(app.named(fileCommand.draftsWrite).length, writes);
+  assert.equal(document.querySelectorAll(".feedback-notice").length, 0);
+  // Shown in one place, and kept by the Host all the same.
+  assert.equal(screen.queryAllByText("with a key: [redacted]").length, 0);
+  assert.equal(app.named(fileCommand.deleteInput).length, 0);
+
+  await send();
+  await app.sent(fileCommand.editInput, 2);
+  const again = app.named(fileCommand.editInput)[1][1];
+  assert.equal(again.runId, "9");
+  assert.deepEqual(again.input, {
+    kind: "text",
+    text: "with a key: secret",
+    quotes,
+  });
+  assert.equal(app.named(fileCommand.deleteInput).length, 0);
+  await app.answer(fileCommand.editInput, {
+    taskId: "3",
+    operationId: again.operationId,
+    outcome: "accepted",
+    reason: null,
+  });
+  await app.viewsRead();
+  await app.sent(fileCommand.deleteInput);
+  assert.deepEqual(app.named(fileCommand.deleteInput)[0][1], {
+    taskId: "3",
+    operationId,
+  });
+});
+
+test("a message is stopped once however often it is asked, and what came too late to stop it is told", async (ctx) => {
+  const message = waitingMessage("late", "go on");
+  const app = await renderReading(ctx, {
+    setup: (task) => {
+      task.inputSubmissions = [message];
+    },
+  });
+  await app.reads("late");
+  fireEvent.click(app.cancelButton());
+  fireEvent.click(app.cancelButton());
+  await app.sent(fileCommand.stopInput);
+  assert.equal(app.named(fileCommand.stopInput).length, 1);
+  await app.answer(fileCommand.stopInput, {
+    taskId: "3",
+    operationId: "late",
+    stopped: false,
+    reason: "not_waiting",
+  });
+  // The view that says so is still to come.
+  fireEvent.click(app.cancelButton());
+  assert.equal(app.named(fileCommand.stopInput).length, 1);
+  app.snapshot.turnStart = null;
+  app.task.inputSubmissions = [];
+  await app.publish();
+  await app.viewsRead();
+  await until(
+    () => notices(t("queue.withdraw.not_waiting")) === 1,
+    "why it did not stop",
+  );
+  assert.equal(composerInput().value, "");
+});
+
+test("a message that was stopped is not asked again before the view shows it", async (ctx) => {
+  const message = waitingMessage("once", { kind: "retry" });
+  const app = await renderReading(ctx, {
+    setup: (task) => {
+      task.inputSubmissions = [message];
+    },
+  });
+  await app.reads("once");
+  fireEvent.click(app.cancelButton());
+  await app.sent(fileCommand.stopInput);
+  await app.answer(fileCommand.stopInput, {
+    taskId: "3",
+    operationId: "once",
+    stopped: true,
+    reason: null,
+  });
+  fireEvent.click(app.cancelButton());
+  assert.equal(app.named(fileCommand.stopInput).length, 1);
+});
+
+test("a message something else stopped first comes back as one stopped here", async (ctx) => {
+  const message = waitingMessage("first", "never mind");
+  const app = await renderReading(ctx, {
+    setup: (task) => {
+      task.inputSubmissions = [message];
+    },
+  });
+  await app.reads("first");
+  fireEvent.click(app.cancelButton());
+  await app.sent(fileCommand.stopInput);
+  await app.stopped("first", "not_waiting", [stoppedMessage(message)]);
+  await until(() => composerInput().value === "never mind", "its text");
+  assert.equal(notices(t("queue.withdraw.not_waiting")), 0);
+});
+
+for (const takenBack of [false, true])
+  test(`a message ${takenBack ? "taken back" : "cancelled"} before the draft was read stays in the conversation, and the draft is not written over`, async (ctx) => {
+    const message = waitingMessage("early", "too soon");
+    const app = await renderReading(ctx, {
+      tasks: ["3"],
+      setup: (task, snapshot) => {
+        task.inputSubmissions = [message];
+        if (takenBack)
+          snapshot.capabilities.taskHistoryPersistenceHealth =
+            "outcome_unknown";
+      },
+    });
+    if (takenBack)
+      fireEvent.click(screen.getByRole("button", { name: t("queue.edit") }));
+    else {
+      await app.reads("early");
+      fireEvent.click(app.cancelButton());
+    }
+    await app.sent(fileCommand.stopInput);
+    await app.stopped("early", null, [stoppedMessage(message)]);
+    await until(
+      () => notices(t("turn_start.return_kept")) === 1,
+      "that it was not sent",
+    );
+    assert.equal(app.named(fileCommand.draftsWrite).length, 0);
+    assert.equal(app.named(fileCommand.deleteInput).length, 0);
+    await app.answer(fileCommand.draftsRead, {
+      requestId: app.named(fileCommand.draftsRead)[0][1].requestId,
+      state: "ready",
+      value: {
+        draft: {
+          kind: "text",
+          text: "written before",
+          quotes: [],
+          attachmentsReloadRequired: false,
+        },
+      },
+    });
+    await until(() => composerInput().value === "written before", "the draft");
+  });
+
+test("a retry that is stopped says nothing: its turn offers it again", async (ctx) => {
+  const retry = waitingMessage("retry", { kind: "retry" });
+  const app = await renderReading(ctx, {
+    setup: (task) => {
+      task.runs = [finishedRun({ id: "9" })];
+      task.inputSubmissions = [retry];
+    },
+  });
+  await app.reads("retry");
+  fireEvent.click(app.cancelButton());
+  await app.sent(fileCommand.stopInput);
+  await app.stopped("retry", null, [
+    { ...stoppedMessage(retry), retryAvailable: undefined },
+  ]);
+  assert.equal(document.querySelectorAll(".feedback-notice").length, 0);
+  assert.equal(app.named(fileCommand.draftsWrite).length, 0);
+  assert.equal(composerInput().value, "");
+});
+
+test("messages stopped one after the other come back in the order they were sent, before what was typed since", async (ctx) => {
+  const messages = [
+    waitingMessage("a", "first"),
+    waitingMessage("b", "second"),
+  ];
+  const app = await renderReading(ctx, {
+    setup: (task) => {
+      task.inputSubmissions = [...messages];
+    },
+  });
+  const values = ["first\n\ntyped", "first\n\nsecond\n\ntyped"];
+  await type("typed");
+  for (const [index, message] of messages.entries()) {
+    const { operationId } = message.submission;
+    await app.reads(operationId);
+    const writes = app.named(fileCommand.draftsWrite).length;
+    fireEvent.click(app.cancelButton());
+    await app.sent(fileCommand.stopInput, index + 1);
+    await app.stopped(operationId, null, messages.slice(index + 1));
+    await app.recorded(writes + 1, index + 1);
+    assert.equal(composerInput().value, values[index]);
+  }
 });
 
 test("the ring opens a panel that compacts, holds it back for the reason `/compact` gives, and gives the focus back", async (ctx) => {

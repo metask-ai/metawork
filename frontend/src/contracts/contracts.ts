@@ -1933,7 +1933,7 @@ export type WaitingInputView = {
   input: RunInputView;
   state: "waiting" | "failed" | "cancelled" | "interrupted";
   reason: SendInputReason | null;
-  /** Non-null while the message is still in the queue. */
+  /** Non-null while the message is in the queue, which an edit never is. */
   queue: WaitingInputQueue | null;
   blockingTaskId?: string;
   retryAvailable?: true;

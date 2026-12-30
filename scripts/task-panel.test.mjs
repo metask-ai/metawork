@@ -4586,6 +4586,179 @@ test("a sent message shows what it quotes above its words, and an edit keeps the
   ]);
 });
 
+const waitingInput = (operationId, text, queue = null) => ({
+  submission: {
+    operationId,
+    receivedAtUnixMs: null,
+    anchorRunId: null,
+    afterOutputCount: 0,
+    presentationOrder: null,
+  },
+  input: { kind: "text", text, redacted: false },
+  state: "waiting",
+  reason: null,
+  queue,
+});
+
+test("a message about to begin can be cancelled once it has waited a second, whatever it waits for", (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const queue = { phase: "queued", insertBlocker: null, insertNotice: null };
+  const cancelled = [];
+  const cancel = () => screen.queryByRole("button", { name: "Cancel" });
+  const pass = (ms) => act(() => context.mock.timers.tick(ms));
+  for (const { name, queued, historyUnconfirmed = false, takeBack } of [
+    { name: "a message", queued: queue },
+    { name: "an edit", queued: null },
+    {
+      name: "an edit behind the history",
+      queued: null,
+      historyUnconfirmed: true,
+    },
+    {
+      name: "a message behind the history",
+      queued: queue,
+      historyUnconfirmed: true,
+      takeBack: true,
+    },
+  ]) {
+    const view = render(
+      taskContentElement(
+        task({ inputSubmissions: [waitingInput(name, name, queued)] }),
+        "1",
+        {
+          historyUnconfirmed,
+          onCancelTurnStart: (operationId) => cancelled.push(operationId),
+          // As the App gives them: for a message that stands in the queue.
+          renderWaitingActions: (input) =>
+            input.queue ? createElement("button", null, "Take back") : null,
+        },
+      ),
+    );
+    assert.ok(screen.getByText(name), name);
+    pass(999);
+    assert.ok(cancel() === null, `${name}: not at once`);
+    pass(1);
+    if (takeBack) {
+      assert.ok(cancel() === null, `${name}: it has buttons of its own`);
+      assert.ok(screen.getByRole("button", { name: "Take back" }));
+    } else {
+      fireEvent.click(cancel());
+      assert.equal(cancelled.at(-1), name);
+    }
+    view.unmount();
+  }
+  assert.equal(cancelled.length, 3);
+});
+
+test("an edit stopped before it begins opens its editor once, and reads in the conversation whenever that is not on screen", async () => {
+  const editor = () => screen.queryByRole("textbox", { name: "Edit" });
+  const turns = ["8", "9"].map((id) =>
+    run({
+      id,
+      input: { kind: "text", text: `Turn ${id}`, redacted: false },
+      editAdmitted: true,
+    }),
+  );
+  const waiting = waitingInput("edit", "Turn 8 as edited");
+  const stopped = { ...waiting, state: "cancelled", retryAvailable: true };
+  const shown = (record, runs = turns) =>
+    task({ runs, inputSubmissions: [record] });
+  const sent = () => {
+    const memory = createTaskReadingMemory();
+    memory.edits.set("3", {
+      operationId: "edit",
+      runId: "8",
+      text: "Turn 8 as edited",
+      quotes: [],
+    });
+    return memory;
+  };
+  const deleted = [];
+  const given = (memory) => ({
+    memory,
+    onEditInput: async () => true,
+    onDeleteInput: (...message) => deleted.push(message),
+  });
+
+  // It opens, and stands for the record as long as it is there.
+  let memory = sent();
+  let view = render(taskContentElement(shown(waiting), "1", given(memory)));
+  assert.ok(editor() === null);
+  view.rerender(taskContentElement(shown(stopped), "2", given(memory)));
+  assert.equal(editor().value, "Turn 8 as edited");
+  assert.ok(!screen.queryByText("Stopped"));
+  // Its message leaves the page, or an earlier turn loads that it reads in.
+  const insertedInto = run({
+    id: "7",
+    additionalInputs: [
+      {
+        submission: null,
+        id: "1",
+        afterOutputCount: 0,
+        operationId: "inserted",
+        text: "Turn 8",
+        redacted: false,
+        sequence: 1,
+        adoptedTurn: null,
+        order: null,
+        state: "transferred",
+        transferredToRunId: "8",
+        continuationReason: null,
+      },
+    ],
+  });
+  for (const runs of [turns.slice(1), [insertedInto, ...turns]]) {
+    view.rerender(taskContentElement(shown(stopped, runs), "3", given(memory)));
+    assert.ok(editor() === null);
+    assert.ok(screen.getByText("Stopped"));
+  }
+  view.unmount();
+  view = render(taskContentElement(shown(stopped), "2", given(memory)));
+  assert.ok(editor() === null);
+  assert.ok(screen.getByText("Turn 8 as edited"));
+  assert.ok(screen.getByText("Stopped"));
+  view.unmount();
+
+  // Given up there, the Host lets go of it.
+  memory = sent();
+  view = render(taskContentElement(shown(stopped), "1", given(memory)));
+  fireEvent.click(
+    within(editor().closest("form")).getByRole("button", { name: "Cancel" }),
+  );
+  assert.ok(editor() === null);
+  assert.deepEqual(deleted, [["3", "edit"]]);
+  view.unmount();
+
+  // What is being written elsewhere stays, and nothing opens after it.
+  memory = sent();
+  view = render(taskContentElement(shown(waiting), "1", given(memory)));
+  fireEvent.click(screen.getAllByRole("button", { name: "Edit" })[1]);
+  fireEvent.change(editor(), { target: { value: "Turn 9, half written" } });
+  view.rerender(taskContentElement(shown(stopped), "2", given(memory)));
+  assert.equal(editor().value, "Turn 9, half written");
+  assert.ok(screen.getByText("Turn 8 as edited"));
+  fireEvent.click(
+    within(editor().closest("form")).getByRole("button", { name: "Cancel" }),
+  );
+  view.rerender(taskContentElement(shown(stopped), "3", given(memory)));
+  assert.ok(editor() === null);
+  assert.ok(screen.getByText("Turn 8 as edited"));
+  view.unmount();
+
+  // Its turn cannot be replaced any more, or is not loaded.
+  for (const runs of [
+    turns.slice(1),
+    [insertedInto, ...turns],
+    [{ ...turns[0], editAdmitted: false }, turns[1]],
+  ]) {
+    view = render(taskContentElement(shown(stopped, runs), "1", given(sent())));
+    assert.ok(editor() === null);
+    assert.ok(screen.getByText("Turn 8 as edited"));
+    view.unmount();
+  }
+  assert.equal(deleted.length, 1);
+});
+
 test("message action hover and focus stay within one message, including interjections in the same Run", async () => {
   const view = render(
     taskContentElement(
