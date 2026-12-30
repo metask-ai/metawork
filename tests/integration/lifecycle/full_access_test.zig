@@ -23,7 +23,8 @@
 //! 7. The sessions shared with MetaCodes are closed to Write, in a directory
 //!    named with parentheses too, and the write lands without those rules.
 //! 8. An answer remembered for a write holds for that Task, that file and that
-//!    tool, through a mode change and a restart.
+//!    tool, through a mode change and a restart. In `manual` mode a write or an
+//!    edit in the Workspace needs none.
 //! 9. A fork Skill keeps the mode it started in; the Run around it goes on in
 //!    the one it was switched to. It is told it works for MetaWork, and the
 //!    user's own instructions.
@@ -1109,11 +1110,20 @@ test "a write allowed for the session is allowed for that file and that tool alo
     defer rig.deinit();
     const other = try std.fs.path.join(allocator, &.{ rig.root, "elsewhere", "other.txt" });
     defer allocator.free(other);
+    const inside = try std.fs.path.join(allocator, &.{ rig.workspace, "inside.txt" });
+    defer allocator.free(inside);
     const task_id = try rig.control.createTask(.{
         .workspace_root = rig.workspace,
         .trust = .explicitly_trusted,
         .approval_mode = .manual,
     }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+
+    // Nobody is asked in the Workspace, before any answer there is to remember.
+    _ = try rig.play(task_id, &.{
+        .write(inside, "made"),
+        .{ .tool = "Edit", .input = .{ .file_path = inside, .old_string = "made", .new_string = "edited" } },
+    }, &.{});
+    try rig.expectFile("workspace/inside.txt", "edited");
 
     _ = try rig.play(task_id, &.{
         .write(rig.other_file, "first"),
