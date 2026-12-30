@@ -818,6 +818,15 @@ test("an HTML output opens as the web page it is, by its identity, and its tab f
     app.named(command.closePage).map(([, payload]) => payload.pageId),
     [other.pageId],
   );
+  // A window it asks for on the web is a web tab.
+  await app.page({
+    generation: "1",
+    pageId: request.pageId,
+    kind: "new_window",
+    address: "https://b.example/",
+  });
+  await waitFor(() => assert.equal(app.named(command.openPage).length, 1));
+  assert.equal(app.named(command.openPage)[0][1].url, "https://b.example/");
 });
 
 test("an HTML file handed over while the turn still works opens as its page, from a card below what the turn does", async (ctx) => {

@@ -347,12 +347,7 @@ export function useTaskPanel({
   useEffect(() => {
     webPages.onNewWindow = (pageId, address) => {
       const next = webPageAddress(address);
-      if (
-        next &&
-        target.session.tabs.some(
-          (tab) => tab.kind === "web" && tab.pageId === pageId,
-        )
-      )
+      if (next && target.session.tabs.some((tab) => webPageOf(tab) === pageId))
         openWebPage(next, null);
     };
     webPages.onFileWindow = (pageId, path) => {
