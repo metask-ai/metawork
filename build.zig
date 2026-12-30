@@ -1649,7 +1649,7 @@ pub fn build(b: *std.Build) void {
     single_instance_step.dependOn(&instance_launch_tests.step);
     artifacts.tests.step.dependOn(&instance_launch_tests.step);
     if (app_target.os.tag == .windows)
-        agentcore_bundle.useBundledUbsan(b, &.{ modules.agent_session, test_modules.agent_session });
+        agentcore_bundle.useBundledUbsan(b, bundle, &.{ modules.agent_session, test_modules.agent_session });
 }
 
 fn addRendererWireGenerator(b: *std.Build) void {

@@ -56,12 +56,31 @@ pub fn resolve(b: *std.Build, target_id: []const u8, os: std.Target.Os.Tag) Bund
     };
 }
 
-/// The Windows Core archive defines Zig's UBSan handlers in the object that
+/// Whether a static archive defines Zig's UBSan handlers, by its symbol table:
+/// the first member, a big-endian count, as many offsets, and the names. A
+/// mere reference to a handler is not in it.
+fn definesUbsan(archive: []const u8) error{InvalidArchive}!bool {
+    const header = 60;
+    const start = "!<arch>\n".len;
+    if (archive.len < start + header or !std.mem.startsWith(u8, archive, "!<arch>\n/ ")) return error.InvalidArchive;
+    const size = std.fmt.parseInt(usize, std.mem.trimEnd(u8, archive[start + 48 ..][0..10], " "), 10) catch return error.InvalidArchive;
+    if (size < 4 or size > archive.len - start - header) return error.InvalidArchive;
+    const table = archive[start + header ..][0..size];
+    const count = std.mem.readInt(u32, table[0..4], .big);
+    if (count == 0 or count > (size - 4) / 4) return error.InvalidArchive;
+    return std.mem.indexOf(u8, table[4 + @as(usize, count) * 4 ..], "__ubsan_handle_") != null;
+}
+
+/// A Windows Core archive may define Zig's UBSan handlers in the object that
 /// exports the ABI entry point. Linking another copy in the same executable
-/// gives lld-link two COFF weak aliases with different defaults. Select the
-/// archive's runtime for its consumers while keeping C/C++ instrumentation.
+/// gives lld-link two COFF weak aliases with different defaults. Select such
+/// an archive's runtime for its consumers while keeping C/C++ instrumentation;
+/// beside an archive without one they keep Zig's own.
 /// Called after the app and all named test steps have finished wiring imports.
-pub fn useBundledUbsan(b: *std.Build, session_modules: []const *std.Build.Module) void {
+pub fn useBundledUbsan(b: *std.Build, bundle: Bundle, session_modules: []const *std.Build.Module) void {
+    const archive = std.Io.Dir.cwd().readFileAlloc(b.graph.io, bundle.static_library, b.allocator, .limited(256 * 1024 * 1024)) catch
+        @panic("cannot read the installed AgentCore static library");
+    if (!(definesUbsan(archive) catch @panic("the installed AgentCore static library has no symbol table"))) return;
     var steps: std.AutoArrayHashMapUnmanaged(*std.Build.Step, void) = .empty;
     for (b.top_level_steps.values()) |top|
         steps.put(b.allocator, &top.step, {}) catch @panic("OOM");

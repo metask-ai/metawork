@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+export const agentCorePackage = "@metask-labs/agentcore";
 const targets = new Map([
   ["aarch64-macos", "darwin-arm64"],
   ["x86_64-macos", "darwin-x64"],
@@ -22,8 +23,8 @@ export function agentCoreLocation(repositoryRoot, targetId) {
   const root = path.join(
     prefix,
     "node_modules",
-    "@zogien",
-    `agent-sdk-${platform}`,
+    `${agentCorePackage}-${platform}`,
+    "bundle",
   );
   const repair = cross ? `npm run deps:target -- ${id}` : "npm ci";
   return { id, platform, prefix, root, cross, repair };
@@ -37,7 +38,7 @@ export async function resolveAgentCorePackage(
   const project = JSON.parse(
     await readFile(path.join(repositoryRoot, "package.json"), "utf8"),
   );
-  const expected = project.devDependencies["@zogien/agent-sdk"];
+  const expected = project.devDependencies[agentCorePackage];
   let manifest;
   try {
     manifest = JSON.parse(
