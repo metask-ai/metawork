@@ -138,6 +138,7 @@ export function TaskComposer({
   } = useStore(navigationStore);
   const statuses = useStore(feedbackStore);
   const workspaceChoosing = useHostCommandPending("workspace.choose");
+  const modelsConfiguring = useHostCommandPending("models.configuration");
   const appMutationDisabled = bridgeUnavailable;
   const {
     composerDraftScope,
@@ -300,7 +301,7 @@ export function TaskComposer({
               type="button"
               size="sm"
               variant="secondary"
-              disabled={bridgeUnavailable}
+              disabled={bridgeUnavailable || modelsConfiguring}
               onClick={onRetryModelsCatalog}
             >
               {t("input.retry_models_catalog")}

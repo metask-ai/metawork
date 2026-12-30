@@ -247,6 +247,13 @@ export function useTaskRun(input: TaskRunInput) {
     await refreshSnapshot().catch(() => undefined);
   }
 
+  /** The answer is lost, so what was asked for may or may not have happened. */
+  function unconfirmedStatus(operation: MessageId, audience: StatusAudience) {
+    return attentionStatus("feedback.unconfirmed", audience, {
+      values: { operation: t(operation) },
+    });
+  }
+
   async function actOnFailedInput(
     taskId: string,
     original: string,
@@ -311,7 +318,12 @@ export function useTaskRun(input: TaskRunInput) {
             );
       feedback.settle(
         token,
-        observed ? null : attentionStatus("feedback.unconfirmed", audience),
+        observed
+          ? null
+          : unconfirmedStatus(
+              discard ? "operation.input_discard" : "operation.input_resend",
+              audience,
+            ),
       );
     } finally {
       inputRetryActions.delete(key);
@@ -365,7 +377,10 @@ export function useTaskRun(input: TaskRunInput) {
         });
       return true;
     } catch {
-      feedback.settle(token, attentionStatus("feedback.unconfirmed", audience));
+      feedback.settle(
+        token,
+        unconfirmedStatus("operation.input_edit", audience),
+      );
       return false;
     } finally {
       inputRetryActions.delete(key);
@@ -455,7 +470,12 @@ export function useTaskRun(input: TaskRunInput) {
       if (observed) unconfirmedRecoveries.current.delete(unconfirmed);
       feedback.settle(
         token,
-        observed ? null : attentionStatus("feedback.unconfirmed", audience),
+        observed
+          ? null
+          : unconfirmedStatus(
+              text === null ? "operation.run_retry" : "operation.run_continue",
+              audience,
+            ),
       );
     } finally {
       inputRetryActions.delete(key);
@@ -481,7 +501,7 @@ export function useTaskRun(input: TaskRunInput) {
       feedback.settle(
         token,
         outcome.kind === "failed"
-          ? attentionStatus("feedback.unconfirmed", audience)
+          ? unconfirmedStatus("operation.input_delete", audience)
           : null,
       );
     } finally {
@@ -509,7 +529,7 @@ export function useTaskRun(input: TaskRunInput) {
       feedback.settle(
         token,
         outcome.kind === "failed"
-          ? attentionStatus("feedback.unconfirmed", audience)
+          ? unconfirmedStatus("operation.execution_restart", audience)
           : outcome.kind === "settled" && outcome.value === "shutting_down"
             ? attentionStatus("execution.restart_shutting_down", audience)
             : null,
@@ -541,7 +561,7 @@ export function useTaskRun(input: TaskRunInput) {
             ? null
             : attentionStatus("input.session_close_failed", audience)
           : outcome.kind === "failed"
-            ? attentionStatus("feedback.unconfirmed", audience)
+            ? unconfirmedStatus("operation.session_close", audience)
             : // Not sent: what began ends, with nothing to show.
               null,
       );

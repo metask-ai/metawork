@@ -226,10 +226,14 @@ function AppContent() {
   const workspaceChoosing = useHostCommandPending("workspace.choose");
   const workspaceChoices = useWorkspaceChoices();
   const updates = useUpdates();
+  const hostConnection = useHostConnection();
   // The model configuration commands: user-added models, the catalog
   // refresh, the reset. The models feature runs them under the shared key
   // `models.configuration`, which the Settings page observes.
-  const modelConfiguration = useModelConfiguration(feedbackWriter);
+  const modelConfiguration = useModelConfiguration(
+    feedbackWriter,
+    hostConnection.generation,
+  );
   const [attachmentViewer, setAttachmentViewer] = useState<MediaViewerTarget<
     import("../contracts/contracts.ts").MediaTarget
   > | null>(null);
@@ -249,7 +253,6 @@ function AppContent() {
     retrying: connectionBusy,
     retry: retryViewSynchronization,
   } = useHostSession();
-  const hostConnection = useHostConnection();
   // The Tasks' approvals: the mode change and the answer to a permission
   // request. Called after useAccountCommands: the snapshot store calls
   // their listeners in that order, the order of the acceptance hub.

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
 
+import ts from "typescript";
+
 import { enUS } from "../frontend/src/i18n/messages/en-US.ts";
 import { zhCN } from "../frontend/src/i18n/messages/zh-CN.ts";
 import { taskCountMessageId } from "../frontend/src/i18n/formatters.ts";
@@ -18,7 +20,7 @@ function placeholders(message) {
     .sort();
 }
 
-async function productSourceFiles(directory) {
+async function productSourceFiles(directory, extensions = [".tsx"]) {
   const entries = await readdir(directory, { withFileTypes: true });
   const sources = [];
   for (const entry of entries) {
@@ -26,10 +28,69 @@ async function productSourceFiles(directory) {
       `${entry.name}${entry.isDirectory() ? "/" : ""}`,
       directory,
     );
-    if (entry.isDirectory()) sources.push(...(await productSourceFiles(url)));
-    else if (entry.name.endsWith(".tsx")) sources.push(url);
+    if (entry.isDirectory())
+      sources.push(...(await productSourceFiles(url, extensions)));
+    else if (extensions.some((extension) => entry.name.endsWith(extension)))
+      sources.push(url);
   }
   return sources;
+}
+
+/** The message ids an argument names in place, in either branch of a choice. */
+function literalMessageIds(node) {
+  if (ts.isStringLiteralLike(node)) return [node.text];
+  if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node))
+    return literalMessageIds(node.expression);
+  if (ts.isConditionalExpression(node))
+    return [node.whenTrue, node.whenFalse].flatMap(literalMessageIds);
+  return [];
+}
+
+/** The names an object literal gives; null when it cannot be read here. */
+function givenNames(node) {
+  if (!node) return [];
+  if (!ts.isObjectLiteralExpression(node)) return null;
+  if (node.properties.some(ts.isSpreadAssignment)) return null;
+  return node.properties.map((property) => property.name.getText());
+}
+
+/**
+ * The messages with placeholders that a call names without giving their
+ * values, as `file:line id {name}`: `t(id, values)`, and a feedback status,
+ * `attentionStatus(id, audience, { values })`. An id held in a variable is
+ * not followed.
+ */
+function missingMessageValues(name, text) {
+  const file = ts.createSourceFile(name, text, ts.ScriptTarget.Latest, true);
+  const missing = [];
+  const visit = (node) => {
+    ts.forEachChild(node, visit);
+    if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression)) return;
+    const status = /^(attention|notice|quiet)Status$/.test(
+      node.expression.text,
+    );
+    if (!status && node.expression.text !== "t") return;
+    const [id, second, details] = node.arguments;
+    let values = second;
+    if (status) {
+      const given = givenNames(details);
+      if (given === null) return;
+      values = details?.properties.find(
+        (property) => property.name.getText() === "values",
+      );
+      if (values) values = values.initializer ?? values.name;
+    }
+    const given = givenNames(values);
+    if (!id || given === null) return;
+    for (const message of literalMessageIds(id))
+      for (const placeholder of new Set(placeholders(enUS[message] ?? "")))
+        if (!given.includes(placeholder)) {
+          const { line } = file.getLineAndCharacterOfPosition(id.getStart());
+          missing.push(`${name}:${line + 1} ${message} {${placeholder}}`);
+        }
+  };
+  visit(file);
+  return missing;
 }
 
 test("English is the complete source catalog and zh-CN has exact key parity", () => {
@@ -150,4 +211,39 @@ test("application product copy is catalog-backed", async () => {
   ]) {
     assert.equal(source.includes(obsolete), false, obsolete);
   }
+});
+
+test("a message with placeholders is given their values where it is named", async () => {
+  // The guard itself: each way of leaving a value out is found.
+  assert.deepEqual(
+    missingMessageValues(
+      "sample.ts",
+      `t("task.item");
+       t("task.item", { name: 7 });
+       t("task.item", { id: 7 });
+       attentionStatus("feedback.unconfirmed", audience);
+       attentionStatus(lost ? "feedback.unconfirmed" : other, audience, {
+         diagnostic,
+       });
+       attentionStatus("feedback.unconfirmed", audience, {
+         values: { operation },
+       });`,
+    ),
+    [
+      "sample.ts:1 task.item {id}",
+      "sample.ts:2 task.item {id}",
+      "sample.ts:4 feedback.unconfirmed {operation}",
+      "sample.ts:5 feedback.unconfirmed {operation}",
+    ],
+  );
+  const root = new URL("../frontend/src/", import.meta.url);
+  const missing = [];
+  for (const url of await productSourceFiles(root, [".ts", ".tsx"]))
+    missing.push(
+      ...missingMessageValues(
+        url.href.slice(root.href.length),
+        await readFile(url, "utf8"),
+      ),
+    );
+  assert.deepEqual(missing, []);
 });

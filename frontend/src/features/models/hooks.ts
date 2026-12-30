@@ -16,7 +16,10 @@ import {
   useHostCommandPending,
 } from "../../services/react/host-command.ts";
 import { useHostClient, useHostSession } from "../../services/react/host.tsx";
-import { settledValue } from "../../services/react/settled-value.ts";
+import {
+  settledValue,
+  StaleHostCommandError,
+} from "../../services/react/settled-value.ts";
 import type {
   CustomModelEditInput,
   CustomModelEditResult,
@@ -113,6 +116,8 @@ export type ModelConfiguration = {
  */
 export function useModelConfiguration(
   feedback: ModelFeedback,
+  /** The connection's generation now, for an edit that sends several commands. */
+  generationNow: { readonly current: string },
 ): ModelConfiguration {
   const client: ModelsHost = useHostClient();
   const { refresh } = useHostSession();
@@ -165,13 +170,38 @@ export function useModelConfiguration(
         modelId: input.modelId,
         reviewRequired: true,
       };
+      // The edit sends nothing in a newer generation than it began in. In its
+      // own it waits: a key that is new to the Host empties the view, and
+      // nothing is ready until the next one is read.
+      const generation = generationNow.current;
+      const checkGeneration = () => {
+        if (generationNow.current !== generation)
+          throw new StaleHostCommandError();
+      };
+      const inGeneration = async <R>(call: () => Promise<R>) => {
+        checkGeneration();
+        const result = await call();
+        checkGeneration();
+        return result;
+      };
       await settledValue(
         run(async () => {
           outcome = await editCustomModel(
-            client.models,
+            {
+              updateCustomProvider: (provider) =>
+                inGeneration(() =>
+                  client.models.updateCustomProvider(provider),
+                ),
+              replaceCustomProviderCredential: (...credential) =>
+                inGeneration(() =>
+                  client.models.replaceCustomProviderCredential(...credential),
+                ),
+              replaceCustomModel: (model) =>
+                inGeneration(() => client.models.replaceCustomModel(model)),
+            },
             models,
             async () => {
-              await refresh();
+              await inGeneration(refresh);
               return snapshotStore.get()?.models ?? null;
             },
             input,

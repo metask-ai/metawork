@@ -140,6 +140,8 @@ const command = {
   sendInput: "metawork.tasks.sendInput",
   insertInput: "metawork.tasks.insertInput",
   interruptWithInput: "metawork.tasks.interruptWithInput",
+  withdrawInput: "metawork.tasks.withdrawInput",
+  stopInput: "metawork.tasks.stopInput",
 };
 
 function deferred() {
@@ -160,6 +162,10 @@ function deferred() {
 function assertNotShown(element, what) {
   assert.ok(element === null, `${what} is still shown`);
 }
+
+/** What is said when the answer to an operation is lost: which one it was. */
+const unconfirmed = (operation) =>
+  t("feedback.unconfirmed", { operation: t(`operation.${operation}`) });
 
 /** How many feedback notices with `title` the page shows. */
 function notices(title) {
@@ -440,14 +446,14 @@ test("a resend whose answer is lost asks for its receipt: seen says nothing, uns
       operationId: app.named(command.retryInput)[0][1].operationId,
     },
   ]);
-  assert.equal(notices(t("feedback.unconfirmed")), 0);
+  assert.equal(notices(unconfirmed("input_resend")), 0);
   await app.viewsRead();
   seen = false;
   fireEvent.click(resend);
   await waitFor(() => assert.equal(app.named(command.retryInput).length, 2));
   await app.fail(command.retryInput, new Error("lost"));
   assert.equal(app.receiptReads.length, 2);
-  assert.equal(notices(t("feedback.unconfirmed")), 1);
+  assert.equal(notices(unconfirmed("input_resend")), 1);
 });
 
 test("discarding a failed message's resend reads the view; a lost answer says it is unconfirmed", async (ctx) => {
@@ -468,7 +474,7 @@ test("discarding a failed message's resend reads the view; a lost answer says it
     originalOperationId: "original-1",
   });
   await app.answer(command.discardInputRetry, { discarded: true });
-  assert.equal(notices(t("feedback.unconfirmed")), 0);
+  assert.equal(notices(unconfirmed("input_discard")), 0);
   assert.equal(app.refreshes.length, before + 1);
   await app.viewsRead();
   fireEvent.click(discard);
@@ -478,7 +484,7 @@ test("discarding a failed message's resend reads the view; a lost answer says it
   await app.fail(command.discardInputRetry, new Error("lost"));
   // A lost discard asks for no receipt.
   assert.equal(app.receiptReads.length, 0);
-  assert.equal(notices(t("feedback.unconfirmed")), 1);
+  assert.equal(notices(unconfirmed("input_discard")), 1);
   assert.equal(app.refreshes.length, before + 2);
 });
 
@@ -604,7 +610,7 @@ test("a stopped message resends from its kept copy or is deleted; each reads the
     deleted: false,
     reason: "not_stopped",
   });
-  assert.equal(notices(t("feedback.unconfirmed")), 0);
+  assert.equal(notices(unconfirmed("input_delete")), 0);
   assert.equal(app.refreshes.length, before + 2);
   await app.viewsRead();
   fireEvent.click(remove);
@@ -612,7 +618,7 @@ test("a stopped message resends from its kept copy or is deleted; each reads the
   await app.fail(command.deleteInput, new Error("lost"));
   // A lost delete asks for no receipt.
   assert.equal(app.receiptReads.length, 0);
-  assert.equal(notices(t("feedback.unconfirmed")), 1);
+  assert.equal(notices(unconfirmed("input_delete")), 1);
   assert.equal(app.refreshes.length, before + 3);
 });
 
@@ -667,7 +673,7 @@ test("Continue goes once at a time; a refusal says why, a lost answer is unconfi
   assert.deepEqual(app.receiptReads[0].receipts, [
     { taskId: "3", operationId: lost },
   ]);
-  assert.equal(notices(t("feedback.unconfirmed")), 1);
+  assert.equal(notices(unconfirmed("run_continue")), 1);
   assert.equal(app.named(command.recover).length, 2);
   assert.equal(app.refreshes.length, before + 2);
   await app.viewsRead();
@@ -724,7 +730,14 @@ test("Restart lets the execution process start again and continues nothing; shut
   assert.equal(app.refreshes.length, before + 2);
   // Nothing was continued: no Task command went with it.
   assert.equal(app.named(command.recover).length, 0);
-  assert.equal(notices(t("feedback.unconfirmed")), 0);
+  assert.equal(notices(unconfirmed("execution_restart")), 0);
+  await app.viewsRead();
+  fireEvent.click(restart);
+  await waitFor(() =>
+    assert.equal(app.named(command.restartExecution).length, 3),
+  );
+  await app.fail(command.restartExecution, new Error("lost"));
+  assert.equal(notices(unconfirmed("execution_restart")), 1);
 });
 
 for (const [refusal, restarts] of [
@@ -758,7 +771,7 @@ test("an edit whose answer is lost says it is unconfirmed and leaves the draft",
   await edit("Edited request");
   await waitFor(() => assert.equal(app.named(command.editInput).length, 1));
   await app.fail(command.editInput, new Error("lost"));
-  assert.equal(notices(t("feedback.unconfirmed")), 1);
+  assert.equal(notices(unconfirmed("input_edit")), 1);
   assert.equal(composerInput().value, "");
   assert.equal(app.refreshes.length, before + 1);
 });
@@ -789,7 +802,7 @@ test("a Session close retry: a refusal says the session could not close, a lost 
     assert.equal(app.named(command.retrySessionClose).length, 2),
   );
   await app.fail(command.retrySessionClose, new Error("lost"));
-  assert.equal(notices(t("feedback.unconfirmed")), 1);
+  assert.equal(notices(unconfirmed("session_close")), 1);
   assert.equal(app.refreshes.length, before + 2);
 });
 
@@ -982,7 +995,7 @@ test("a resend whose answer is lost in a newer generation asks no receipt and re
   await app.fail(command.retryInput, new Error("lost"));
   assert.equal(app.receiptReads.length, 0);
   assert.equal(app.refreshes.length, views);
-  assert.equal(notices(t("feedback.unconfirmed")), 0);
+  assert.equal(notices(unconfirmed("input_resend")), 0);
 });
 
 test("a continue cut off by a new generation keeps its operation id for the next click", async (ctx) => {
@@ -1040,6 +1053,7 @@ test("Retry sends no message, goes once at a time, and keeps its operation until
   );
   await app.fail(command.recover, new Error("lost"));
   await waitFor(() => assert.equal(app.receiptReads.length, 1));
+  assert.equal(notices(unconfirmed("run_retry")), 1);
   await app.viewsRead();
   fireEvent.click(retry);
   await waitFor(() => assert.equal(app.named(command.recover).length, 2));
@@ -1545,6 +1559,21 @@ test("Stop and send names the Run on screen, goes once, and follows its turn whe
   assert.equal(jumpShown(), false);
   assert.equal(app.named(command.interruptWithInput).length, 1);
 });
+
+for (const [label, sent, operation] of [
+  ["queue.insert_now", command.insertInput, "input_insert"],
+  ["queue.interrupt", command.interruptWithInput, "input_interrupt"],
+  ["queue.edit", command.stopInput, "input_withdraw"],
+  ["queue.remove", command.withdrawInput, "input_delete"],
+])
+  test(`a queued message's lost answer names what was asked for: ${operation}`, async (ctx) => {
+    const { app } = await queuedBehindRun(ctx);
+    fireEvent.click(screen.getAllByRole("button", { name: t(label) }).at(-1));
+    await waitFor(() => assert.equal(app.named(sent).length, 1));
+    await app.fail(sent, new Error("lost"));
+    await app.viewsRead();
+    assert.equal(notices(unconfirmed(operation)), 1);
+  });
 
 test("Stop and send that comes too late says so and moves nothing", async (ctx) => {
   const { app, view, buttons } = await queuedBehindRun(ctx);

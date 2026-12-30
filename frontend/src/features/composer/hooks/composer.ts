@@ -123,6 +123,14 @@ function mutationReasonMessageId(reason: MutationReason): MessageId {
   return `mutation.reason.${reason}`;
 }
 
+/** What each of the queue's actions is called where its answer is lost. */
+const queueOperations = {
+  insert: "operation.input_insert",
+  interrupt: "operation.input_interrupt",
+  edit: "operation.input_withdraw",
+  remove: "operation.input_delete",
+} as const satisfies Record<QueueAction, MessageId>;
+
 /** What a file menu's reference into the draft came to. */
 type FileReferenceResult =
   "edit_prepared" | "cancelled" | "edit_reported" | "edit_unavailable";
@@ -690,7 +698,9 @@ export function useComposer(input: ComposerInput) {
     } catch {
       settleOperationFeedback(
         feedbackToken,
-        attentionStatus("feedback.unconfirmed", audience),
+        attentionStatus("feedback.unconfirmed", audience, {
+          values: { operation: t(queueOperations[action]) },
+        }),
       );
     } finally {
       // The message offers its buttons until the view shows what came of it.
@@ -735,6 +745,7 @@ export function useComposer(input: ComposerInput) {
               ? `queue.withdraw.${result.reason}`
               : "feedback.unconfirmed",
             { scope: "task", taskId },
+            { values: { operation: t(queueOperations.edit) } },
           ),
     );
     return stopped;

@@ -2529,6 +2529,38 @@ test("An existing Task offers model catalog retry while preserving its draft", a
   assert.equal(fixture.inputs.length, 0);
 });
 
+test("Retry model refresh waits for the model configuration command in flight", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const { ModelRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/models.ts",
+  );
+  let answer;
+  const refresh = ctx.mock.method(
+    ModelRequests.prototype,
+    "refreshCatalog",
+    () => new Promise((resolve) => (answer = resolve)),
+  );
+  fixture.task.modelInputBlocker = "models_catalog_failed";
+  await fixture.publish();
+  const retry = await screen.findByRole("button", {
+    name: "Retry model refresh",
+  });
+  assert.equal(retry.disabled, false);
+  fireEvent.click(retry);
+  await waitFor(() => assert.equal(refresh.mock.callCount(), 1));
+  // Another click would send nothing and say that the refresh failed.
+  assert.equal(retry.disabled, true);
+  fireEvent.click(retry);
+  assert.ok(
+    screen.queryByText(translate("en-US", "model_setup.catalog_failed")) ===
+      null,
+    "a refresh that was not sent is said to have failed",
+  );
+  await act(async () => answer({ accepted: true, errorCode: "none" }));
+  await waitFor(() => assert.equal(retry.disabled, false));
+  assert.equal(refresh.mock.callCount(), 1);
+});
+
 test("A retryable Session close offers an epoch-bound action without sending input", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
   const { TaskRequests } = await vite.ssrLoadModule(
