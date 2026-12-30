@@ -2242,6 +2242,40 @@ test("MCP approval and OAuth operation actions stay Host-owned and typed", async
   await waitFor(() => assert.deepEqual(cancellations, [["oauth-op-7"]]));
 });
 
+test("MCP offers neither a retry nor the cancel of a sign-in while disconnected", () => {
+  const management = {
+    availability: "degraded",
+    managementHealth: "ready",
+    operation: "idle",
+    desiredGeneration: "14",
+    runtimeAlignment: "current",
+    redacted: false,
+    servers: [servers[1]],
+  };
+  const view = render(pageElement(management));
+  const offered = (state, name, open = false) => {
+    for (const disabled of [false, true]) {
+      view.rerender(pageElement({ ...management, ...state }, "", { disabled }));
+      if (open && !disabled)
+        fireEvent.click(screen.getByRole("button", { name: /Notion/ }));
+      assert.equal(screen.getByRole("button", { name }).disabled, disabled);
+    }
+  };
+  offered({ configurationApply: "failed" }, "Retry connection");
+  offered({ runtimeAlignment: "restart_required" }, "Retry connection");
+  offered(
+    {
+      authorizationOperation: {
+        kind: "awaiting_browser",
+        serverId: "notion-binding",
+        operationId: "oauth-op-7",
+      },
+    },
+    "Cancel",
+    true,
+  );
+});
+
 test("MCP destructive changes require an explicit confirmation", async () => {
   const calls = [];
   render(

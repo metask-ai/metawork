@@ -121,6 +121,11 @@ export function useModelConfiguration(
     refresh: true,
     refreshOnError: true,
   });
+  // One command, or one read of the view, of an edit that sends several: it
+  // rejects when it ends in a newer generation, and the edit stops there.
+  const step = useHostCommand();
+  const sameGeneration = <R>(call: () => Promise<R>) =>
+    settledValue(step.run(call));
 
   function run<R extends { accepted: boolean; errorCode: string }>(
     invoke: () => Promise<R>,
@@ -168,10 +173,21 @@ export function useModelConfiguration(
       await settledValue(
         run(async () => {
           outcome = await editCustomModel(
-            client.models,
+            {
+              updateCustomProvider: (provider) =>
+                sameGeneration(() =>
+                  client.models.updateCustomProvider(provider),
+                ),
+              replaceCustomProviderCredential: (...credential) =>
+                sameGeneration(() =>
+                  client.models.replaceCustomProviderCredential(...credential),
+                ),
+              replaceCustomModel: (model) =>
+                sameGeneration(() => client.models.replaceCustomModel(model)),
+            },
             models,
             async () => {
-              await refresh();
+              await sameGeneration(refresh);
               return snapshotStore.get()?.models ?? null;
             },
             input,

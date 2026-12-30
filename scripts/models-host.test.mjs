@@ -656,6 +656,56 @@ test("an edit of a user-added model that ends in a newer generation is rejected 
   assert.equal(app.view.result.current.configuring, false);
 });
 
+for (const during of ["its command", "the view read after it"])
+  test(`an edit of a user-added model sends nothing more once a newer generation began during ${during}`, async (ctx) => {
+    const app = await renderModels(ctx);
+    const address = "https://other.test/v1/responses";
+    let saved;
+    await act(async () => {
+      saved = answer(
+        app.view.result.current.configuration.saveCustomModel(
+          { customProviders: [team] },
+          {
+            providerId: team.id,
+            expectedProviderRevision: team.providerRevision,
+            expectedCatalogGeneration: team.catalogGeneration,
+            modelId: "model-a",
+            nextModelId: "model-a",
+            imageInput: team.models[0].metadata.capabilities.imageInput ?? null,
+            protocol: team.protocol,
+            endpoint: address,
+            apiKey: "fixture-key",
+          },
+        ),
+      );
+    });
+    const names = () => app.sent.map((each) => each.name);
+    assert.deepEqual(names(), ["updateCustomProvider"]);
+    const reconnect = async () => {
+      await app.raise("onGeneration", "2");
+      await app.raise("onSecurityInvalidated", "1", "2");
+      await app.raise("onReady", true);
+      // The new connection shows what the first command did.
+      snapshotWriter.accept({
+        securityEpoch: "1",
+        models: {
+          customProviders: [
+            { ...team, normalizedBaseUrl: address, providerRevision: "8" },
+          ],
+        },
+      });
+    };
+    if (during === "its command") await reconnect();
+    await act(async () =>
+      app.sent[0].reply.resolve({ accepted: true, errorCode: "none" }),
+    );
+    if (during !== "its command") await reconnect();
+    await act(async () => app.refreshes.forEach((gate) => gate.resolve()));
+    assert.deepEqual(names(), ["updateCustomProvider"]);
+    await act(async () => app.refreshes.forEach((gate) => gate.resolve()));
+    assert.equal(await stale(saved), true);
+  });
+
 test("a catalog refresh that ends in a newer generation reads no committed view and settles nothing", async (ctx) => {
   const app = await renderModels(ctx);
   await act(async () => app.view.result.current.configuration.refreshCatalog());
@@ -909,18 +959,9 @@ test("without the generation key, an edit that ends in an older generation leave
   await act(async () =>
     app.sent.at(-1).reply.resolve({ accepted: true, errorCode: "none" }),
   );
-  // The edit reads the committed view after its step; the new generation
-  // has none, so it ends as uncertain, in a generation that is not its own.
-  // At most twice: once, and once more when there was no view to read.
-  for (let round = 0; round < 2; round++)
-    await act(async () => {
-      for (const gate of app.refreshes)
-        if (!gate.done) {
-          gate.done = true;
-          gate.resolve();
-        }
-    });
-  assert.equal(app.refreshes.length, 2);
+  // The edit ends with that answer: it reads no view in a generation that is
+  // not its own.
+  assert.equal(app.refreshes.length, 0);
   assert.equal(save().disabled, false);
   assert.ok(screen.queryByRole("dialog", { name: "Edit model" }) !== null);
   assert.equal(shown(text("settings.model_edit_review")), false);

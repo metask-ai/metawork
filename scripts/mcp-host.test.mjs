@@ -457,19 +457,22 @@ test("a new generation shows a page of its own: an open form and its draft close
   assert.equal(screen.getByLabelText("Display name").value, "");
 });
 
-test("a retry asked after the session became unavailable is not sent", async (ctx) => {
+test("a retry is not offered while the session is unavailable", async (ctx) => {
   const snapshot = mcpSnapshot((state) => {
     state.mcp.runtimeAlignment = "restart_required";
   });
   const { raise, sent } = await renderMcp(ctx, snapshot, {
     applyConfiguration: async () => ({ outcome: "started" }),
   });
+  const retry = screen.getByRole("button", { name: "Retry connection" });
+  assert.equal(retry.disabled, false);
   await raise("onReady", false);
-  fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
-  await waitFor(() =>
-    assert.equal(shown("Connectors are currently unavailable."), true),
-  );
+  assert.equal(retry.disabled, true);
+  fireEvent.click(retry);
+  assert.equal(shown("Connectors are currently unavailable."), false);
   assert.deepEqual(sent, []);
+  await raise("onReady", true);
+  assert.equal(retry.disabled, false);
 });
 
 /** A Run's installation cards as App composes them into the Task view. */

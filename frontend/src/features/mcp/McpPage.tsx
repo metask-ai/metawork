@@ -1529,7 +1529,7 @@ export function McpPage({
           <Button
             variant="secondary"
             size="sm"
-            disabled={applyPending}
+            disabled={disabled || applyPending}
             onClick={() => void applyConfiguration()}
           >
             {t("mcp.apply.action")}
@@ -1547,7 +1547,7 @@ export function McpPage({
           <Button
             variant="secondary"
             size="sm"
-            disabled={applyPending}
+            disabled={disabled || applyPending}
             onClick={() => void applyConfiguration()}
           >
             {t("mcp.apply.action")}
@@ -1656,7 +1656,7 @@ export function McpPage({
           <Button
             variant="secondary"
             size="sm"
-            disabled={cancelPending}
+            disabled={disabled || cancelPending}
             onClick={() => void cancelAuthorization()}
           >
             {t("mcp.authorization.cancel")}
