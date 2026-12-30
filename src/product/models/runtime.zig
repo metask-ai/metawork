@@ -1222,7 +1222,10 @@ pub const Runtime = struct {
             self.metask.generation,
         ) catch |err| return .{ .rejected = if (err == error.OutOfMemory) .local_resource_exhausted else .invalid_provider };
         candidate.credential_generation = credential.generation;
-        candidate.video_lengths = catalog.videoLengths(model);
+        candidate.keepVideoLengths(catalog.videoLengths(model)) catch {
+            candidate.deinit();
+            return .{ .rejected = .local_resource_exhausted };
+        };
         return .{ .ready = candidate };
     }
 
@@ -3426,6 +3429,42 @@ test "fixed image model resolves without user configuration alongside a Custom d
 }
 
 const test_image_catalog = "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"" ++ contract.metask_default_image_model ++ "\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"images_generations\":{\"supported\":true}}}}]}";
+
+test "a video preparation carries its model's lengths, and leaves nothing when memory runs out" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(std.testing.io, &path);
+    var vault: TestVault = .{};
+    var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
+    try runtime.start(ports.testing.files(path[0..len]), vault.port());
+    defer {
+        runtime.stop();
+        runtime.deinit();
+    }
+    var credentials = TestSupport.FakeMetaskCredentials.init("principal", "fresh-secret", 17);
+    runtime.metask_credentials = credentials.port();
+    for ([_]struct { []const u8, ?[2]u16 }{ .{ ",\"generation_limits\":{\"minSeconds\":4,\"maxSeconds\":15}", .{ 4, 15 } }, .{ "", null } }) |case| {
+        const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"object\":\"list\",\"has_more\":false,\"data\":[{{\"id\":\"clip\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{{\"endpoints\":{{\"videos\":{{\"supported\":true}}}}}}{s}}}]}}", .{case[0]});
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqual(contract.ModelsError.none, try TestSupport.refreshMetaskCatalogResponse(&runtime, "principal", body));
+        // The model, the credential, and the lengths where there are any.
+        const allocations: usize = if (case[1] == null) 2 else 3;
+        for (0..allocations + 1) |fail_index| {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+            runtime.allocator = failing.allocator();
+            defer runtime.allocator = std.testing.allocator;
+            var prepared = runtime.prepareMediaCandidate(.video);
+            defer if (prepared == .ready) prepared.ready.deinit();
+            if (fail_index < allocations) {
+                try std.testing.expectEqual(contract.ManagementError.local_resource_exhausted, prepared.rejected);
+                continue;
+            }
+            const lengths = prepared.ready.input().video_lengths;
+            try std.testing.expectEqual(case[1], if (lengths) |said| said[0] else null);
+        }
+    }
+}
 
 test "image preparation requires current lease and falls back only before sending" {
     var tmp = std.testing.tmpDir(.{});
