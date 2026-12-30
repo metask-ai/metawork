@@ -1435,8 +1435,10 @@ pub fn insertBlocker(task: *const task_state.Task, record: *const task_state.Inp
     return .capacity_reached;
 }
 
-/// A message in the queue: one the user may still insert, edit or
-/// withdraw. An edited message waiting for its rewind is not one.
+/// A message in the queue: one the user may still insert or withdraw, and
+/// that reads there. An edited message waiting for its rewind is not one. It
+/// says nothing of whether a message may be stopped: every one that waits may
+/// (`input_queue.stopQueuedInput`).
 pub fn inQueue(record: *const task_state.InputSubmission) bool {
     return record.state == .waiting and record.payload != null and record.edited_run_id == null;
 }

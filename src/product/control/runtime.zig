@@ -5576,9 +5576,9 @@ pub const Runtime = struct {
 
     pub const StopInputOutcome = task_runtime.Runtime.StopInputOutcome;
 
-    /// The user takes a queued message back to edit it: it stays in the
-    /// record as stopped, with its one resend, until the Renderer has put it
-    /// in an empty composer and deleted it (#701 §3).
+    /// The user stops one message that waits, or takes it back to edit it: it
+    /// stays in the record as stopped, with its one resend, until the Renderer
+    /// has it elsewhere and deletes it (#701 §3).
     // guard: reentry-root
     pub fn stopTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8) StopInputOutcome {
         _ = self.syncLifecycleFacts();
