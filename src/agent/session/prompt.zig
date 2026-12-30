@@ -35,8 +35,8 @@ pub const project_instructions_id = "host:user-instructions-project";
 
 /// After every kernel section: the user's instructions are the last word on
 /// how to do the work, below everything that says what may be done. The
-/// highest kernel order measured is `metacodes:skills` (9200); the probe asserts
-/// the rendered position against the real manifest rather than this number.
+/// highest kernel order measured is `metacodes:skills` (9200);
+/// instructions_test.zig holds the rendered position, not this number.
 /// The project section renders after the global one, which is also the
 /// precedence both headers state.
 pub const global_instructions_order: i64 = 10000;

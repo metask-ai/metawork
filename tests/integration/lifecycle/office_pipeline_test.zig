@@ -106,7 +106,16 @@ test "canonical finalizing Stop can abort while terminal Stop preserves authenti
         } else {
             try std.testing.expectEqual(.too_late, terminal.abort_status.?);
             try std.testing.expectEqual(.api_error, terminal.stop_reason.?);
-            try std.testing.expectEqual(.authentication, terminal.model_error.?.category);
+            // AgentCore cuts what the provider said to the lengths we take.
+            const said = (&terminal.model_error.?).view();
+            const limits = agent.ModelError.limits;
+            try std.testing.expectEqual(.authentication, said.category);
+            try std.testing.expectEqual(401, said.http_status.?);
+            try std.testing.expect(said.truncated);
+            try std.testing.expectEqual(limits.message_bytes, said.message.len);
+            try std.testing.expectEqual(limits.code_bytes, said.code.?.len);
+            try std.testing.expectEqual(limits.type_bytes, said.type.?.len);
+            try std.testing.expectEqual(limits.request_id_bytes, said.request_id.?.len);
             try std.testing.expectEqual(.failed, decision.outcome);
             try std.testing.expectEqual(.provider_failure, decision.cause.?);
         }

@@ -175,8 +175,10 @@ const server = createServer(async (request, response) => {
       : [];
     trace({ kind: "request", requests, results });
     if (mode === "boundary-auth") {
-      response.writeHead(401, { "content-type": "application/json" });
-      return response.end(JSON.stringify({ error: { type: "authentication_error", message: "Boundary fixture authentication failure" } }));
+      // Longer in every field than MetaWork takes a model error.
+      const long = "Boundary fixture authentication failure. ".repeat(36);
+      response.writeHead(401, { "content-type": "application/json", "request-id": "r".repeat(200) });
+      return response.end(JSON.stringify({ error: { type: "t".repeat(200), message: long } }));
     }
     if (mode === "fixture-error") throw Error("Controlled fixture assertion");
     if (skillResources) {

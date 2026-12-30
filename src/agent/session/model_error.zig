@@ -10,8 +10,8 @@ pub const ModelError = struct {
     pub const View = sdk.protocol.ModelError;
 
     // Acceptance limits from the locked Core's AGENTCORE_BINARY_ABI.md,
-    // "Model failure detail". The SDK does not export these limits; the
-    // canonical Host provider probe independently qualifies its output bounds.
+    // "Model failure detail". The SDK does not export these limits;
+    // office_pipeline_test.zig holds canonical Core to them.
     pub const limits = struct {
         pub const message_bytes = 1024;
         pub const code_bytes = 128;

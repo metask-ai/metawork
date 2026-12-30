@@ -12,9 +12,9 @@
 // - "Bash ssh." -> Bash(ls "<sshDir>"), then text.
 // - a line "Steps: [{tool, input | raw, held}, ...]" -> those calls, then text.
 //   `raw` is sent as written, for arguments a JavaScript object cannot spell. A
-//   step `held` at a path makes the file "<path>.held" and is sent once the
-//   path is there. A fork Skill's body may hold such a line too: its
-//   conversation takes its own steps.
+//   step `held` at a path writes the system prompt it was asked with to the
+//   file "<path>.held" and is sent once the path is there. A fork Skill's body
+//   may hold such a line too: its conversation takes its own steps.
 import { existsSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -70,7 +70,7 @@ const server = createServer((request, response) => {
       if (steps) {
         const step = JSON.parse(steps[1])[done];
         if (step?.held) {
-          writeFileSync(`${step.held}.held`, "");
+          writeFileSync(`${step.held}.held`, text(payload.system ?? ""));
           while (!existsSync(step.held) && !response.destroyed) await sleep(10);
         }
         response.end(
