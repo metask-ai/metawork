@@ -665,6 +665,18 @@ pub const RunInputRecord = union(enum) {
         };
     }
 
+    /// The words a title is made of: of a message that sets a goal, the goal.
+    pub fn titleText(self: *const RunInputRecord) ?[]const u8 {
+        return switch (self.*) {
+            .text => |text| Goal.objectiveOf(text.value) orelse text.value,
+            .multimodal => |media| {
+                const text = media.text orelse return null;
+                return if (media.skill == null) Goal.objectiveOf(text) orelse text else text;
+            },
+            .skill, .retry, .goal => null,
+        };
+    }
+
     /// Whether the user wrote it.
     pub fn isMessage(self: *const RunInputRecord) bool {
         return self.* != .retry and self.* != .goal;

@@ -137,8 +137,8 @@ fn maskSentCredential(context: ?*anyopaque, text: []u8, sent: []const u8) agent.
 fn source(input: *const task_state.RunInputRecord) ?[]const u8 {
     const value = switch (input.*) {
         .retry, .goal => return null,
-        .text => |text| text.value,
-        .multimodal => |multimodal| multimodal.text orelse
+        .text => input.titleText().?,
+        .multimodal => |multimodal| input.titleText() orelse
             if (multimodal.attachments.len != 0)
                 multimodal.attachments[0].display_name
             else
@@ -397,6 +397,22 @@ test "the first message is asked as the task to title, verbatim inside <task>, n
         );
         // The source the Task keeps is not the wrapped request.
         try testing.expectEqualStrings(first_message, prepared.source);
+    }
+}
+
+test "a message that sets a goal is titled by the goal, and any other by all of its words" {
+    const task_policy = @import("product_task_policy");
+    for ([_]struct { input: task_state.RunInputRecord, title: []const u8 }{
+        .{ .input = .{ .text = .{ .value = @constCast("/goal Sum up the contracts") } }, .title = "Sum up the contracts" },
+        .{ .input = .{ .multimodal = .{ .text = @constCast("/goal Sum up the contracts"), .attachments = &.{} } }, .title = "Sum up the contracts" },
+        .{ .input = .{ .text = .{ .value = @constCast("What does /goal do") } }, .title = "What does /goal do" },
+        // With a Skill it sets none.
+        .{ .input = .{ .multimodal = .{ .text = @constCast("/goal as typed"), .attachments = &.{}, .skill = .{ .skill_id = &.{}, .catalog_revision = &.{}, .invocation_name = &.{}, .display_name = &.{} } } }, .title = "/goal as typed" },
+    }) |case| {
+        // The provisional title, and what a better one is asked from.
+        try std.testing.expectEqualStrings(case.title, task_policy.automaticTitleCandidate(&case.input).?);
+        try std.testing.expectEqualStrings(case.title, task_policy.automaticTitleCompletionInput(&case.input).?);
+        try std.testing.expectEqualStrings(case.title, source(&case.input).?);
     }
 }
 

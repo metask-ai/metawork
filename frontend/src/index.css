@@ -9072,7 +9072,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   margin: 0 auto;
 }
 
-/* The Task's queue, right above the composer and as wide as it. */
 /* What the Task works toward by itself, above its queue. */
 .composer-goal {
   display: flex;
@@ -9151,6 +9150,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   flex: none;
 }
 
+/* The Task's queue, right above the composer and as wide as it. */
 .composer-queue {
   display: flex;
   width: min(100%, var(--content-measure));

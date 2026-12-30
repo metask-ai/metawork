@@ -5961,8 +5961,8 @@ pub const Runtime = struct {
         if (original) |id| self.task_runtime.finishRetrySubmission(task_id, id, submission);
     }
 
-    /// Every queued message stays in the record as stopped, each with its one
-    /// resend; none goes back to a draft (#701 §3).
+    /// The user goes on with a goal that stopped, or ends it. False when that
+    /// is not offered now, and then nothing changed.
     // guard: reentry-root
     pub fn controlTaskGoal(self: *Runtime, task_id: u64, action: task_runtime.Runtime.GoalAction) bool {
         _ = self.syncLifecycleFacts();
@@ -5973,6 +5973,9 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// Every queued message stays in the record as stopped, each with its one
+    /// resend; none goes back to a draft (#701 §3).
+    // guard: reentry-root
     pub fn stopTask(self: *Runtime, task_id: u64) Error!void {
         _ = self.syncLifecycleFacts();
         try self.task_runtime.checkStopInputs(task_id);

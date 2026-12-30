@@ -15,8 +15,8 @@ const automatic_title_max_codepoints: usize = 32;
 pub fn automaticTitleCandidate(input: *const task_state.RunInputRecord) ?[]const u8 {
     return switch (input.*) {
         .retry, .goal => null,
-        .text => |text| firstAutomaticTitleLine(text.value),
-        .multimodal => |multimodal| if (multimodal.text) |text|
+        .text => firstAutomaticTitleLine(input.titleText().?),
+        .multimodal => |multimodal| if (input.titleText()) |text|
             firstAutomaticTitleLine(text)
         else if (multimodal.attachments.len != 0)
             firstAutomaticTitleLine(multimodal.attachments[0].display_name)
@@ -34,8 +34,8 @@ pub fn automaticTitleCandidate(input: *const task_state.RunInputRecord) ?[]const
 pub fn automaticTitleCompletionInput(input: *const task_state.RunInputRecord) ?[]const u8 {
     const value = switch (input.*) {
         .retry, .goal => return null,
-        .text => |text| text.value,
-        .multimodal => |multimodal| multimodal.text orelse
+        .text => input.titleText().?,
+        .multimodal => |multimodal| input.titleText() orelse
             if (multimodal.attachments.len != 0)
                 multimodal.attachments[0].display_name
             else
