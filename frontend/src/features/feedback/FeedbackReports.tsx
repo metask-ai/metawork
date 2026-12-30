@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { BridgeClient } from "../../services/client.ts";
 import type {
+  AccountView,
   RunView,
   TaskSummary,
   TaskView,
@@ -31,6 +32,7 @@ import {
   readLocalPreference,
   writeLocalPreference,
 } from "../../platform/local-preferences.ts";
+import { accountUnconfirmed } from "../../stores/account-identity.ts";
 import {
   buildTranscript,
   transcriptPreviewCharacters,
@@ -63,6 +65,12 @@ const reportedPreference = "metawork.feedback.reported-runs";
 const rememberedLimit = 200;
 const recentSessionLimit = 10;
 const launchedAt = Date.now();
+/**
+ * How long the report of an unclean exit waits for the login to be restored,
+ * which takes a few seconds. No longer: a MetaWork that keeps ending soon
+ * after it starts has to get its report out before that.
+ */
+const loginWaitMs = 10_000;
 
 function readRemembered(preference: string): Set<string> {
   try {
@@ -102,6 +110,7 @@ export function useFeedbackReports(
   client: BridgeClient,
   connected: boolean,
   tasks: TaskSummary[],
+  account: AccountView,
   automaticErrorReports: AutomaticErrorReportsSetting,
   connectorNames: ConnectorNames,
 ) {
@@ -117,9 +126,10 @@ export function useFeedbackReports(
   const [hostAutomatic, setHostAutomatic] = useState<boolean | null>(null);
   const reported = useRef(readRemembered(reportedPreference));
   const crashOffered = useRef(false);
+  // Until a previous run that did not exit cleanly is reported: when its
+  // report stops waiting for the login.
+  const [crashDue, setCrashDue] = useState<number | null>(null);
 
-  // A previous run that did not exit cleanly is reported once, silently,
-  // like a run error. The Host hands its summary to one report only.
   useEffect(() => {
     if (!connected || automatic === null || crashOffered.current) return;
     crashOffered.current = true;
@@ -128,21 +138,41 @@ export function useFeedbackReports(
       .then((description) => {
         setHostAutomatic(description.automaticReports);
         if (
-          !automatic ||
-          !description.automaticReports ||
-          description.crashBytes === null
+          automatic &&
+          description.automaticReports &&
+          description.crashBytes !== null
         )
-          return;
-        return client.submitFeedback({
-          kind: "error",
-          description: "",
-          key: newFeedbackKey(),
-          crash: true,
-          automatic: true,
-        });
+          setCrashDue(performance.now() + loginWaitMs);
       })
       .catch(() => {});
   }, [automatic, client, connected]);
+
+  // It is reported once, silently, like a run error; the Host hands its
+  // summary to one report only. The Host names the signed-in account, so the
+  // report waits until the login is restored, is not there or failed to be.
+  // A sign-in underway is none of these: it may cover a login being restored.
+  const loginPending =
+    account.state === "authorizing" ||
+    (account.state === "checking" && !accountUnconfirmed(account));
+  useEffect(() => {
+    if (crashDue === null || !connected || !automatic) return;
+    const timer = window.setTimeout(
+      () => {
+        setCrashDue(null);
+        void client
+          .submitFeedback({
+            kind: "error",
+            description: "",
+            key: newFeedbackKey(),
+            crash: true,
+            automatic: true,
+          })
+          .catch(() => {});
+      },
+      loginPending ? Math.max(0, crashDue - performance.now()) : 0,
+    );
+    return () => window.clearTimeout(timer);
+  }, [automatic, client, connected, crashDue, loginPending]);
 
   const reportRunError = useCallback(
     (task: TaskView, run: RunView) => {

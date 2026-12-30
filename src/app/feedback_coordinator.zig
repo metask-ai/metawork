@@ -1,6 +1,6 @@
 //! Feedback lifecycle coordinator. On the main thread it checks the report,
-//! copies the transcript the Renderer staged and, for a report the user
-//! sends, moves one Account lease into the request; a worker packs the log
+//! copies the transcript the Renderer staged and, for an upload while signed
+//! in, moves one Account lease into the request; a worker packs the log
 //! directory into a report the user sends, frames the report, and uploads it
 //! or writes the archive, and the main thread answers the Renderer. Jobs
 //! never hold Product state.
@@ -554,14 +554,22 @@ pub const Coordinator = struct {
         try job.ownReport();
         if (transcript) |text| try self.attach(job, feedback.transcript_name, text);
         if (crash) |text| try self.attach(job, feedback.crash_name, text);
-        // A report MetaWork sends on its own never names the account.
-        if (request.delivery == .upload and !request.automatic) if (self.credentials) |source| if (try source.take()) |taken| {
-            var lease = taken;
-            defer lease.deinit();
-            job.authorization = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{lease.access_token});
-            job.principal = try self.allocator.dupe(u8, lease.principal_ref);
-        };
+        // Nobody retries a report MetaWork sends on its own, so it goes
+        // without the account when the account cannot be had.
+        if (request.delivery == .upload) self.nameAccount(job) catch |err| if (!request.automatic) return err;
         return job;
+    }
+
+    /// The signed-in account goes in the request's bearer alone, never in
+    /// the report. Without a login the report goes without one.
+    fn nameAccount(self: *Coordinator, job: *Job) std.mem.Allocator.Error!void {
+        const source = self.credentials orelse return;
+        var lease = try source.take() orelse return;
+        defer lease.deinit();
+        const principal = try self.allocator.dupe(u8, lease.principal_ref);
+        errdefer self.allocator.free(principal);
+        job.authorization = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{lease.access_token});
+        job.principal = principal;
     }
 
     fn attach(self: *Coordinator, job: *Job, name: []const u8, bytes: []const u8) !void {
@@ -715,6 +723,11 @@ const TestHarness = struct {
         @memcpy(self.key[0..upload.key.len], upload.key);
         self.key_len = upload.key.len;
         self.authorized = upload.authorization != null;
+        // The bearer goes over the connections of the account it is of.
+        if (upload.authorization) |authorization| {
+            std.debug.assert(std.mem.eql(u8, authorization, "Bearer token-1"));
+            std.debug.assert(std.mem.eql(u8, upload.principal.?, "principal-1"));
+        } else std.debug.assert(upload.principal == null);
         const answer = "{\"id\":\"FB-20261203-TESTTEST\",\"duplicate\":false}";
         @memcpy(output[0..answer.len], answer);
         return .{ .status = self.upload_status, .body_len = answer.len };
@@ -1171,6 +1184,14 @@ const FakeAccount = struct {
             else => unreachable,
         };
     }
+
+    fn signedOut(_: *anyopaque) std.mem.Allocator.Error!?account_contract.OwnedAuthorizationLease {
+        return null;
+    }
+
+    fn failing(_: *anyopaque) std.mem.Allocator.Error!?account_contract.OwnedAuthorizationLease {
+        return error.OutOfMemory;
+    }
 };
 
 fn sentBody(harness: *const TestHarness) []const u8 {
@@ -1279,30 +1300,54 @@ test "feedback logs that cannot be read are left out, and the report still goes 
     try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
 }
 
-test "feedback a report MetaWork sends on its own carries no account, no logs and no launch session" {
-    var fixture = try LogsFixture.init();
-    defer fixture.deinit();
+test "feedback a report MetaWork sends on its own names the signed-in account and goes without one, and never carries logs or the launch session" {
+    const client = "\"client\":{\"product\":\"metawork\",\"version\":\"0.3.2\",\"build\":\"development\",\"os\":\"macos\",\"os_version\":\"26.1\",\"arch\":\"aarch64\",\"agentcore_version\":\"0.20.0\",\"abi_revision\":31}";
+    const Login = enum { signed_in, signed_out, failing, no_account };
+    for (std.enums.values(Login)) |login| for ([_]bool{ false, true }) |crash| {
+        var fixture = try LogsFixture.init();
+        defer fixture.deinit();
+        var harness: TestHarness = .{};
+        var coordinator = harness.coordinator();
+        coordinator.logs = fixture.logs();
+        coordinator.credentials = switch (login) {
+            .signed_in => .{ .context = &harness, .take_fn = FakeAccount.take },
+            .signed_out => .{ .context = &harness, .take_fn = FakeAccount.signedOut },
+            .failing => .{ .context = &harness, .take_fn = FakeAccount.failing },
+            .no_account => null,
+        };
+        defer coordinator.shutdown();
+        coordinator.setCrash("The previous run did not exit cleanly.\n", false);
+        try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{
+            .delivery = .upload,
+            .request_id = 2,
+            .kind = .@"error",
+            .description = "",
+            .key = "0f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607",
+            .automatic = true,
+            .crash = crash,
+            .diagnostics = if (crash) null else .{ .source = .run, .category = "server_error" },
+        }));
+        settle(&coordinator);
+        try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
+        try std.testing.expectEqual(login == .signed_in, harness.authorized);
+        // The account is in the request alone: the report has no field for it.
+        try std.testing.expectEqual(0, fixture.calls);
+        const body = sentBody(&harness);
+        if (crash) {
+            try std.testing.expect(std.mem.indexOf(u8, body, "{\"kind\":\"error\",\"description\":\"\"," ++ client ++ ",\"diagnostics\":{\"source\":\"abnormal_exit\"}}\r\n") != null);
+            // The report and the crash summary, and no other file.
+            try std.testing.expectEqual(2, std.mem.count(u8, body, "Content-Disposition: form-data;"));
+            try std.testing.expect(std.mem.indexOf(u8, body, "filename=\"crash.txt\"") != null);
+        } else {
+            try std.testing.expectEqualStrings("application/json", harness.content_type[0..harness.content_type_len]);
+            try std.testing.expectEqualStrings("{\"kind\":\"error\",\"description\":\"\"," ++ client ++ ",\"diagnostics\":{\"source\":\"run\",\"category\":\"server_error\"}}", body);
+        }
+    };
+    // The same account goes with a report the user sends.
     var harness: TestHarness = .{};
     var coordinator = harness.coordinator();
-    coordinator.logs = fixture.logs();
     coordinator.credentials = .{ .context = &harness, .take_fn = FakeAccount.take };
     defer coordinator.shutdown();
-    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{
-        .delivery = .upload,
-        .request_id = 2,
-        .kind = .@"error",
-        .description = "",
-        .key = "0f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607",
-        .automatic = true,
-        .diagnostics = .{ .source = .run, .category = "server_error" },
-    }));
-    settle(&coordinator);
-    try std.testing.expect(!harness.authorized);
-    try std.testing.expectEqual(0, fixture.calls);
-    try std.testing.expectEqualStrings("application/json", harness.content_type[0..harness.content_type_len]);
-    try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "logs") == null);
-    try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "log_session") == null);
-    // The same account goes with a report the user sends.
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
     settle(&coordinator);
     try std.testing.expect(harness.authorized);
@@ -1314,14 +1359,12 @@ test "feedback the crash summary goes once, as a crash with a fault record and a
         var harness: TestHarness = .{};
         var coordinator = harness.coordinator();
         coordinator.log_sink = records.sink();
-        coordinator.credentials = .{ .context = &harness, .take_fn = FakeAccount.take };
         defer coordinator.shutdown();
         coordinator.setCrash("The previous run did not exit cleanly.\n", fault);
         try std.testing.expectEqual(@as(?usize, 39), coordinator.describe().crash_bytes);
         const crash: feedback.Submission = .{ .delivery = .upload, .request_id = 3, .kind = .@"error", .description = "", .key = "2f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .crash = true };
         try std.testing.expect(coordinator.submit(harness.responder(), "bridge", crash));
         settle(&coordinator);
-        try std.testing.expect(!harness.authorized);
         try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), if (fault) "\"diagnostics\":{\"source\":\"crash\"}" else "\"diagnostics\":{\"source\":\"abnormal_exit\"}") != null);
         try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "filename=\"crash.txt\"") != null);
         // Taken: not offered again, and a second report is refused.
