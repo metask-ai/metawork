@@ -375,13 +375,14 @@ test("editing takes a message back only into an empty composer, never merged wit
     ),
     { blocked: "queue.edit_blocked.redacted" },
   );
+  // Its Run has not begun, though its Session is being restored.
   assert.deepEqual(
     queuedMessageEdit(
       record("a", text("x"), { queue: queue({ phase: "starting" }) }),
       { kind: "text", quotes: [], text: "" },
       draftOf,
     ),
-    { blocked: "queue.edit_blocked.starting" },
+    { draft: draftOf(record("a", text("x"))) },
   );
 });
 

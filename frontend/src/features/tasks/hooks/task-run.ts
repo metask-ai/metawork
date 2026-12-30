@@ -339,6 +339,7 @@ export function useTaskRun(input: TaskRunInput) {
     const audience = { scope: "task" as const, taskId };
     const token = feedback.begin(key, audience);
     const operationId = newOperationId();
+    const securityEpoch = snapshotStore.get()?.securityEpoch;
     // An edit takes the place of its turn; it never waits in the queue.
     taskReadingMemory.sent.set(taskId, { operationId, intoRun: false });
     try {
@@ -353,7 +354,16 @@ export function useTaskRun(input: TaskRunInput) {
           ? null
           : attentionStatus(mutationReasonMessageId(result.reason), audience),
       );
-      return result.outcome === "accepted";
+      if (result.outcome !== "accepted") return false;
+      // What was written before a credential was recognized is not kept.
+      if (snapshotStore.get()?.securityEpoch === securityEpoch)
+        taskReadingMemory.edits.set(taskId, {
+          operationId,
+          runId,
+          text,
+          quotes,
+        });
+      return true;
     } catch {
       feedback.settle(token, attentionStatus("feedback.unconfirmed", audience));
       return false;
@@ -682,6 +692,7 @@ export function useTaskRun(input: TaskRunInput) {
    * is kept, and only the history it needs is asked for again.
    */
   const securityInvalidated = useCallback(() => {
+    taskReadingMemory.edits.clear();
     setHistoryRequests((goals) =>
       narrowHistoryGoals(goals, taskReadingMemory.reading),
     );
@@ -691,6 +702,7 @@ export function useTaskRun(input: TaskRunInput) {
     setHistoryRequests({});
     taskReadingMemory.reading.clear();
     taskReadingMemory.sent.clear();
+    taskReadingMemory.edits.clear();
     taskReadingMemory.processDisclosure.clear();
     taskReadingMemory.toolDisclosure.clear();
   }, [taskReadingMemory]);

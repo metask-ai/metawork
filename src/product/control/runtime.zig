@@ -3537,7 +3537,7 @@ pub const Runtime = struct {
         };
         // A direct Run has not reached Task's Skill preparation yet while its
         // local Reader is running. Keep the Workspace catalog it will use.
-        if (scope == .project and self.turn_start_reads.hasActiveWorkspaceWait(scope.project.workspace_id, self.turnStartNow())) return;
+        if (!self.turn_start_closed and scope == .project and self.turn_start_reads.hasActiveWorkspaceWait(scope.project.workspace_id, self.turnStartNow())) return;
         if (self.task_runtime.needsCurrentSkillCatalog(if (scope == .project) scope.project.workspace_id else null)) return;
         self.skill.releaseIdleCatalog(scope, self.skillProjectionBudget());
     }
@@ -4345,15 +4345,21 @@ pub const Runtime = struct {
                 self.turn_start_reads.markBypass(task_id) catch return false;
             if (self.turn_start_reads.find(task_id, wait.identity)) |job| {
                 if (answer == .continue_without) {
-                    const finished = self.turn_start_reads.retireTakingSources(job);
+                    var finished = self.turn_start_reads.retireTakingSources(job);
                     if (finished.global) |value| {
                         if (wait.global_result) |*old| old.deinit(std.heap.c_allocator);
                         wait.global_result = value;
                         wait.global_unreadable = false;
                     }
-                    if (finished.project) |value| {
-                        if (wait.project_result) |*old| old.deinit(std.heap.c_allocator);
-                        wait.project_result = value;
+                    if (finished.project) |*value| {
+                        if (wait.unreadable_project) {
+                            // Asked about it, the user sends without: one that
+                            // came back since then does not go along.
+                            value.deinit(std.heap.c_allocator);
+                        } else {
+                            if (wait.project_result) |*old| old.deinit(std.heap.c_allocator);
+                            wait.project_result = value.*;
+                        }
                     }
                 } else {
                     self.turn_start_reads.retire(job);
@@ -5576,9 +5582,9 @@ pub const Runtime = struct {
 
     pub const StopInputOutcome = task_runtime.Runtime.StopInputOutcome;
 
-    /// The user takes a queued message back to edit it: it stays in the
-    /// record as stopped, with its one resend, until the Renderer has put it
-    /// in an empty composer and deleted it (#701 §3).
+    /// The user stops one message that waits, or takes it back to edit it: it
+    /// stays in the record as stopped, with its one resend, until the Renderer
+    /// has it elsewhere and deletes it (#701 §3).
     // guard: reentry-root
     pub fn stopTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8) StopInputOutcome {
         _ = self.syncLifecycleFacts();
@@ -7326,6 +7332,13 @@ pub const Runtime = struct {
     fn discardRetryAttachment(context: *anyopaque, task_id: u64, resource_id: u64) void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         self.attachments.discardRetryInput(resource_id, task_id);
+    }
+
+    fn discardInputAttachment(context: *anyopaque, task_id: u64, resource_id: u64) void {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        // One that cannot be deleted now stays with its owner, to be tried again.
+        self.attachments.settleTaskInput(resource_id, task_id, false) catch |err|
+            if (err != error.CleanupFailed) @panic("Task attachment ownership invariant violated");
     }
 
     /// Consumes the canonical Agent event stream and owns the complete product
@@ -9723,6 +9736,7 @@ pub const Runtime = struct {
             .retire_outside_task_fn = retireTaskRuntimeCredentialOutside,
             .release_projection_bytes_fn = releaseTaskRuntimeProjectionBytes,
             .discard_retry_attachment_fn = discardRetryAttachment,
+            .discard_input_attachment_fn = discardInputAttachment,
             .redaction = self.taskRedactionEffects(),
         };
     }

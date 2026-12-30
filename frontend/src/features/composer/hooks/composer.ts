@@ -636,6 +636,7 @@ export function useComposer(input: ComposerInput) {
     if (bridgeUnavailable || queueActions.current.has(key)) return;
     queueActions.current.add(key);
     const audience: StatusAudience = { scope: "task", taskId };
+    const draftReady = taskDrafts.ready;
     const feedbackToken = beginOperationFeedback(key, audience);
     try {
       if (action === "insert") {
@@ -684,46 +685,59 @@ export function useComposer(input: ComposerInput) {
         );
         return;
       }
-      // An edit stops the message on the Host first (#701): it stays in the
-      // record, with its one resend, until the composer has it.
-      let stopped = false;
-      try {
-        const result = await client.tasks.stopInput(taskId, operationId);
-        settleOperationFeedback(
-          feedbackToken,
-          result.stopped
-            ? null
-            : attentionStatus(`queue.withdraw.${result.reason}`, audience),
-        );
-        stopped = result.stopped;
-      } catch {
-        // The answer was lost: the record says, by this message's
-        // operation id, whether it stopped. Its absence proves nothing.
-        await refreshSnapshot().catch(() => undefined);
-        stopped =
-          snapshotStore
-            .get()
-            ?.tasks.find((candidate) => candidate.id === taskId)
-            ?.inputSubmissions.some(
-              (record) =>
-                record.submission.operationId === operationId &&
-                record.state === "cancelled",
-            ) === true;
-        settleOperationFeedback(
-          feedbackToken,
-          stopped ? null : attentionStatus("feedback.unconfirmed", audience),
-        );
-      }
-      if (stopped) await editStopped(taskId, message);
+      if (await stopWaiting(taskId, operationId, feedbackToken))
+        await editStopped(taskId, message, draftReady);
     } catch {
       settleOperationFeedback(
         feedbackToken,
         attentionStatus("feedback.unconfirmed", audience),
       );
     } finally {
-      queueActions.current.delete(key);
+      // The message offers its buttons until the view shows what came of it.
       await refreshSnapshot().catch(() => undefined);
+      queueActions.current.delete(key);
     }
+  }
+  /**
+   * Stops a waiting message on the Host (#701): it stays in the record, with
+   * its one resend, until its text is elsewhere. Whether it is stopped,
+   * whoever stopped it; what did not stop says why.
+   */
+  async function stopWaiting(
+    taskId: string,
+    operationId: string,
+    feedbackToken: FeedbackToken,
+  ) {
+    const result = await client.tasks
+      .stopInput(taskId, operationId)
+      .catch(() => null);
+    let stopped = result?.stopped === true;
+    if (!stopped) {
+      // It was stopped before, or the answer was lost: the record says, by
+      // this message's operation id. Its absence proves nothing.
+      await refreshSnapshot().catch(() => undefined);
+      stopped =
+        snapshotStore
+          .get()
+          ?.tasks.find((candidate) => candidate.id === taskId)
+          ?.inputSubmissions.some(
+            (record) =>
+              record.submission.operationId === operationId &&
+              record.state === "cancelled",
+          ) === true;
+    }
+    settleOperationFeedback(
+      feedbackToken,
+      stopped
+        ? null
+        : attentionStatus(
+            result && !result.stopped
+              ? `queue.withdraw.${result.reason}`
+              : "feedback.unconfirmed",
+            { scope: "task", taskId },
+          ),
+    );
+    return stopped;
   }
   /**
    * A message an edit stopped goes into the composer if that is still
@@ -732,12 +746,24 @@ export function useComposer(input: ComposerInput) {
    * form, so a draft the Host did not record keeps it. A composer that
    * filled while the Host answered leaves the message in the conversation
    * as stopped, and says so once: nothing is merged, sent or dropped
-   * (#701). Its files come back to be chosen again, as on every edit.
+   * (#701). So does a draft that was not read yet. Its files come back to be
+   * chosen again, as on every edit.
    */
-  async function editStopped(taskId: string, message: QueuedMessage) {
+  async function editStopped(
+    taskId: string,
+    message: QueuedMessage,
+    draftReady: boolean,
+  ) {
     const operationId = message.submission.operationId;
     const key = `queue-edit:${taskId}:${operationId}`;
     const audience: StatusAudience = { scope: "task", taskId };
+    if (!draftReady) {
+      observeLocalFeedback(
+        key,
+        attentionStatus("turn_start.return_kept", audience),
+      );
+      return;
+    }
     const edited = queuedMessageEdit(
       message,
       taskDrafts.getDraft(taskId),
@@ -769,50 +795,62 @@ export function useComposer(input: ComposerInput) {
     await client.tasks.deleteInput(taskId, operationId).catch(() => undefined);
   }
 
+  /** By Task, what this window put at the beginning of its draft. */
+  const returnedFront = useRef(new Map<string, string>());
+  /**
+   * The user cancels a message before its Run: its text goes back into the
+   * input, before what was typed since, or it stays in the conversation as
+   * stopped.
+   */
   async function returnTurnStart(operationId: string) {
-    if (!activeTask || bridgeUnavailable) return;
-    const taskId = activeTask.id;
-    const record = activeTask.inputSubmissions.find(
+    const taskId = activeTask?.id;
+    const record = activeTask?.inputSubmissions.find(
       (candidate) => candidate.submission.operationId === operationId,
     );
-    if (!record) return;
-    let stopped = false;
+    const key = `queue:${taskId}:${operationId}`;
+    if (
+      !taskId ||
+      !record ||
+      bridgeUnavailable ||
+      queueActions.current.has(key)
+    )
+      return;
+    queueActions.current.add(key);
+    const audience: StatusAudience = { scope: "task", taskId };
+    const draftReady = taskDrafts.ready;
     try {
-      stopped = (await client.tasks.stopInput(taskId, operationId)).stopped;
-    } catch {
+      const feedbackToken = beginOperationFeedback(key, audience);
+      if (!(await stopWaiting(taskId, operationId, feedbackToken))) return;
+      // A message that stood in no queue is an edit: it goes back to its
+      // editor (features/tasks). A retry is offered again by its turn.
+      if (record.queue === null || record.input.kind === "retry") return;
+      const next = draftReady
+        ? draftWithReturned(
+            [record],
+            taskDrafts.getDraft(taskId),
+            returnedFront.current.get(taskId),
+          )
+        : null;
+      if (next) returnedFront.current.set(taskId, next.front);
+      const saved =
+        next !== null &&
+        (await taskDrafts.persistDraft(taskId, next.draft).catch(() => false));
+      if (!saved) {
+        observeLocalFeedback(
+          `turn-start:${taskId}:${operationId}`,
+          attentionStatus("turn_start.return_kept", audience),
+        );
+        return;
+      }
+      await client.tasks
+        .deleteInput(taskId, operationId)
+        .catch(() => undefined);
+      composer.current?.focus({ preventScroll: true });
+    } finally {
+      // The message offers its buttons until the view shows what came of it.
       await refreshSnapshot().catch(() => undefined);
-      stopped =
-        snapshotStore
-          .get()
-          ?.tasks.find((task) => task.id === taskId)
-          ?.inputSubmissions.some(
-            (candidate) =>
-              candidate.submission.operationId === operationId &&
-              candidate.state === "cancelled",
-          ) === true;
+      queueActions.current.delete(key);
     }
-    if (!stopped) return;
-    const next = draftWithReturned([record], taskDrafts.getDraft(taskId));
-    if (!next) {
-      observeLocalFeedback(
-        `turn-start:${taskId}:${operationId}`,
-        attentionStatus("turn_start.return_kept", { scope: "task", taskId }),
-      );
-      return;
-    }
-    const saved = await taskDrafts
-      .persistDraft(taskId, next.draft)
-      .catch(() => false);
-    if (!saved) {
-      observeLocalFeedback(
-        `turn-start:${taskId}:${operationId}`,
-        attentionStatus("turn_start.return_kept", { scope: "task", taskId }),
-      );
-      return;
-    }
-    await client.tasks.deleteInput(taskId, operationId).catch(() => undefined);
-    composer.current?.focus({ preventScroll: true });
-    await refreshSnapshot().catch(() => undefined);
   }
 
   /**
@@ -852,8 +890,13 @@ export function useComposer(input: ComposerInput) {
     const waiting = returned.filter(
       (record) => !held.has(mark(record.submission.operationId)),
     );
-    const next = draftWithReturned(waiting, taskDrafts.getDraft(taskId));
+    const next = draftWithReturned(
+      waiting,
+      taskDrafts.getDraft(taskId),
+      returnedFront.current.get(taskId),
+    );
     if (!next) return;
+    returnedFront.current.set(taskId, next.front);
     for (const operationId of next.operationIds) held.add(mark(operationId));
     void (async () => {
       const recorded = await taskDrafts

@@ -768,6 +768,8 @@ pub const ReleaseEffects = struct {
     retire_outside_task_fn: *const fn (*anyopaque, []const u8, protocol.CredentialsScrubbed) void,
     release_projection_bytes_fn: *const fn (*anyopaque, usize) void,
     discard_retry_attachment_fn: ?*const fn (*anyopaque, u64, u64) void = null,
+    /// A file of a message that leaves the queue without a Run.
+    discard_input_attachment_fn: ?*const fn (*anyopaque, u64, u64) void = null,
     /// What Task scrubs its own projections with.
     redaction: RedactionEffects,
 
@@ -12382,13 +12384,14 @@ test "a queued message taken back to edit stops in the record with its resend, a
     try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
     try std.testing.expectEqual(Runtime.StopInputOutcome.not_waiting, runtime.stopQueuedInput(1, "B"));
     try std.testing.expectEqual(Runtime.StopInputOutcome.task_unavailable, runtime.stopQueuedInput(2, "A"));
-    // The head that asked for a Session restore under way is starting.
+    // The head that asked for a Session restore under way stops as well.
     task.input_submissions.items[0].preparation_attempted = true;
     task.runtime.active_operation = .{ .restore = .{ .id = 8 } };
-    try std.testing.expectEqual(Runtime.StopInputOutcome.starting, runtime.stopQueuedInput(1, "A"));
+    try std.testing.expectEqual(Runtime.StopInputOutcome.stopped, runtime.stopQueuedInput(1, "A"));
     task.runtime.active_operation = .none;
-    try std.testing.expectEqual(Runtime.DeleteOutcome.deleted, runtime.deleteStoppedInput(1, "B", effects.release));
-    try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
+    for ([_][]const u8{ "B", "A" }) |message|
+        try std.testing.expectEqual(Runtime.DeleteOutcome.deleted, runtime.deleteStoppedInput(1, message, effects.release));
+    try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.retry_input_bytes);
 }
 

@@ -9155,6 +9155,10 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   color: var(--ui-content-muted);
 }
 
+.starting-line-actions > .starting-line-cancel {
+  width: auto;
+}
+
 .composer-file-drop {
   position: absolute;
   z-index: 20;

@@ -264,11 +264,20 @@ function restoreReadingAnchor(viewport: HTMLDivElement, saved: ReadingState) {
     anchor.offset;
   return true;
 }
+/** An edit as the user wrote it. The Host may show less of it. */
+type SentEdit = {
+  operationId: string;
+  runId: string;
+  text: string;
+  quotes: readonly MessageQuote[];
+};
 export function createTaskReadingMemory() {
   const memory = {
     reading: new Map<string, ReadingState>(),
     /** The last input the user sent to each Task, until it shows there. */
     sent: new Map<string, SentInput>(),
+    /** The last edit each Task took, for its editor should it be stopped. */
+    edits: new Map<string, SentEdit>(),
     processDisclosure: new Map<string, boolean>(),
     toolDisclosure: new Map<string, ReadonlySet<string>>(),
   };
@@ -281,7 +290,7 @@ export function createTaskReadingMemory() {
         runIds: ReadonlySet<string>;
       },
     ) {
-      for (const entries of [memory.reading, memory.sent])
+      for (const entries of [memory.reading, memory.sent, memory.edits])
         for (const taskId of entries.keys())
           if (!taskIds.has(taskId)) entries.delete(taskId);
       for (const entries of [memory.processDisclosure, memory.toolDisclosure]) {
@@ -590,6 +599,36 @@ type SentInputMedia = { taskId: string; message: MessageIdentity };
  */
 function editableRunText(input: RunInputView): string | null {
   return input.kind === "text" && !input.redacted ? input.text : null;
+}
+
+/** Cancels a message that waits. One that begins within a second shows none. */
+function CancelWaiting({
+  disabled,
+  onCancel,
+}: {
+  disabled: boolean;
+  onCancel: () => void;
+}) {
+  const { t } = useI18n();
+  const [waited, setWaited] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setWaited(true), 1000);
+    return () => clearTimeout(timer);
+  }, []);
+  return (
+    waited && (
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        className="starting-line-cancel"
+        disabled={disabled}
+        onClick={onCancel}
+      >
+        {t("turn_start.cancel")}
+      </Button>
+    )
+  );
 }
 
 function RunInputEditor({
@@ -953,7 +992,7 @@ export function TaskContent({
   task,
   turnStart,
   onAnswerTurnStart,
-  onCancelTurnStart,
+  onCancelTurnStart: onCancelTurnStartProp,
   renderRunSupplement,
   snapshotReceivedAt,
   synchronized = true,
@@ -1009,6 +1048,7 @@ export function TaskContent({
   const onRetryInput = useEventCallback(onRetryInputProp);
   const onDiscardInputRetry = useEventCallback(onDiscardInputRetryProp);
   const onDeleteInput = useEventCallback(onDeleteInputProp);
+  const onCancelTurnStart = useEventCallback(onCancelTurnStartProp);
   const onEditInput = useEventCallback(onEditInputProp);
   const onOpenSettings = useEventCallback(onOpenSettingsProp);
   const onOpenConnectors = useEventCallback(onOpenConnectorsProp);
@@ -1049,7 +1089,7 @@ export function TaskContent({
     onAddQuotes,
   });
   const [localMemory] = useState(createTaskReadingMemory);
-  const { reading, sent, processDisclosure, toolDisclosure } =
+  const { reading, sent, edits, processDisclosure, toolDisclosure } =
     memory ?? localMemory;
   const restoringTask = useRef<string | null>(null);
   /**
@@ -1111,6 +1151,8 @@ export function TaskContent({
     runId: string;
     text: string;
     quotes: readonly MessageQuote[];
+    /** The stopped message this is, which the Host keeps meanwhile. */
+    stopped?: string;
   } | null>(null);
   const [nowUnixMs, setNowUnixMs] = useState(() => Date.now());
   const hasRunTimes =
@@ -1198,6 +1240,35 @@ export function TaskContent({
       });
     };
   };
+  /** The turn, if its message reads here: one that went on with insertions
+   * reads as those. */
+  const readableRun = (runId: string) =>
+    task?.runs.find(
+      (run) => run.id === runId && !plan?.transferred.has(run.id),
+    );
+  // An edit stopped before it began opens its editor again, once: not over
+  // what is being written, nor for a turn that is not here to be replaced.
+  useEffect(() => {
+    const written = task && edits.get(task.id);
+    if (
+      !written ||
+      !task.inputSubmissions.some(
+        ({ submission, state }) =>
+          submission.operationId === written.operationId &&
+          state === "cancelled",
+      )
+    )
+      return;
+    edits.delete(task.id);
+    const { operationId, ...edit } = written;
+    if (editing || !readableRun(edit.runId)?.editAdmitted) return;
+    scrollToRun(edit.runId);
+    setEditing({ ...edit, taskId: task.id, stopped: operationId });
+  });
+  const inEditor =
+    editing?.taskId === taskId && editing && readableRun(editing.runId)
+      ? editing.stopped
+      : undefined;
   const renderRunInput = useCallback(
     (run: ReturnType<typeof readingInputRun>, anchoredOperationId?: string) => {
       // A retry has no message: its reply follows the turn it retried.
@@ -1209,6 +1280,10 @@ export function TaskContent({
           : null;
 
       if (editing?.taskId === taskId && editing.runId === run.id) {
+        const close = () => {
+          setEditing((current) => (current === editing ? null : current));
+          if (editing.stopped) onDeleteInput?.(taskId, editing.stopped);
+        };
         return (
           <RunInputEditor
             key={anchoredOperationId}
@@ -1224,11 +1299,10 @@ export function TaskContent({
                 quotes: editing.quotes.filter((_, at) => at !== index),
               })
             }
-            onCancel={() => setEditing(null)}
+            onCancel={close}
             onSend={async (text) => {
-              if (await onEditInput?.(taskId, run.id, text, editing.quotes)) {
-                setEditing((current) => (current === editing ? null : current));
-              }
+              if (await onEditInput?.(taskId, run.id, text, editing.quotes))
+                close();
             }}
           />
         );
@@ -1292,6 +1366,7 @@ export function TaskContent({
     [
       taskId,
       onEditInput,
+      onDeleteInput,
       canEdit,
       changeHeld,
       editing,
@@ -1319,6 +1394,7 @@ export function TaskContent({
       // The reading plan places later Run inputs at their submission anchors.
       if (record.executed)
         return renderRunInput(record.executed, record.submission.operationId);
+      if (record.submission.operationId === inEditor) return null;
 
       const time = formatRunTimestamp(
         locale,
@@ -1347,12 +1423,22 @@ export function TaskContent({
           notice={
             <>
               {record.state === "waiting" ? (
-                turnStartReplacesLine ? null : waitsForHistory ? (
-                  <StartingLine message="input.waiting_for_history">
-                    {waitingActions?.(record)}
+                turnStartReplacesLine ? null : (
+                  <StartingLine
+                    message={
+                      waitsForHistory ? "input.waiting_for_history" : undefined
+                    }
+                  >
+                    {waitingActions?.(record) ??
+                      (onCancelTurnStart && (
+                        <CancelWaiting
+                          disabled={responseDisabled}
+                          onCancel={() =>
+                            onCancelTurnStart(record.submission.operationId)
+                          }
+                        />
+                      ))}
                   </StartingLine>
-                ) : (
-                  <StartingLine />
                 )
               ) : (
                 <p className="projection-note">
@@ -1504,6 +1590,8 @@ export function TaskContent({
       turnStartCardVisible,
       turnStart?.state,
       turnStart?.operationId,
+      onCancelTurnStart,
+      inEditor,
       onCompact,
       onInspectDraft,
       responseDisabled,

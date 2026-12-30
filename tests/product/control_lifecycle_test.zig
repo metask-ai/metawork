@@ -13767,6 +13767,89 @@ test "a message whose Session has to be restored has a write of the history that
     }
 }
 
+/// The message at the head of the queue has its Session restored, which the
+/// test holds; `behind` waits after it.
+fn holdRestoreFor(scenario: *ReviewScenario, head: []const u8, behind: []const u8) !void {
+    fake_core.armControlledRestore();
+    for ([_][]const u8{ head, behind }, 0..) |message, index| {
+        try std.testing.expectEqual(.accepted, (try scenario.control.sendInput(message, scenario.task_id, .{ .text = message })).outcome);
+        if (index == 0) fake_core.waitUntilRestoreEntered();
+    }
+    const task = scenario.control.testTask(scenario.task_id).?;
+    try std.testing.expectEqual(.restore, std.meta.activeTag(task.runtime.active_operation));
+}
+
+test "a message stopped while its Session is restored is not sent, and the one behind it goes on in that Session" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{});
+    defer scenario.deinit();
+    try loseSession(scenario);
+    const restores = fake_core.checkpoint_restores;
+    const runs = fake_core.run_calls;
+    defer fake_core.releaseControlledRestore();
+    try holdRestoreFor(scenario, "stopped", "behind");
+    try std.testing.expectEqual(.stopped, scenario.control.stopTaskInput(scenario.task_id, "stopped"));
+    const task = scenario.control.testTask(scenario.task_id).?;
+    try std.testing.expectEqual(.cancelled, findSubmission(task, "stopped").?.state);
+    try std.testing.expect(findSubmission(task, "stopped").?.retry_payload != null);
+    // Whoever comes next needs the Session: its restore goes on.
+    try std.testing.expectEqual(.restore, std.meta.activeTag(task.runtime.active_operation));
+    try std.testing.expectEqual(.waiting, findSubmission(task, "behind").?.state);
+    fake_core.releaseControlledRestore();
+    try settleInputScenario(scenario);
+    try expectShownTurns(scenario, &.{ "first", "second", "behind" });
+    try std.testing.expectEqual(restores + 1, fake_core.checkpoint_restores);
+    try std.testing.expectEqual(runs + 1, fake_core.run_calls);
+}
+
+test "a message behind one stopped during a restore that fails can be sent again" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{});
+    defer scenario.deinit();
+    try loseSession(scenario);
+    const runs = fake_core.run_calls;
+    defer fake_core.releaseControlledRestore();
+    fake_core.forceNextCheckpointRestoreStatus(wire.STATUS_CORE_ERROR);
+    try holdRestoreFor(scenario, "stopped", "behind");
+    try std.testing.expectEqual(.stopped, scenario.control.stopTaskInput(scenario.task_id, "stopped"));
+    fake_core.releaseControlledRestore();
+    try settleInputScenario(scenario);
+    const task = scenario.control.testTask(scenario.task_id).?;
+    try std.testing.expectEqual(.cancelled, findSubmission(task, "stopped").?.state);
+    const behind = findSubmission(task, "behind").?;
+    try std.testing.expectEqual(.failed, behind.state);
+    try std.testing.expect(behind.retry_payload != null);
+    try std.testing.expectEqual(runs, fake_core.run_calls);
+    try std.testing.expectEqual(.accepted, (try scenario.control.retryTaskInput(scenario.task_id, "behind", "again")).outcome);
+    try settleInputScenario(scenario);
+    try expectShownTurns(scenario, &.{ "first", "second", "behind" });
+    try std.testing.expectEqual(runs + 1, fake_core.run_calls);
+}
+
+test "a stop that comes after the message began its Run says so and leaves the Run alone" {
+    const scenario = try ReviewScenario.initForInput(.controlled);
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    _ = try scenario.control.sendInput("began", scenario.task_id, .{ .text = "began" });
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    fake_core.rearmControlled();
+    fake_core.setNextPlan(.controlled);
+    _ = try scenario.control.sendInput("late", scenario.task_id, .{ .text = "late" });
+    try waitControlSnapshot(&scenario.control, "\"inputReady\":true");
+    const run_id = task.runtime.active_run_id;
+    for ([_][]const u8{ "began", "late" }) |message|
+        try std.testing.expectEqual(.not_waiting, scenario.control.stopTaskInput(scenario.task_id, message));
+    try std.testing.expectEqual(run_id, task.runtime.active_run_id);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try std.testing.expectEqual(product_task.RunOutcome.completed, task_state.productTerminalFacts(task_state.findRun(task.durable.runs, run_id).?).?.outcome);
+}
+
 /// The Task's Session goes with its process, and the next operation restores
 /// what the last committed checkpoint holds.
 fn loseSession(scenario: *ReviewScenario) !void {
@@ -21649,6 +21732,27 @@ test "waiting ordinary attachment messages exhaust stock before payload, Stop ke
     try std.testing.expect(try scenario.control.releaseAttachmentChecked(ready[0].id));
 }
 
+test "a queued message the user deletes gives back the space its files took" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(std.testing.io, &path_buffer);
+    var store = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, path_buffer[0..path_len]);
+    defer store.deinit();
+    var configuration = productControlConfiguration();
+    configuration.attachment_store = &store;
+    const scenario = try ReviewScenario.initWithConfiguration(configuration);
+    defer scenario.deinit();
+    var descriptors: [2]product_control.AttachmentDescriptor = undefined;
+    const ready = try scenario.control.stageAttachments(&.{ .{ .display_name = "a.pdf", .bytes = "x" }, .{ .display_name = "b.pdf", .bytes = "y" } }, &descriptors);
+    const ids = [_]u64{ ready[0].id, ready[1].id };
+    try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("files", scenario.task_id, .{ .multimodal = .{ .text = "Inspect later", .attachment_ids = &ids } })).outcome);
+    try std.testing.expect(scenario.control.attachments.used_bytes != 0);
+    try std.testing.expectEqual(.withdrawn, scenario.control.withdrawTaskInput(scenario.task_id, "files"));
+    try std.testing.expectEqual(@as(usize, 0), scenario.control.attachments.used_bytes);
+    for (scenario.control.attachments.slots) |slot| try std.testing.expect(slot == null);
+}
+
 test "Task permission handoff reason is copied before cancellation invalidates the review" {
     const scenario = try ReviewScenario.init();
     defer scenario.deinit();
@@ -22789,6 +22893,183 @@ fn waitTaskCompletedRuns(control: *product_control.Runtime, task_id: u64, expect
         }
         try wakes.next();
     }
+}
+
+/// A working folder that does not answer until the test lets it, and a clock
+/// the test moves.
+const SilentFolder = struct {
+    now_ms: std.atomic.Value(u64) = .init(10_000),
+    entered: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+
+    fn now(context: ?*anyopaque) ?u64 {
+        const self: *const SilentFolder = @ptrCast(@alignCast(context.?));
+        return self.now_ms.load(.acquire);
+    }
+
+    fn project(context: ?*anyopaque, io: std.Io, allocator: std.mem.Allocator, path: []const u8, root: []const u8, global: ?task_state.product_instructions.Observation, installed: ?task_state.product_instructions.Fingerprint, unattended: bool) anyerror!task_state.product_instructions.SourceResult {
+        const self: *SilentFolder = @ptrCast(@alignCast(context.?));
+        self.entered.set(io);
+        self.release.waitUncancelable(io);
+        return task_state.product_instructions.readProjectForTurn(io, allocator, path, root, global, installed, unattended);
+    }
+
+    fn configure(self: *SilentFolder, home: []const u8) product_control.Configuration {
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = home;
+        configuration.run_clock = .{ .context = self, .now_ms_fn = now };
+        configuration.turn_start_timer = .{ .enabled = true };
+        return configuration;
+    }
+
+    fn hold(self: *SilentFolder, control: *product_control.Runtime) void {
+        control.turn_start_reads.ops.context = self;
+        control.turn_start_reads.ops.project_fn = project;
+    }
+
+    fn waitEntered(self: *SilentFolder) !void {
+        try self.entered.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    }
+};
+
+const silent_folder_limits: product_control.Limits = .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 2, .max_runs_per_task = 6 };
+
+test "an edited message still waiting for the working folder is stopped alone, and every turn stays" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 4, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    var folder: SilentFolder = .{};
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), silent_folder_limits, folder.configure(files.home));
+    defer control.deinit();
+    defer folder.release.set(std.testing.io);
+    try installControlExecution(&control);
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("turn-1", task_id, .{ .text = "first turn" })).outcome);
+    const first = (try waitTaskCompletedRuns(&control, task_id, 1)).id;
+    try std.testing.expectEqual(.accepted, (try control.sendInput("turn-2", task_id, .{ .text = "second turn" })).outcome);
+    _ = try waitTaskCompletedRuns(&control, task_id, 2);
+    try expectFakeConversation(0, 4);
+
+    folder.hold(&control);
+    try std.testing.expectEqual(.accepted, (try control.editTaskInput("edit", task_id, first, .{ .text = "changed" })).outcome);
+    try folder.waitEntered();
+    folder.now_ms.store(11_500, .release);
+    control.onTurnStartTimer();
+    // What offers the cancel names this message.
+    const shown = control.turnStartProjection(task_id).?;
+    try std.testing.expectEqual(.reading, shown.state);
+    try std.testing.expectEqualStrings("edit", shown.operation_id.?);
+
+    try std.testing.expectEqual(.stopped, control.stopTaskInput(task_id, "edit"));
+    const task = control.testTask(task_id).?;
+    const stopped = findSubmission(task, "edit").?;
+    try std.testing.expectEqual(.cancelled, stopped.state);
+    try std.testing.expect(stopped.retry_payload != null);
+    try std.testing.expectEqual(null, control.turnStartProjection(task_id));
+    // The folder answers after all: nothing is sent, and nothing was cut.
+    folder.release.set(std.testing.io);
+    var reaped = beginControlWait(&control);
+    while (control.turn_start_reads.jobs.items.len != 0) : (try reaped.next()) {
+        control.syncLifecycle();
+        control.turn_start_reads.reap();
+        if (control.turn_start_reads.jobs.items.len == 0) break;
+    }
+    control.syncLifecycle();
+    try std.testing.expectEqual(@as(usize, 2), fake_core.run_calls);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.rewind_calls);
+    try expectFakeConversation(0, 4);
+    for (task.durable.runs[0..2]) |*entry| try std.testing.expect(task_policy.runProjected(task, &entry.*.?));
+}
+
+test "a message sent without its project instructions goes without them, though the folder answered just before" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 4, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write(InstructionFiles.project_path, "Project rule.");
+    var folder: SilentFolder = .{};
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), silent_folder_limits, folder.configure(files.home));
+    defer control.deinit();
+    defer folder.release.set(std.testing.io);
+    try installControlExecution(&control);
+    folder.hold(&control);
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("asked", task_id, .{ .text = "first turn" })).outcome);
+    try folder.waitEntered();
+    folder.now_ms.store(20_000, .release);
+    control.onTurnStartTimer();
+    try waitInstructionQuestion(&control, task_id);
+    const wait = control.turn_start_reads.currentWait(task_id).?;
+    const reader = control.turn_start_reads.find(task_id, wait.identity).?;
+    folder.release.set(std.testing.io);
+    try reader.finished.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    try std.testing.expect(wait.question);
+    try std.testing.expect(control.answerTurnStart(task_id, "asked", wait.revision, .continue_without));
+    const run = try waitTaskCompletedRuns(&control, task_id, 1);
+    const profile = try instructionProfileAt(0, run.id);
+    try std.testing.expect(profile.find("host:user-instructions-project") == null);
+    try std.testing.expect(std.mem.endsWith(u8, profile.sectionText(profile.find("host:user-instructions-global").?), "Global rule."));
+    const notice = control.turnStartProjection(task_id).?;
+    try std.testing.expectEqual(.notice, notice.state);
+    try std.testing.expect(notice.project_reason != null);
+
+    // The choice was for that message: the next one reads the folder again.
+    try std.testing.expectEqual(.accepted, (try control.sendInput("next", task_id, .{ .text = "second turn" })).outcome);
+    const next = try waitTaskCompletedRuns(&control, task_id, 2);
+    try std.testing.expect((try instructionProfileAt(0, next.id)).find("host:user-instructions-project") != null);
+}
+
+test "leaving while a Run waits for the working folder reads nothing of the readers it ended" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 4, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    var folder: SilentFolder = .{};
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), silent_folder_limits, folder.configure(files.home));
+    defer control.deinit();
+    defer folder.release.set(std.testing.io);
+    try installControlExecution(&control);
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    const task = control.testTask(task_id).?;
+    const workspace_id = task.durable.workspace_id;
+    // The composer shows this folder's Skills.
+    _ = try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = task.durable.workspace_epoch } });
+    try settleWorkspaceSkillQueries(&control, workspace_id);
+    folder.hold(&control);
+    // An explicit Run command waits for the folder in no queue.
+    try std.testing.expectError(error.CatalogLoading, control.runTask(task_id, .{ .text = "first turn" }));
+    try folder.waitEntered();
+    // As the application leaves (`App.stop`, then `App.closeAfterRunner`).
+    control.revokeTurnStartWake();
+    control.beginShutdown();
+    control.clearSkillReaders();
+    control.shutdownExecutor();
+    control.syncLifecycle();
+    // The folder's Skills are still held for the Run that waits there.
+    var kept: usize = 0;
+    for (0..control.skill.catalogScopeCount()) |index| {
+        if (control.skill.retainedScopeAt(index)) |scope| if (scope == .project) {
+            kept += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 1), kept);
+    folder.release.set(std.testing.io);
+    _ = control.finishTurnStartAfterLink();
+    control.syncLifecycle();
 }
 
 test "turn start blocked project keeps global instructions after retry, bypass, second task, and global edit" {

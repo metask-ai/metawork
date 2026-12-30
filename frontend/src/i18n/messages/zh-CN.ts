@@ -1358,7 +1358,6 @@ export const zhCN: Record<MessageId, string> = {
   "queue.notice.checkpoint_budget_required":
     "这一轮的存档空间不够，将在下一轮发送",
   "queue.notice.resource_limit": "这一轮暂时放不下这条消息，将在下一轮发送",
-  "queue.edit_blocked.starting": "这条消息正在开始执行",
   "queue.edit_blocked.redacted": "这条消息含已隐藏的内容，不能取回",
   "queue.edit_blocked.draft": "输入框里有未发送的内容",
   "queue.withdraw.not_waiting": "这条消息已经发出，不能再修改",
@@ -3120,7 +3119,7 @@ export const zhCN: Record<MessageId, string> = {
   "turn_start.global_skipped": "这一轮没有带上全局指令：{reason}。",
   "turn_start.skill_skipped": "没有及时读到技能，这一轮没有带上任何技能。",
   "turn_start.file_missing": "引用的文件已不在。这条消息没有发送。",
-  "turn_start.return_kept": "消息已保留，可稍后取回；当前草稿没有被覆盖。",
+  "turn_start.return_kept": "这条消息没有发出，留在对话里。",
   "turn_start.stale": "这条问题已变化，请按当前状态再试。",
   "turn_start.reason.access_denied": "没有读取权限",
   "turn_start.reason.not_regular_file": "不是普通文件",

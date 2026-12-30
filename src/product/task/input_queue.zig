@@ -876,8 +876,17 @@ fn queuedIndexOf(task: *const task_state.Task, operation_id: []const u8) ?usize 
     return null;
 }
 
+/// A message that waits, whatever for. One that replaces an earlier turn waits
+/// like any other, though it stands in no queue (`task_policy.inQueue`).
+fn waitingIndexOf(task: *const task_state.Task, operation_id: []const u8) ?usize {
+    for (task.input_submissions.items, 0..) |*record, index| {
+        if (record.state == .waiting and record.payload != null and std.mem.eql(u8, record.submission.operationId(), operation_id)) return index;
+    }
+    return null;
+}
+
 /// A queued message leaves the record entirely: it never ran, so nothing
-/// about it stays in the Conversation.
+/// about it stays in the Conversation, nor do its files.
 fn removeQueuedInput(self: *Runtime, task_id: u64, index: usize, effects: ReleaseEffects) void {
     const task = find(self, task_id) orelse return;
     // Its preparation ticket, if it was the head, belongs to no one now.
@@ -889,6 +898,9 @@ fn removeQueuedInput(self: *Runtime, task_id: u64, index: usize, effects: Releas
     invalidateSubmissionBoundary(task, record.submission);
     self.releaseSubmissionPayload(&record);
     self.releaseRetryInput(task_id, &record, effects);
+    if (effects.discard_input_attachment_fn) |discard| if (record.input == .multimodal) {
+        for (record.input.multimodal.attachments) |item| if (item.resource_id != 0) discard(effects.context, task_id, item.resource_id);
+    };
     deinitRunInput(self, effects, &record.input);
     effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
 }
@@ -992,21 +1004,21 @@ fn dropInsert(self: *Runtime, task_id: u64, index: usize, notice: ?task_state.In
     record.size_limit = null;
 }
 
-/// What a stop of one queued message found (docs/renderer-bridge-contract.md).
-pub const StopInputOutcome = enum { stopped, not_waiting, starting, task_unavailable };
+/// What a stop of one waiting message found (docs/renderer-bridge-contract.md).
+pub const StopInputOutcome = enum { stopped, not_waiting, task_unavailable };
 
-/// The user takes a queued message back to edit it (#701 §3). It does not
-/// leave the record: it stops where the Conversation ends, as every message
-/// a Stop ends does, with its copy for one resend while the shared budget
-/// has room. The Renderer then puts it in the composer if that is still
-/// empty, and deletes it; a composer that filled meanwhile leaves it in the
-/// conversation as stopped, to be resent or deleted. Nothing is sent,
-/// dropped or merged on the way, and an answer that is lost is read back
-/// from this record by its operation id.
+/// The user stops one message, or takes it back to edit it (#701 §3), as long
+/// as its Run has not begun: whether it was sent, replaces an earlier turn or
+/// retries one, and whatever it waits for. A Session restored for it goes on:
+/// whoever comes next needs it. The message does not leave the record: it
+/// stops where the Conversation ends, as every message a Stop ends does, with
+/// its copy for one resend while the shared budget has room. The Renderer
+/// deletes it once it has the text elsewhere. Nothing is sent or dropped on
+/// the way, and an answer that is lost is read back from this record by its
+/// operation id.
 pub fn stopQueuedInput(self: *Runtime, task_id: u64, operation_id: []const u8) StopInputOutcome {
     const task = find(self, task_id) orelse return .task_unavailable;
-    const index = queuedIndexOf(task, operation_id) orelse return .not_waiting;
-    if (task_policy.queuedInputStarting(task, &task.input_submissions.items[index])) return .starting;
+    const index = waitingIndexOf(task, operation_id) orelse return .not_waiting;
     // Its preparation ticket, if it was the head, belongs to no one now.
     for (task.input_submissions.items, 0..) |record, position| if (record.state == .waiting and record.payload != null) {
         if (position == index) task.skill_preparation = null;

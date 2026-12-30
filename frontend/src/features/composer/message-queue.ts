@@ -151,8 +151,6 @@ export function queuedMessageEdit(
   draft: ComposerDraft,
   draftOf: (message: QueuedMessage) => ComposerDraft | null,
 ): { draft: ComposerDraft } | { blocked: MessageId } {
-  if (message.queue.phase === "starting")
-    return { blocked: "queue.edit_blocked.starting" };
   const restored = draftOf(message);
   if (!restored) return { blocked: "queue.edit_blocked.redacted" };
   if (composerDraftUnsent(draft))

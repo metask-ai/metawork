@@ -1531,7 +1531,6 @@ export const enUS = {
     "This run has no room left to save it; it goes with the next run",
   "queue.notice.resource_limit":
     "This run cannot take this message now; it goes with the next run",
-  "queue.edit_blocked.starting": "This message is starting",
   "queue.edit_blocked.redacted":
     "This message has hidden content and cannot be taken back",
   "queue.edit_blocked.draft": "The composer has unsent content",
@@ -3552,7 +3551,7 @@ export const enUS = {
   "turn_start.file_missing":
     "The referenced file is missing. This message was not sent.",
   "turn_start.return_kept":
-    "The message was kept for later retrieval; the current draft was not replaced.",
+    "This message was not sent. It stays in the conversation.",
   "turn_start.stale":
     "This question has changed. Please try the current option again.",
   "turn_start.reason.access_denied": "permission was denied",

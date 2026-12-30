@@ -1860,7 +1860,7 @@ export type WithdrawInputResult = { taskId: string; operationId: string } & (
   | { withdrawn: true; reason: null }
   | { withdrawn: false; reason: (typeof withdrawInputReasons)[number] }
 );
-/** Why a queued message taken back to edit was not stopped (#701). */
+/** Why a waiting message was not stopped (#701): never that it is starting. */
 export const stopInputReasons = withdrawInputReasons;
 export type StopInputResult = { taskId: string; operationId: string } & (
   | { stopped: true; reason: null }
@@ -1933,7 +1933,7 @@ export type WaitingInputView = {
   input: RunInputView;
   state: "waiting" | "failed" | "cancelled" | "interrupted";
   reason: SendInputReason | null;
-  /** Non-null while the message is still in the queue. */
+  /** Non-null while the message is in the queue, which an edit never is. */
   queue: WaitingInputQueue | null;
   blockingTaskId?: string;
   retryAvailable?: true;
