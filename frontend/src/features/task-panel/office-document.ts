@@ -23,7 +23,9 @@ export type OfficeNotice =
 export type OfficeFailure = "encrypted" | "too_large" | "damaged";
 /** Where the reader was, to come back to in the same or a newer content. */
 export type OfficePosition =
-  { page: number } | { sheet: number; x: number; y: number };
+  | { page: number }
+  /** Sheets by their names, each at about its offset at 100%. */
+  | { sheet: string; offsets: ReadonlyMap<string, { x: number; y: number }> };
 
 export type OfficeEvents = {
   /** The first of it can be seen. */
@@ -257,7 +259,22 @@ async function showExcel(session: Session): Promise<Shown | null> {
     workbook.destroy();
     return null;
   }
+  const left =
+    session.position && "sheet" in session.position ? session.position : null;
+  const offsets = new Map(left?.offsets);
   let sheetShown = 0;
+  // From when a sheet is asked for until the component says it is there. It
+  // goes to the sheet's top meanwhile, which is no place the reader chose.
+  let switching = true;
+  function keepOffset() {
+    if (switching) return;
+    const { x, y } = viewer.getViewportOffset();
+    const scale = viewer.getScale();
+    offsets.set(viewer.sheetNames[viewer.sheetIndex]!, {
+      x: x / scale,
+      y: y / scale,
+    });
+  }
   const viewer = XlsxViewer.fromWorkbook(session.host, workbook, {
     comments: false,
     hiddenSheetMode: "skip",
@@ -266,6 +283,15 @@ async function showExcel(session: Session): Promise<Shown | null> {
     onPartFailure: () => session.notice("damaged_part"),
     onSheetChange: (index) => {
       sheetShown = index;
+      switching = false;
+      const offset = offsets.get(viewer.sheetNames[index]!);
+      const scale = viewer.getScale();
+      if (offset)
+        // The place is set at once, but drawn only when its rows are read, for
+        // seconds in a long sheet.
+        void viewer
+          .setViewportOffset({ x: offset.x * scale, y: offset.y * scale })
+          .catch(partError(session));
       void inspectSheet(
         session,
         workbook,
@@ -283,37 +309,42 @@ async function showExcel(session: Session): Promise<Shown | null> {
           name === undefined
             ? viewer.sheetIndex
             : viewer.sheetNames.indexOf(name);
-        if (sheet < 0) return;
+        if (sheet < 0 || workbook.isHidden(sheet)) return;
         void (
           sheet === viewer.sheetIndex
             ? Promise.resolve()
             : viewer.goToSheet(sheet)
         )
-          .then(() => viewer.scrollToCell(`${match[3]}${match[4]}`))
+          .then(() => {
+            // Another may have been asked for meanwhile.
+            if (viewer.sheetIndex === sheet)
+              return viewer.scrollToCell(`${match[3]}${match[4]}`);
+          })
           .catch(partError(session));
       }),
   });
-  const { position } = session;
-  if (
-    position &&
-    "sheet" in position &&
-    position.sheet < viewer.sheetCount &&
-    !workbook.isHidden(position.sheet)
-  )
+  // Wrapped, for the component says a sheet has changed only when the place in
+  // the last one is gone. Its own tabs and list of sheets call this too.
+  const goToSheet = viewer.goToSheet.bind(viewer);
+  viewer.goToSheet = (index) => {
+    keepOffset();
+    switching = true;
+    return goToSheet(index).catch((error: unknown) => {
+      // The sheet shown before stays.
+      switching = false;
+      throw error;
+    });
+  };
+  const sheet = left ? viewer.sheetNames.indexOf(left.sheet) : -1;
+  if (sheet >= 0 && !workbook.isHidden(sheet))
     // Asked for even where it is the sheet already named: that one is still on
     // its way, and until it is there the component has nowhere to scroll to.
-    await viewer.goToSheet(position.sheet).then(() => {
-      // The place is set at once, but drawn only when its rows are read, for
-      // seconds in a long sheet. A document closed meanwhile must not wait.
-      void viewer
-        .setViewportOffset({ x: position.x, y: position.y })
-        .catch(partError(session));
-    }, partError(session));
+    await viewer.goToSheet(sheet).catch(partError(session));
   return {
-    position: () => ({
-      sheet: viewer.sheetIndex,
-      ...viewer.getViewportOffset(),
-    }),
+    position: () => {
+      keepOffset();
+      return { sheet: viewer.sheetNames[viewer.sheetIndex]!, offsets };
+    },
     close: () => {
       viewer.destroy();
       workbook.destroy();

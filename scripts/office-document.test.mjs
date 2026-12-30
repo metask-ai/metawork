@@ -102,6 +102,7 @@ class Office {
   page = 0;
   sheet = 0;
   offset = { x: 0, y: 0 };
+  scale = 1;
   layout = Promise.resolve();
   loading = null;
   /** Whether its place can be read only while it is in the page. */
@@ -128,7 +129,8 @@ class Office {
     const office = this;
     office.log.push("viewer opened");
     // A sheet, the first one too, comes a while after it is asked for, at its
-    // top, and only the last one asked for does. Before it nothing scrolls.
+    // top, and only the last one asked for does. Before it nothing scrolls. It
+    // goes by its name before it is told.
     let asked = 0;
     let arrived = false;
     const showSheet = async (index) => {
@@ -139,6 +141,8 @@ class Office {
       arrived = true;
       office.sheet = index;
       office.offset = { x: 0, y: 0 };
+      await new Promise((resolve) => setImmediate(resolve));
+      if (request !== asked) return;
       options.onSheetChange(index, office.sheets.length);
     };
     const viewer = {
@@ -167,13 +171,24 @@ class Office {
         return office.sheets.map(({ name }) => name);
       },
       goToSheet: showSheet,
+      getScale: () => office.scale,
       getViewportOffset: () => office.offset,
       setViewportOffset: async (offset) => {
         if (arrived) office.offset = offset;
       },
       scrollToCell: async (cell) => office.log.push(`cell ${cell}`),
     };
-    if (this.kind === "xlsx") void showSheet(0);
+    if (this.kind === "xlsx") {
+      office.sheets.forEach(({ name }, index) => {
+        const tab = document.createElement("button");
+        tab.textContent = name;
+        tab.addEventListener("click", () =>
+          viewer.goToSheet(index).catch(options.onError),
+        );
+        host.append(tab);
+      });
+      void showSheet(0);
+    }
     return viewer;
   }
 }
@@ -288,30 +303,72 @@ test("the reader comes back to the place the document still has", async () => {
   ];
   for (const [position, expected] of [
     // The one it opens with, too, which is not there yet when it opens.
-    [
-      { sheet: 0, x: 5, y: 700 },
-      { sheet: 0, x: 5, y: 700 },
-    ],
-    [
-      { sheet: 1, x: 5, y: 700 },
-      { sheet: 1, x: 5, y: 700 },
-    ],
-    [
-      { sheet: 7, x: 5, y: 700 },
-      { sheet: 0, x: 0, y: 0 },
-    ],
+    ["One", ["One", 700]],
+    ["Two", ["Two", 300]],
+    ["Gone", ["One", 700]],
+    ["Away", ["One", 700]],
   ]) {
     office = globalThis.office = new Office();
     office.sheets = sheets;
-    const { opened } = open("xlsx", position);
+    open("xlsx", {
+      sheet: position,
+      offsets: new Map([
+        ["One", { x: 5, y: 700 }],
+        ["Two", { x: 5, y: 300 }],
+      ]),
+    });
     await settle();
-    assert.deepEqual(opened.close(), expected);
+    assert.deepEqual([sheets[office.sheet].name, office.offset.y], expected);
   }
-  office = globalThis.office = new Office();
-  office.sheets = sheets;
-  open("xlsx", { sheet: 2, x: 0, y: 0 });
+});
+
+test("every sheet comes back to its own place", async () => {
+  office.sheets = ["One", "Two", "Lost"].map((name) => ({ name, rows: [] }));
+  office.sheets[2].error = failure(undefined);
+  const { opened } = open("xlsx");
   await settle();
-  assert.equal(office.sheet, 0, "a sheet hidden since is not opened");
+  const press = (name) =>
+    [...office.host.querySelectorAll("button")]
+      .find(({ textContent }) => textContent === name)
+      .click();
+  const at = () => [office.sheets[office.sheet].name, office.offset];
+  office.offset = { x: 40, y: 700 };
+  press("Two");
+  await settle();
+  assert.deepEqual(at(), ["Two", { x: 0, y: 0 }]);
+  office.offset = { x: 0, y: 300 };
+  // The tab of the sheet shown, too, shows it from its top. Pressed again or
+  // left while it is there, it keeps the place it had.
+  for (const name of ["Two", "One"]) {
+    press("Two");
+    await new Promise(setImmediate);
+    assert.equal(office.offset.y, 0);
+    press(name);
+    await settle();
+  }
+  assert.deepEqual(at(), ["One", { x: 40, y: 700 }]);
+  // The zoom is that of every sheet.
+  office.scale = 2;
+  press("Two");
+  await settle();
+  assert.deepEqual(at(), ["Two", { x: 0, y: 600 }]);
+  // A link of the sheet, and another sheet asked for before it is there.
+  office.log.length = 0;
+  office.options.onHyperlinkClick({ kind: "internal", ref: "One!A9" });
+  press("Two");
+  await settle();
+  assert.deepEqual([at(), office.log], [["Two", { x: 0, y: 600 }], []]);
+  // One that does not come leaves the sheet shown, where the reader goes on.
+  press("Lost");
+  await settle();
+  office.offset = { x: 0, y: 800 };
+  assert.deepEqual(opened.close(), {
+    sheet: "Two",
+    offsets: new Map([
+      ["One", { x: 20, y: 350 }],
+      ["Two", { x: 0, y: 400 }],
+    ]),
+  });
 });
 
 test("a document that cannot be shown says why, once", async () => {
@@ -478,11 +535,21 @@ test("a document's own links move within it, and only web addresses leave it", a
   assert.equal(office.page, 6);
 
   office = globalThis.office = new Office();
-  office.sheets = ["One", "It's here"].map((name) => ({ name, rows: [] }));
+  office.sheets = ["One", "It's here", "Away"].map((name) => ({
+    name,
+    rows: [],
+    hidden: name === "Away",
+  }));
   open("xlsx");
   await settle();
   office.log.length = 0;
-  for (const ref of ["$C$3", "'It''s here'!B200:C300", "Gone!A1", "a name"]) {
+  for (const ref of [
+    "$C$3",
+    "'It''s here'!B200:C300",
+    "Gone!A1",
+    "Away!A1",
+    "a name",
+  ]) {
     press({ kind: "internal", ref });
     await settle();
   }
