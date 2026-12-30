@@ -22986,6 +22986,49 @@ test "an edited message still waiting for the working folder is stopped alone, a
     for (task.durable.runs[0..2]) |*entry| try std.testing.expect(task_policy.runProjected(task, &entry.*.?));
 }
 
+test "a message sent without its project instructions goes without them, though the folder answered just before" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 4, .max_sessions = 2 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var files = try InstructionFiles.init();
+    defer files.deinit();
+    try files.write(InstructionFiles.global_path, "Global rule.");
+    try files.write(InstructionFiles.project_path, "Project rule.");
+    var folder: SilentFolder = .{};
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), silent_folder_limits, folder.configure(files.home));
+    defer control.deinit();
+    defer folder.release.set(std.testing.io);
+    try installControlExecution(&control);
+    folder.hold(&control);
+    const task_id = try control.createTask(.{ .workspace_root = files.workspace, .trust = .explicitly_trusted }, try product_control.TestSupport.fixtureModelSelection(&control));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("asked", task_id, .{ .text = "first turn" })).outcome);
+    try folder.waitEntered();
+    folder.now_ms.store(20_000, .release);
+    control.onTurnStartTimer();
+    try waitInstructionQuestion(&control, task_id);
+    const wait = control.turn_start_reads.currentWait(task_id).?;
+    const reader = control.turn_start_reads.find(task_id, wait.identity).?;
+    folder.release.set(std.testing.io);
+    try reader.finished.waitTimeout(std.testing.io, (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } }).toDeadline(std.testing.io));
+    try std.testing.expect(wait.question);
+    try std.testing.expect(control.answerTurnStart(task_id, "asked", wait.revision, .continue_without));
+    const run = try waitTaskCompletedRuns(&control, task_id, 1);
+    const profile = try instructionProfileAt(0, run.id);
+    try std.testing.expect(profile.find("host:user-instructions-project") == null);
+    try std.testing.expect(std.mem.endsWith(u8, profile.sectionText(profile.find("host:user-instructions-global").?), "Global rule."));
+    const notice = control.turnStartProjection(task_id).?;
+    try std.testing.expectEqual(.notice, notice.state);
+    try std.testing.expect(notice.project_reason != null);
+
+    // The choice was for that message: the next one reads the folder again.
+    try std.testing.expectEqual(.accepted, (try control.sendInput("next", task_id, .{ .text = "second turn" })).outcome);
+    const next = try waitTaskCompletedRuns(&control, task_id, 2);
+    try std.testing.expect((try instructionProfileAt(0, next.id)).find("host:user-instructions-project") != null);
+}
+
 test "turn start blocked project keeps global instructions after retry, bypass, second task, and global edit" {
     const Clock = struct {
         now_ms: std.atomic.Value(u64) = .init(10_000),

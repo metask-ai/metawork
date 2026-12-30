@@ -4345,15 +4345,21 @@ pub const Runtime = struct {
                 self.turn_start_reads.markBypass(task_id) catch return false;
             if (self.turn_start_reads.find(task_id, wait.identity)) |job| {
                 if (answer == .continue_without) {
-                    const finished = self.turn_start_reads.retireTakingSources(job);
+                    var finished = self.turn_start_reads.retireTakingSources(job);
                     if (finished.global) |value| {
                         if (wait.global_result) |*old| old.deinit(std.heap.c_allocator);
                         wait.global_result = value;
                         wait.global_unreadable = false;
                     }
-                    if (finished.project) |value| {
-                        if (wait.project_result) |*old| old.deinit(std.heap.c_allocator);
-                        wait.project_result = value;
+                    if (finished.project) |*value| {
+                        if (wait.unreadable_project) {
+                            // Asked about it, the user sends without: one that
+                            // came back since then does not go along.
+                            value.deinit(std.heap.c_allocator);
+                        } else {
+                            if (wait.project_result) |*old| old.deinit(std.heap.c_allocator);
+                            wait.project_result = value.*;
+                        }
                     }
                 } else {
                     self.turn_start_reads.retire(job);
