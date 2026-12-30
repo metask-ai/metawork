@@ -538,8 +538,13 @@ test("General settings owns the automatic diagnostic reporting preference", asyn
   assert.ok(within(items[0]).getByText("模型错误"));
   assert.ok(within(items[1]).getByText("异常退出"));
   assert.ok(within(items[2]).getByText("每份报告都包含"));
+  assert.ok(
+    items[2].textContent.includes(
+      "MetaWork 和 AgentCore 的版本、构建类型、操作系统和处理器架构；登录后还包含你的 Metask 账号。",
+    ),
+  );
   const exclusions = within(diagnostics).getByText(
-    "错误消息原文、对话内容、日志和账号信息都不会随诊断报告发送。",
+    "错误消息原文、对话内容和日志都不会随诊断报告发送。",
   );
   assert.ok(reportContents.nextElementSibling === exclusions);
   await user.click(toggle);
