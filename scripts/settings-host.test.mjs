@@ -316,7 +316,9 @@ function snapshotWith(patch = {}) {
  */
 function AppSettings({ snapshot, held = {} }) {
   const account = useAccountCommands(feedbackWriter);
-  const modelConfiguration = useModelConfiguration(feedbackWriter);
+  const modelConfiguration = useModelConfiguration(feedbackWriter, {
+    current: "1",
+  });
   held.models = modelConfiguration;
   const taskList = useTaskList({
     snapshot,

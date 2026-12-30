@@ -53,7 +53,7 @@ const vite = await createServer({
 const { useModelConfiguration, useReasoningEffort } = await vite.ssrLoadModule(
   "/src/features/models/hooks.ts",
 );
-const { HostProvider } = await vite.ssrLoadModule(
+const { HostProvider, useHostConnection } = await vite.ssrLoadModule(
   "/src/services/react/host.tsx",
 );
 const { useHostCommandPending } = await vite.ssrLoadModule(
@@ -208,7 +208,10 @@ async function renderModels(ctx) {
   const view = await host.start((wrapper) =>
     renderHook(
       () => ({
-        configuration: useModelConfiguration(feedbackWriter),
+        configuration: useModelConfiguration(
+          feedbackWriter,
+          useHostConnection().generation,
+        ),
         effort: useReasoningEffort(),
         configuring: useHostCommandPending("models.configuration"),
         account: useHostCommandPending("account"),
@@ -656,6 +659,79 @@ test("an edit of a user-added model that ends in a newer generation is rejected 
   assert.equal(app.view.result.current.configuring, false);
 });
 
+for (const nextModelId of ["model-a", "model-b"])
+  test(`an edit whose new key empties the view goes on once it is read again${nextModelId === "model-a" ? "" : ", with the model still to change"}`, async (ctx) => {
+    const app = await renderModels(ctx);
+    let saved;
+    await act(async () => {
+      saved = answer(
+        app.view.result.current.configuration.saveCustomModel(
+          { customProviders: [team] },
+          {
+            providerId: team.id,
+            expectedProviderRevision: team.providerRevision,
+            expectedCatalogGeneration: team.catalogGeneration,
+            modelId: "model-a",
+            nextModelId,
+            imageInput: team.models[0].metadata.capabilities.imageInput ?? null,
+            protocol: team.protocol,
+            endpoint: team.normalizedBaseUrl,
+            apiKey: "fixture-key",
+          },
+        ),
+      );
+    });
+    const names = () => app.sent.map((each) => each.name);
+    const accept = (at) =>
+      act(async () =>
+        app.sent[at].reply.resolve({ accepted: true, errorCode: "none" }),
+      );
+    /** The view the connection reads next, in the order it raises it. */
+    const read = async (at, securityEpoch, source) => {
+      await act(async () => {
+        snapshotWriter.accept({
+          securityEpoch,
+          models: { customProviders: [source] },
+        });
+        app.refreshes[at].resolve();
+      });
+      await app.raise("onReady", true);
+    };
+    assert.deepEqual(names(), ["replaceCustomProviderCredential"]);
+    // The Host never saw this key: the security epoch moves, and nothing is
+    // ready until a view of the new one is read. The connection is the same.
+    await app.raise("onReady", false);
+    await app.raise("onSecurityInvalidated", "2", "1");
+    snapshotWriter.clear();
+    await accept(0);
+    assert.equal(app.refreshes.length, 1);
+    assert.equal(await settledYet(saved), false);
+    const keyed = { ...team, providerRevision: "8" };
+    await read(0, "2", keyed);
+    const steps = ["api_key"];
+    if (nextModelId !== "model-a") {
+      assert.deepEqual(names(), [
+        "replaceCustomProviderCredential",
+        "replaceCustomModel",
+      ]);
+      await accept(1);
+      await read(1, "2", {
+        ...keyed,
+        providerRevision: "9",
+        catalogGeneration: "14",
+        models: [{ ...team.models[0], id: nextModelId }],
+      });
+      steps.push("model_id");
+    }
+    // The edit as a whole reads the view once more before it answers.
+    await act(async () => app.refreshes.at(-1).resolve());
+    const { value } = await saved;
+    assert.equal(value?.accepted, true);
+    assert.equal(value.reviewRequired, false);
+    assert.deepEqual(value.applied, steps);
+    assert.equal(app.sent.length, steps.length);
+  });
+
 for (const during of ["its command", "the view read after it"])
   test(`an edit of a user-added model sends nothing more once a newer generation began during ${during}`, async (ctx) => {
     const app = await renderModels(ctx);
@@ -789,7 +865,10 @@ const team = {
  * what the view itself does with it.
  */
 function UnkeyedModelSettings({ models }) {
-  const configuration = useModelConfiguration(feedbackWriter);
+  const configuration = useModelConfiguration(
+    feedbackWriter,
+    useHostConnection().generation,
+  );
   const busy = useHostCommandPending("models.configuration");
   return createElement(SettingsPage, {
     modelContext: "one form",
@@ -989,7 +1068,10 @@ async function quickModel(ctx) {
   function QuickHarness({ models }) {
     return createElement(QuickModelDialog, {
       models,
-      configuration: useModelConfiguration(feedbackWriter),
+      configuration: useModelConfiguration(
+        feedbackWriter,
+        useHostConnection().generation,
+      ),
       returnFocus: { current: null },
       onClose: () => {
         closed++;
