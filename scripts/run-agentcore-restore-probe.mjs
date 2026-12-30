@@ -158,6 +158,8 @@ pub fn build(b: *std.Build) void {
         .name = "metawork-agentcore-restore-probe",
         .root_module = consumer,
     });
+    // See useBundledUbsan in build_support/agentcore_bundle.zig.
+    if (target.result.os.tag == .windows) executable.bundle_ubsan_rt = false;
     const run = b.addRunArtifact(executable);
     run.setEnvironmentVariable("RG_BIN", b.pathFromRoot("bundle/${bundle.manifest.runtime_assets[0].path}"));
     run.setEnvironmentVariable("METAWORK_RESTORE_PROBE_URL", "${baseUrl}");

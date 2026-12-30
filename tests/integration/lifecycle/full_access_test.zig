@@ -23,9 +23,11 @@
 //! 7. The sessions shared with MetaCodes are closed to Write, in a directory
 //!    named with parentheses too, and the write lands without those rules.
 //! 8. An answer remembered for a write holds for that Task, that file and that
-//!    tool, through a mode change and a restart.
+//!    tool, through a mode change and a restart. In `manual` mode a write or an
+//!    edit in the Workspace needs none.
 //! 9. A fork Skill keeps the mode it started in; the Run around it goes on in
-//!    the one it was switched to.
+//!    the one it was switched to. It is told it works for MetaWork, and the
+//!    user's own instructions.
 //! 10. A call that names an argument twice runs nothing and asks nobody.
 //! 11. Stop also stops the commands its Run left in the background, before the
 //!     Run shows as stopped, and leaves those of an earlier Run.
@@ -1108,11 +1110,20 @@ test "a write allowed for the session is allowed for that file and that tool alo
     defer rig.deinit();
     const other = try std.fs.path.join(allocator, &.{ rig.root, "elsewhere", "other.txt" });
     defer allocator.free(other);
+    const inside = try std.fs.path.join(allocator, &.{ rig.workspace, "inside.txt" });
+    defer allocator.free(inside);
     const task_id = try rig.control.createTask(.{
         .workspace_root = rig.workspace,
         .trust = .explicitly_trusted,
         .approval_mode = .manual,
     }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+
+    // Nobody is asked in the Workspace, before any answer there is to remember.
+    _ = try rig.play(task_id, &.{
+        .write(inside, "made"),
+        .{ .tool = "Edit", .input = .{ .file_path = inside, .old_string = "made", .new_string = "edited" } },
+    }, &.{});
+    try rig.expectFile("workspace/inside.txt", "edited");
 
     _ = try rig.play(task_id, &.{
         .write(rig.other_file, "first"),
@@ -1226,6 +1237,8 @@ test "a fork Skill keeps the mode it started in while the Run around it goes on 
         defer allocator.free(skill);
         try rig.tmp.dir.createDirPath(io, "home/.agents/skills/probe-fork");
         try rig.tmp.dir.writeFile(io, .{ .sub_path = "home/.agents/skills/probe-fork/SKILL.md", .data = skill });
+        try rig.tmp.dir.createDirPath(io, "home/.metawork");
+        try rig.tmp.dir.writeFile(io, .{ .sub_path = "home/.metawork/AGENTS.md", .data = "Keep replies short." });
         try rig.control.refreshSkillCatalog();
         const task_id = try rig.control.createTask(.{
             .workspace_root = rig.workspace,
@@ -1280,6 +1293,12 @@ test "a fork Skill keeps the mode it started in while the Run around it goes on 
         try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(run).?.outcome);
         try rig.expectFile("elsewhere/child.txt", if (tightens) "child" else null);
         try rig.expectFile("elsewhere/parent.txt", if (tightens) null else "parent");
+
+        const prompt = try rig.tmp.dir.readFileAlloc(io, "gate.held", allocator, .limited(1024 * 1024));
+        defer allocator.free(prompt);
+        for ([_][]const u8{ "你是 MetaWork 内执行当前委派任务的子代理。", "Results for the user:" }) |text|
+            try std.testing.expect(std.mem.indexOf(u8, prompt, text) != null);
+        try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, prompt, "\n"), "Keep replies short."));
     }
 }
 

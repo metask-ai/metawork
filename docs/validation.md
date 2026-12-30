@@ -63,8 +63,8 @@ npm test
 | --- | --- | --- |
 | Agent 或 Product 的生命周期、恢复、并发 | `node scripts/run-lifecycle-tests.mjs` | 真实 AgentCore 的行为 |
 | 执行进程、两个进程之间的通信 | `test-execution-link`；内存和常驻成本用 `node scripts/execution-link-acceptance.mjs`，先把 `METAWORK_EXECUTION_LINK_BASELINE_APP_CWD` 指到仓库内、执行进程成为默认之前的自动化 Debug 构建，缺了会直接失败 | 真实的内存压力 |
-| AgentCore 版本 | 三个探针：`run-agentcore-restore-probe.mjs`、`run-agentcore-rewind-probe.mjs`、`run-agentcore-permission-probe.mjs`；`node scripts/run-agentcore-provider-test.mjs`，不带参数和带 `--host` 各跑一次；升级步骤见[集成契约](agentcore-integration.md#14-版本安装与升级) | 远端模型的质量 |
-| 给模型的行为指引、日期、用户指令 | `run-agentcore-provider-test.mjs --host`、`test-instructions-pipeline` | 模型一定照做 |
+| AgentCore 版本 | 完整的 Native 测试；旧版存的对话能不能接着用，跑 `node scripts/run-agentcore-restore-probe.mjs`；升级步骤见[集成契约](agentcore-integration.md#14-版本安装与升级) | 远端模型的质量 |
+| 给模型的行为指引、日期、用户指令 | `test-instructions-pipeline`；子代理的加 `test-full-access` | 模型一定照做 |
 | 共享会话 | `test-shared-session`、`test-shared-restore`、`test-saved-checkpoint` | MetaCodes 当前版本的行为 |
 | 历史库和检查点 | `test-app-history`、`test-product-history-schema`、`test-product-task-persistence`、`test-lifecycle` | 真实的磁盘故障 |
 | 保存的格式、旧数据升级 | `test-stored-formats`、`test-config-recovery` | 用户的真实文件、安装包升级 |
@@ -123,9 +123,9 @@ npm test
 | 界面内部 | typecheck 和相关的 Node 测试 |
 | 接口 | 两边的测试、共用的样例和类型检查 |
 | 单个后台模块 | 它自己的测试；共用的模块或依赖关系变了，加完整的 Native 测试 |
-| 谁能引用谁、清单、测试接线、包的校验 | 对应的守卫，并且确认它真的会拦住违规；再在当前平台构建或跑一次能碰到它的探针 |
+| 谁能引用谁、清单、测试接线、包的校验 | 对应的守卫，并且确认它真的会拦住违规；再在当前平台构建，或跑一次能碰到它的测试 |
 | 生命周期、异步、平台能力 | 对应的生命周期测试或桌面链路；两个平台表现不同的分别验证 |
-| AgentCore 的包、接口或调用方式 | 用新装的包跑探针和受影响平台的桌面链路 |
+| AgentCore 的包、接口或调用方式 | 用新装的包跑完整的 Native 测试、恢复脚本和受影响平台的桌面链路 |
 | 更新 AgentCore，或改打包 | 再在没有外部 `rg` 帮忙的环境里，用安装包真的跑一次 Glob 和 Grep，否则会掩盖漏包 |
 | 签名、公证、安装 | 对应平台的分发入口和真实的安装包 |
 
@@ -228,7 +228,7 @@ npm test
 
 - Windows ARM64、Intel Mac：没在真机上验收过。
 - macOS 13：应用声明支持的最低系统，没有真机验收。
-- 权限探针和完整桌面验收：macOS 当前版本没确认；Windows ARM64 真机没跑过。
+- 完整桌面验收：macOS 当前版本没确认；Windows ARM64 真机没跑过。
 - Windows 11、混合缩放的多显示器、触摸和手写笔：窗口拖动、缩放和窗口按钮没试过。
 - macOS 应用内更新：没试过 Intel 芯片、取消下载、有任务在跑时重启，以及更新和正式版身份迁移发生在同一次启动。
 - Linux：没有开始。

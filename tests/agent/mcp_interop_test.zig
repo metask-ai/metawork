@@ -6556,7 +6556,13 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     try std.testing.expectEqual(.image, attachments[0].kind);
     // Both calls are handed a path in a sensitive place, so only a remembered
     // answer lets the later Runs go without a card.
-    try std.testing.expectEqual(@as(usize, if (manual) 1 else 0), try executeTaskSwitchRun(&control, task_id, .{ .multimodal = .{ .text = "Call the selected echo tool. Echo the SSH key path. ORIGINAL_TASK_CONTEXT", .attachment_ids = &.{attachments[0].id} } }, .allow_session));
+    // The message names a Skill beside its picture, which Core takes only as a
+    // block of the Host's.
+    try std.testing.expectEqual(@as(usize, if (manual) 1 else 0), try executeTaskSwitchRun(&control, task_id, .{ .multimodal = .{
+        .text = "Call the selected echo tool. Echo the SSH key path. ORIGINAL_TASK_CONTEXT",
+        .attachment_ids = &.{attachments[0].id},
+        .skill = .{ .skill_id = retained.skill_id, .catalog_revision = pinned.revision, .selection_revision = pinned.selection_revision.? },
+    } }, .allow_session));
     try std.testing.expectEqual(@as(usize, if (manual) 1 else 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Deny this echo tool. Echo the SSH key path." }, .deny_session));
     try std.testing.expectEqual(@as(usize, if (manual) 1 else 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Write the permission boundary file." }, .allow_once));
     const original_file = try tmp.dir.statFile(std.testing.io, "permission-boundary.txt", .{});
@@ -6737,6 +6743,7 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     defer std.testing.allocator.free(trace_source);
     const trace_target = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, trace_b, std.testing.allocator, .limited(4 * 1024 * 1024));
     defer std.testing.allocator.free(trace_target);
+    try std.testing.expect(std.mem.indexOf(u8, trace_source, "# Selected Skill\\nFor this message the user explicitly selected the Skill \\\"retained\\\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, trace_target, "ORIGINAL_TASK_CONTEXT") != null);
     try std.testing.expect(std.mem.indexOf(u8, trace_target, task_switch_png_base64) != null);
     try std.testing.expect(std.mem.indexOf(u8, trace_target, "\"credentialMatched\":true") != null);

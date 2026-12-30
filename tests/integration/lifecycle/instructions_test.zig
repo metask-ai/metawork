@@ -13,6 +13,7 @@ const options = @import("instructions_options");
 const allocator = std.testing.allocator;
 const io = std.testing.io;
 const sep = std.fs.path.sep_str;
+const windows = @import("builtin").os.tag == .windows;
 
 const Provider = struct {
     child: std.process.Child,
@@ -354,7 +355,9 @@ const Rig = struct {
             }
             if (std.mem.indexOf(u8, parsed.value.user, text) == null) continue;
             if (found) |*previous| previous.deinit();
-            found = .{ .system = try allocator.dupe(u8, parsed.value.system) };
+            const system = try allocator.dupe(u8, parsed.value.system);
+            errdefer allocator.free(system);
+            found = .{ .system = system, .user = try allocator.dupe(u8, parsed.value.user) };
         }
         return found orelse error.RequestNotFound;
     }
@@ -391,9 +394,12 @@ const Rig = struct {
 
 const Request = struct {
     system: []u8,
+    /// The latest user message, with what AgentCore puts before its text.
+    user: []u8,
 
     fn deinit(self: *Request) void {
         allocator.free(self.system);
+        allocator.free(self.user);
     }
 
     fn has(self: Request, needle: []const u8) bool {
@@ -402,6 +408,27 @@ const Request = struct {
 
     fn endsWith(self: Request, suffix: []const u8) bool {
         return std.mem.endsWith(u8, std.mem.trimEnd(u8, self.system, " \t\r\n"), suffix);
+    }
+
+    /// What MetaWork itself tells the model, each right behind the rules of
+    /// AgentCore it narrows, and the date of the Run.
+    fn expectBase(self: Request) !void {
+        try std.testing.expect(self.has("你是 MetaWork 内的 AI 助手。"));
+        try std.testing.expectEqual(windows, self.has("Windows network downloads:"));
+        var after: usize = 0;
+        for ([_][]const u8{
+            "# Using your tools",
+            if (windows) "Windows network downloads:" else "",
+            "Results for the user:",
+            "# Output efficiency",
+            "Process updates may be folded.",
+            "Before your first tool call, write one short update",
+        }) |text| {
+            errdefer std.debug.print("missing or out of order: {s}\n", .{text});
+            after = std.mem.indexOfPos(u8, self.system, after, text) orelse return error.PromptOutOfOrder;
+        }
+        try std.testing.expectEqual(1, std.mem.count(u8, self.user, "# currentDate\nToday's date is "));
+        try std.testing.expect(!self.has("# currentDate"));
     }
 };
 
@@ -455,6 +482,7 @@ test "the user's instruction files reach the Provider last, change between turns
 
     var first = try rig.run(task_id, "Instruction turn one.");
     defer first.deinit();
+    try first.expectBase();
     try std.testing.expect(first.has("Settings → Global instructions"));
     try std.testing.expect(first.has("# User instructions: global\n"));
     try std.testing.expect(first.has(global_source));
@@ -497,6 +525,7 @@ test "the user's instruction files reach the Provider last, change between turns
     try rig.restore(task_id);
     var fourth = try rig.run(task_id, "Instruction turn four.");
     defer fourth.deinit();
+    try fourth.expectBase();
     try std.testing.expect(fourth.has("Settings → Global instructions"));
     try std.testing.expect(fourth.endsWith("GLOBAL-TWO Keep replies short."));
     try std.testing.expect(!fourth.has("# User instructions: project"));
