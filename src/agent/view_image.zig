@@ -188,10 +188,12 @@ pub fn inspect(arena: std.mem.Allocator, input: Input, raw: []const u8, cancella
     if (reply.ending() == .output_limit and text.len == 0) return .{ .failed = .output_limit };
     var end = @min(text.len, 32 * 1024);
     while (end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
+    // A filter, a refusal or a stop sequence breaks a description off as the
+    // budget does.
     return .{ .described = .{
         .description = text[0..end],
         .model = input.target.model,
-        .truncated = reply.ending() == .output_limit or end < text.len,
+        .truncated = reply.ending() != .finished or end < text.len,
     } };
 }
 

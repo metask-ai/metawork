@@ -2551,6 +2551,30 @@ test "ViewImage sends again while the gateway refuses for concurrency and no oth
     }
 }
 
+test "ViewImage marks a description its model broke off, and one broken off before any text fails" {
+    for ([_]struct { protocol: agent.Protocol, start: []const u8, stop: []const u8 }{
+        .{ .protocol = .openai_chat_completions, .start = "data: {\"choices\":[{\"delta\":{\"content\":\"A tr\"}}],\"usage\":{\"prompt_tokens\":81,\"completion_tokens\":3}}\n\n", .stop = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n" },
+        .{ .protocol = .anthropic_messages, .start = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"A tr\"}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":81,\"output_tokens\":3}}\n\n", .stop = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n" },
+        .{ .protocol = .anthropic_messages, .start = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"A tr\"}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":81,\"output_tokens\":3}}\n\n", .stop = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"stop_sequence\"}}\n\n" },
+    }) |case| {
+        for ([_]bool{ true, false }) |has_text| {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const body = try std.mem.concat(arena.allocator(), u8, &.{ if (has_text) case.start else "", case.stop });
+            var fixture: VisionBudgetFixture = .{ .body = body };
+            const input = fixture.input(case.protocol, "https://fixture.example.test/v1/vision");
+            var usage: agent.view_image.Usage = .{};
+            var cancellation: agent.CompletionCancellation = .init(input.transport);
+            const outcome = agent.view_image.inspect(arena.allocator(), input, "{\"path\":\"a\"}", &cancellation, &usage, vision_memory.memory());
+            if (has_text) {
+                try std.testing.expectEqualStrings("A tr", outcome.described.description);
+                try std.testing.expect(outcome.described.truncated);
+                try std.testing.expectEqual(agent.view_image.Usage{ .input_tokens = 81, .output_tokens = 3 }, usage);
+            } else try std.testing.expectEqual(.malformed_response, std.meta.activeTag(outcome.completion_failed));
+        }
+    }
+}
+
 test "ViewImage clips descriptions at a UTF-8 boundary within 32 KiB" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
