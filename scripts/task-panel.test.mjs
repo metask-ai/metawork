@@ -15671,19 +15671,23 @@ test("App keeps plugin tools in primary navigation and restores the task sidebar
   assert.equal(
     entries.length,
     snapshot.capabilities.scheduledTaskPersistenceHealth === "unavailable"
-      ? 3
-      : 4,
+      ? 2
+      : 3,
   );
   for (const entry of entries) {
     assert.ok(entry.getAttribute("aria-label"));
     assert.ok(entry.querySelector("svg"));
     assert.equal(entry.textContent, "");
   }
-  const knowledge = within(navigation).getByRole("button", {
-    name: "Knowledge Spaces",
-  });
-  fireEvent.click(knowledge);
-  assert.equal(knowledge.getAttribute("aria-current"), "page");
+  assert.ok(
+    !within(navigation).queryByRole("button", { name: "Knowledge Spaces" }),
+  );
+
+  // Exercise the page layout even while its navigation entry is hidden.
+  const { navigationWriter } = await vite.ssrLoadModule(
+    "/src/stores/navigation-writer.ts",
+  );
+  act(() => navigationWriter.setRoute("knowledge"));
   assert.ok(
     document.querySelector(".titlebar-task-panel-toggle") === null,
     "a page without a side panel has no toggle",

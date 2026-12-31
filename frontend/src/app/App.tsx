@@ -1253,7 +1253,6 @@ function AppContent() {
             )}
             {(
               [
-                ["knowledge", "knowledge.title", "book"],
                 ["skills", "plugins.title", "skills"],
                 ["scheduled-tasks", "scheduled.title", "scheduled-tasks"],
               ] as const
