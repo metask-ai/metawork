@@ -1928,11 +1928,14 @@ pub const Runtime = struct {
         for (self.tasks) |entry| if (entry) |task| switch (office_request.verdict(task, component) orelse continue) {
             .answer => |outcome| {
                 const call = task.office_request.?.call;
-                settled.undelivered = true;
+                var delivered = false;
+                defer if (!delivered) {
+                    settled.undelivered = true;
+                };
                 var access = task.runtime.acquireAccess() catch continue;
                 defer access.deinit();
                 access.answerPythonRuntime(call.run_id, call.request_id, outcome) catch continue;
-                settled.undelivered = false;
+                delivered = true;
                 settled.changed = office_request.observe(task, null) or settled.changed;
             },
             .wait => |state| settled.changed = office_request.setState(task, state) or settled.changed,

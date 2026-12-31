@@ -1839,7 +1839,7 @@ test "an inserted message drops each step asked about before the model saw it, a
     }
 }
 
-test "a LoadPythonRuntime answer that did not reach the Session is given again, and the Run goes on" {
+test "a LoadPythonRuntime answer that did not reach its Session is given again, though another one arrived after it" {
     const Office = struct {
         var context: u8 = 0;
         fn read(_: std.Io, _: std.mem.Allocator, _: std.Io.File, _: lifecycle.read_office.Arguments, _: [32]u8, _: *const std.atomic.Value(bool)) lifecycle.read_office.Outcome {
@@ -1856,11 +1856,21 @@ test "a LoadPythonRuntime answer that did not reach the Session is given again, 
         const Command = @typeInfo(@typeInfo(@FieldType(Jobs, "run_fn")).pointer.child).@"fn".params[1].type.?;
         const Generation = @typeInfo(@typeInfo(@FieldType(Jobs, "interpreter_fn")).pointer.child).@"fn".params[1].type.?;
     };
+    // The wakes Control asks for itself, on the thread that runs its passes.
+    const Own = struct {
+        main: std.Thread.Id,
+        count: usize = 0,
+        fn wake(context: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (std.Thread.getCurrentId() == self.main) self.count += 1;
+            return true;
+        }
+    };
     fake_core.reset();
     fake_core.input_enabled = true;
-    fake_core.setNextPlan(.python_then_complete);
-    var wakes: ControlWakes = .{};
-    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1, .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady } });
+    var own: Own = .{ .main = std.Thread.getCurrentId() };
+    var wakes: ControlWakes = .{ .also = .{ .context = &own, .wake = Own.wake } };
+    const runtime = try createTestComposition(.{ .worker_count = 2, .queue_capacity = 2, .max_sessions = 2, .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady } });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
@@ -1868,39 +1878,46 @@ test "a LoadPythonRuntime answer that did not reach the Session is given again, 
     var configuration = productControlConfiguration();
     configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
     configuration.file_readers = .{ .transport = undefined, .decoder = .{ .decode_fn = product_control.TestSupport.attachment_images.decode }, .open_file = Office.open, .office_reader = Office.read };
-    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1 }, configuration);
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 2, .queue_capacity = 2, .max_tasks = 2 }, configuration);
     defer control.deinit();
     try installControlExecution(&control);
     // Its state is not known yet: the call waits.
     control.attachOfficeComponentJobs(.{ .context = &Office.context, .run_fn = Office.command, .interpreter_fn = Office.interpreter });
-    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
-    const run_id = try runPreparedTask(&control, task_id, .{ .text = "Write a report" });
-    const task = control.testTask(task_id).?;
+    var tasks: [2]*product_task.testing.state_module.Task = undefined;
     var wait = wakes.begin();
-    while (true) : (try wait.next()) {
-        try control.drainAgentEvents();
-        if (task.office_request) |request| if (request.state == .working) break;
+    for (&tasks) |*task| {
+        fake_core.setNextPlan(.python_then_complete);
+        const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+        _ = try runPreparedTask(&control, task_id, .{ .text = "Write a report" });
+        task.* = control.testTask(task_id).?;
+        while (true) : (try wait.next()) {
+            try control.drainAgentEvents();
+            if (task.*.office_request) |request| if (request.state == .working) break;
+        }
     }
-    // Nothing can install it any more, and there is no memory to say so.
+    // Nothing can install it any more, and there is no memory to tell the
+    // first Task's call so; the second one's is told.
     control.attachOfficeComponentJobs(null);
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     const kept = runtime.allocator;
-    runtime.allocator = failing.allocator();
+    var failing: OneFailure = .{ .backing = kept, .main = own.main, .armed = .init(true) };
     wait = wakes.begin();
+    own.count = 0;
+    runtime.allocator = failing.allocator();
     control.syncLifecycle();
     runtime.allocator = kept;
-    try std.testing.expect(failing.has_induced_failure);
-    try std.testing.expect(task.office_request != null);
-    // Control wakes itself for it, and finds the call still waiting.
+    try std.testing.expect(tasks[0].office_request != null);
+    try std.testing.expect(tasks[1].office_request == null);
+    // Control wakes itself for the first, and finds it still waiting.
+    try std.testing.expect(own.count != 0);
     while (true) {
         try wait.next();
         try control.drainAgentEvents();
-        if (task_state.productTerminalFacts(task_state.findRun(task.durable.runs, run_id).?)) |terminal| {
+        for (tasks) |task| {
+            const terminal = task_state.productTerminalFacts(&task.durable.runs[0].?) orelse break;
             try std.testing.expectEqual(.completed, terminal.outcome);
-            break;
-        }
+        } else break;
     }
-    try std.testing.expect(task.office_request == null);
+    try std.testing.expect(tasks[0].office_request == null);
 }
 
 test "stopping on one request of a batch stops the Run, though Core goes on to ask about the next" {
