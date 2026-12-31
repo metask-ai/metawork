@@ -47,18 +47,53 @@ test("renders common Markdown and GFM without raw HTML", () => {
   assert.doesNotMatch(markup, /<script>/);
 });
 
-test("drops unsafe link protocols", () => {
+test("a checklist item does not take the class of a Task list row", () => {
+  for (const props of [{}, { textResourcesOnly: true }]) {
+    const markup = renderToStaticMarkup(
+      createElement(Markdown, props, "- [x] done\n- [ ] open"),
+    );
+    assert.equal((markup.match(/type="checkbox"/g) ?? []).length, 2);
+    assert.doesNotMatch(markup, /task-list-item/);
+  }
+});
+
+test("<br> breaks the line, in a table cell too, and other tags are not shown", async () => {
+  await rendersAs([
+    ["一<br>二<BR />三", "一<br/>\n二<br/>\n三"],
+    ["<b>粗</b><hr>一", "粗一"],
+  ]);
+  const table = "| a |\n| --- |\n| 一<br>二 |";
+  for (const html of [
+    shownHtml(table),
+    await renderMarkdownForClipboard(table),
+  ])
+    assert.match(html, /<td>一<br\/>\n二<\/td>/);
+});
+
+test("a single newline starts a line only where asked for, and in what is copied", async () => {
+  const source = "时间：周一\n地点：三楼  \n人员：全体";
+  const lines = "<p>时间：周一<br/>\n地点：三楼<br/>\n人员：全体</p>";
+  assert.equal(shownHtml(source, { typedLines: true }), lines);
+  assert.equal(await renderMarkdownForClipboard(source), lines);
+  assert.equal(
+    shownHtml(source),
+    "<p>时间：周一\n地点：三楼<br/>\n人员：全体</p>",
+  );
+});
+
+test("drops unsafe link protocols and anchors, which nothing scrolls to", () => {
   const markup = renderToStaticMarkup(
     createElement(
       Markdown,
       { webLink },
-      '[safe](/docs) [scheme-relative](//example.com) [unsafe](javascript:alert("x"))',
+      '[safe](/docs) [scheme-relative](//example.com) [unsafe](javascript:alert("x")) note[^1]\n\n[^1]: text',
     ),
   );
 
   assert.match(markup, /href="\/docs"/);
   assert.doesNotMatch(markup, /href="\/\//);
   assert.doesNotMatch(markup, /javascript:/);
+  assert.doesNotMatch(markup, /href="#/);
 });
 
 test("clipboard Markdown is semantic, inert HTML without product UI", async () => {
@@ -110,8 +145,10 @@ test("clipboard Markdown is semantic, inert HTML without product UI", async () =
 });
 
 // The document as it is shown, without the elements that only the app needs.
-function shownHtml(source) {
-  return renderToStaticMarkup(createElement(Markdown, { webLink }, source))
+function shownHtml(source, props) {
+  return renderToStaticMarkup(
+    createElement(Markdown, { webLink, ...props }, source),
+  )
     .replace(/^<div class="ai-markdown">|<\/div>$/g, "")
     .replace(/<span class="ai-markdown-web-link">(.*?<\/a>)<\/span>/g, "$1");
 }
