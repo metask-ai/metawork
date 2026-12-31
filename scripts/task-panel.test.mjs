@@ -15638,8 +15638,23 @@ test("App keeps plugin tools in primary navigation and restores the task sidebar
   assert.equal(
     within(navigation).getAllByRole("button").length,
     snapshot.capabilities.scheduledTaskPersistenceHealth === "unavailable"
-      ? 2
-      : 3,
+      ? 3
+      : 4,
+  );
+  const knowledge = within(navigation).getByRole("button", {
+    name: "Knowledge Spaces",
+  });
+  fireEvent.click(knowledge);
+  assert.equal(knowledge.getAttribute("aria-current"), "page");
+  assert.ok(
+    document.querySelector(".titlebar-task-panel-toggle") === null,
+    "a page without a side panel has no toggle",
+  );
+  assert.ok(screen.getByRole("navigation", { name: "Knowledge navigation" }));
+  assert.equal(screen.queryByRole("button", { name: /First task/ }), null);
+  assert.equal(
+    screen.getByRole("button", { name: "Toggle task sidebar" }).disabled,
+    true,
   );
   assert.equal(workbench.textContent, "Workbench");
   assert.equal(

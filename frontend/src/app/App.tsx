@@ -120,6 +120,7 @@ import { AddProjectNotice } from "../features/workspaces/AddProjectNotice.tsx";
 import { ProjectHeading } from "../features/workspaces/ProjectHeading.tsx";
 import { TaskWorkspaceDirectory } from "../features/workspaces/TaskWorkspaceDirectory.tsx";
 import { useWorkspaceChoices } from "../features/workspaces/hooks.ts";
+import { Knowledge } from "../features/knowledge/Knowledge.tsx";
 import { ScheduledTasks } from "../features/scheduled-tasks/ScheduledTasks.tsx";
 import { TaskInformation } from "../features/tasks/TaskInformation.tsx";
 import { RunOutputs } from "../features/tasks/RunOutputs.tsx";
@@ -1133,13 +1134,15 @@ function AppContent() {
       taskTitle={
         settingsOpen
           ? t("settings.title")
-          : route === "skills"
-            ? t("plugins.title")
-            : route === "mcp"
+          : route === "knowledge"
+            ? t("knowledge.title")
+            : route === "skills"
               ? t("plugins.title")
-              : route === "scheduled-tasks"
-                ? t("scheduled.title")
-                : activeTaskTitle
+              : route === "mcp"
+                ? t("plugins.title")
+                : route === "scheduled-tasks"
+                  ? t("scheduled.title")
+                  : activeTaskTitle
       }
       contextVisible={
         !settingsOpen &&
@@ -1250,6 +1253,7 @@ function AppContent() {
             )}
             {(
               [
+                ["knowledge", "knowledge.title", "book"],
                 ["skills", "plugins.title", "skills"],
                 ["scheduled-tasks", "scheduled.title", "scheduled-tasks"],
               ] as const
@@ -1319,7 +1323,10 @@ function AppContent() {
       )}
       leftPanelKind={inboxOpen ? "conversations" : "tasks"}
       left={
-        route === "skills" || route === "mcp" || route === "scheduled-tasks"
+        route === "knowledge" ||
+        route === "skills" ||
+        route === "mcp" ||
+        route === "scheduled-tasks"
           ? null
           : (dismissDrawer) => (
               <div className="sidebar-primary">
@@ -1437,14 +1444,18 @@ function AppContent() {
             )
       }
       rightPanelOpen={
-        taskPanel.open && !settingsOpen && !inboxOpen && !failedTask
+        taskPanel.open &&
+        !settingsOpen &&
+        !inboxOpen &&
+        route !== "knowledge" &&
+        !failedTask
       }
       rightPanelToggleRef={taskPanel.toggleRef}
       onTaskStageExposureChange={setTaskStageExposed}
-      onToggleRightPanel={taskPanel.toggle}
+      onToggleRightPanel={route === "knowledge" ? undefined : taskPanel.toggle}
       onDismissRightPanel={taskPanel.dismiss}
       rightPanel={
-        !settingsOpen && !inboxOpen && !failedTask ? (
+        !settingsOpen && !inboxOpen && route !== "knowledge" && !failedTask ? (
           <TaskSidePanel
             panel={taskPanel}
             webLink={markdownWebLink}
@@ -1554,6 +1565,12 @@ function AppContent() {
             onOpenConnectors={() => navigation.openAppPage("mcp")}
           />
         </InboxHandoffProvider>
+      ) : route === "knowledge" ? (
+        <Knowledge
+          key={snapshot.account.accountId}
+          account={snapshot.account}
+          onLogin={account.beginLogin}
+        />
       ) : route === "skills" ? (
         <SkillsManagement
           pluginNavigation={

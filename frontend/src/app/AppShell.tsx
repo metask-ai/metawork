@@ -221,7 +221,7 @@ export function AppShell({
   rightPanel: ReactNode | null;
   rightPanelOpen: boolean;
   onDismissRightPanel: (restoreFocus?: boolean) => void;
-  onToggleRightPanel: (opener: HTMLButtonElement) => void;
+  onToggleRightPanel?: (opener: HTMLButtonElement) => void;
   rightPanelToggleRef?: Ref<HTMLButtonElement>;
   onTaskStageExposureChange?: (exposed: boolean) => void;
   overlay?: ReactNode;
@@ -604,7 +604,7 @@ export function AppShell({
             inert={overlay ? true : undefined}
           >
             <div className="titlebar-context-actions">{titlebarActions}</div>
-            {!showingConversations && (
+            {!showingConversations && onToggleRightPanel && (
               <button
                 type="button"
                 ref={rightPanelToggleRef}

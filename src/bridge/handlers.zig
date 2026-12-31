@@ -407,6 +407,42 @@ pub const InboxPeopleRead = struct {
     requestId: []const u8,
 };
 
+/// The account the user saw when they chose to start.
+pub const KnowledgeStart = struct {
+    accountId: WireText,
+};
+
+/// Every read names the account whose page asks.
+pub const KnowledgeSpacesList = struct {
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
+    /// Asks the service past its own short memory of the last answer.
+    fresh: bool,
+};
+
+pub const KnowledgeMeasuresRead = struct {
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
+};
+
+pub const KnowledgeFilesList = struct {
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
+    spaceId: WireText,
+};
+
+pub const KnowledgeFileRead = struct {
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
+    spaceId: WireText,
+    /// As the list named the file.
+    name: WireText,
+};
+
 /// Either read of the model menu.
 pub const ModelsMenuRead = struct {
     generation: []const u8,

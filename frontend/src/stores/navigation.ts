@@ -2,7 +2,7 @@ import { navigationSource } from "./navigation-writer.ts";
 
 /** The main pages of the window. Settings is an overlay, not a page. */
 export type ShellRoute =
-  "workbench" | "skills" | "mcp" | "scheduled-tasks" | "inbox";
+  "workbench" | "skills" | "mcp" | "scheduled-tasks" | "inbox" | "knowledge";
 
 /** Where settings opens: its title, or one of its sections. */
 export type SettingsFocusTarget = "title" | "account" | "models" | "archived";

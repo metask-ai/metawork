@@ -1,8 +1,9 @@
 //! Application settings the user decides: the display language, whether
 //! automatic error reports go out, whether new Tasks are shared with
-//! MetaCodes, and whether the model setup introduction was handled. The Host
-//! keeps them in `settings.json` (schema 1); the Renderer keeps none of them.
-//! A field that is absent is one the user has not decided.
+//! MetaCodes, whether the model setup introduction was handled, and which
+//! accounts started using knowledge spaces. The Host keeps them in
+//! `settings.json` (schema 1); the Renderer keeps none of them. A field that
+//! is absent is one the user has not decided.
 //!
 //! Automatic error reports and sharing are off whenever the user's choice
 //! cannot be known: when the store is unavailable, and after an undecodable file was
@@ -28,6 +29,43 @@ pub const Values = struct {
     automatic_error_reports: ?bool = null,
     model_setup_introduced: ?bool = null,
     share_new_tasks: ?bool = null,
+    knowledge_accounts: KnowledgeAccounts = .{},
+};
+
+/// The Metask accounts that started using knowledge spaces, the newest last.
+/// The file names an account by a digest. One that `capacity` others came
+/// after is asked again.
+pub const KnowledgeAccounts = struct {
+    digests: [capacity]Digest = undefined,
+    len: usize = 0,
+
+    const capacity = 16;
+    const Digest = [32]u8;
+
+    fn digest(account: []const u8) Digest {
+        var hash: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(account, &hash, .{});
+        return std.fmt.bytesToHex(hash[0..16].*, .lower);
+    }
+
+    fn slice(self: *const KnowledgeAccounts) []const Digest {
+        return self.digests[0..self.len];
+    }
+
+    fn holds(self: *const KnowledgeAccounts, account: []const u8) bool {
+        const wanted = digest(account);
+        for (self.slice()) |held| if (std.mem.eql(u8, &held, &wanted)) return true;
+        return false;
+    }
+
+    fn append(self: *KnowledgeAccounts, value: Digest) void {
+        if (self.len == capacity) {
+            std.mem.copyForwards(Digest, self.digests[0 .. capacity - 1], self.digests[1..]);
+            self.len -= 1;
+        }
+        self.digests[self.len] = value;
+        self.len += 1;
+    }
 };
 
 /// What the Renderer and the feedback coordinator act on.
@@ -47,6 +85,7 @@ const Wire = struct {
     automatic_error_reports: ?bool = null,
     model_setup_introduced: ?bool = null,
     share_new_tasks: ?bool = null,
+    knowledge_accounts: ?[]const KnowledgeAccounts.Digest = null,
 };
 
 pub const CommitError = error{ Unavailable, OutOfMemory } || fs.Error;
@@ -103,6 +142,18 @@ pub const Store = struct {
     pub fn sharesNewTasks(self: *const Store) bool {
         if (self.file == null) return false;
         return self.values.share_new_tasks orelse true;
+    }
+
+    /// Whether `account` started using knowledge spaces.
+    pub fn knowledgeStarted(self: *const Store, account: []const u8) bool {
+        return self.values.knowledge_accounts.holds(account);
+    }
+
+    pub fn startKnowledge(self: *Store, account: []const u8) CommitError!void {
+        if (self.knowledgeStarted(account)) return;
+        var candidate = self.values;
+        candidate.knowledge_accounts.append(KnowledgeAccounts.digest(account));
+        try self.commit(candidate);
     }
 
     /// Writes `candidate`, then adopts it. A write that failed, or that
@@ -188,6 +239,7 @@ pub fn encode(allocator: std.mem.Allocator, values: Values) std.mem.Allocator.Er
         .automatic_error_reports = values.automatic_error_reports,
         .model_setup_introduced = values.model_setup_introduced,
         .share_new_tasks = values.share_new_tasks,
+        .knowledge_accounts = if (values.knowledge_accounts.len == 0) null else values.knowledge_accounts.slice(),
     }, .{ .emit_null_optional_fields = false });
 }
 
@@ -197,7 +249,10 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Values {
     const parsed = try std.json.parseFromSlice(Wire, allocator, bytes, .{ .ignore_unknown_fields = false });
     defer parsed.deinit();
     if (parsed.value.schema != schema) return error.UnsupportedSchema;
+    var knowledge_accounts: KnowledgeAccounts = .{};
+    for (parsed.value.knowledge_accounts orelse &.{}) |account| knowledge_accounts.append(account);
     return .{
+        .knowledge_accounts = knowledge_accounts,
         .display_language = parsed.value.display_language,
         .automatic_error_reports = parsed.value.automatic_error_reports,
         .model_setup_introduced = parsed.value.model_setup_introduced,
@@ -283,6 +338,26 @@ test "settings: decisions survive a reopen and absent fields stay undecided" {
     const bytes = try fixture.tmp.dir.readFileAlloc(testing.io, file_name, testing.allocator, .limited(max_file_bytes));
     defer testing.allocator.free(bytes);
     try testing.expectEqualStrings("{\"schema\":1,\"display_language\":\"zh-CN\",\"automatic_error_reports\":false}", bytes);
+}
+
+test "settings: an account that started knowledge spaces stays started, and no other one has" {
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    {
+        var store = fixture.open();
+        try testing.expect(!store.knowledgeStarted("7"));
+        try store.startKnowledge("7");
+        try store.startKnowledge("7");
+    }
+    var store = fixture.open();
+    try testing.expect(store.knowledgeStarted("7") and !store.knowledgeStarted("8"));
+    try testing.expectEqual(1, store.values.knowledge_accounts.len);
+    for (0..KnowledgeAccounts.capacity) |index| {
+        var name: [8]u8 = undefined;
+        try store.startKnowledge(std.fmt.bufPrint(&name, "other{d}", .{index}) catch unreachable);
+    }
+    try testing.expect(!store.knowledgeStarted("7") and store.knowledgeStarted("other0"));
 }
 
 test "settings: new Tasks are shared until the user says otherwise, and not where that cannot be known" {

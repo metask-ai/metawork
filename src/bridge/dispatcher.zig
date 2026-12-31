@@ -6,6 +6,7 @@ const std = @import("std");
 const log = @import("metawork_log_contract");
 const renderer_errors = @import("renderer_errors.zig");
 const inbox = @import("metawork_product_inbox");
+const knowledge = @import("metawork_product_knowledge");
 const feedback = @import("metawork_product_feedback");
 const drafts = @import("metawork_product_drafts");
 const config_file = @import("config_file");
@@ -27,7 +28,7 @@ const notification_text = @import("notification_text.zig");
 const web_page = @import("web_page.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 39;
+const async_product_handler_count = 43;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -249,6 +250,18 @@ pub const InboxHost = struct {
     /// Lists the members a new conversation can start with.
     list_people_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, inbox.PeopleRequest) bool,
 };
+
+/// Application-owned knowledge service effects. The coordinator answers each
+/// read itself, on the main thread.
+pub const KnowledgeHost = struct {
+    context: *anyopaque,
+    start_fn: *const fn (*anyopaque, account: []const u8) KnowledgeStartOutcome,
+    read_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, u64, account: []const u8, knowledge.Request) bool,
+    /// The Renderer connection ended: answer every pending read now.
+    cancel_fn: *const fn (*anyopaque) void,
+};
+
+pub const KnowledgeStartOutcome = enum { started, account_changed, unavailable };
 
 /// Application-owned feedback effects. The coordinator answers a report
 /// itself, on the main thread, once the upload or the archive finished.
@@ -578,6 +591,7 @@ pub const Dispatcher = struct {
         ratio: ?PendingMenuRead(.ratio) = null,
     } = .{},
     inbox_host: ?InboxHost = null,
+    knowledge_host: ?KnowledgeHost = null,
     feedback_host: ?FeedbackHost = null,
     settings_host: ?SettingsHost = null,
     config_recovery_host: ?ConfigRecoveryHost = null,
@@ -668,6 +682,10 @@ pub const Dispatcher = struct {
         self.inbox_host = host;
     }
 
+    pub fn setKnowledgeHost(self: *Dispatcher, host: ?KnowledgeHost) void {
+        self.knowledge_host = host;
+    }
+
     pub fn setFeedbackHost(self: *Dispatcher, host: ?FeedbackHost) void {
         self.feedback_host = host;
     }
@@ -747,6 +765,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.settings_describe, .function = describeSettings },
             .{ .name = commands.settings_update, .function = updateSettings },
             .{ .name = commands.settings_import_legacy, .function = importLegacySettings },
+            .{ .name = commands.knowledge_start, .function = startKnowledge },
             .{ .name = commands.config_recovery_describe, .function = describeConfigRecovery },
             .{ .name = commands.config_recovery_acknowledge, .function = acknowledgeConfigRecovery },
             .{ .name = commands.identity_legacy_credentials, .function = legacyCredentials },
@@ -932,6 +951,10 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[36] = self.asyncHandler(commands.read_shared_messages, respondSharedMessages, "Shared messages are unavailable");
         self.registered_async_handlers[37] = self.asyncHandler(commands.select_task_model, selectTaskModel, null);
         self.registered_async_handlers[38] = self.asyncHandler(commands.set_task_reasoning_effort, setTaskReasoningEffort, null);
+        self.registered_async_handlers[39] = self.asyncHandler(commands.knowledge_list_spaces, KnowledgeReader(.spaces).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[40] = self.asyncHandler(commands.knowledge_read_measures, KnowledgeReader(.measures).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[41] = self.asyncHandler(commands.knowledge_list_files, KnowledgeReader(.files).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[42] = self.asyncHandler(commands.knowledge_read_file, KnowledgeReader(.file).begin, "Knowledge spaces are unavailable");
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -1006,6 +1029,7 @@ pub const Dispatcher = struct {
         self.settleMenuReads();
         self.settleDialogs();
         if (self.inbox_host) |host| host.cancel_fn(host.context);
+        if (self.knowledge_host) |host| host.cancel_fn(host.context);
         self.cancelFileActionConnection();
         self.cancelPreviewConnection();
         if (self.control) |control| control.cancelSnapshot();
@@ -1249,6 +1273,7 @@ pub const Dispatcher = struct {
         self.closeWebPages();
         self.cancelPreviewConnection();
         if (self.inbox_host) |host| host.cancel_fn(host.context);
+        if (self.knowledge_host) |host| host.cancel_fn(host.context);
         self.settleMenuReads();
         self.settleDialogs();
         self.cancelFileActionConnection();
@@ -1681,6 +1706,52 @@ pub const Dispatcher = struct {
             .since = if (parsed.value.sinceRevision) |since| try handlers.parseWireId(since) else null,
         };
         if (!host.read_conversation_fn(host.context, responder, invocation.request.id, request)) return error.InvalidBridgePayload;
+    }
+
+    fn startKnowledge(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.KnowledgeStart, invocation.request.payload);
+        defer parsed.deinit();
+        const host = self.knowledge_host orelse return error.InvalidBridgePayload;
+        const account = parsed.value.accountId.value;
+        if (account.len == 0) return error.InvalidBridgePayload;
+        return std.fmt.bufPrint(output, "{{\"outcome\":\"{t}\"}}", .{host.start_fn(host.context, account)});
+    }
+
+    fn KnowledgeReader(comptime kind: std.meta.Tag(knowledge.Request)) type {
+        return struct {
+            fn begin(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+                var callback = try self.callbacks.enter();
+                defer callback.deinit();
+                try self.requireManagementAuthority(invocation.source.window_id);
+                var parsed = try handlers.parsePayload(switch (kind) {
+                    .spaces => handlers.KnowledgeSpacesList,
+                    .measures => handlers.KnowledgeMeasuresRead,
+                    .files => handlers.KnowledgeFilesList,
+                    .file => handlers.KnowledgeFileRead,
+                }, invocation.request.payload);
+                defer parsed.deinit();
+                try self.delivery.validateConnection(parsed.value.generation.value, invocation.source.window_id);
+                const request_id = parsed.value.requestId.value;
+                const account = parsed.value.accountId.value;
+                if (request_id == 0 or account.len == 0) return error.InvalidBridgePayload;
+                const request: knowledge.Request = switch (kind) {
+                    .spaces => .{ .spaces = .{ .fresh = parsed.value.fresh } },
+                    .measures => .measures,
+                    .files => .{ .files = knowledge.service.parseId(parsed.value.spaceId.value) orelse return error.InvalidBridgePayload },
+                    .file => file: {
+                        const name = parsed.value.name.value;
+                        if (name.len == 0 or name.len > knowledge.service.Limits.path_bytes) return error.InvalidBridgePayload;
+                        break :file .{ .file = .{ .space = knowledge.service.parseId(parsed.value.spaceId.value) orelse return error.InvalidBridgePayload, .path = name } };
+                    },
+                };
+                const host = self.knowledge_host orelse return error.InvalidBridgePayload;
+                if (!host.read_fn(host.context, responder, invocation.request.id, request_id, account, request)) return error.InvalidBridgePayload;
+            }
+        };
     }
 
     fn beginInboxTask(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
@@ -13867,6 +13938,108 @@ test "a menu read answers its own request once, and a newer one of its kind or a
     try harness.invoke(native, 3, "sixth", dispatcher.productDelivery().connectedGeneration().?, ",\"requestId\":\"13\"");
     try harness.expect(17, "sixth", "\"state\":\"unavailable\"");
     try std.testing.expectEqual(@as(usize, 6), harness.reads);
+}
+
+test "knowledge commands reach Application only from the connection that asks, in the Renderer's exact shape" {
+    const Host = struct {
+        request: ?knowledge.Request = null,
+        request_id: u64 = 0,
+        account: [16]u8 = undefined,
+        account_len: usize = 0,
+        cancels: usize = 0,
+        refusals: usize = 0,
+
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancelTimer(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn start(context: *anyopaque, account: []const u8) KnowledgeStartOutcome {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            @memcpy(self.account[0..account.len], account);
+            self.account_len = account.len;
+            return .started;
+        }
+        fn read(context: *anyopaque, _: native_sdk.bridge.AsyncResponder, _: []const u8, request_id: u64, account: []const u8, request: knowledge.Request) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            std.debug.assert(std.mem.eql(u8, account, "7"));
+            self.request = request;
+            self.request_id = request_id;
+            return true;
+        }
+        fn cancel(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.cancels += 1;
+        }
+        fn receive(context: *anyopaque, _: native_sdk.bridge.Source, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.refusals += 1;
+        }
+        fn invoke(self: *@This(), native: native_sdk.bridge.Dispatcher, source: native_sdk.bridge.Source, command: []const u8, payload: []const u8) !?knowledge.Request {
+            self.request = null;
+            const handler = native.async_registry.find(command).?;
+            try handler.invoke_fn(handler.context, .{ .request = .{ .id = "k", .command = command, .payload = payload }, .source = source }, .{ .context = self, .source = source, .respond_fn = receive });
+            return self.request;
+        }
+    };
+    var harness: Host = .{};
+    // No knowledge command touches Product Control.
+    var dispatcher = try Dispatcher.init(std.testing.allocator, undefined, undefined, undefined, .{
+        .context = &harness,
+        .wake_fn = Host.wake,
+        .emit_fn = Host.emit,
+        .start_timer_fn = Host.timer,
+        .cancel_timer_fn = Host.cancelTimer,
+        .now_fn = Host.now,
+        .on_main_thread_fn = Host.main,
+        .canonicalize_directory_fn = undefined,
+        .window_chrome_connect_fn = undefined,
+        .window_chrome_refresh_fn = undefined,
+        .window_chrome_control_fn = undefined,
+    }, .{}, 3);
+    dispatcher.control = null;
+    defer dispatcher.deinit();
+    dispatcher.setKnowledgeHost(.{ .context = &harness, .start_fn = Host.start, .read_fn = Host.read, .cancel_fn = Host.cancel });
+    const native = dispatcher.register(@import("policy.zig").product(.release));
+    const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+    var output: [4096]u8 = undefined;
+    _ = native.dispatch("{\"id\":\"c\",\"command\":\"" ++ commands.connect ++ "\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &output);
+    try std.testing.expectEqual(1, dispatcher.productDelivery().connectedGeneration().?);
+
+    const started = native.dispatch("{\"id\":\"s\",\"command\":\"" ++ commands.knowledge_start ++ "\",\"payload\":{\"accountId\":\"7\"}}", source, &output);
+    try std.testing.expect(std.mem.indexOf(u8, started, "{\"outcome\":\"started\"}") != null);
+    try std.testing.expectEqualStrings("7", harness.account[0..harness.account_len]);
+
+    const spaces = (try harness.invoke(native, source, commands.knowledge_list_spaces, "{\"generation\":\"1\",\"requestId\":\"5\",\"accountId\":\"7\",\"fresh\":true}")).?;
+    try std.testing.expect(spaces.spaces.fresh);
+    try std.testing.expectEqual(5, harness.request_id);
+    try std.testing.expect((try harness.invoke(native, source, commands.knowledge_read_measures, "{\"generation\":\"1\",\"requestId\":\"6\",\"accountId\":\"7\"}")).? == .measures);
+    const id = "resource_package:0123456789abcdef0123456789abcdef";
+    const files = (try harness.invoke(native, source, commands.knowledge_list_files, "{\"generation\":\"1\",\"requestId\":\"7\",\"accountId\":\"7\",\"spaceId\":\"" ++ id ++ "\"}")).?;
+    try std.testing.expectEqualStrings(id, &files.files);
+    const file = (try harness.invoke(native, source, commands.knowledge_read_file, "{\"generation\":\"1\",\"requestId\":\"8\",\"accountId\":\"7\",\"spaceId\":\"" ++ id ++ "\",\"name\":\"a/one.pdf\"}")).?;
+    try std.testing.expectEqualStrings(id, &file.file.space);
+    try std.testing.expectEqual(0, harness.refusals);
+    // The id goes into an address: nothing else than one passes.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ commands.knowledge_list_files, "{\"generation\":\"1\",\"requestId\":\"8\",\"accountId\":\"7\",\"spaceId\":\"../me/session\"}" },
+        .{ commands.knowledge_read_file, "{\"generation\":\"1\",\"requestId\":\"8\",\"accountId\":\"7\",\"spaceId\":\"" ++ id ++ "\",\"name\":\"\"}" },
+        .{ commands.knowledge_list_spaces, "{\"generation\":\"2\",\"requestId\":\"8\",\"accountId\":\"7\",\"fresh\":false}" },
+        .{ commands.knowledge_read_measures, "{\"generation\":\"1\",\"requestId\":\"0\",\"accountId\":\"7\"}" },
+        .{ commands.knowledge_read_measures, "{\"generation\":\"1\",\"requestId\":\"8\",\"accountId\":\"\"}" },
+        .{ commands.knowledge_read_measures, "{\"generation\":\"1\",\"requestId\":\"8\",\"accountId\":[55]}" },
+    }, 1..) |refused, count| {
+        try std.testing.expectEqual(null, try harness.invoke(native, source, refused[0], refused[1]));
+        try std.testing.expectEqual(count, harness.refusals);
+    }
+    const cancels = harness.cancels;
+    dispatcher.breakConnection();
+    try std.testing.expectEqual(cancels + 1, harness.cancels);
 }
 
 test "Task and project pin Bridge receipts follow the Product owner" {

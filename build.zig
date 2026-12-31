@@ -248,6 +248,10 @@ pub fn build(b: *std.Build) void {
     const run_inbox_tests = b.addRunArtifact(inbox_tests);
     b.step("test-inbox", "Run Product MetaTeam inbox policy tests").dependOn(&run_inbox_tests.step);
     artifacts.tests.step.dependOn(&run_inbox_tests.step);
+    const knowledge_tests = b.addTest(.{ .name = "metawork-knowledge", .root_module = test_modules.product_knowledge });
+    const run_knowledge_tests = b.addRunArtifact(knowledge_tests);
+    b.step("test-knowledge", "Run Product knowledge space tests").dependOn(&run_knowledge_tests.step);
+    artifacts.tests.step.dependOn(&run_knowledge_tests.step);
     if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
         if (b.sysroot) |sysroot| test_modules.app.addFrameworkPath(.{
             .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }),
@@ -1267,6 +1271,9 @@ pub fn build(b: *std.Build) void {
     const inbox_host_step = b.step("test-inbox-host", "Run MetaTeam inbox coordinator, HTTP and Bridge tests");
     inbox_host_step.dependOn(&b.addRunArtifact(app_inbox_tests).step);
     inbox_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-inbox-bridge", .root_module = test_modules.bridge, .filters = &.{"Dispatcher validates authority"} })).step);
+    const knowledge_host_step = b.step("test-knowledge-host", "Run knowledge space coordinator, settings, HTTP and Bridge tests");
+    knowledge_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-knowledge", .root_module = test_modules.app, .filters = &.{"knowledge"} })).step);
+    knowledge_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-knowledge-bridge", .root_module = test_modules.bridge, .filters = &.{"knowledge"} })).step);
     b.step("test-app-history", "Verify Application SQLite history lifecycle").dependOn(&b.addRunArtifact(app_history_tests).step);
     b.step("test-storage-cleanup", "Verify what the start and a Task's deletion remove from the data directory, and what they keep")
         .dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-storage-cleanup", .root_module = test_modules.app, .filters = &.{"storage cleanup"} })).step);
@@ -1775,6 +1782,7 @@ const WiredModules = struct {
     product_feedback: *std.Build.Module,
     product_drafts: *std.Build.Module,
     product_inbox: *std.Build.Module,
+    product_knowledge: *std.Build.Module,
     metawork_storage_sqlite: *std.Build.Module,
     metawork_storage_sql: *std.Build.Module,
     product_control_history_schema: *std.Build.Module,
@@ -2927,6 +2935,11 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    const product_knowledge = b.createModule(.{
+        .root_source_file = b.path("src/product/knowledge.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     const models_contract = b.createModule(.{
         .root_source_file = b.path("src/product/models/contract.zig"),
         .target = target,
@@ -3068,6 +3081,7 @@ fn wireAgentCore(
     product_inbox.addImport("metawork_http_contract", metawork_http_contract);
     // The inbox frames MetaTeam's long connection with the shared SSE codec.
     product_inbox.addImport("metawork_http_sse", metawork_http_sse);
+    product_knowledge.addImport("metawork_log_contract", metawork_log_contract);
     metawork_oauth_loopback_transport.addImport("metawork_select_start", metawork_select_start);
     metawork_oauth_loopback_transport.addImport("metawork_oauth_loopback", metawork_oauth_loopback);
     const metask_transport = b.createModule(.{
@@ -3976,6 +3990,7 @@ fn wireAgentCore(
     product_control_runtime.addImport("metawork_log_contract", metawork_log_contract);
     product_control_runtime.addImport("metawork_product_office_component", office_component);
     product_control_runtime.addImport("metawork_product_inbox", product_inbox);
+    product_control_runtime.addImport("metawork_product_knowledge", product_knowledge);
     product_control_runtime.addImport("metawork_account_contract", account_contract);
     product_control_runtime.addImport("metawork_product_models_contract", models_contract);
     product_control_runtime.addImport("metawork_product_models", models);
@@ -4086,6 +4101,7 @@ fn wireAgentCore(
     bridge.addImport("metawork_product_models_contract", models_contract);
     bridge.addImport("metawork_product_control", product_control);
     bridge.addImport("metawork_product_inbox", product_inbox);
+    bridge.addImport("metawork_product_knowledge", product_knowledge);
     bridge.addImport("metawork_product_feedback", product_feedback);
     bridge.addImport("metawork_product_mcp", product_mcp);
     bridge.addImport("metawork_product_skill", product_skill);
@@ -4260,6 +4276,7 @@ fn wireAgentCore(
         app.addCSourceFile(.{ .file = b.path("src/app/office_component_macos.c") });
     app.addAnonymousImport("office_input_lock", .{ .root_source_file = b.path("build_support/office-python.lock.json") });
     app.addImport("metawork_product_inbox", product_inbox);
+    app.addImport("metawork_product_knowledge", product_knowledge);
     app.addImport("metawork_product_feedback", product_feedback);
     app.addImport("app_output_file", output_file);
     app.addImport("office_reader", office_reader);
@@ -4320,6 +4337,7 @@ fn wireAgentCore(
     root_module.link_libc = bundle.link_libc;
     return .{
         .product_inbox = product_inbox,
+        .product_knowledge = product_knowledge,
         .product_feedback = product_feedback,
         .product_drafts = product_drafts,
         .metawork_storage_sqlite = metawork_storage_sqlite,

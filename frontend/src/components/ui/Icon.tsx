@@ -7,6 +7,7 @@ import {
   ArrowRight,
   ArrowDown,
   ArrowUp,
+  BookOpen,
   Box,
   CalendarDays,
   Check,
@@ -135,6 +136,7 @@ type IconName =
   | "download"
   | "external-link"
   | "globe"
+  | "book"
   | "image"
   | "video"
   | "audio"
@@ -216,6 +218,7 @@ const icons: Record<IconName, LucideIcon> = {
   download: Download,
   "external-link": ExternalLink,
   globe: Globe,
+  book: BookOpen,
   image: Image,
   video: Video,
   audio: AudioLines,

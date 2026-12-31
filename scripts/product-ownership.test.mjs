@@ -362,6 +362,7 @@ const TASK_EXPORTS = [
 const CONTROL_AGGREGATES = {
   office_python: "src/product/office_component.zig",
   inbox: "src/product/inbox.zig",
+  knowledge: "src/product/knowledge.zig",
   workspace: "src/product/workspace/runtime.zig",
   attachments: "src/product/attachment.zig",
   task_runtime: "src/product/task/runtime.zig",

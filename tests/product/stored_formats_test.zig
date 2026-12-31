@@ -33,6 +33,8 @@ test "released settings are kept" {
     try expectKept("settings-1.json", save, &.{});
     // And whether new Tasks are shared.
     try expectKept("settings-share-new-tasks-1.json", save, &.{});
+    // And which accounts started using knowledge spaces.
+    try expectKept("settings-knowledge-accounts-1.json", save, &.{});
 }
 
 test "the released memory switch is kept" {

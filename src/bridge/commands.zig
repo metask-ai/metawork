@@ -28,6 +28,11 @@ pub const inbox_read_task = "metawork.inbox.readTask";
 pub const inbox_open_file = "metawork.inbox.openFile";
 pub const inbox_send = "metawork.inbox.send";
 pub const inbox_list_people = "metawork.inbox.listPeople";
+pub const knowledge_start = "metawork.knowledge.start";
+pub const knowledge_list_spaces = "metawork.knowledge.listSpaces";
+pub const knowledge_read_measures = "metawork.knowledge.readMeasures";
+pub const knowledge_list_files = "metawork.knowledge.listFiles";
+pub const knowledge_read_file = "metawork.knowledge.readFile";
 pub const report_renderer_error = "metawork.renderer.reportError";
 pub const feedback_submit = "metawork.feedback.submit";
 pub const feedback_describe = "metawork.feedback.describe";
@@ -222,6 +227,11 @@ pub const product = [_][]const u8{
     drafts_import_legacy,
     identity_legacy_credentials,
     inbox_list_people,
+    knowledge_start,
+    knowledge_list_spaces,
+    knowledge_read_measures,
+    knowledge_list_files,
+    knowledge_read_file,
     choose_workspace,
     add_project,
     open_workspace,

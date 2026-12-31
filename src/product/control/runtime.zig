@@ -10,6 +10,7 @@ const office_requests = @import("office_requests.zig");
 const scheduled_task_requests = @import("scheduled_task_requests.zig");
 pub const memory_requests = @import("memory_requests.zig");
 const inbox = @import("metawork_product_inbox");
+const knowledge = @import("metawork_product_knowledge");
 const handoff = @import("handoff.zig");
 const history_writer = @import("history_writer.zig");
 const task_driver = @import("task_driver.zig");
@@ -2127,6 +2128,7 @@ pub const Runtime = struct {
     /// thread (memory_requests.zig).
     memory_requests: memory_requests.Mailbox,
     inbox: inbox.Runtime,
+    knowledge: knowledge.Runtime,
     run_clock: task_runtime.RunClock,
     run_trace: task_runtime.RunTrace,
     allocator: std.mem.Allocator,
@@ -2529,6 +2531,7 @@ pub const Runtime = struct {
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
             .inbox = .init(allocator),
+            .knowledge = .init(allocator, configuration.log_sink),
             .executor = executor,
             .approval_executor = approval_executor,
             .mcp_executor = mcp_executor,
@@ -8416,6 +8419,7 @@ pub const Runtime = struct {
         if (self.unattended_wait_timer.enabled) self.unattended_wait_timer.cancel(self.unattended_wait_timer.context);
         self.history_writer.cancelTimer();
         self.inbox.deinit();
+        self.knowledge.deinit();
         if (self.memory_store) |*store| store.deinit();
         self.scheduled_task_requests.deinit();
         self.memory_requests.deinit();
@@ -11227,6 +11231,10 @@ pub const Runtime = struct {
             .http_status = @as(?u16, if (after.reason == null) null else if (cause) |known| known.http_status else null),
             .bytes = after.received,
         });
+    }
+
+    pub fn knowledgeManagement(self: *Runtime) knowledge.Management {
+        return self.knowledge.management(.{ .context = self, .contains_fn = containsKnownCredentialText });
     }
 
     pub fn inboxManagement(self: *Runtime) inbox.Management {
