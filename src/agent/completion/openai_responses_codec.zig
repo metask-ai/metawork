@@ -40,15 +40,20 @@ pub fn encode(
     return encoded;
 }
 
-/// The event that ends the stream carries the whole response. The text, the
-/// usage and how it ended are read there, not put together from the deltas
-/// before it. `storage` is `codec.Events`'.
+/// The event that ends the stream says how the response ended and what it
+/// used, and lists its items. Some providers list none there: the items each
+/// sent whole as it was done then stand for them. Neither is put together from
+/// deltas. `storage` is `codec.Events`'.
 pub fn decode(allocator: std.mem.Allocator, body: []const u8, storage: []u8) codec.Error!types.Result {
     var events: codec.Events = undefined;
     events.init(allocator, body, storage);
     defer events.deinit();
     var result: ?types.Result = null;
     errdefer if (result) |*value| value.deinit();
+    var done: Items = .{};
+    defer done.text.deinit(allocator);
+    // Counts only when the end lists no items.
+    var done_reading: codec.Error!void = {};
     while (try events.next()) |event| {
         const kind = try codec.string(codec.present(event, "type") orelse continue);
         const prefix = "response.";
@@ -56,17 +61,55 @@ pub fn decode(allocator: std.mem.Allocator, body: []const u8, storage: []u8) cod
         // Nothing of the response follows its end.
         if (result != null) return error.MalformedResponse;
         const status = kind[prefix.len..];
+        if (std.mem.eql(u8, status, "output_item.done")) {
+            if (done_reading) |_| done_reading = done.read(allocator, event.get("item") orelse .null) else |_| {}
+            continue;
+        }
         if (std.mem.eql(u8, status, "failed") or std.mem.eql(u8, status, "cancelled")) return error.MalformedResponse;
         if (!std.mem.eql(u8, status, "completed") and !std.mem.eql(u8, status, "incomplete")) continue;
         const response = try codec.object(event.get("response") orelse return error.MalformedResponse);
         if (!std.mem.eql(u8, status, try codec.string(response.get("status") orelse return error.MalformedResponse)))
             return error.MalformedResponse;
-        result = try decodeResponse(allocator, response);
+        var listed: Items = .{};
+        defer listed.text.deinit(allocator);
+        const output = try codec.array(response.get("output") orelse return error.MalformedResponse);
+        for (output.items) |item| try listed.read(allocator, item);
+        if (output.items.len == 0) try done_reading;
+        result = try finish(allocator, response, if (output.items.len != 0) &listed else &done);
     }
     return result orelse error.MalformedResponse;
 }
 
-fn decodeResponse(allocator: std.mem.Allocator, root: std.json.ObjectMap) codec.Error!types.Result {
+/// The text of a response's items, in order.
+const Items = struct {
+    text: std.ArrayList(u8) = .empty,
+    /// A message broke off, which only a response that did may hold.
+    broke_off: bool = false,
+
+    fn read(self: *Items, allocator: std.mem.Allocator, value: std.json.Value) codec.Error!void {
+        const item = try codec.object(value);
+        const kind = try codec.string(item.get("type") orelse return error.MalformedResponse);
+        // A one-shot caller does not continue the response. Never project private
+        // reasoning, summaries or encrypted reasoning into title/probe text.
+        if (std.mem.eql(u8, kind, "reasoning")) return;
+        if (!std.mem.eql(u8, kind, "message")) return error.UnsupportedResponse;
+        const role = try codec.string(item.get("role") orelse return error.MalformedResponse);
+        if (!std.mem.eql(u8, role, "assistant")) return error.UnsupportedResponse;
+        const status = try codec.string(item.get("status") orelse return error.MalformedResponse);
+        if (std.mem.eql(u8, status, "incomplete")) {
+            self.broke_off = true;
+        } else if (!std.mem.eql(u8, status, "completed")) return error.UnsupportedResponse;
+        const content = try codec.array(item.get("content") orelse return error.MalformedResponse);
+        for (content.items) |part_value| {
+            const part = try codec.object(part_value);
+            const part_kind = try codec.string(part.get("type") orelse return error.MalformedResponse);
+            if (!std.mem.eql(u8, part_kind, "output_text")) return error.UnsupportedResponse;
+            try codec.appendText(allocator, &self.text, try codec.string(part.get("text") orelse return error.MalformedResponse));
+        }
+    }
+};
+
+fn finish(allocator: std.mem.Allocator, root: std.json.ObjectMap, items: *Items) codec.Error!types.Result {
     if (root.get("error")) |value| if (value != .null) return error.MalformedResponse;
     const status = try codec.string(root.get("status") orelse return error.MalformedResponse);
     const reason: types.StopReason = if (std.mem.eql(u8, status, "completed")) completed: {
@@ -80,30 +123,7 @@ fn decodeResponse(allocator: std.mem.Allocator, root: std.json.ObjectMap) codec.
         return error.UnsupportedResponse;
     } else return error.UnsupportedResponse;
 
-    const items = try codec.array(root.get("output") orelse return error.MalformedResponse);
-    var output: std.ArrayList(u8) = .empty;
-    defer output.deinit(allocator);
-    for (items.items) |item_value| {
-        const item = try codec.object(item_value);
-        const kind = try codec.string(item.get("type") orelse return error.MalformedResponse);
-        // A one-shot caller does not continue the response. Never project private
-        // reasoning, summaries or encrypted reasoning into title/probe text.
-        if (std.mem.eql(u8, kind, "reasoning")) continue;
-        if (!std.mem.eql(u8, kind, "message")) return error.UnsupportedResponse;
-        const role = try codec.string(item.get("role") orelse return error.MalformedResponse);
-        if (!std.mem.eql(u8, role, "assistant")) return error.UnsupportedResponse;
-        const message_status = try codec.string(item.get("status") orelse return error.MalformedResponse);
-        if (!std.mem.eql(u8, message_status, "completed") and
-            !(reason != .end_turn and std.mem.eql(u8, message_status, "incomplete")))
-            return error.UnsupportedResponse;
-        const content = try codec.array(item.get("content") orelse return error.MalformedResponse);
-        for (content.items) |part_value| {
-            const part = try codec.object(part_value);
-            const part_kind = try codec.string(part.get("type") orelse return error.MalformedResponse);
-            if (!std.mem.eql(u8, part_kind, "output_text")) return error.UnsupportedResponse;
-            try codec.appendText(allocator, &output, try codec.string(part.get("text") orelse return error.MalformedResponse));
-        }
-    }
+    if (items.broke_off and reason == .end_turn) return error.UnsupportedResponse;
     var usage: types.Usage = .{};
     if (codec.present(root, "usage")) |value| {
         const fields = try codec.object(value);
@@ -114,7 +134,7 @@ fn decodeResponse(allocator: std.mem.Allocator, root: std.json.ObjectMap) codec.
             if (usage.cache_read_input_tokens > usage.input_tokens) return error.MalformedResponse;
         }
     }
-    return codec.finishResult(allocator, &output, usage, reason);
+    return codec.finishResult(allocator, &items.text, usage, reason);
 }
 
 test "Responses Completion owns an explicit streamed stateless request" {
@@ -206,6 +226,41 @@ test "a response that failed, was cancelled or ends as something else than its s
         ended("response.incomplete", whole),
         ended("response.completed", "{\"status\":\"in_progress\",\"output\":[" ++ text_item ++ "]}"),
     }) |body| try std.testing.expectError(error.MalformedResponse, codec.testDecode(decode, body));
+}
+
+test "items sent whole before an end that lists none are the answer, and count for nothing without that end" {
+    const reasoning = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"summary\":[{\"text\":\"private\"}]}}";
+    const message = "{\"type\":\"response.output_item.done\",\"item\":" ++ text_item ++ "}";
+    const tool = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"status\":\"completed\"}}";
+    const refusal = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"no\"}]}}";
+    const broken = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"incomplete\",\"content\":[{\"type\":\"output_text\",\"text\":\"ti\"}]}}";
+    const end = "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":3}}}";
+    var result = try codec.testDecode(decode, codec.testStream(&.{ reasoning, message, end }));
+    defer result.deinit();
+    try std.testing.expectEqualStrings("title", result.text);
+    try std.testing.expectEqual(types.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(@as(u64, 3), result.usage.output_tokens);
+    for ([_][]const u8{
+        codec.testStream(&.{ message, tool, end }),
+        codec.testStream(&.{ tool, message, end }),
+        codec.testStream(&.{ message, refusal, end }),
+        codec.testStream(&.{ broken, end }),
+    }) |body| try std.testing.expectError(error.UnsupportedResponse, codec.testDecode(decode, body));
+    for ([_][]const u8{
+        codec.testStream(&.{message}),
+        codec.testStream(&.{ reasoning, end }),
+        codec.testStream(&.{ end, message }),
+    }) |body| try std.testing.expectError(error.MalformedResponse, codec.testDecode(decode, body));
+}
+
+test "an end that lists its items is the answer alone, whatever was sent as done before it" {
+    var result = try codec.testDecode(decode, codec.testStream(&.{
+        "{\"type\":\"response.output_item.done\",\"item\":" ++ text_item ++ "}",
+        "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}",
+        "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[" ++ text_item ++ "]}}",
+    }));
+    defer result.deinit();
+    try std.testing.expectEqualStrings("title", result.text);
 }
 
 test "Responses Completion keeps truncation distinct from success" {

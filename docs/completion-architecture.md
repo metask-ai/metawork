@@ -75,7 +75,7 @@ Responses Completion 固定 `store: false`，仅返回最终文本，不返回�
 
 - 停止原因是 Chat Completions 的 `finish_reason`、Anthropic 的 `stop_reason`、Gemini 的 `finishReason`，以及 Responses 结束流的那个事件。空串和 `FINISH_REASON_UNSPECIFIED` 都算还没停。`[DONE]` 和 `message_stop` 不带信息，不要求有。
 - 报停以后再来正文或换一个停止原因，任何位置的错误事件，不止一个候选，都算失败。
-- Responses 的文字、用量和结束状态只从结束事件自带的完整结果里读，不拼增量。
+- Responses 的用量和结束状态从结束事件里读，文字用它列出的条目。有的服务结束事件里不带正文，就用之前逐条发来的完整条目（`response.output_item.done`），检查规则相同。两种都不拼增量；没有等到结束事件，有完整条目也算失败。
 - 用量是累计值，可能分几次报：逐个字段取最新的，没报的保留原值，都没报就是 0。Chat Completions 要用 `stream_options.include_usage` 才会报，和 AgentCore 一样固定带上。
 
 Completion 默认省略思考控制字段。调用方显式请求关闭思考时，codec 使用该协议的标准字段。
