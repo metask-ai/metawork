@@ -1839,6 +1839,70 @@ test "an inserted message drops each step asked about before the model saw it, a
     }
 }
 
+test "a LoadPythonRuntime answer that did not reach the Session is given again, and the Run goes on" {
+    const Office = struct {
+        var context: u8 = 0;
+        fn read(_: std.Io, _: std.mem.Allocator, _: std.Io.File, _: lifecycle.read_office.Arguments, _: [32]u8, _: *const std.atomic.Value(bool)) lifecycle.read_office.Outcome {
+            return .{ .failed = .unavailable };
+        }
+        fn open(_: std.Io, _: []const u8, _: []const u8) anyerror!std.Io.File {
+            return error.AccessDenied;
+        }
+        fn command(_: *anyopaque, _: Command) void {}
+        fn interpreter(_: *anyopaque, _: Generation, _: []u8) ?[]const u8 {
+            return null;
+        }
+        const Jobs = @typeInfo(@FieldType(product_control.Runtime, "office_jobs")).optional.child;
+        const Command = @typeInfo(@typeInfo(@FieldType(Jobs, "run_fn")).pointer.child).@"fn".params[1].type.?;
+        const Generation = @typeInfo(@typeInfo(@FieldType(Jobs, "interpreter_fn")).pointer.child).@"fn".params[1].type.?;
+    };
+    fake_core.reset();
+    fake_core.input_enabled = true;
+    fake_core.setNextPlan(.python_then_complete);
+    var wakes: ControlWakes = .{};
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1, .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady } });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var configuration = productControlConfiguration();
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    configuration.file_readers = .{ .transport = undefined, .decoder = .{ .decode_fn = product_control.TestSupport.attachment_images.decode }, .open_file = Office.open, .office_reader = Office.read };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1 }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+    // Its state is not known yet: the call waits.
+    control.attachOfficeComponentJobs(.{ .context = &Office.context, .run_fn = Office.command, .interpreter_fn = Office.interpreter });
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    const run_id = try runPreparedTask(&control, task_id, .{ .text = "Write a report" });
+    const task = control.testTask(task_id).?;
+    var wait = wakes.begin();
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        if (task.office_request) |request| if (request.state == .working) break;
+    }
+    // Nothing can install it any more, and there is no memory to say so.
+    control.attachOfficeComponentJobs(null);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const kept = runtime.allocator;
+    runtime.allocator = failing.allocator();
+    wait = wakes.begin();
+    control.syncLifecycle();
+    runtime.allocator = kept;
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(task.office_request != null);
+    // Control wakes itself for it, and finds the call still waiting.
+    while (true) {
+        try wait.next();
+        try control.drainAgentEvents();
+        if (task_state.productTerminalFacts(task_state.findRun(task.durable.runs, run_id).?)) |terminal| {
+            try std.testing.expectEqual(.completed, terminal.outcome);
+            break;
+        }
+    }
+    try std.testing.expect(task.office_request == null);
+}
+
 test "stopping on one request of a batch stops the Run, though Core goes on to ask about the next" {
     // A stop on a lone request is what the batch has to match.
     for ([_]usize{ 1, 2 }) |requests| for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| {

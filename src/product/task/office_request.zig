@@ -13,6 +13,7 @@ const agent = @import("metawork_agent_contract");
 const Task = task_state.Task;
 const Waiting = agent.load_python_runtime.Waiting;
 const Outcome = agent.load_python_runtime.Outcome;
+const State = @FieldType(task_state.OfficeRequest, "state");
 
 /// The component, as far as a waiting call is concerned.
 pub const Component = union(enum) {
@@ -29,12 +30,31 @@ pub const Component = union(enum) {
 /// Takes what the Task's Session waits for now. True when that changed.
 pub fn observe(task: *Task, waiting: ?Waiting) bool {
     const call = waiting orelse {
-        defer task.office_request = null;
-        return task.office_request != null;
+        if (task.office_request == null) return false;
+        task.office_request = null;
+        noteChange(task);
+        return true;
     };
     if (task.office_request) |request| if (std.meta.eql(request.call, call)) return false;
     task.office_request = .{ .call = call };
+    noteChange(task);
     return true;
+}
+
+/// Takes what the call waits for now. True when that changed.
+pub fn setState(task: *Task, state: State) bool {
+    const request = &task.office_request.?;
+    if (request.state == state) return false;
+    request.state = state;
+    request.ranked = false;
+    request.announced = false;
+    noteChange(task);
+    return true;
+}
+
+/// The Run shows whether it waits on the user.
+fn noteChange(task: *Task) void {
+    if (task_state.findRun(task.durable.runs, task.runtime.active_run_id)) |run| run.noteProjectionChange();
 }
 
 /// Whether the request the user answered still waits. A Run asks again under
@@ -54,7 +74,7 @@ pub fn shown(task: *const Task) ?*const task_state.OfficeRequest {
 
 pub const Verdict = union(enum) {
     answer: Outcome,
-    wait: @FieldType(task_state.OfficeRequest, "state"),
+    wait: State,
 };
 
 /// What the waiting call is told now. Null when its Run is ending: that ends

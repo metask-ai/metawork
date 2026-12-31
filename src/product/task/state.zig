@@ -2605,6 +2605,10 @@ pub const OfficeRequest = struct {
     /// What it waits for: not weighed against the component yet, a job that
     /// runs, or the user.
     state: enum { new, working, asks } = .new,
+    /// The Task took its place in the list for it, and the user was told, as
+    /// for an approval. Asking again after a job that ran is news again.
+    ranked: bool = false,
+    announced: bool = false,
 };
 
 pub const Task = struct {

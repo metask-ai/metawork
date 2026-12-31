@@ -346,6 +346,11 @@ const Rig = struct {
             try self.turn();
             if (std.mem.indexOf(u8, try self.view(task_id), card) != null) break;
         }
+        // Everywhere the Task shows, it waits on the user exactly while the
+        // card has something for them to decide.
+        const shown = try self.view(task_id);
+        for ([_][]const u8{ "\"signal\":\"attention\"", "\"activity\":{\"kind\":\"waiting_user\"}" }) |sign|
+            try std.testing.expectEqual(can_decline, std.mem.indexOf(u8, shown, sign) != null);
         try std.testing.expect(self.task(task_id).runtime.active_operation == .run);
     }
 

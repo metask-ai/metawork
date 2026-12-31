@@ -1130,6 +1130,13 @@ pub const RestoreOrigin = recovery_runtime.RestoreOrigin;
 pub const RestoreEnd = recovery_runtime.RestoreEnd;
 pub const runtimeAdmission = recovery_runtime.runtimeAdmission;
 
+/// What settling the Office requests came to.
+pub const OfficeSettled = struct {
+    changed: bool = false,
+    /// A call still waits for an answer that did not reach it.
+    undelivered: bool = false,
+};
+
 pub const ProjectionEffects = struct {
     /// A borrowed, process-local fact for the Task page. Control computes it
     /// before entering Task projection; Task only serializes the value.
@@ -1915,24 +1922,22 @@ pub const Runtime = struct {
 
     /// Answers each waiting LoadPythonRuntime call that has an answer now,
     /// and notes what the others wait for. An answer that does not arrive
-    /// leaves the call waiting, for the next pass to answer again. True when
-    /// a Task's request changed.
-    pub fn settleOfficeRequests(self: *Runtime, component: office_request.Component) bool {
-        var changed = false;
+    /// leaves the call waiting, for a next pass to answer again.
+    pub fn settleOfficeRequests(self: *Runtime, component: office_request.Component) OfficeSettled {
+        var settled: OfficeSettled = .{};
         for (self.tasks) |entry| if (entry) |task| switch (office_request.verdict(task, component) orelse continue) {
             .answer => |outcome| {
                 const call = task.office_request.?.call;
+                settled.undelivered = true;
                 var access = task.runtime.acquireAccess() catch continue;
                 defer access.deinit();
                 access.answerPythonRuntime(call.run_id, call.request_id, outcome) catch continue;
-                changed = office_request.observe(task, null) or changed;
+                settled.undelivered = false;
+                settled.changed = office_request.observe(task, null) or settled.changed;
             },
-            .wait => |state| if (task.office_request.?.state != state) {
-                task.office_request.?.state = state;
-                changed = true;
-            },
+            .wait => |state| settled.changed = office_request.setState(task, state) or settled.changed,
         };
-        return changed;
+        return settled;
     }
 
     /// Whether the Office request the user acted on still waits, for the
@@ -4280,7 +4285,8 @@ pub const Runtime = struct {
         self.notifyUserWaits(notifier);
     }
 
-    /// Announces each request that has come to wait on the user, once. A
+    /// Announces each request that has come to wait on the user, once: an
+    /// approval, and an Office download each time it asks. A
     /// pass asks twice: with its other announcements, and after the reviews,
     /// so a request the reviewer hands over is announced in that same pass
     /// rather than on whatever wakes the next one.
@@ -4288,13 +4294,19 @@ pub const Runtime = struct {
         for (self.tasks) |entry| {
             const task = entry orelse continue;
             const marks = if (task.notification_marks) |*value| value else continue;
+            var news = false;
+            if (task_policy.officeWaitingOnUser(task) and !task.office_request.?.announced) {
+                task.office_request.?.announced = true;
+                news = true;
+            }
             // The mark stays for as long as its request is pending, whoever
             // holds it meanwhile, so one request is never announced twice.
             if (marks.approval_request_id != task.runtime.pending_ui_request_id) marks.approval_request_id = 0;
-            const request_id = task_policy.requestWaitingOnUser(task) orelse continue;
-            if (marks.approval_request_id == request_id) continue;
-            marks.approval_request_id = request_id;
-            if (!announceable(task)) continue;
+            if (task_policy.requestWaitingOnUser(task)) |request_id| if (marks.approval_request_id != request_id) {
+                marks.approval_request_id = request_id;
+                news = true;
+            };
+            if (!news or !announceable(task)) continue;
             _ = notifier.notify(.{
                 .task_id = task.durable.id,
                 .run_id = task.runtime.active_run_id,
@@ -6778,9 +6790,12 @@ pub const Runtime = struct {
     }
 
     fn noteUserWait(self: *Runtime, task: *task_state.Task) bool {
-        if (task.runtime.pending_ui_ranked or task_policy.requestWaitingOnUser(task) == null) return false;
+        const approves = !task.runtime.pending_ui_ranked and task_policy.requestWaitingOnUser(task) != null;
+        const downloads = task_policy.officeWaitingOnUser(task) and !task.office_request.?.ranked;
+        if (!approves and !downloads) return false;
         task.durable.recent_order = self.takeRecentOrder();
-        task.runtime.pending_ui_ranked = true;
+        if (approves) task.runtime.pending_ui_ranked = true;
+        if (downloads) task.office_request.?.ranked = true;
         return true;
     }
 
@@ -14023,6 +14038,63 @@ test "a scheduled task owns its Task's terminal announcement but not its approva
     try std.testing.expectEqual(@as(usize, 1), spy.count);
     try std.testing.expectEqual(RunNotificationKind.needs_approval, spy.take()[0].kind);
     try std.testing.expectEqual(@as(u64, 3), spy.take()[0].run_id);
+}
+
+test "an Office download that asks waits on the user as an approval does, and a job that runs does not" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(1, "live")};
+    runs[0].?.active_phase = .running;
+    runs[0].?.agent_phase = .executing_tools;
+    task.durable.runs = &runs;
+    task.runtime.active_run_id = 1;
+    task.runtime.active_operation = .{ .run = 1 };
+    var spy: RunNotificationSpy = .{};
+    const context: u8 = 0;
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expect(office_request.observe(&task, .{ .run_id = 1, .request_id = 1, .input_adopted_count = 0 }));
+    // Asking, downloading, and asking again after that failed.
+    var told: usize = 0;
+    var ranked: usize = 0;
+    for ([_]struct { @FieldType(task_state.OfficeRequest, "state"), bool }{ .{ .new, false }, .{ .asks, true }, .{ .working, false }, .{ .asks, true } }) |step| {
+        const state, const asks = step;
+        if (state != .new) try std.testing.expect(office_request.setState(&task, state));
+        for (0..2) |_| {
+            ranked += @intFromBool(runtime.noteReviewedUserWaits());
+            runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+        }
+        told += @intFromBool(asks);
+        try std.testing.expectEqual(told, spy.count);
+        try std.testing.expectEqual(@as(task_policy.NavigationSignal, if (asks) .attention else .running), task_policy.navigationSignal(&task).?);
+        try std.testing.expectEqual(@as(task_state.run_phases.Phase, if (asks) .user else .tools), task_policy.timedPhase(&task, &runs[0].?));
+    }
+    // Each time, and only then, it took its place in the list.
+    try std.testing.expectEqual(told, ranked);
+    // The reviewer has an approval of the same Run: the download still asks.
+    task.durable.permission_review_delegated = true;
+    task.runtime.attachment = .{ .attached = .{ .binding = task_agent_session.Binding.testFixture(1), .execution = undefined, .pinned_catalog = null } };
+    runs[0].?.active_phase = .waiting_ui;
+    task.runtime.pending_ui_request_id = 4;
+    try std.testing.expectEqual(null, task_policy.requestWaitingOnUser(&task));
+    try std.testing.expectEqual(.attention, task_policy.navigationSignal(&task).?);
+    try std.testing.expect(office_request.setState(&task, .working));
+    try std.testing.expectEqual(.running, task_policy.navigationSignal(&task).?);
+    // And an approval the user has asks while a download runs.
+    task.runtime.permission_review.settle(4, .{ .cause = .capacity });
+    try std.testing.expectEqual(.attention, task_policy.navigationSignal(&task).?);
+    // Both at once are one piece of news, and the user's time whatever Core
+    // is known to do.
+    try std.testing.expect(office_request.setState(&task, .asks));
+    runtime.notifyUserWaits(spy.notifier());
+    try std.testing.expectEqual(told + 1, spy.count);
+    runs[0].?.core_activity_degraded = true;
+    try std.testing.expectEqual(.user, task_policy.timedPhase(&task, &runs[0].?));
+    // A Stop takes both out of the user's hands.
+    task.runtime.cancel_requested = true;
+    try std.testing.expectEqual(.running, task_policy.navigationSignal(&task).?);
 }
 
 test "a request the reviewer has not started on is not announced, and no change of hands announces it twice" {

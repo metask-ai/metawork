@@ -2230,8 +2230,16 @@ const PythonRun = struct {
     const Call = struct {
         invocation: ToolInvocation,
         thread: std.Thread,
+        returned: std.Io.Event = .unset,
 
+        fn execute(self: *Call) void {
+            self.invocation.execute();
+            self.returned.set(std.testing.io);
+        }
+
+        /// A call nobody wakes would keep its Run, and this test, for good.
         fn end(self: *Call, status: u32, text: []const u8) !void {
+            self.returned.waitTimeout(std.testing.io, .{ .duration = fixture.WakeWait.limit }) catch @panic("LoadPythonRuntime never returned");
             self.thread.join();
             defer self.invocation.release();
             try std.testing.expectEqual(status, self.invocation.status);
@@ -2263,15 +2271,19 @@ const PythonRun = struct {
     }
 
     fn call(self: *PythonRun, target: *Call) !void {
-        target.invocation = .{ .tool = fake_core.python_tool.?, .identity = imageIdentity(self.session, self.work.id), .arguments = "{}" };
-        target.thread = try std.Thread.spawn(.{}, ToolInvocation.execute, .{&target.invocation});
+        target.* = .{ .invocation = .{ .tool = fake_core.python_tool.?, .identity = imageIdentity(self.session, self.work.id), .arguments = "{}" }, .thread = undefined };
+        target.thread = try std.Thread.spawn(.{}, Call.execute, .{target});
     }
 
-    /// Waits until the Session waits with a call other than `previous`.
-    fn waiting(self: *PythonRun, previous: u64) !lifecycle.load_python_runtime.Waiting {
+    /// Waits until a call other than `previous` asks and `calls` of them
+    /// sleep in the Session: what ends them from then on has to wake them.
+    fn waiting(self: *PythonRun, previous: u64, calls: u16) !lifecycle.load_python_runtime.Waiting {
         var wait = self.wakes.begin();
-        while (true) : (try wait.next())
-            if (self.session.pendingObservation().python) |seen| if (seen.request_id != previous) return seen;
+        const seen = while (true) : (try wait.next()) {
+            if (self.session.pendingObservation().python) |seen| if (seen.request_id != previous) break seen;
+        };
+        while (self.session.condition.state.load(.acquire).waiters != calls) std.Thread.yield() catch {};
+        return seen;
     }
 };
 
@@ -2281,7 +2293,7 @@ test "LoadPythonRuntime waits for the Host's answer, through one that did not ar
     defer run.deinit();
     var calls: [2]PythonRun.Call = undefined;
     try run.call(&calls[0]);
-    const first = try run.waiting(0);
+    const first = try run.waiting(0, 1);
     try std.testing.expectEqual(run.work.id, first.run_id);
     // Asked for nothing else: an approval may still come.
     try std.testing.expect(run.session.pendingUiRequest() == null);
@@ -2298,22 +2310,23 @@ test "LoadPythonRuntime waits for the Host's answer, through one that did not ar
     try std.testing.expectEqual(first, run.session.pendingObservation().python.?);
     // A second call of the same reply waits behind it, then asks for itself.
     try run.call(&calls[1]);
+    try std.testing.expectEqual(first, try run.waiting(0, 2));
     try run.session.answerPythonRuntime(first.run_id, first.request_id, .{ .status = .ready, .python = "/managed/python", .version = "2026.12.12" });
     try calls[0].end(wire.HOST_OK, "{\"status\":\"ready\",\"python\":\"/managed/python\",\"version\":\"2026.12.12\"}");
-    const second = try run.waiting(first.request_id);
+    const second = try run.waiting(first.request_id, 1);
     try run.session.answerPythonRuntime(second.run_id, second.request_id, .{ .status = .declined });
     // Answered, it no longer shows as waiting.
     try std.testing.expect(run.session.pendingObservation().python == null);
     try calls[1].end(wire.HOST_OK, "{\"status\":\"declined\"}");
 }
 
-test "a Stop ends LoadPythonRuntime's wait and the call behind it, and goes before an answer that came with it" {
+test "a Stop goes before LoadPythonRuntime's answer that came with it" {
     var run: PythonRun = undefined;
     try run.init(true);
     defer run.deinit();
     var calls: [2]PythonRun.Call = undefined;
     for (&calls) |*call| try run.call(call);
-    _ = try run.waiting(0);
+    _ = try run.waiting(0, 2);
     // The answer and the Stop both land before the call wakes.
     run.session.lock();
     run.session.python_wait.?.answer = try std.testing.allocator.dupe(u8, "{\"status\":\"declined\"}");
@@ -2325,19 +2338,21 @@ test "a Stop ends LoadPythonRuntime's wait and the call behind it, and goes befo
     _ = try run.session.requestTermination(run.work.id, .{ .interrupted = .user_cancel });
 }
 
-test "LoadPythonRuntime's wait ends with a Stop alone and with its Session, and never begins where nobody would answer" {
-    for ([_]enum { stop, close }{ .stop, .close }) |ending| {
+test "a Stop, a Host failure and its Session's end wake LoadPythonRuntime and the call behind it, and nobody waits without a Host" {
+    for ([_]enum { stop, failure, close }{ .stop, .failure, .close }) |ending| {
         var run: PythonRun = undefined;
         try run.init(true);
         defer run.deinit();
-        var call: PythonRun.Call = undefined;
-        try run.call(&call);
-        _ = try run.waiting(0);
+        var calls: [2]PythonRun.Call = undefined;
+        for (&calls) |*call| try run.call(call);
+        _ = try run.waiting(0, 2);
         switch (ending) {
             .stop => _ = try run.session.requestTermination(run.work.id, .{ .interrupted = .user_cancel }),
+            // Another callback of the Run failed: nothing else wakes the wait.
+            .failure => run.session.recordTerminationSignal(.{ .callback_failure = .event }),
             .close => try run.session.close(.session_close),
         }
-        try call.end(wire.HOST_FAILED, "");
+        for (&calls) |*call| try call.end(wire.HOST_FAILED, "");
     }
     var run: PythonRun = undefined;
     try run.init(false);

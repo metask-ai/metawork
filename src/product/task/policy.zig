@@ -1363,7 +1363,9 @@ pub fn runGoingOn(task: *const task_state.Task) ?*const task_state.RunRecord {
 /// The pending request that waits on a person now, if any. The one answer
 /// to whom a Task waits for: its system notification, its place in the
 /// list, its `attention` signal and the clock of an unattended wait all ask
-/// here, so none of them can say so while another does not.
+/// here, so none of them can say so while another does not. An Office
+/// download is the other thing a Task waits on a person for
+/// (`officeWaitingOnUser`): either is enough, whatever the other does.
 ///
 /// A request adopted in a lifecycle pass reaches the reviewer later in that
 /// same pass. Until then its review is `.idle`, and it already waits on the
@@ -1378,9 +1380,17 @@ pub fn requestWaitingOnUser(task: *const task_state.Task) ?u64 {
     };
 }
 
+/// Whether the Task's Office download waits on the user now.
+pub fn officeWaitingOnUser(task: *const task_state.Task) bool {
+    const request = task.office_request orelse return false;
+    const run = runGoingOn(task) orelse return false;
+    return request.state == .asks and run.id == request.call.run_id;
+}
+
 /// What the Run spends its time on, for the log only. Waiting counts once the
 /// reviewer or a person has the request.
 pub fn timedPhase(task: *const task_state.Task, run: *const task_state.RunRecord) task_state.run_phases.Phase {
+    if (officeWaitingOnUser(task)) return .user;
     if (run.core_activity_degraded) return .other;
     return switch (run.agent_phase orelse return .other) {
         .generating => .model,
@@ -1396,8 +1406,8 @@ pub const NavigationSignal = enum { attention, running, failed, interrupted };
 
 pub fn navigationSignal(task: *const task_state.Task) ?NavigationSignal {
     if (currentRunPhase(task)) |phase| return switch (phase) {
-        .waiting_ui => if (requestWaitingOnUser(task) != null) .attention else .running,
-        .queued, .running, .stopping => .running,
+        .waiting_ui => if (requestWaitingOnUser(task) != null or officeWaitingOnUser(task)) .attention else .running,
+        .queued, .running, .stopping => if (officeWaitingOnUser(task)) .attention else .running,
         else => unreachable,
     };
     switch (task.runtime.active_operation) {

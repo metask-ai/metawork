@@ -17,7 +17,10 @@ pub fn settle(self: *Runtime) bool {
     // Shutting down, every wait ends with its Run.
     if (self.shutting_down) return false;
     var buffer: [4096]u8 = undefined;
-    return self.task_runtime.settleOfficeRequests(component(self, &buffer));
+    const settled = self.task_runtime.settleOfficeRequests(component(self, &buffer));
+    // Nothing else may wake this thread again: look once more.
+    if (settled.undelivered) _ = self.change_notifier.notify();
+    return settled.changed;
 }
 
 /// The user's no on a Task's card.

@@ -1140,7 +1140,7 @@ test("process groups require consistent counts and results, their last step and 
 
 test("Task navigation requires a known signal consistent with the frozen page", () => {
   const value = productViewFixture(fixture);
-  assert.equal(decodeScopedSnapshot(value).taskPage.task.signal, "running");
+  assert.equal(decodeScopedSnapshot(value).taskPage.task.signal, "attention");
   const task = value.taskPage.task;
   delete task.signal;
   assert.throws(() => decodeScopedSnapshot(value), /expected keys/);
