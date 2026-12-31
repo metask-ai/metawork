@@ -443,6 +443,70 @@ pub const KnowledgeFileRead = struct {
     name: WireText,
 };
 
+pub const KnowledgeCreate = struct {
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
+    name: WireText,
+    description: WireText,
+};
+
+pub const KnowledgeEdit = struct {
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
+    spaceId: WireText,
+    name: WireText,
+    description: WireText,
+};
+
+pub const KnowledgeRemove = struct {
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
+    spaceId: WireText,
+    /// The one the user was shown; null asks for it, or leaves a shared space.
+    confirmation: ?WireId,
+};
+
+pub const KnowledgeMaterialRemove = struct {
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
+    spaceId: WireText,
+    /// A file as the list named it, or a folder of such names.
+    path: WireText,
+    folder: bool,
+};
+
+pub const KnowledgeMaterialsPick = struct {
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
+    folder: bool,
+    /// Paths the user dropped; without any, the system's dialog asks.
+    dropped: []const WireText,
+    /// Adds to what was picked before.
+    more: bool,
+};
+
+pub const KnowledgeUploadBegin = struct {
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
+    spaceId: WireText,
+    /// As they were numbered when they were picked.
+    picks: []const WireId,
+    links: []const WireText,
+};
+
+/// The latest upload, to read or to stop.
+pub const KnowledgeUpload = struct {
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
+};
+
 /// Either read of the model menu.
 pub const ModelsMenuRead = struct {
     generation: []const u8,

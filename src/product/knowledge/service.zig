@@ -12,6 +12,7 @@
 //! here holds Product state.
 
 const std = @import("std");
+pub const changes = @import("changes.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -27,6 +28,10 @@ pub const Limits = struct {
     /// A picture, as the service reduces it, within one Bridge answer.
     pub const image_bytes = 640 * 1024;
     pub const session_answer_bytes = 32 * 1024;
+    /// What a change is answered with.
+    pub const answer_bytes = 256 * 1024;
+    /// The service's own words shown to the user.
+    pub const message_bytes = 512;
     pub const spaces_answer_bytes = 4 * 1024 * 1024;
     pub const files_answer_bytes = 8 * 1024 * 1024;
 };
@@ -107,6 +112,11 @@ pub const Work = union(enum) {
     measures: Wanted,
     files: Id,
     file: FileRef,
+    create: changes.Draft,
+    edit: struct { space: changes.Own, draft: changes.Draft },
+    leave: Id,
+    remove: struct { space: Id, proof: ?[]const u8 },
+    remove_material: struct { space: changes.Own, path: []const u8, folder: bool },
 };
 
 pub const Result = union(enum) {
@@ -114,10 +124,14 @@ pub const Result = union(enum) {
     measures: []Measure,
     files: []File,
     file: Content,
+    change: changes.Change,
+    /// Nothing was deleted: this is what would be.
+    removal: changes.Removal,
     failed: Error,
 };
 
-pub const TransportError = error{ Network, Timeout, Cancelled, InvalidResponse };
+/// `Unreadable` is the user's own file, which could not be read to its end.
+pub const TransportError = error{ Network, Timeout, Cancelled, InvalidResponse, Unreadable };
 pub const Error = TransportError || Allocator.Error || error{ Unauthorized, Refused, NotFound, RateLimited, Unavailable };
 
 /// What a request is let in by.
@@ -126,12 +140,22 @@ pub const Credential = union(enum) {
     bearer: []const u8,
     /// A ticket that reads one space.
     ticket: []const u8,
+    /// The address itself.
+    address,
+};
+
+pub const Body = union(enum) {
+    none,
+    json: []const u8,
+    /// `size` bytes of `source` between the two ends, read as they are sent.
+    file: struct { content_type: []const u8, head: []const u8, source: *std.Io.Reader, size: u64, tail: []const u8 },
 };
 
 pub const Request = struct {
-    method: enum { get, post } = .get,
+    method: enum { get, post, patch, delete } = .get,
     url: []const u8,
     credential: Credential,
+    body: Body = .none,
     /// Whose request it is, so that accounts never share a connection.
     account: []const u8,
     /// Names the service's own page as where it comes from: the address in
@@ -148,22 +172,31 @@ pub const Response = struct {
     whole: bool = true,
 };
 
-/// One HTTPS request, which follows no redirect. The body is in `output`.
+/// What is known of a request however it ended.
+pub const Trace = struct {
+    http_request: ?u64 = null,
+    /// Some of it may have reached the service.
+    sent: bool = false,
+};
+
+/// One HTTPS request, which follows no redirect. The body is in `output`; of
+/// a refusal, as much as fits.
 pub const Transport = struct {
     context: *anyopaque,
-    perform_fn: *const fn (*anyopaque, Request, Control, output: []u8, http_request: *?u64) TransportError!Response,
+    perform_fn: *const fn (*anyopaque, Request, Control, output: []u8, *Trace) TransportError!Response,
 };
 
 pub const Control = struct {
     cancellation: *const std.Io.Event,
-    /// When the whole piece of work ends.
-    deadline: std.Io.Clock.Timestamp,
+    /// When the whole piece of work ends; null for one that may take as long
+    /// as it keeps moving.
+    deadline: ?std.Io.Clock.Timestamp,
 };
 
 /// The request a failure came from; `start` when there was none, because the
 /// work itself could not begin, and `answer` when what was read is more than
 /// one answer holds.
-pub const Step = enum { start, answer, spaces, files, session, own_measures, shared_measures, ticket, file_view, file_content };
+pub const Step = enum { start, answer, spaces, files, session, own_measures, shared_measures, ticket, file_view, file_content, own_space, create, edit, leave, delete, remove_material, add_link, upload_address, upload };
 
 /// One request that failed, for the log.
 pub const Fault = struct {
@@ -194,13 +227,21 @@ pub const Worker = struct {
             .measures => |wanted| .{ .measures = self.measures(wanted) catch |err| return .{ .failed = err } },
             .files => |id| .{ .files = self.files(id) catch |err| return .{ .failed = err } },
             .file => |ref| .{ .file = self.readFile(ref) catch |err| return .{ .failed = err } },
+            .create => |draft| .{ .change = changes.create(self, draft) catch |err| return .{ .failed = err } },
+            .edit => |edit| .{ .change = changes.edit(self, edit.space, edit.draft) catch |err| return .{ .failed = err } },
+            .leave => |id| .{ .change = changes.leave(self, id) catch |err| return .{ .failed = err } },
+            .remove => |remove| switch (changes.remove(self, remove.space, remove.proof) catch |err| return .{ .failed = err }) {
+                .change => |made| .{ .change = made },
+                .unconfirmed => |removal| .{ .removal = removal },
+            },
+            .remove_material => |material| .{ .change = changes.removeMaterial(self, material.space, material.path, material.folder) catch |err| return .{ .failed = err } },
         };
     }
 
     /// Whether the service refused the Metask token, not the session.
     pub fn tokenRefused(self: *const Worker) bool {
         for (self.faults[0..self.fault_count]) |value| switch (value.step) {
-            .spaces, .files, .session => if (value.err == error.Unauthorized) return true,
+            .spaces, .files, .session, .create, .leave, .delete, .upload_address => if (value.err == error.Unauthorized) return true,
             else => {},
         };
         return false;
@@ -350,21 +391,21 @@ pub const Worker = struct {
     }
 
     /// What the token is exchanged for: the session, or a ticket.
-    const Access = struct {
+    pub const Access = struct {
         allocator: Allocator,
         token: []u8,
         user: []const u8 = "",
         /// Where it is for; null when the service named no HTTPS address.
         web: ?[]const u8,
 
-        fn close(self: *Access) void {
+        pub fn close(self: *Access) void {
             std.crypto.secureZero(u8, self.token);
             self.allocator.free(self.token);
             self.* = undefined;
         }
     };
 
-    fn openSession(self: *Worker) Error!Access {
+    pub fn openSession(self: *Worker) Error!Access {
         return self.exchange(struct {
             token: []const u8,
             user_uuid: []const u8,
@@ -403,45 +444,112 @@ pub const Worker = struct {
         url: []const u8,
         /// Without one, the Metask token.
         credential: ?Credential = null,
+        body: Body = .none,
         as_page: bool = false,
         prefix: bool = false,
         max_bytes: usize = Limits.spaces_answer_bytes,
     };
 
-    fn print(self: *Worker, comptime format: []const u8, args: anytype) Allocator.Error![]const u8 {
+    pub fn print(self: *Worker, comptime format: []const u8, args: anytype) Allocator.Error![]const u8 {
         return std.fmt.allocPrint(self.arena, format, args);
     }
 
-    fn ask(self: *Worker, comptime Data: type, step: Step, request: Ask) Error!Data {
+    pub fn ask(self: *Worker, comptime Data: type, step: Step, request: Ask) Error!Data {
         return self.askInto(self.arena, Data, step, request);
     }
 
-    fn askInto(self: *Worker, into: Allocator, comptime Data: type, step: Step, request: Ask) Error!Data {
-        const secret = step == .session or step == .ticket;
+    pub fn askInto(self: *Worker, into: Allocator, comptime Data: type, step: Step, request: Ask) Error!Data {
+        const secret = step == .session or step == .ticket or step == .upload_address;
         const output = try self.allocator.alloc(u8, if (secret) Limits.session_answer_bytes else request.max_bytes);
         defer self.allocator.free(output);
         defer if (secret) std.crypto.secureZero(u8, output);
         const response = try self.fetch(step, request, output);
-        const envelope = std.json.parseFromSliceLeaky(struct { success: bool, data: Data }, into, response.body, .{
+        return decodeInto(into, Data, response.body) catch |err| self.fault(step, err);
+    }
+
+    fn decodeInto(into: Allocator, comptime Data: type, body: []const u8) error{ OutOfMemory, InvalidResponse }!Data {
+        const envelope = std.json.parseFromSliceLeaky(struct { success: bool, data: Data }, into, body, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
-        }) catch |err| return self.fault(step, if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidResponse);
-        if (!envelope.success) return self.fault(step, error.InvalidResponse);
-        return envelope.data;
+        }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidResponse;
+        return if (envelope.success) envelope.data else error.InvalidResponse;
+    }
+
+    pub fn json(self: *Worker, value: anytype) Allocator.Error![]const u8 {
+        return std.json.Stringify.valueAlloc(self.arena, value, .{});
+    }
+
+    pub fn decode(self: *Worker, comptime Data: type, body: []const u8) error{ OutOfMemory, InvalidResponse }!Data {
+        return decodeInto(self.arena, Data, body);
+    }
+
+    /// What the service said to the user, as far as it is shown.
+    pub fn words(_: *Worker, message: ?[]const u8) []const u8 {
+        const text = message orelse return "";
+        return if (text.len <= Limits.message_bytes) text else wholeCharacters(.{ .status = 0, .body = text[0..Limits.message_bytes], .whole = false }) orelse "";
+    }
+
+    pub const Answered = union(enum) { ok: []const u8, ended: changes.Change };
+
+    /// Sends one change, once. An error says that nothing was changed.
+    pub fn change(self: *Worker, step: Step, asked: Ask) Error!Answered {
+        const output = try self.arena.alloc(u8, Limits.answer_bytes);
+        var request = asked;
+        // More of an answer than fits is no reason to doubt the change.
+        request.prefix = true;
+        var trace: Trace = .{};
+        const response = self.send(request, output, &trace) catch |err| {
+            const ended = self.note(.{ .step = step, .err = err, .http_request = trace.http_request }, err);
+            return if (trace.sent and err != error.Unreadable) .{ .ended = .uncertain } else ended;
+        };
+        switch (response.status) {
+            200 => return .{ .ok = response.body },
+            400, 404, 409, 413 => {},
+            // It may have been made before whoever answers gave up on it.
+            500...599 => {
+                self.keep(.{ .step = step, .err = error.Unavailable, .http_status = response.status, .http_request = trace.http_request });
+                return .{ .ended = .uncertain };
+            },
+            else => {
+                const err: Error = switch (response.status) {
+                    401 => error.Unauthorized,
+                    429 => error.RateLimited,
+                    else => error.Refused,
+                };
+                self.keep(.{ .step = step, .err = err, .http_status = response.status, .http_request = trace.http_request });
+                if (response.status == 401) return err;
+            },
+        }
+        return .{ .ended = .{ .refused = self.words(self.reason(response.body)) } };
+    }
+
+    /// The words of a refusal: `detail` is the text, or has it as `message`.
+    fn reason(self: *Worker, body: []const u8) ?[]const u8 {
+        const answer = std.json.parseFromSliceLeaky(struct { detail: std.json.Value }, self.arena, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
+        return switch (answer.detail) {
+            .string => |text| text,
+            .object => |fields| if (fields.get("message")) |message| (if (message == .string) message.string else null) else null,
+            else => null,
+        };
+    }
+
+    fn send(self: *Worker, request: Ask, output: []u8, trace: *Trace) TransportError!Response {
+        return self.transport.perform_fn(self.transport.context, .{
+            .method = request.method,
+            .url = request.url,
+            .credential = request.credential orelse .{ .bearer = self.token },
+            .body = request.body,
+            .account = self.account,
+            .as_page = request.as_page,
+            .prefix = request.prefix,
+        }, self.control, output, trace);
     }
 
     /// One request, down to its status.
     fn fetch(self: *Worker, step: Step, request: Ask, output: []u8) Error!Response {
-        var http_request: ?u64 = null;
-        const response = self.transport.perform_fn(self.transport.context, .{
-            .method = request.method,
-            .url = request.url,
-            .credential = request.credential orelse .{ .bearer = self.token },
-            .account = self.account,
-            .as_page = request.as_page,
-            .prefix = request.prefix,
-        }, self.control, output, &http_request) catch |err|
-            return self.note(.{ .step = step, .err = err, .http_request = http_request }, err);
+        var trace: Trace = .{};
+        const response = self.send(request, output, &trace) catch |err|
+            return self.note(.{ .step = step, .err = err, .http_request = trace.http_request }, err);
         const refusal: ?Error = switch (response.status) {
             200 => null,
             401 => error.Unauthorized,
@@ -450,24 +558,29 @@ pub const Worker = struct {
             429 => error.RateLimited,
             else => error.Unavailable,
         };
-        if (refusal) |err| return self.note(.{ .step = step, .err = err, .http_status = response.status, .http_request = http_request }, err);
+        if (refusal) |err| return self.note(.{ .step = step, .err = err, .http_status = response.status, .http_request = trace.http_request }, err);
         // No answer may hand on what let the request in.
         const used = switch (request.credential orelse Credential{ .bearer = self.token }) {
             .bearer, .ticket => |value| value,
+            .address => return response,
         };
         if (std.mem.indexOf(u8, response.body, used) != null)
-            return self.note(.{ .step = step, .err = error.InvalidResponse, .http_status = response.status, .http_request = http_request }, error.InvalidResponse);
+            return self.note(.{ .step = step, .err = error.InvalidResponse, .http_status = response.status, .http_request = trace.http_request }, error.InvalidResponse);
         return response;
     }
 
-    fn fault(self: *Worker, step: Step, err: Error) Error {
+    pub fn fault(self: *Worker, step: Step, err: Error) Error {
         return self.note(.{ .step = step, .err = err }, err);
     }
 
     fn note(self: *Worker, value: Fault, err: Error) Error {
+        self.keep(value);
+        return err;
+    }
+
+    fn keep(self: *Worker, value: Fault) void {
         self.faults[self.fault_count] = value;
         self.fault_count += 1;
-        return err;
     }
 };
 
@@ -483,7 +596,7 @@ fn webAddress(text: []const u8) ?[]const u8 {
 }
 
 /// `text` in a query, percent-encoded.
-const Escaped = struct {
+pub const Escaped = struct {
     text: []const u8,
 
     pub fn format(self: Escaped, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -516,18 +629,25 @@ fn wholeCharacters(response: Response) ?[]const u8 {
     return null;
 }
 
+pub fn trimmed(name: []const u8) []const u8 {
+    return std.mem.trim(u8, name, " \t\r\n");
+}
+
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
 /// The service as a test scripts it: one answer per address, and who asked.
 pub const testing = struct {
-    pub const Answer = struct { path: []const u8, status: u16 = 200, body: []const u8 = "", err: ?TransportError = null };
+    pub const Answer = struct { path: []const u8, status: u16 = 200, body: []const u8 = "", err: ?TransportError = null, sent: bool = false, when: []const u8 = "" };
 
     pub const Service = struct {
         answers: []const Answer,
-        asked: [8]struct { url: [256]u8, len: usize, by: enum { token, session, ticket } } = undefined,
+        asked: [8]struct { url: [256]u8, len: usize, by: std.meta.Tag(Credential), session: bool, method: @FieldType(Request, "method") } = undefined,
         count: usize = 0,
+        /// The last body sent, as far as it fits.
+        sent: [512]u8 = undefined,
+        sent_len: usize = 0,
 
         pub const token = "metask-token";
         pub const session = "web-session";
@@ -541,22 +661,48 @@ pub const testing = struct {
             return self.asked[index].url[0..self.asked[index].len];
         }
 
-        fn perform(context: *anyopaque, request: Request, _: Control, output: []u8, http_request: *?u64) TransportError!Response {
+        pub fn lastBody(self: *const Service) []const u8 {
+            return self.sent[0..self.sent_len];
+        }
+
+        fn keep(self: *Service, body: Body) TransportError!void {
+            var writer: std.Io.Writer = .fixed(&self.sent);
+            switch (body) {
+                .none => return,
+                .json => |text| writer.writeAll(text) catch {},
+                .file => |file| {
+                    writer.writeAll(file.head) catch {};
+                    var left = file.size;
+                    while (left != 0) : (left -= 1) {
+                        const byte = file.source.takeByte() catch return error.Unreadable;
+                        writer.writeByte(byte) catch {};
+                    }
+                    writer.writeAll(file.tail) catch {};
+                },
+            }
+            self.sent_len = writer.end;
+        }
+
+        fn perform(context: *anyopaque, request: Request, _: Control, output: []u8, trace: *Trace) TransportError!Response {
             const self: *Service = @ptrCast(@alignCast(context));
             const slot = &self.asked[self.count];
             self.count += 1;
-            http_request.* = self.count;
+            trace.http_request = self.count;
+            slot.method = request.method;
             slot.len = request.url.len;
             @memcpy(slot.url[0..request.url.len], request.url);
-            slot.by = switch (request.credential) {
-                .bearer => |value| if (std.mem.eql(u8, value, session)) .session else .token,
-                .ticket => .ticket,
-            };
+            slot.by = request.credential;
+            slot.session = request.credential == .bearer and std.mem.eql(u8, request.credential.bearer, session);
             switch (request.credential) {
-                .bearer => |value| std.debug.assert(slot.by == .session or std.mem.eql(u8, value, token)),
+                .bearer => |value| std.debug.assert(slot.session or std.mem.eql(u8, value, token)),
                 .ticket => |value| std.debug.assert(std.mem.eql(u8, value, ticket)),
+                .address => {},
             }
-            for (self.answers) |answer| if (std.mem.endsWith(u8, request.url, answer.path)) {
+            self.sent_len = 0;
+            const kept = self.keep(request.body);
+            for (self.answers) |answer| if (std.mem.endsWith(u8, request.url, answer.path) and std.mem.indexOf(u8, self.lastBody(), answer.when) != null) {
+                trace.sent = answer.err == null or answer.sent;
+                if (trace.sent) try kept;
                 if (answer.err) |err| return err;
                 const len = @min(output.len, answer.body.len);
                 if (len < answer.body.len and !request.prefix) return error.InvalidResponse;
@@ -601,6 +747,14 @@ pub const testing = struct {
     pub const ticket_body =
         \\{"success":true,"data":{"token":"read-ticket","node_base_url":"https://web.example/other","expires_in":60}}
     ;
+
+    /// What finds `own_id` by its name.
+    pub const package_body = "{\"success\":true,\"data\":{\"uuid\":\"" ++ own_id ++ "\"}}";
+    pub const named_scopes_body =
+        \\{"success":true,"data":{"scopes":[{"scope_id":"entity:1","name":"Research "}]}}
+    ;
+    pub const upload_secret = "signed-upload-address";
+    pub const address_body = "{\"success\":true,\"data\":{\"upload_url\":\"https://web.example/files?sig=" ++ upload_secret ++ "\"}}";
 
     pub fn worker(service: *Service, arena: Allocator, cancellation: *const std.Io.Event) Worker {
         return .{
@@ -657,7 +811,7 @@ test "knowledge service: the figures use the session, only over HTTPS, and one h
     try std.testing.expectEqual(2048, measures[0].bytes);
     try std.testing.expectEqual(4, measures[1].pages);
     try std.testing.expectEqualStrings("https://web.example/base/api/scopes", both.service.url(1));
-    try std.testing.expect(both.service.asked[0].by == .token and both.service.asked[1].by == .session and both.service.asked[2].by == .session);
+    try std.testing.expect(!both.service.asked[0].session and both.service.asked[1].session and both.service.asked[2].session);
 
     // An address without HTTPS is not asked, and costs only its own half.
     var plain: TestRun = .{ .service = .{ .answers = &.{
@@ -719,7 +873,7 @@ test "knowledge service: a file is read with a ticket, as its own text, its conv
         const content = run.perform(.{ .file = .{ .space = parseId(testing.shared_id).?, .path = path } }).file;
         try std.testing.expectEqualDeep(case.expected, content);
         try std.testing.expectEqualStrings(read ++ "file-view?path=" ++ escaped, run.service.url(2));
-        try std.testing.expect(run.service.asked[1].by == .session and run.service.asked[2].by == .ticket);
+        try std.testing.expect(run.service.asked[1].session and run.service.asked[2].by == .ticket);
     }
 }
 

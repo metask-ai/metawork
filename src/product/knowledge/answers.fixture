@@ -4,3 +4,7 @@
 {"requestId":"4","state":"ready","content":{"kind":"text","text":"# One\n\"quoted\"","markdown":true,"truncated":false}}
 {"requestId":"5","state":"ready","content":{"kind":"image","mediaType":"image/gif","dataBase64":"R0lGODlh"}}
 {"requestId":"6","state":"signed_out"}
+{"requestId":"7","state":"ready","change":{"outcome":"refused","message":"Name taken"}}
+{"requestId":"8","state":"ready","removal":{"confirmation":"1","files":3,"subscribers":2}}
+{"requestId":"9","state":"ready","picked":[{"id":"4","name":"docs/a.pdf"}]}
+{"requestId":"10","state":"ready","upload":{"id":"2","spaceId":"resource_package:0123456789abcdef0123456789abcdef","running":false,"items":[{"name":"docs/a.pdf","status":"added","reason":null,"message":null},{"name":"b.pdf","status":"failed","reason":"uncertain","message":null},{"name":"https://example.com/","status":"failed","reason":null,"message":"No such page"}]}}

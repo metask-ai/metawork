@@ -28,6 +28,7 @@ pub const Event = enum {
     @"inbox.cache_failed",
     @"inbox.event_discarded",
     @"knowledge.request_failed",
+    @"knowledge.upload_finished",
     @"update.state",
     @"update.installed",
     @"update.install_failed",

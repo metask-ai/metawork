@@ -28,7 +28,7 @@ const notification_text = @import("notification_text.zig");
 const web_page = @import("web_page.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 43;
+const async_product_handler_count = 51;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -252,13 +252,23 @@ pub const InboxHost = struct {
 };
 
 /// Application-owned knowledge service effects. The coordinator answers each
-/// read itself, on the main thread.
+/// request itself, on the main thread.
 pub const KnowledgeHost = struct {
     context: *anyopaque,
     start_fn: *const fn (*anyopaque, account: []const u8) KnowledgeStartOutcome,
-    read_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, u64, account: []const u8, knowledge.Request) bool,
-    /// The Renderer connection ended: answer every pending read now.
+    ask_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, u64, account: []const u8, KnowledgeAsk) bool,
+    /// The Renderer connection ended: answer everything pending now, and send
+    /// nothing more.
     cancel_fn: *const fn (*anyopaque) void,
+};
+
+pub const KnowledgeAsk = union(enum) {
+    service: knowledge.Request,
+    /// What was dropped, or files or a folder from the system's dialog.
+    pick: struct { folder: bool, dropped: []const []const u8, more: bool },
+    begin_upload: struct { space: knowledge.service.Id, picks: []const u64, links: []const []const u8 },
+    read_upload,
+    stop_upload,
 };
 
 pub const KnowledgeStartOutcome = enum { started, account_changed, unavailable };
@@ -951,10 +961,18 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[36] = self.asyncHandler(commands.read_shared_messages, respondSharedMessages, "Shared messages are unavailable");
         self.registered_async_handlers[37] = self.asyncHandler(commands.select_task_model, selectTaskModel, null);
         self.registered_async_handlers[38] = self.asyncHandler(commands.set_task_reasoning_effort, setTaskReasoningEffort, null);
-        self.registered_async_handlers[39] = self.asyncHandler(commands.knowledge_list_spaces, KnowledgeReader(.spaces).begin, "Knowledge spaces are unavailable");
-        self.registered_async_handlers[40] = self.asyncHandler(commands.knowledge_read_measures, KnowledgeReader(.measures).begin, "Knowledge spaces are unavailable");
-        self.registered_async_handlers[41] = self.asyncHandler(commands.knowledge_list_files, KnowledgeReader(.files).begin, "Knowledge spaces are unavailable");
-        self.registered_async_handlers[42] = self.asyncHandler(commands.knowledge_read_file, KnowledgeReader(.file).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[39] = self.asyncHandler(commands.knowledge_list_spaces, KnowledgeHandler(.spaces).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[40] = self.asyncHandler(commands.knowledge_read_measures, KnowledgeHandler(.measures).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[41] = self.asyncHandler(commands.knowledge_list_files, KnowledgeHandler(.files).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[42] = self.asyncHandler(commands.knowledge_read_file, KnowledgeHandler(.file).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[43] = self.asyncHandler(commands.knowledge_create, KnowledgeHandler(.create).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[44] = self.asyncHandler(commands.knowledge_edit, KnowledgeHandler(.edit).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[45] = self.asyncHandler(commands.knowledge_remove, KnowledgeHandler(.remove).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[46] = self.asyncHandler(commands.knowledge_remove_material, KnowledgeHandler(.remove_material).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[47] = self.asyncHandler(commands.knowledge_pick_materials, KnowledgeHandler(.pick).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[48] = self.asyncHandler(commands.knowledge_begin_upload, KnowledgeHandler(.begin_upload).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[49] = self.asyncHandler(commands.knowledge_read_upload, KnowledgeHandler(.read_upload).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[50] = self.asyncHandler(commands.knowledge_stop_upload, KnowledgeHandler(.stop_upload).begin, "Knowledge spaces are unavailable");
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -1721,35 +1739,68 @@ pub const Dispatcher = struct {
         return std.fmt.bufPrint(output, "{{\"outcome\":\"{t}\"}}", .{host.start_fn(host.context, account)});
     }
 
-    fn KnowledgeReader(comptime kind: std.meta.Tag(knowledge.Request)) type {
+    const KnowledgeCommand = enum { spaces, measures, files, file, create, edit, remove, remove_material, pick, begin_upload, read_upload, stop_upload };
+
+    fn KnowledgeHandler(comptime command: KnowledgeCommand) type {
         return struct {
+            const Wire = switch (command) {
+                .spaces => handlers.KnowledgeSpacesList,
+                .measures => handlers.KnowledgeMeasuresRead,
+                .files => handlers.KnowledgeFilesList,
+                .file => handlers.KnowledgeFileRead,
+                .create => handlers.KnowledgeCreate,
+                .edit => handlers.KnowledgeEdit,
+                .remove => handlers.KnowledgeRemove,
+                .remove_material => handlers.KnowledgeMaterialRemove,
+                .pick => handlers.KnowledgeMaterialsPick,
+                .begin_upload => handlers.KnowledgeUploadBegin,
+                .read_upload, .stop_upload => handlers.KnowledgeUpload,
+            };
+
             fn begin(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
                 var callback = try self.callbacks.enter();
                 defer callback.deinit();
                 try self.requireManagementAuthority(invocation.source.window_id);
-                var parsed = try handlers.parsePayload(switch (kind) {
-                    .spaces => handlers.KnowledgeSpacesList,
-                    .measures => handlers.KnowledgeMeasuresRead,
-                    .files => handlers.KnowledgeFilesList,
-                    .file => handlers.KnowledgeFileRead,
-                }, invocation.request.payload);
+                var parsed = try handlers.parsePayloadWithLimit(Wire, invocation.request.payload, 64 * 1024);
                 defer parsed.deinit();
-                try self.delivery.validateConnection(parsed.value.generation.value, invocation.source.window_id);
-                const request_id = parsed.value.requestId.value;
-                const account = parsed.value.accountId.value;
+                const value = parsed.value;
+                try self.delivery.validateConnection(value.generation.value, invocation.source.window_id);
+                const request_id = value.requestId.value;
+                const account = value.accountId.value;
                 if (request_id == 0 or account.len == 0) return error.InvalidBridgePayload;
-                const request: knowledge.Request = switch (kind) {
-                    .spaces => .{ .spaces = .{ .fresh = parsed.value.fresh } },
-                    .measures => .measures,
-                    .files => .{ .files = knowledge.service.parseId(parsed.value.spaceId.value) orelse return error.InvalidBridgePayload },
-                    .file => file: {
-                        const name = parsed.value.name.value;
-                        if (name.len == 0 or name.len > knowledge.service.Limits.path_bytes) return error.InvalidBridgePayload;
-                        break :file .{ .file = .{ .space = knowledge.service.parseId(parsed.value.spaceId.value) orelse return error.InvalidBridgePayload, .path = name } };
-                    },
-                };
                 const host = self.knowledge_host orelse return error.InvalidBridgePayload;
-                if (!host.read_fn(host.context, responder, invocation.request.id, request_id, account, request)) return error.InvalidBridgePayload;
+                const space: knowledge.service.Id = if (@hasField(Wire, "spaceId")) knowledge.service.parseId(value.spaceId.value) orelse return error.InvalidBridgePayload else undefined;
+                const allocator = parsed.arena.allocator();
+                const asked: KnowledgeAsk = switch (command) {
+                    .spaces => .{ .service = .{ .spaces = .{ .fresh = value.fresh } } },
+                    .measures => .{ .service = .measures },
+                    .files => .{ .service = .{ .files = space } },
+                    .file => .{ .service = .{ .file = .{ .space = space, .path = try materialPath(value.name) } } },
+                    .create => .{ .service = .{ .create = .{ .name = value.name.value, .description = value.description.value } } },
+                    .edit => .{ .service = .{ .edit = .{ .space = space, .draft = .{ .name = value.name.value, .description = value.description.value } } } },
+                    .remove => .{ .service = .{ .remove = .{ .space = space, .confirmation = if (value.confirmation) |confirmation| confirmation.value else null } } },
+                    .remove_material => .{ .service = .{ .remove_material = .{ .space = space, .path = try materialPath(value.path), .folder = value.folder } } },
+                    .pick => .{ .pick = .{ .folder = value.folder, .dropped = try values([]const u8, allocator, value.dropped), .more = value.more } },
+                    .begin_upload => .{ .begin_upload = .{
+                        .space = space,
+                        .picks = try values(u64, allocator, value.picks),
+                        .links = try values([]const u8, allocator, value.links),
+                    } },
+                    .read_upload => .read_upload,
+                    .stop_upload => .stop_upload,
+                };
+                if (asked == .pick and asked.pick.dropped.len != 0 and self.platform.attachment_input != .native_paths) return error.InvalidBridgePayload;
+                if (!host.ask_fn(host.context, responder, invocation.request.id, request_id, account, asked)) return error.InvalidBridgePayload;
+            }
+
+            fn materialPath(name: handlers.WireText) ![]const u8 {
+                if (name.value.len == 0 or name.value.len > knowledge.service.Limits.path_bytes) return error.InvalidBridgePayload;
+                return name.value;
+            }
+            fn values(comptime T: type, allocator: std.mem.Allocator, wire: anytype) ![]const T {
+                const result = try allocator.alloc(T, wire.len);
+                for (wire, result) |item, *value| value.* = item.value;
+                return result;
             }
         };
     }
@@ -13943,6 +13994,7 @@ test "a menu read answers its own request once, and a newer one of its kind or a
 test "knowledge commands reach Application only from the connection that asks, in the Renderer's exact shape" {
     const Host = struct {
         request: ?knowledge.Request = null,
+        asked: ?std.meta.Tag(KnowledgeAsk) = null,
         request_id: u64 = 0,
         account: [16]u8 = undefined,
         account_len: usize = 0,
@@ -13965,10 +14017,11 @@ test "knowledge commands reach Application only from the connection that asks, i
             self.account_len = account.len;
             return .started;
         }
-        fn read(context: *anyopaque, _: native_sdk.bridge.AsyncResponder, _: []const u8, request_id: u64, account: []const u8, request: knowledge.Request) bool {
+        fn read(context: *anyopaque, _: native_sdk.bridge.AsyncResponder, _: []const u8, request_id: u64, account: []const u8, asked: KnowledgeAsk) bool {
             const self: *@This() = @ptrCast(@alignCast(context));
             std.debug.assert(std.mem.eql(u8, account, "7"));
-            self.request = request;
+            self.asked = asked;
+            self.request = if (asked == .service) asked.service else null;
             self.request_id = request_id;
             return true;
         }
@@ -13982,6 +14035,7 @@ test "knowledge commands reach Application only from the connection that asks, i
         }
         fn invoke(self: *@This(), native: native_sdk.bridge.Dispatcher, source: native_sdk.bridge.Source, command: []const u8, payload: []const u8) !?knowledge.Request {
             self.request = null;
+            self.asked = null;
             const handler = native.async_registry.find(command).?;
             try handler.invoke_fn(handler.context, .{ .request = .{ .id = "k", .command = command, .payload = payload }, .source = source }, .{ .context = self, .source = source, .respond_fn = receive });
             return self.request;
@@ -14004,7 +14058,7 @@ test "knowledge commands reach Application only from the connection that asks, i
     }, .{}, 3);
     dispatcher.control = null;
     defer dispatcher.deinit();
-    dispatcher.setKnowledgeHost(.{ .context = &harness, .start_fn = Host.start, .read_fn = Host.read, .cancel_fn = Host.cancel });
+    dispatcher.setKnowledgeHost(.{ .context = &harness, .start_fn = Host.start, .ask_fn = Host.read, .cancel_fn = Host.cancel });
     const native = dispatcher.register(@import("policy.zig").product(.release));
     const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
     var output: [4096]u8 = undefined;
@@ -14024,6 +14078,23 @@ test "knowledge commands reach Application only from the connection that asks, i
     try std.testing.expectEqualStrings(id, &files.files);
     const file = (try harness.invoke(native, source, commands.knowledge_read_file, "{\"generation\":\"1\",\"requestId\":\"8\",\"accountId\":\"7\",\"spaceId\":\"" ++ id ++ "\",\"name\":\"a/one.pdf\"}")).?;
     try std.testing.expectEqualStrings(id, &file.file.space);
+    const key = "{\"generation\":\"1\",\"requestId\":\"8\",\"accountId\":\"7\"";
+    // Without a confirmation nothing is deleted; with one it is the one shown.
+    const asked = (try harness.invoke(native, source, commands.knowledge_remove, key ++ ",\"spaceId\":\"" ++ id ++ "\",\"confirmation\":null}")).?;
+    try std.testing.expectEqual(null, asked.remove.confirmation);
+    const confirmed = (try harness.invoke(native, source, commands.knowledge_remove, key ++ ",\"spaceId\":\"" ++ id ++ "\",\"confirmation\":\"4\"}")).?;
+    try std.testing.expectEqual(4, confirmed.remove.confirmation.?);
+    for ([_]struct { []const u8, []const u8, std.meta.Tag(KnowledgeAsk) }{
+        .{ commands.knowledge_create, key ++ ",\"name\":\"New\",\"description\":\"\"}", .service },
+        .{ commands.knowledge_remove_material, key ++ ",\"spaceId\":\"" ++ id ++ "\",\"path\":\"a\",\"folder\":true}", .service },
+        .{ commands.knowledge_begin_upload, key ++ ",\"spaceId\":\"" ++ id ++ "\",\"picks\":[\"3\",\"4\"],\"links\":[\"https://example.com/a\"]}", .begin_upload },
+        .{ commands.knowledge_pick_materials, key ++ ",\"folder\":true,\"dropped\":[],\"more\":false}", .pick },
+        .{ commands.knowledge_read_upload, key ++ "}", .read_upload },
+        .{ commands.knowledge_stop_upload, key ++ "}", .stop_upload },
+    }) |case| {
+        _ = try harness.invoke(native, source, case[0], case[1]);
+        try std.testing.expectEqual(case[2], harness.asked.?);
+    }
     try std.testing.expectEqual(0, harness.refusals);
     // The id goes into an address: nothing else than one passes.
     for ([_]struct { []const u8, []const u8 }{
