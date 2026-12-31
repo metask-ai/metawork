@@ -475,17 +475,58 @@ const Server = struct {
     }
 };
 
+/// A boot clock that stands still until the test moves it on. A bound then
+/// passes because of what has arrived, and never because the machine is slow.
+const HeldClock = struct {
+    var at_ms: std.atomic.Value(i64) = .init(0);
+    /// Reads still to come before `looked` is posted.
+    var unread: std.atomic.Value(i32) = .init(0);
+    /// A permit for each move that the request's watch has seen and gone past.
+    var looked: std.Io.Semaphore = .{};
+
+    fn hold() void {
+        at_ms.store(std.Io.Clock.boot.now(testing.io).toMilliseconds(), .release);
+        unread.store(0, .release);
+        looked = .{};
+    }
+    /// The first read after it may have begun before, the second is after it,
+    /// and the third shows that the second ended nothing.
+    fn move(ms: i64) void {
+        _ = at_ms.fetchAdd(ms, .acq_rel);
+        unread.store(3, .release);
+    }
+    fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        if (clock != .boot) return clock.now(testing.io);
+        const value: std.Io.Timestamp = .{ .nanoseconds = @as(i96, at_ms.load(.acquire)) * std.time.ns_per_ms };
+        if (unread.load(.acquire) > 0 and unread.fetchSub(1, .acq_rel) == 1) looked.post(testing.io);
+        return value;
+    }
+};
+
 const Rig = struct {
     threaded: std.Io.Threaded,
+    vtable: std.Io.VTable = undefined,
     engine: http.Engine = undefined,
     adapter: Adapter = undefined,
     cancellation: Cancellation = undefined,
 
     fn init(self: *Rig) void {
         self.threaded = .init(testing.allocator, .{ .async_limit = .nothing });
-        self.engine.init(testing.allocator, self.threaded.io());
+        self.start(self.threaded.io());
+    }
+    /// The same on `HeldClock`.
+    fn initHeld(self: *Rig) void {
+        self.threaded = .init(testing.allocator, .{ .async_limit = .nothing });
+        const io = self.threaded.io();
+        self.vtable = io.vtable.*;
+        self.vtable.now = HeldClock.now;
+        HeldClock.hold();
+        self.start(.{ .userdata = io.userdata, .vtable = &self.vtable });
+    }
+    fn start(self: *Rig, io: std.Io) void {
+        self.engine.init(testing.allocator, io);
         self.adapter = .{ .http = &self.engine };
-        self.cancellation = .{ .io = self.threaded.io() };
+        self.cancellation = .{ .io = io };
     }
     fn deinit(self: *Rig) void {
         self.engine.deinit();
@@ -682,18 +723,19 @@ fn respondJsonEvents(_: *std.http.Server.Request, writer: *std.Io.Writer) !void 
     try writer.flush();
 }
 
-/// The long connection's bound in the second part of the test below, from
-/// its start to its hello and, past the hello, between two bytes.
-const event_bound_ms: u64 = 400;
+/// The long connection's bound in the test below, on `HeldClock`: from its
+/// start to its hello and, past the hello, between two bytes.
+const event_bound_ms: u64 = 100;
+/// Less than the bound, and more than half of it.
+const event_step_ms: u64 = 60;
 
 /// The client ended the connection while it was still being pinged.
 var pings_cut: std.atomic.Value(bool) = .init(false);
-/// Released by the test once the connection has ended.
-var silence_release: std.atomic.Value(bool) = .init(false);
+/// Set by the test once the connection has ended.
+var silence_release: std.Io.Event = .unset;
 
-/// Pings every 10 ms, far inside the bound, and never a hello, until the
-/// client ends the connection; or 20 s pass, which only a client that never
-/// ends it allows.
+/// Pings every 10 ms, and never a hello, until the client ends the
+/// connection; or 20 s pass, which only a client that never ends it allows.
 fn respondPingsUntilCut(_: *std.http.Server.Request, writer: *std.Io.Writer) !void {
     try eventHead(writer, "text/event-stream");
     for (0..2_000) |_| {
@@ -704,23 +746,18 @@ fn respondPingsUntilCut(_: *std.http.Server.Request, writer: *std.Io.Writer) !vo
     pings_cut.store(true, .release);
 }
 
-/// A hello, then pings every 10 ms until twice the bound has passed since
-/// the request arrived, which is after the client's bound began; then a mark
-/// past it, and silence until the test releases it.
+/// A hello, a ping, and a mark, each once the client has let the time pass
+/// that the one before moved on; then silence until the test releases it.
 fn respondHelloPingsPastBound(_: *std.http.Server.Request, writer: *std.Io.Writer) !void {
-    const arrived = Cancellation.now(testing.io);
     try eventHead(writer, "text/event-stream");
-    try writer.writeAll("event: hello\ndata: {}\n\n");
-    try writer.flush();
-    while (Cancellation.now(testing.io) <= arrived + 2 * event_bound_ms) {
-        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
-        writer.writeAll(": ping\n\n") catch return;
+    for ([_][]const u8{ "event: hello\ndata: {}\n\n", ": ping\n\n" }) |piece| {
+        writer.writeAll(piece) catch return;
         writer.flush() catch return;
+        HeldClock.looked.waitUncancelable(testing.io);
     }
     writer.writeAll(": past the bound\n\n") catch return;
     writer.flush() catch return;
-    var waited: usize = 0;
-    while (!silence_release.load(.acquire) and waited < 2_000) : (waited += 1) std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+    silence_release.waitUncancelable(testing.io);
 }
 
 /// Collects the long connection and, like its consumer, marks the hello.
@@ -728,6 +765,8 @@ const EventCollector = struct {
     collector: Collector = .init(),
     cancellation: *Cancellation,
     hello_seen: bool = false,
+    /// What the test does once a piece is in.
+    arrived_fn: ?*const fn (*EventCollector) void = null,
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *EventCollector = @alignCast(@fieldParentPtr("collector", @as(*Collector, @alignCast(@fieldParentPtr("writer", w)))));
@@ -736,6 +775,7 @@ const EventCollector = struct {
             self.cancellation.reached();
             @atomicStore(bool, &self.hello_seen, true, .release);
         }
+        if (self.arrived_fn) |arrived| arrived(self);
         return consumed;
     }
     fn init(cancellation: *Cancellation) EventCollector {
@@ -820,44 +860,59 @@ test "inbox HTTP opens the long connection as an event stream on the standing la
     try testing.expectError(error.InvalidResponse, other.perform("http://127.0.0.1:9", .events, .{ .buffer = &buffer }, &diagnostic));
 }
 
+/// The first two pings pass the bound together, and neither does alone.
+fn passBoundWithPings(events: *EventCollector) void {
+    if (events.collector.drains <= 2) HeldClock.move(event_step_ms);
+}
+
+/// The hello and the ping pass the bound together; the mark is the last to
+/// arrive, and a whole bound passes after it.
+fn passBoundThenFallSilent(events: *EventCollector) void {
+    const marked = std.mem.indexOf(u8, events.collector.bytes.items, ": past the bound") != null;
+    HeldClock.move(if (marked) event_bound_ms else event_step_ms);
+}
+
 test "inbox HTTP ends the long connection without a hello in its bound, whatever arrives before, and once silent for its bound after" {
-    // Neither part counts what fits into the bound: what each shows is in
-    // the order of events, so a slow machine only makes fewer pings.
+    // Only what arrives moves the clock on, so no bound can pass before it.
     {
         var rig: Rig = undefined;
-        rig.init();
+        rig.initHeld();
         defer rig.deinit();
-        rig.cancellation.event_ms = 500;
+        rig.cancellation.event_ms = event_bound_ms;
         pings_cut.store(false, .release);
         var server: Server = .{ .listener = undefined, .respond_fn = respondPingsUntilCut };
         try server.start();
         var base_buffer: [64]u8 = undefined;
-        var collector: Collector = .init();
-        defer collector.deinit();
+        var events = EventCollector.init(&rig.cancellation);
+        defer events.collector.deinit();
+        events.arrived_fn = passBoundWithPings;
         var diagnostic: ?inbox.Diagnostic = null;
         // Pings keep it from idling; only the hello would do.
-        const ended = rig.perform(server.base(&base_buffer), .events, .{ .stream = .{ .sink = &collector.writer } }, &diagnostic);
+        const ended = rig.perform(server.base(&base_buffer), .events, .{ .stream = .{ .sink = &events.collector.writer } }, &diagnostic);
         server.stop();
         try testing.expectError(error.Timeout, ended);
         try testing.expect(diagnostic.?.cause == .deadline_exceeded);
-        try testing.expect(std.mem.indexOf(u8, collector.bytes.items, ": ping") != null);
+        try testing.expect(std.mem.indexOf(u8, events.collector.bytes.items, ": ping") != null);
         // Ended while the pings still came, so by the bound and not by them.
         try testing.expect(pings_cut.load(.acquire));
     }
     var rig: Rig = undefined;
-    rig.init();
+    rig.initHeld();
     defer rig.deinit();
     rig.cancellation.event_ms = event_bound_ms;
-    silence_release.store(false, .release);
+    silence_release = .unset;
     var server: Server = .{ .listener = undefined, .respond_fn = respondHelloPingsPastBound };
     try server.start();
     var base_buffer: [64]u8 = undefined;
     var events = EventCollector.init(&rig.cancellation);
     defer events.collector.deinit();
+    events.arrived_fn = passBoundThenFallSilent;
     var diagnostic: ?inbox.Diagnostic = null;
     // Past the hello the pings keep it open beyond the bound; silence ends it.
     const ended = rig.perform(server.base(&base_buffer), .events, .{ .stream = .{ .sink = &events.collector.writer } }, &diagnostic);
-    silence_release.store(true, .release);
+    // Lets the server go, wherever it waits.
+    for (0..2) |_| HeldClock.looked.post(testing.io);
+    silence_release.set(testing.io);
     server.stop();
     try testing.expectError(error.Timeout, ended);
     try testing.expect(diagnostic.?.cause == .deadline_exceeded);
