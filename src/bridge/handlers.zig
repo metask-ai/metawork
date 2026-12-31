@@ -408,6 +408,29 @@ pub const InboxPeopleRead = struct {
     requestId: []const u8,
 };
 
+/// The account the user saw when they chose to start.
+pub const KnowledgeStart = struct {
+    accountId: []const u8,
+};
+
+pub const KnowledgeSpacesList = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    /// Asks the service past its own short memory of the last answer.
+    fresh: bool,
+};
+
+pub const KnowledgeMeasuresRead = struct {
+    generation: []const u8,
+    requestId: []const u8,
+};
+
+pub const KnowledgeFilesList = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    spaceId: []const u8,
+};
+
 /// Either read of the model menu.
 pub const ModelsMenuRead = struct {
     generation: []const u8,

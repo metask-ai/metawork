@@ -58,6 +58,7 @@ const control_fields = [_]Field{
     .{ .name = "scheduled_task_requests", .type_name = "scheduled_task_requests.Mailbox", .category = .lane },
     .{ .name = "memory_requests", .type_name = "memory_requests.Mailbox", .category = .lane },
     .{ .name = "inbox", .type_name = "inbox.Runtime", .category = .facade },
+    .{ .name = "knowledge", .type_name = "knowledge.Runtime", .category = .facade },
     .{ .name = "run_clock", .type_name = "runtime.RunClock", .category = .component },
     .{ .name = "run_trace", .type_name = "execution.RunTrace", .category = .component },
     .{ .name = "allocator", .type_name = "mem.Allocator", .category = .component },

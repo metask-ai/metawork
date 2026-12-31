@@ -1,0 +1,378 @@
+//! Knowledge spaces: what the signed-in account keeps in the company's
+//! knowledge service, as MetaWork shows it. The service has the spaces and
+//! their files; this aggregate decides what may be asked of it and keeps, for
+//! one account at a time, only the list the user is looking at.
+//!
+//! Nothing is asked before the user has started using knowledge spaces with
+//! the account: the first request makes an account there.
+
+const std = @import("std");
+const log = @import("metawork_log_contract");
+pub const service = @import("knowledge/service.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const Request = union(enum) {
+    spaces: struct { fresh: bool },
+    /// The figures of the spaces last listed.
+    measures,
+    files: service.Id,
+};
+
+/// Who asks: what Account and the settings say at that moment.
+pub const Caller = union(enum) {
+    signed_out,
+    /// Signed in, but this account has not started.
+    not_started,
+    account: []const u8,
+};
+
+/// Why an answer holds nothing.
+pub const Refusal = enum {
+    signed_out,
+    not_started,
+    /// The service could not be reached, or did not answer usefully.
+    unavailable,
+    /// A newer request or another account took its place.
+    superseded,
+};
+
+pub const Admission = union(enum) {
+    refused: Refusal,
+    work: service.Work,
+};
+
+/// An answer stays below what one Bridge result holds, with its envelope.
+pub const max_answer_bytes = 960 * 1024;
+
+pub fn writeRefusal(writer: *std.Io.Writer, request_id: u64, refusal: Refusal) std.Io.Writer.Error!void {
+    try writer.print("{{\"requestId\":\"{d}\",\"state\":\"{t}\"}}", .{ request_id, refusal });
+}
+
+/// Application receives only this, never the aggregate. Main thread only.
+pub const Management = struct {
+    context: *anyopaque,
+    admit_fn: *const fn (*anyopaque, Caller, Request) Admission,
+    answer_fn: *const fn (*anyopaque, *std.Io.Writer, u64, []const u8, service.Result, []const service.Fault) Allocator.Error!void,
+    follow_fn: *const fn (*anyopaque, ?[]const u8) void,
+
+    /// Whether `request` may be sent now, and as what.
+    pub fn admit(self: Management, caller: Caller, request: Request) Admission {
+        return self.admit_fn(self.context, caller, request);
+    }
+
+    /// Takes in what a worker found for `account` and writes the answer. The
+    /// writer grows; running out of memory is the only failure.
+    pub fn answer(self: Management, writer: *std.Io.Writer, request_id: u64, account: []const u8, result: service.Result, faults: []const service.Fault) Allocator.Error!void {
+        return self.answer_fn(self.context, writer, request_id, account, result, faults);
+    }
+
+    /// The account signed in now. What another one had is forgotten.
+    pub fn follow(self: Management, account: ?[]const u8) void {
+        self.follow_fn(self.context, account);
+    }
+};
+
+pub const Runtime = struct {
+    allocator: Allocator,
+    log_sink: ?log.Sink,
+    listed: ?Listed = null,
+
+    /// The last list of one account, for what names a space differently.
+    const Listed = struct {
+        arena: std.heap.ArenaAllocator,
+        account: []const u8,
+        spaces: []const Entry,
+    };
+    const Entry = struct { id: service.Id, name: []const u8, shared: bool };
+
+    pub fn init(allocator: Allocator, log_sink: ?log.Sink) Runtime {
+        return .{ .allocator = allocator, .log_sink = log_sink };
+    }
+
+    pub fn deinit(self: *Runtime) void {
+        self.forget();
+        self.* = undefined;
+    }
+
+    pub fn management(self: *Runtime) Management {
+        return .{ .context = self, .admit_fn = admit, .answer_fn = answer, .follow_fn = follow };
+    }
+
+    fn owner(context: *anyopaque) *Runtime {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn forget(self: *Runtime) void {
+        if (self.listed) |*listed| listed.arena.deinit();
+        self.listed = null;
+    }
+
+    fn follow(context: *anyopaque, account: ?[]const u8) void {
+        const self = owner(context);
+        const listed = self.listed orelse return;
+        if (account) |current| if (std.mem.eql(u8, listed.account, current)) return;
+        self.forget();
+    }
+
+    fn admit(context: *anyopaque, caller: Caller, request: Request) Admission {
+        const self = owner(context);
+        const account = switch (caller) {
+            .signed_out => return .{ .refused = .signed_out },
+            .not_started => return .{ .refused = .not_started },
+            .account => |account| account,
+        };
+        switch (request) {
+            .spaces => |read| return .{ .work = .{ .spaces = .{ .fresh = read.fresh } } },
+            .files => |id| return .{ .work = .{ .files = id } },
+            .measures => {
+                follow(context, account);
+                const listed = self.listed orelse return .{ .refused = .superseded };
+                var wanted: service.Wanted = .{ .own = false, .shared = false };
+                for (listed.spaces) |space| if (space.shared) {
+                    wanted.shared = true;
+                } else {
+                    wanted.own = true;
+                };
+                return .{ .work = .{ .measures = wanted } };
+            },
+        }
+    }
+
+    fn answer(context: *anyopaque, writer: *std.Io.Writer, request_id: u64, account: []const u8, result: service.Result, faults: []const service.Fault) Allocator.Error!void {
+        const self = owner(context);
+        for (faults) |value| self.record(value, result == .failed);
+        // The writer only fails for want of memory.
+        switch (result) {
+            .failed => writeRefusal(writer, request_id, .unavailable) catch return error.OutOfMemory,
+            .spaces => |spaces| {
+                const shown = try self.adopt(account, spaces);
+                writeSpaces(writer, request_id, shown) catch return error.OutOfMemory;
+            },
+            .measures => |measures| self.writeMeasures(writer, request_id, account, measures) catch return error.OutOfMemory,
+            .files => |files| writeFiles(writer, request_id, files) catch return error.OutOfMemory,
+        }
+    }
+
+    /// The spaces to show, which it remembers. The service keeps a space of
+    /// its own making in every account; while it is empty nobody misses it.
+    fn adopt(self: *Runtime, account: []const u8, spaces: []service.Space) Allocator.Error![]const service.Space {
+        var count: usize = 0;
+        for (spaces) |space| {
+            if (space.automatic and space.files == 0) continue;
+            spaces[count] = space;
+            count += 1;
+        }
+        const shown = spaces[0..count];
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        errdefer arena.deinit();
+        const entries = try arena.allocator().alloc(Entry, shown.len);
+        for (shown, entries) |space, *entry| entry.* = .{ .id = space.id, .name = try arena.allocator().dupe(u8, space.name), .shared = space.shared };
+        const of = try arena.allocator().dupe(u8, account);
+        self.forget();
+        self.listed = .{ .arena = arena, .account = of, .spaces = entries };
+        return shown;
+    }
+
+    /// The one listed space a figure is about. A name that fits two spaces
+    /// says nothing about either.
+    fn measured(listed: *const Listed, measure: service.Measure) ?service.Id {
+        var found: ?service.Id = null;
+        for (listed.spaces) |space| {
+            const same = switch (measure.of) {
+                .shared => |id| space.shared and std.mem.eql(u8, &space.id, &id),
+                .own => |name| !space.shared and std.mem.eql(u8, trimmed(space.name), trimmed(name)),
+            };
+            if (!same) continue;
+            if (found != null) return null;
+            found = space.id;
+        }
+        return found;
+    }
+
+    fn writeMeasures(self: *Runtime, writer: *std.Io.Writer, request_id: u64, account: []const u8, measures: []const service.Measure) std.Io.Writer.Error!void {
+        follow(self, account);
+        const listed = if (self.listed) |*listed| listed else return writeRefusal(writer, request_id, .superseded);
+        var json = try begin(writer, request_id, "measures");
+        for (measures) |measure| try json.write(.{
+            .id = measured(listed, measure) orelse continue,
+            .pages = measure.pages,
+            .bytes = measure.bytes,
+        });
+        try json.endArray();
+        try json.endObject();
+    }
+
+    fn record(self: *const Runtime, fault: service.Fault, failed: bool) void {
+        // Stopped with the request it belonged to.
+        if (fault.err == error.Cancelled) return;
+        const sink = self.log_sink orelse return;
+        sink.record(if (failed) .@"error" else .warn, .@"knowledge.request_failed", .{
+            .step = fault.step,
+            .@"error" = fault.err,
+            .http_status = fault.http_status,
+            .http_request = fault.http_request,
+            .origin = @as(log.Origin, switch (fault.err) {
+                error.OutOfMemory => .internal,
+                error.Network, error.Timeout => .unknown,
+                else => .external_service,
+            }),
+        });
+    }
+};
+
+fn trimmed(name: []const u8) []const u8 {
+    return std.mem.trim(u8, name, " \t\r\n");
+}
+
+/// `{"requestId":…,"state":"ready",<field>:[` of an answer.
+fn begin(writer: *std.Io.Writer, request_id: u64, field: []const u8) std.Io.Writer.Error!std.json.Stringify {
+    var json: std.json.Stringify = .{ .writer = writer };
+    try json.beginObject();
+    try json.objectField("requestId");
+    try json.print("\"{d}\"", .{request_id});
+    try json.objectField("state");
+    try json.write("ready");
+    try json.objectField(field);
+    try json.beginArray();
+    return json;
+}
+
+fn writeSpaces(writer: *std.Io.Writer, request_id: u64, spaces: []const service.Space) std.Io.Writer.Error!void {
+    var json = try begin(writer, request_id, "spaces");
+    for (spaces) |space| try json.write(.{
+        .id = space.id,
+        .name = space.name,
+        .description = space.description,
+        .owner = space.owner,
+        .shared = space.shared,
+        .files = space.files,
+        .state = space.state,
+    });
+    try json.endArray();
+    try json.endObject();
+}
+
+/// As many files as one answer holds, and how many more there are.
+fn writeFiles(writer: *std.Io.Writer, request_id: u64, files: []const service.File) std.Io.Writer.Error!void {
+    var json = try begin(writer, request_id, "files");
+    var written: usize = 0;
+    var bytes: usize = 0;
+    for (files) |file| {
+        var size: std.Io.Writer.Discarding = .init(&.{});
+        try std.json.Stringify.value(file, .{}, &size.writer);
+        bytes += @intCast(size.fullCount() + 1);
+        if (bytes > max_answer_bytes) break;
+        try json.write(file);
+        written += 1;
+    }
+    try json.endArray();
+    try json.objectField("omitted");
+    try json.write(files.len - written);
+    try json.endObject();
+}
+
+const Harness = struct {
+    runtime: Runtime = .init(std.testing.allocator, null),
+    records: log.testing.Records = .{},
+    arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
+    cancellation: std.Io.Event = .unset,
+
+    fn deinit(self: *Harness) void {
+        self.runtime.deinit();
+        self.arena.deinit();
+    }
+
+    /// One request, from what is admitted to the answer's bytes.
+    fn ask(self: *Harness, script: *service.testing.Service, request_id: u64, request: Request) ![]const u8 {
+        self.runtime.log_sink = self.records.sink();
+        var output: std.Io.Writer.Allocating = .init(self.arena.allocator());
+        const port = self.runtime.management();
+        switch (port.admit(.{ .account = "7" }, request)) {
+            .refused => |refusal| try writeRefusal(&output.writer, request_id, refusal),
+            .work => |work| {
+                var worker = service.testing.worker(script, self.arena.allocator(), &self.cancellation);
+                const result = worker.perform(work);
+                try port.answer(&output.writer, request_id, "7", result, worker.faults[0..worker.fault_count]);
+            },
+        }
+        return output.written();
+    }
+};
+
+const whole_service: []const service.testing.Answer = &.{
+    .{ .path = "/me/session", .body = service.testing.session_body },
+    .{ .path = "/api/scopes", .body = service.testing.scopes_body },
+    .{ .path = "/kb-access/knowledge-bases", .body = service.testing.shared_body },
+    .{ .path = "/me/knowledge-bases", .body = service.testing.spaces_body },
+    .{ .path = service.testing.own_id, .body = service.testing.files_body },
+};
+
+test "knowledge: the answers the Renderer decodes, from the service's own" {
+    var harness: Harness = .{};
+    defer harness.deinit();
+    var script: service.testing.Service = .{ .answers = whole_service };
+    // scripts/knowledge-host.test.mjs shows the page from this file.
+    var lines = std.mem.tokenizeAny(u8, @embedFile("knowledge/answers.fixture"), "\r\n");
+    try std.testing.expectEqualStrings(lines.next().?, try harness.ask(&script, 1, .{ .spaces = .{ .fresh = false } }));
+    try std.testing.expectEqualStrings(lines.next().?, try harness.ask(&script, 2, .measures));
+    try std.testing.expectEqualStrings(lines.next().?, try harness.ask(&script, 3, .{ .files = service.parseId(service.testing.own_id).? }));
+    var refusal: std.Io.Writer.Allocating = .init(harness.arena.allocator());
+    try writeRefusal(&refusal.writer, 4, .signed_out);
+    try std.testing.expectEqualStrings(lines.next().?, refusal.written());
+    try std.testing.expectEqual(null, lines.next());
+    try std.testing.expectEqual(0, harness.records.count);
+}
+
+test "knowledge: nothing is asked before the account is there and has started, and its list ends with it" {
+    var harness: Harness = .{};
+    defer harness.deinit();
+    const port = harness.runtime.management();
+    try std.testing.expectEqual(Refusal.signed_out, port.admit(.signed_out, .{ .spaces = .{ .fresh = true } }).refused);
+    try std.testing.expectEqual(Refusal.not_started, port.admit(.not_started, .{ .spaces = .{ .fresh = true } }).refused);
+    var script: service.testing.Service = .{ .answers = whole_service };
+    _ = try harness.ask(&script, 1, .{ .spaces = .{ .fresh = false } });
+    port.follow("7");
+    try std.testing.expect(port.admit(.{ .account = "7" }, .measures) == .work);
+    port.follow("8");
+    try std.testing.expectEqual(Refusal.superseded, port.admit(.{ .account = "8" }, .measures).refused);
+}
+
+test "knowledge: figures that cannot be read leave the list alone, and the log says which half failed" {
+    var harness: Harness = .{};
+    defer harness.deinit();
+    var script: service.testing.Service = .{ .answers = &.{
+        .{ .path = "/me/session", .body = service.testing.session_body },
+        .{ .path = "/api/scopes", .status = 502 },
+        .{ .path = "/kb-access/knowledge-bases", .body = service.testing.shared_body },
+        .{ .path = "/me/knowledge-bases", .body = service.testing.spaces_body },
+    } };
+    _ = try harness.ask(&script, 1, .{ .spaces = .{ .fresh = false } });
+    const partial = try harness.ask(&script, 2, .measures);
+    try std.testing.expect(std.mem.indexOf(u8, partial, service.testing.shared_id) != null);
+    try std.testing.expect(std.mem.indexOf(u8, partial, service.testing.own_id) == null);
+    try harness.records.expect(0, .@"knowledge.request_failed", .warn, .{ .step = "own_measures", .@"error" = "Unavailable", .http_status = 502, .http_request = 3, .origin = "external_service" });
+    script.answers = &.{.{ .path = "/me/knowledge-bases", .err = error.Timeout }};
+    try std.testing.expectEqualStrings("{\"requestId\":\"3\",\"state\":\"unavailable\"}", try harness.ask(&script, 3, .{ .spaces = .{ .fresh = false } }));
+    try harness.records.expect(1, .@"knowledge.request_failed", .@"error", .{ .step = "spaces", .@"error" = "Timeout", .http_request = 5, .origin = "unknown" });
+    // The list it already had still names the spaces.
+    try std.testing.expect(harness.runtime.management().admit(.{ .account = "7" }, .measures) == .work);
+}
+
+test "knowledge: a space with more files than one answer holds says how many are left out" {
+    const files = try std.testing.allocator.alloc(service.File, 9000);
+    defer std.testing.allocator.free(files);
+    @memset(files, .{ .name = "folder/a document with a long enough name.pdf", .size = 1024, .state = .ready, .summary = "One line about what the document says." });
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    try writeFiles(&output.writer, 1, files);
+    try std.testing.expect(output.written().len <= max_answer_bytes + 128);
+    const parsed = try std.json.parseFromSlice(struct { files: []const std.json.Value, omitted: usize }, std.testing.allocator, output.written(), .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqual(files.len, parsed.value.files.len + parsed.value.omitted);
+    try std.testing.expect(parsed.value.omitted > 0);
+}
+
+test {
+    std.testing.refAllDecls(service);
+}

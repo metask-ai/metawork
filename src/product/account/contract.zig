@@ -250,7 +250,7 @@ pub const Unauthorized = enum {
     }
 };
 
-pub const CredentialConsumer = enum { run, catalog, model_load, model_ratios, media, summary, vip_level, avatar };
+pub const CredentialConsumer = enum { run, catalog, model_load, model_ratios, media, summary, vip_level, avatar, knowledge };
 
 /// Any thread: a Metask request made with the Account token of
 /// `generation` was answered 401. Account acts on it later, on its own

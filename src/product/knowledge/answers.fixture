@@ -1,0 +1,4 @@
+{"requestId":"1","state":"ready","spaces":[{"id":"resource_package:0123456789abcdef0123456789abcdef","name":"Research","description":"Papers","owner":"Ann","shared":false,"files":3,"state":"organizing"},{"id":"resource_package:ffffffffffffffffffffffffffffffff","name":"Handbook","description":"","owner":"Bo","shared":true,"files":0,"state":"unavailable"}]}
+{"requestId":"2","state":"ready","measures":[{"id":"resource_package:0123456789abcdef0123456789abcdef","pages":2,"bytes":2048},{"id":"resource_package:ffffffffffffffffffffffffffffffff","pages":4,"bytes":512}]}
+{"requestId":"3","state":"ready","files":[{"name":"a/one.pdf","size":2048,"state":"ready","summary":"First"},{"name":"two.md","size":null,"state":"pending","summary":""},{"name":"three.bin","size":1,"state":"error","summary":""}],"omitted":0}
+{"requestId":"4","state":"signed_out"}

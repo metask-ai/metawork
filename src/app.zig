@@ -104,6 +104,9 @@ const product_drafts = @import("metawork_product_drafts");
 const product_inbox = @import("metawork_product_inbox");
 const inbox_coordinator = @import("app/inbox_coordinator.zig");
 const inbox_http = @import("app/inbox_http_transport.zig");
+const product_knowledge = @import("metawork_product_knowledge");
+const knowledge_coordinator = @import("app/knowledge_coordinator.zig");
+const knowledge_http = @import("app/knowledge_http_transport.zig");
 
 pub const log_options: std.Options = .{ .log_level = .info };
 const log = @import("metawork_log_contract");
@@ -403,6 +406,8 @@ const App = struct {
     faults_directory: ?[]const u8 = null,
     inbox_source: ?inbox_coordinator.McpSource = null,
     inbox: ?inbox_coordinator.Coordinator = null,
+    knowledge_transport: ?knowledge_http.Adapter = null,
+    knowledge: ?knowledge_coordinator.Coordinator = null,
     feedback_transport: ?feedback_http.Adapter = null,
     feedback: ?feedback_coordinator.Coordinator = null,
     /// The settings the user decides; null only before run() opens them.
@@ -766,6 +771,7 @@ const App = struct {
                 }
             }
             self.startInbox(control_storage, native_runtime.app_active);
+            self.startKnowledge(control_storage);
 
             self.feedback_transport = .{ .http = self.completion_transport.http };
             self.feedback = .{
@@ -913,6 +919,53 @@ const App = struct {
         };
         self.inbox.?.start(active);
         self.dispatcher.?.setInboxHost(.{ .context = self, .retry_fn = retryInbox, .load_earlier_fn = loadEarlierInbox, .mark_read_fn = markInboxRead, .read_conversation_fn = readInboxConversation, .read_task_fn = readInboxTask, .open_file_fn = openInboxFile, .send_fn = sendInboxMessage, .list_people_fn = listInboxPeople, .cancel_fn = cancelInboxReads });
+    }
+
+    /// Knowledge spaces are the signed-in Metask account's: without Account
+    /// there is nobody to ask for.
+    fn startKnowledge(self: *App, control_storage: *product_control.Runtime) void {
+        const account = self.account_coordinator orelse return;
+        const host = self.platform.dispatcherPlatform();
+        self.knowledge_transport = .{ .http = self.completion_transport.http };
+        self.knowledge = .{
+            .allocator = std.heap.c_allocator,
+            .io = self.io,
+            .management = control_storage.knowledgeManagement(),
+            .transport = self.knowledge_transport.?.transport(),
+            .credentials = account.credentialSource(),
+            .authorization = account.authorizationQuery(),
+            .unauthorized = account.unauthorizedReport(),
+            .consent = .{ .context = self, .started_fn = knowledgeStarted, .start_fn = recordKnowledgeStart },
+            .host = .{ .context = host.context, .wake_fn = host.wake_fn, .on_main_thread_fn = host.on_main_thread_fn },
+        };
+        self.dispatcher.?.setKnowledgeHost(.{ .context = self, .start_fn = beginKnowledge, .read_fn = readKnowledge, .cancel_fn = cancelKnowledgeReads });
+    }
+    fn knowledgeStarted(context: *anyopaque, account: []const u8) bool {
+        const self: *App = @ptrCast(@alignCast(context));
+        return if (self.settings) |store| store.knowledgeStarted(account) else false;
+    }
+    fn recordKnowledgeStart(context: *anyopaque, account: []const u8) bool {
+        const self: *App = @ptrCast(@alignCast(context));
+        const store = self.settings orelse return false;
+        store.startKnowledge(account) catch |err| {
+            store.recordCommitFailure(.update, err);
+            return false;
+        };
+        return true;
+    }
+    fn beginKnowledge(context: *anyopaque, account: []const u8) bridge_api.KnowledgeStartOutcome {
+        const self: *App = @ptrCast(@alignCast(context));
+        return if (self.knowledge) |*coordinator| switch (coordinator.start(account)) {
+            inline else => |outcome| @field(bridge_api.KnowledgeStartOutcome, @tagName(outcome)),
+        } else .unavailable;
+    }
+    fn readKnowledge(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, request: product_knowledge.Request) bool {
+        const self: *App = @ptrCast(@alignCast(context));
+        return if (self.knowledge) |*coordinator| coordinator.read(responder, bridge_id, request_id, request) else false;
+    }
+    fn cancelKnowledgeReads(context: *anyopaque) void {
+        const self: *App = @ptrCast(@alignCast(context));
+        if (self.knowledge) |*coordinator| coordinator.cancelReads();
     }
 
     fn quitFromWindow(self: *App) !void {
@@ -1129,6 +1182,7 @@ const App = struct {
         if (app_identity.sdk_updates) update_log.detach();
         // Settles every pending inbox read before the Bridge proves quiescence.
         if (self.inbox) |*coordinator| coordinator.shutdown();
+        if (self.knowledge) |*coordinator| coordinator.shutdown();
         // Queued draft writes get a bounded wait; every request is answered
         // before the Bridge proves quiescence.
         if (self.control) |control| control.setDraftsPort(null);
@@ -1459,6 +1513,7 @@ const App = struct {
                 self.drainLaunches();
                 if (self.account_coordinator) |coordinator|
                     coordinator.drain();
+                if (self.knowledge) |*coordinator| coordinator.drain();
                 if (self.models_coordinator) |coordinator|
                     coordinator.drain();
                 // Product consumes catalog completion before management can
@@ -3343,6 +3398,8 @@ test {
     std.testing.refAllDecls(feedback_coordinator);
     std.testing.refAllDecls(inbox_http);
     std.testing.refAllDecls(inbox_coordinator);
+    std.testing.refAllDecls(knowledge_http);
+    std.testing.refAllDecls(knowledge_coordinator);
     std.testing.refAllDecls(office_component);
     std.testing.refAllDecls(models_automation_vault);
     std.testing.refAllDecls(models_coordinator);
