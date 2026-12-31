@@ -327,8 +327,8 @@ pub const Outcome = union(enum) {
 /// MetaWork's own tools whose effect is routine, allowed in every mode once
 /// no denial applies, with nobody asked:
 /// - PresentFiles shows the person files the Task already holds;
-/// - LoadPythonRuntime only reports the Office component's state, and
-///   never starts a download;
+/// - LoadPythonRuntime only says where the Office component is; its card
+///   asks before anything is downloaded, in every mode;
 /// - GenerateImage and GenerateAudio write a new file into the Workspace,
 ///   which a Task writes to without asking in manual approval too, and spend
 ///   the credit the person asked them to spend.

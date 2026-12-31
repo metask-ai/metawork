@@ -688,6 +688,9 @@ pub const Session = struct {
     /// per Session, the next waits for it.
     memory_wait: ?MemoryWait = null,
     memory_next_request: u64 = 0,
+    /// The LoadPythonRuntime call that waits for the Host's answer.
+    python_wait: ?PythonWait = null,
+    python_next_request: u64 = 0,
     /// A Run without memory: the run constraints that leave ManageMemory out
     /// of its tools, as Core reads them. Owned; null for a Run with memory.
     run_constraints_json: ?[]u8 = null,
@@ -947,7 +950,7 @@ pub const Session = struct {
         self.run_mcp_manage = mcp_input;
         std.debug.assert(self.scheduled_tasks_wait == null);
         self.run_scheduled_tasks = scheduled;
-        std.debug.assert(self.memory_wait == null and self.run_constraints_json == null);
+        std.debug.assert(self.memory_wait == null and self.python_wait == null and self.run_constraints_json == null);
         self.run_memory = memory;
         // A Run without memory leaves ManageMemory out of its tools. What the
         // Session offers is read now, while it is idle. A describe that
@@ -2342,11 +2345,24 @@ pub const Session = struct {
 
     pub const PendingUiObservation = SessionPort.PendingUiObservation;
 
+    /// What this Session waits on the Host for now. A LoadPythonRuntime call
+    /// that has its answer no longer waits.
+    pub fn pendingObservation(self: *Session) SessionPort.PendingObservation {
+        self.lock();
+        defer self.unlock();
+        return .{
+            .ui = self.pendingUiObservationLocked(),
+            .python = if (self.python_wait) |*waiting| if (waiting.answer == null) waiting.call else null else null,
+        };
+    }
+
     /// Bounded execution observation that exposes neither Session lifecycle nor
     /// external owner identity.
     pub fn pendingUiObservation(self: *Session) ?PendingUiObservation {
-        self.lock();
-        defer self.unlock();
+        return self.pendingObservation().ui;
+    }
+
+    fn pendingUiObservationLocked(self: *const Session) ?PendingUiObservation {
         if (!self.ui_active) return null;
         return .{
             .run_id = self.active_run_id,
@@ -3740,10 +3756,7 @@ pub const Session = struct {
                 .write_failed, .cleanup_incomplete => .environment,
                 .unavailable => .unknown,
             },
-            load_python_runtime.Failure => switch (reason) {
-                .cancelled => .user,
-                .unavailable => .unknown,
-            },
+            load_python_runtime.Failure => .user,
             view_image.Failure => reason.origin(),
             completion_failure => switch (reason) {
                 .cancelled => .user,
@@ -4767,43 +4780,75 @@ pub const Session = struct {
         return result;
     }
 
-    /// LoadPythonRuntime takes no argument: it answers what the Run's
-    /// Office effects froze when it started.
+    const PythonWait = struct {
+        call: load_python_runtime.Waiting,
+        /// The result the model reads, owned in the Runtime's allocator.
+        answer: ?[]u8 = null,
+    };
+
+    /// LoadPythonRuntime takes no argument. It waits, without a limit of its
+    /// own, until the Host answers or the Run ends.
     pub fn executePythonRuntime(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
         const result = out orelse return wire.HOST_FATAL;
         result.* = emptyOwnedBytes();
         const self = retainHostCallback(runtime, raw_run) orelse return wire.HOST_FATAL;
         defer self.releaseCoreCallback();
-        var arena = std.heap.ArenaAllocator.init(runtime.allocator);
-        defer arena.deinit();
-        const outcome = switch (self.performPythonRuntime(arena.allocator())) {
-            .answer => |value| value,
-            .failed => |reason| return self.toolFailed(raw_run.?.run_id, reason),
+        const bytes = self.performPythonRuntime() catch |err| return switch (err) {
+            error.Cancelled => self.toolFailed(raw_run.?.run_id, load_python_runtime.Failure.cancelled),
+            error.OutOfMemory => wire.HOST_FATAL,
         };
-        const bytes = outcome.json(runtime.allocator) catch return wire.HOST_FATAL;
         result.* = .{ .ptr = bytes.ptr, .len = bytes.len };
         return wire.HOST_OK;
     }
 
-    fn performPythonRuntime(self: *Session, arena: std.mem.Allocator) union(enum) { answer: load_python_runtime.Outcome, failed: load_python_runtime.Failure } {
+    fn performPythonRuntime(self: *Session) error{ Cancelled, OutOfMemory }![]u8 {
+        const allocator = self.agent_runtime.allocator;
         self.lock();
-        if (self.state == .closed or self.state == .closing or self.termination_signal != null) {
-            self.unlock();
-            return .{ .failed = .cancelled };
-        }
-        const input = self.run_office orelse {
-            self.unlock();
-            return .{ .failed = .unavailable };
-        };
-        const load = input.python_runtime_fn orelse {
-            self.unlock();
-            return .{ .failed = .unavailable };
-        };
-        // Only the Session supplies the Run's id.
-        const run_id = self.active_run_id;
+        defer self.unlock();
+        // One call asks at a time. The next then asks for itself: what the
+        // first was told may no longer hold.
+        while (self.python_wait != null and !self.pythonWaitEndedLocked()) self.wait();
+        if (self.pythonWaitEndedLocked()) return error.Cancelled;
+        // Without a Host behind the Run nobody would ever answer.
+        if (self.run_office == null) return (load_python_runtime.Outcome{ .status = .unavailable }).json(allocator);
+        self.python_next_request += 1;
+        self.python_wait = .{ .call = .{
+            .run_id = self.active_run_id,
+            .request_id = self.python_next_request,
+            .input_adopted_count = self.submitted_inputs.adopted,
+        } };
         self.unlock();
-        return if (load(input.context, arena, run_id)) |outcome| .{ .answer = outcome } else .{ .failed = .unavailable };
+        const announced = self.agent_runtime.notifyEventConsumer() != .unavailable;
+        self.lock();
+        while (announced and self.python_wait.?.answer == null and !self.pythonWaitEndedLocked()) self.wait();
+        const answer = self.python_wait.?.answer;
+        self.python_wait = null;
+        self.broadcast();
+        // The Run's end goes before an answer that came with it.
+        if (!self.pythonWaitEndedLocked())
+            return answer orelse (load_python_runtime.Outcome{ .status = .unavailable }).json(allocator);
+        if (answer) |bytes| allocator.free(bytes);
+        return error.Cancelled;
+    }
+
+    fn pythonWaitEndedLocked(self: *const Session) bool {
+        return self.scheduledTasksEndedLocked() or !self.coreIdentityHealthyLocked();
+    }
+
+    /// The Host's answer to the LoadPythonRuntime call `request_id` of Run
+    /// `run_id`; dropped when that call no longer waits. After a failure it
+    /// still does, and the Host's next look finds it again.
+    pub fn answerPythonRuntime(self: *Session, run_id: u64, request_id: u64, outcome: load_python_runtime.Outcome) std.mem.Allocator.Error!void {
+        const bytes = try outcome.json(self.agent_runtime.allocator);
+        self.lock();
+        defer self.unlock();
+        if (self.python_wait) |*waiting| if (waiting.call.run_id == run_id and waiting.call.request_id == request_id and waiting.answer == null) {
+            waiting.answer = bytes;
+            self.broadcast();
+            return;
+        };
+        self.agent_runtime.allocator.free(bytes);
     }
 
     pub fn executeVision(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -5922,9 +5967,9 @@ fn setTerminationSignalLocked(self: *Session, signal: TerminationSignal) void {
         var job_calls = calls(image_generation.Call, &jobs.calls);
         while (job_calls.next()) |active| active.cancellation.request();
     }
-    // A ManageScheduledTasks or ManageMemory call stops waiting for the
-    // Host's answer.
-    if (self.scheduled_tasks_wait != null or self.memory_wait != null) self.broadcast();
+    // A ManageScheduledTasks, ManageMemory or LoadPythonRuntime call stops
+    // waiting for the Host's answer.
+    if (self.scheduled_tasks_wait != null or self.memory_wait != null or self.python_wait != null) self.broadcast();
 }
 
 fn isRunProgressState(state: SessionState) bool {

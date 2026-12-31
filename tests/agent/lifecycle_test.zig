@@ -2218,6 +2218,135 @@ const ToolInvocation = struct {
     }
 };
 
+/// A Session whose Run is under way and may ask for the Office Python, and
+/// the wakes its Host gets.
+const PythonRun = struct {
+    wakes: fixture.ControlWakes = .{},
+    runtime: *lifecycle.Runtime = undefined,
+    session: *lifecycle.Session = undefined,
+    work: ImageRunWork = undefined,
+    thread: std.Thread = undefined,
+
+    const Call = struct {
+        invocation: ToolInvocation,
+        thread: std.Thread,
+
+        fn end(self: *Call, status: u32, text: []const u8) !void {
+            self.thread.join();
+            defer self.invocation.release();
+            try std.testing.expectEqual(status, self.invocation.status);
+            try std.testing.expectEqualStrings(text, if (self.invocation.result.ptr == null) "" else try self.invocation.text());
+        }
+    };
+
+    fn read(_: *anyopaque, _: std.mem.Allocator, _: lifecycle.read_office.Arguments, _: *const std.atomic.Value(bool)) lifecycle.read_office.Outcome {
+        return .{ .failed = .unavailable };
+    }
+
+    fn init(self: *PythonRun, answered: bool) !void {
+        fake_core.reset();
+        fake_core.setNextPlan(.controlled);
+        self.* = .{};
+        self.runtime = try lifecycle.Runtime.initWithApi(std.testing.io, std.testing.allocator, &fake_api, .{ .max_sessions = 1, .event_ready_notifier = .{ .context = &self.wakes, .notify_fn = fixture.ControlWakes.eventReady } });
+        self.session = try openSession(self.runtime);
+        self.work = .{ .session = self.session, .id = try self.session.prepareRunWithReaders(.{ .text = "write a report" }, null, null, null, null, null, if (answered) .{ .context = self, .read_fn = read } else null) };
+        self.thread = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&self.work});
+        fake_core.waitRunEntered();
+    }
+
+    fn deinit(self: *PythonRun) void {
+        fake_core.releaseControlled();
+        self.thread.join();
+        self.work.result.?.deinit();
+        self.runtime.shutdown() catch unreachable;
+        self.runtime.deinit();
+    }
+
+    fn call(self: *PythonRun, target: *Call) !void {
+        target.invocation = .{ .tool = fake_core.python_tool.?, .identity = imageIdentity(self.session, self.work.id), .arguments = "{}" };
+        target.thread = try std.Thread.spawn(.{}, ToolInvocation.execute, .{&target.invocation});
+    }
+
+    /// Waits until the Session waits with a call other than `previous`.
+    fn waiting(self: *PythonRun, previous: u64) !lifecycle.load_python_runtime.Waiting {
+        var wait = self.wakes.begin();
+        while (true) : (try wait.next())
+            if (self.session.pendingObservation().python) |seen| if (seen.request_id != previous) return seen;
+    }
+};
+
+test "LoadPythonRuntime waits for the Host's answer, through one that did not arrive, and asks anew each time" {
+    var run: PythonRun = undefined;
+    try run.init(true);
+    defer run.deinit();
+    var calls: [2]PythonRun.Call = undefined;
+    try run.call(&calls[0]);
+    const first = try run.waiting(0);
+    try std.testing.expectEqual(run.work.id, first.run_id);
+    // Asked for nothing else: an approval may still come.
+    try std.testing.expect(run.session.pendingUiRequest() == null);
+    // An answer meant for another call, and one there is no memory for,
+    // leave it waiting: the Host's next look finds the same call.
+    try run.session.answerPythonRuntime(first.run_id, first.request_id + 1, .{ .status = .declined });
+    try run.session.answerPythonRuntime(first.run_id + 1, first.request_id, .{ .status = .declined });
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const kept = run.runtime.allocator;
+    run.runtime.allocator = failing.allocator();
+    const refused = run.session.answerPythonRuntime(first.run_id, first.request_id, .{ .status = .declined });
+    run.runtime.allocator = kept;
+    try std.testing.expectError(error.OutOfMemory, refused);
+    try std.testing.expectEqual(first, run.session.pendingObservation().python.?);
+    // A second call of the same reply waits behind it, then asks for itself.
+    try run.call(&calls[1]);
+    try run.session.answerPythonRuntime(first.run_id, first.request_id, .{ .status = .ready, .python = "/managed/python", .version = "2026.12.12" });
+    try calls[0].end(wire.HOST_OK, "{\"status\":\"ready\",\"python\":\"/managed/python\",\"version\":\"2026.12.12\"}");
+    const second = try run.waiting(first.request_id);
+    try run.session.answerPythonRuntime(second.run_id, second.request_id, .{ .status = .declined });
+    // Answered, it no longer shows as waiting.
+    try std.testing.expect(run.session.pendingObservation().python == null);
+    try calls[1].end(wire.HOST_OK, "{\"status\":\"declined\"}");
+}
+
+test "a Stop ends LoadPythonRuntime's wait and the call behind it, and goes before an answer that came with it" {
+    var run: PythonRun = undefined;
+    try run.init(true);
+    defer run.deinit();
+    var calls: [2]PythonRun.Call = undefined;
+    for (&calls) |*call| try run.call(call);
+    _ = try run.waiting(0);
+    // The answer and the Stop both land before the call wakes.
+    run.session.lock();
+    run.session.python_wait.?.answer = try std.testing.allocator.dupe(u8, "{\"status\":\"declined\"}");
+    run.session.termination_signal = .{ .interrupted = .user_cancel };
+    run.session.broadcast();
+    run.session.unlock();
+    for (&calls) |*call| try call.end(wire.HOST_FAILED, "");
+    try std.testing.expect(run.session.pendingObservation().python == null);
+    _ = try run.session.requestTermination(run.work.id, .{ .interrupted = .user_cancel });
+}
+
+test "LoadPythonRuntime's wait ends with a Stop alone and with its Session, and never begins where nobody would answer" {
+    for ([_]enum { stop, close }{ .stop, .close }) |ending| {
+        var run: PythonRun = undefined;
+        try run.init(true);
+        defer run.deinit();
+        var call: PythonRun.Call = undefined;
+        try run.call(&call);
+        _ = try run.waiting(0);
+        switch (ending) {
+            .stop => _ = try run.session.requestTermination(run.work.id, .{ .interrupted = .user_cancel }),
+            .close => try run.session.close(.session_close),
+        }
+        try call.end(wire.HOST_FAILED, "");
+    }
+    var run: PythonRun = undefined;
+    try run.init(false);
+    defer run.deinit();
+    var call: PythonRun.Call = undefined;
+    try run.call(&call);
+    try call.end(wire.HOST_OK, "{\"status\":\"unavailable\"}");
+}
+
 /// A vision route whose reads the test holds and counts.
 const HeldVision = struct {
     /// Reads wait for this; with `stop_only`, only for their cancellation.

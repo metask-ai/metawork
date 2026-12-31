@@ -1352,6 +1352,14 @@ pub fn reviewTaskEligible(task: *const task_state.Task) bool {
         attached.health == .available;
 }
 
+/// The Task's Run while nobody asked it to end.
+pub fn runGoingOn(task: *const task_state.Task) ?*const task_state.RunRecord {
+    if (task.runtime.cancel_requested or task.runtime.close_requested or task.deletion == .deleting) return null;
+    const run = task_state.findRunConst(task.durable.runs, task.runtime.active_run_id) orelse return null;
+    if (task_state.terminalPayload(run) != null or run.pending_termination.load(.acquire) != .none) return null;
+    return run;
+}
+
 /// The pending request that waits on a person now, if any. The one answer
 /// to whom a Task waits for: its system notification, its place in the
 /// list, its `attention` signal and the clock of an unattended wait all ask
@@ -1362,10 +1370,7 @@ pub fn reviewTaskEligible(task: *const task_state.Task) bool {
 /// reviewer, not on a person.
 pub fn requestWaitingOnUser(task: *const task_state.Task) ?u64 {
     const request_id = task.runtime.pending_ui_request_id;
-    if (request_id == 0 or task.runtime.cancel_requested or
-        task.runtime.close_requested or task.deletion == .deleting) return null;
-    const run = task_state.findRunConst(task.durable.runs, task.runtime.active_run_id) orelse return null;
-    if (task_state.terminalPayload(run) != null or run.pending_termination.load(.acquire) != .none) return null;
+    if (request_id == 0 or runGoingOn(task) == null) return null;
     return switch (task.permissionReviewPhase()) {
         .needs_user => request_id,
         .reviewing => null,

@@ -1,27 +1,23 @@
-//! LoadPythonRuntime: where the product-managed Office Python is, as
-//! Product found it when the Run started. The tool takes no path, URL or
-//! command and starts nothing; whether a download may start is the user's
-//! answer on the product card.
+//! LoadPythonRuntime: where the product-managed Office Python is. The tool
+//! takes no path, URL or command and starts nothing; while the Python is not
+//! installed the call waits in its Session for the user's answer on the
+//! product card, which the Host finds by looking (`Waiting`) and gives back.
 const std = @import("std");
 
 pub const name = "LoadPythonRuntime";
-pub const description = "Get MetaWork's own Python, with python-docx, python-pptx, openpyxl, XlsxWriter, lxml, Pillow and the standard library; it has no pandas or numpy, and installing anything into it breaks it. Call this before any Python script that works on files: reading and analyzing Word, PowerPoint, Excel, CSV or TSV files (layouts, masters, styles, colors, shape positions and charts included), creating, editing or calculating. Run the script through the shell with the python it returns; never use a system python for these files. The user's own Python projects keep their own environment. This call never starts a download. Only ready returns an executable. Any other status means stop and tell the user: awaiting_confirmation, downloading, verifying, installing, failed, repair_required and cancelled are handled on the download card in this conversation, and the user continues from there; declined means the user chose not to download it for this request, so do what you can without it; unattended means no one can answer in this run, so it must first be installed from a conversation.";
+pub const description = "Get MetaWork's own Python, with python-docx, python-pptx, openpyxl, XlsxWriter, lxml, Pillow and the standard library; it has no pandas or numpy, and installing anything into it breaks it. Call this before any Python script that works on files: reading and analyzing Word, PowerPoint, Excel, CSV or TSV files (layouts, masters, styles, colors, shape positions and charts included), creating, editing or calculating. Run the script through the shell with the python it returns; never use a system python for these files. The user's own Python projects keep their own environment. If it is not installed yet, this call asks the user to download it, and returns once it is installed or the user chose not to. ready: run your scripts with the returned python. declined: the user chose not to download it; do what you can without it, say what you could not do, and do not ask for it again unless the user brings it up. user_message: the user added a message before choosing; read it first, and call this again only if you still need it. unattended: no one can answer in this run; do what you can without it, and say that it must first be installed from a conversation. unavailable: MetaWork cannot provide it now; do what you can without it, and tell the user.";
 pub const schema =
     \\{"type":"object","properties":{},"additionalProperties":false}
 ;
 
-/// The component's state the Run started with, in the model's words.
-/// `awaiting_confirmation` is a component that is not installed while the
-/// user can answer the card; `declined`, a card the user answered no to;
-/// `unattended`, any state but ready while no one can answer.
-pub const Status = enum { ready, awaiting_confirmation, downloading, verifying, installing, failed, repair_required, cancelled, declined, unattended };
-pub const Reason = enum { network, checksum, archive, no_space, storage, imports, blocked, timeout };
+/// `user_message` is a call that ended because the user added a message
+/// before choosing; `unavailable`, a Python nothing can install now.
+pub const Status = enum { ready, declined, user_message, unattended, unavailable };
 
 /// The answer the model reads. `python` and `version` come only with
-/// `ready`, `reason` only with `failed` and `repair_required`.
+/// `ready`.
 pub const Outcome = struct {
     status: Status,
-    reason: ?Reason = null,
     python: ?[]const u8 = null,
     version: ?[]const u8 = null,
 
@@ -30,9 +26,18 @@ pub const Outcome = struct {
     }
 };
 
-/// The Run has no answer to give: its Office effects are missing, or it is
-/// ending.
-pub const Failure = enum { unavailable, cancelled };
+/// A call that waits for the Host's answer.
+pub const Waiting = struct {
+    run_id: u64,
+    /// One per call: a Run that asks again asks anew.
+    request_id: u64,
+    /// How many of the messages the user added to the Run the model had
+    /// read when it called.
+    input_adopted_count: u32,
+};
+
+/// The Run is ending: there is no answer.
+pub const Failure = enum { cancelled };
 
 test "the schema takes no argument" {
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, schema, .{});
@@ -45,10 +50,6 @@ test "the answer carries only the fields its status has" {
     const a = std.testing.allocator;
     const cases = [_]struct { outcome: Outcome, json: []const u8 }{
         .{ .outcome = .{ .status = .ready, .python = "C:\\Data\\components\\python\\python.exe", .version = "2026.12.12" }, .json = "{\"status\":\"ready\",\"python\":\"C:\\\\Data\\\\components\\\\python\\\\python.exe\",\"version\":\"2026.12.12\"}" },
-        .{ .outcome = .{ .status = .awaiting_confirmation }, .json = "{\"status\":\"awaiting_confirmation\"}" },
-        .{ .outcome = .{ .status = .failed, .reason = .network }, .json = "{\"status\":\"failed\",\"reason\":\"network\"}" },
-        .{ .outcome = .{ .status = .repair_required, .reason = .checksum }, .json = "{\"status\":\"repair_required\",\"reason\":\"checksum\"}" },
-        .{ .outcome = .{ .status = .unattended }, .json = "{\"status\":\"unattended\"}" },
         .{ .outcome = .{ .status = .declined }, .json = "{\"status\":\"declined\"}" },
     };
     for (cases) |case| {

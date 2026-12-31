@@ -29,6 +29,7 @@ const media_job = @import("../media_job.zig");
 const mcp_manage = @import("../mcp_manage.zig");
 const scheduled_tasks = @import("../scheduled_tasks.zig");
 const manage_memory = @import("../manage_memory.zig");
+const load_python_runtime = @import("../load_python_runtime.zig");
 const handoff = @import("handoff.zig");
 
 const Error = surface.Error;
@@ -328,8 +329,10 @@ pub const SessionPort = struct {
         answer_scheduled_tasks: *const fn (?*anyopaque, u64, u64, bool, []const u8) Allocating!void,
         /// The Host's result for a Run's ManageMemory call.
         answer_memory: *const fn (?*anyopaque, u64, u64, bool, []const u8) Allocating!void,
+        /// The Host's answer to a Run's LoadPythonRuntime call.
+        answer_python_runtime: *const fn (?*anyopaque, u64, u64, load_python_runtime.Outcome) Allocating!void,
         fail_ui_request_identity_contract: *const fn (?*anyopaque, u64) Error!void,
-        pending_ui_observation: *const fn (?*anyopaque) ?PendingUiObservation,
+        pending_observation: *const fn (?*anyopaque) PendingObservation,
         copy_pending_ui_request: *const fn (?*anyopaque, std.mem.Allocator) Allocating!surface.PendingUiRequest,
         /// Declines a request for the Session, prepares to let go of it, or
         /// takes that back.
@@ -351,6 +354,13 @@ pub const SessionPort = struct {
         /// When the Agent raised the request, in milliseconds on the boot
         /// clock every process on the machine shares; 0 when unknown.
         raised_boot_ms: u64 = 0,
+    };
+
+    /// What a Session waits on the Host for, seen in one look: a permission
+    /// request and a LoadPythonRuntime call, either without the other.
+    pub const PendingObservation = struct {
+        ui: ?PendingUiObservation = null,
+        python: ?load_python_runtime.Waiting = null,
     };
 
     pub fn retainReference(self: SessionPort) bool {
@@ -512,6 +522,10 @@ pub const SessionPort = struct {
         return self.vtable.answer_memory(self.context, run_id, request_id, succeeded, bytes);
     }
 
+    pub fn answerPythonRuntime(self: SessionPort, run_id: u64, request_id: u64, outcome: load_python_runtime.Outcome) Allocating!void {
+        return self.vtable.answer_python_runtime(self.context, run_id, request_id, outcome);
+    }
+
     pub fn beginRunOutcome(self: SessionPort, run_id: u64) BeginRunOutcome {
         return self.vtable.begin_run_outcome(self.context, run_id);
     }
@@ -565,8 +579,12 @@ pub const SessionPort = struct {
         return self.vtable.fail_ui_request_identity_contract(self.context, run_id);
     }
 
+    pub fn pendingObservation(self: SessionPort) PendingObservation {
+        return self.vtable.pending_observation(self.context);
+    }
+
     pub fn pendingUiObservation(self: SessionPort) ?PendingUiObservation {
-        return self.vtable.pending_ui_observation(self.context);
+        return self.pendingObservation().ui;
     }
 
     pub fn copyPendingUiRequest(self: SessionPort, allocator: std.mem.Allocator) Allocating!surface.PendingUiRequest {

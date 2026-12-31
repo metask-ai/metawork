@@ -1,35 +1,41 @@
-//! Product Control's part in a Task's Office request: handing the requests
-//! Runs raised to their Tasks, carrying the user's answer on the card to the
-//! Task and, for the component's own actions, to the component, and
+//! Product Control's part in a Task's Office request: giving the Tasks the
+//! component as it is now, so that each answers its waiting call, and
 //! publishing the component's state.
 //!
 //! The request and every rule about it are the Task's (task/office_request.zig);
 //! the component's state and which actions it takes are the component's.
-//! Control decides neither: it gives the Task the component's facts by
-//! value, asks the component, and runs the command the component starts
-//! through Application's port.
 
 const std = @import("std");
 const control = @import("runtime.zig");
 const Runtime = control.Runtime;
 const product_task = @import("metawork_product_task");
 const office_component = @import("metawork_product_office_component");
-const office_handoff = @import("office_handoff.zig");
 
-/// The component's facts a Task's request rules read.
-pub fn facts(self: *const Runtime) product_task.OfficeFacts {
-    const view = self.office_python.snapshot();
-    return .{ .ready = view.phase == .ready, .busy = view.busy(), .not_installed = view.phase == .not_installed };
+/// Lets each Task answer the call its Run waits with, if the component or
+/// the user decided it. True when a Task's request changed.
+pub fn settle(self: *Runtime) bool {
+    // Shutting down, every wait ends with its Run.
+    if (self.shutting_down) return false;
+    var buffer: [4096]u8 = undefined;
+    return self.task_runtime.settleOfficeRequests(component(self, &buffer));
 }
 
-/// Hands each request Runs raised since the last pass to its Task, which
-/// keeps it only for its latest Run. True when a Task's request changed.
-pub fn takeRaised(self: *Runtime) bool {
-    var buffer: [office_handoff.capacity]office_handoff.Request = undefined;
-    var changed = false;
-    for (self.office_handoff.take(self.io, &buffer)) |request|
-        changed = self.task_runtime.raiseOfficeRequest(request.task_id, request.run_id) or changed;
-    return changed;
+/// The user's no on a Task's card.
+pub fn decline(self: *Runtime, task_id: u64, run_id: u64, request_id: u64) bool {
+    var buffer: [4096]u8 = undefined;
+    return self.task_runtime.declineOfficeRequest(task_id, run_id, request_id, component(self, &buffer));
+}
+
+/// The component's facts a waiting call goes by. `buffer` holds the
+/// interpreter's path.
+fn component(self: *const Runtime, buffer: *[4096]u8) product_task.OfficeComponent {
+    const jobs = self.office_jobs orelse return .unavailable;
+    const view = self.office_python.snapshot();
+    if (self.office_python.ready()) |generation| {
+        const python = jobs.interpreter_fn(jobs.context, generation, buffer) orelse return .unavailable;
+        return .{ .ready = .{ .python = python, .version = view.version } };
+    }
+    return if (view.busy()) .working else .asks;
 }
 
 /// `context.officeComponent`: the component's state and the actions it

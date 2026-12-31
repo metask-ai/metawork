@@ -1222,7 +1222,7 @@ export const enUS = {
   "office.request.refused":
     "That did not go through. The card shows what is true now.",
   "office.request.phase.not_installed":
-    "Working with Office files needs the Office component ({version}, Python {python}): a {download} download, {installed} once installed.",
+    "Working with Office files needs the Office component ({version}, Python {python}): a {download} download, {installed} once installed. The task goes on by itself once it is installed.",
   "office.request.phase.downloading": "Downloading…",
   "office.request.phase.verifying": "Verifying…",
   "office.request.phase.installing": "Installing…",
@@ -1242,11 +1242,6 @@ export const enUS = {
   "office.request.retry": "Retry",
   "office.request.repair": "Repair",
   "office.request.decline": "Don't download now",
-  "office.request.continue": "Continue",
-  "office.request.conversation_held":
-    "This conversation takes no messages right now. Continue once it does.",
-  "office.request.continue_text":
-    "I approved the Office component download. Continue the Office task.",
   "office.request.action_failed": "The action could not be completed.",
   "mcp.install.submit": "Save credential",
   "mcp.install.cancel": "Cancel installation",
@@ -2143,7 +2138,7 @@ export const enUS = {
   "goal.stopped.unfinished":
     "The last round didn't finish, or you declined a step, so it didn't continue.",
   "goal.stopped.pending":
-    "A video, background command or download is still pending, so it didn't continue.",
+    "A video or background command is still pending, so it didn't continue.",
   "goal.stopped.paused": "Paused.",
   "goal.note.empty": "Write the goal after /goal, then send.",
   "goal.note.too_long":

@@ -33,6 +33,8 @@
 //!   * `--complete-after-approval` -- return naturally after one Host answer.
 //!   * `--lose-mode-reply` -- exit after accepting a live update, before its RPC replies.
 //!   * `--repeated-approval` -- request two permissions with a provenance event between them.
+//!   * `--load-python-runtime` -- the first Session's Run calls
+//!     LoadPythonRuntime, streams its answer as text and completes.
 //!   * `--text-events` -- the first Session's Run streams a text event.
 //!   * `--slow-events` -- the execution half waits before sending each event,
 //!     so a terminal that did not wait for its events would overtake them.
@@ -142,6 +144,7 @@ const Flags = struct {
     starve_ms: u64 = 0,
     starve_refusals: u64 = 0,
     repeated_approval: bool = false,
+    load_python_runtime: bool = false,
     complete_after_approval: bool = false,
     lose_mode_reply: bool = false,
     text_events: bool = false,
@@ -193,6 +196,7 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, "--complete-after-approval")) flags.complete_after_approval = true;
         if (std.mem.eql(u8, argument, "--lose-mode-reply")) flags.lose_mode_reply = true;
         if (std.mem.eql(u8, argument, "--repeated-approval")) flags.repeated_approval = true;
+        if (std.mem.eql(u8, argument, "--load-python-runtime")) flags.load_python_runtime = true;
         if (std.mem.eql(u8, argument, text_events_flag)) flags.text_events = true;
         if (std.mem.eql(u8, argument, slow_events_flag)) flags.slow_events = true;
         if (std.mem.eql(u8, argument, slow_last_frame_flag)) flags.slow_last_frame = true;
@@ -301,6 +305,10 @@ const FakeRuntime = struct {
             lifecycle_fixture.fake_core.setNextPlan(.ui_wait_repeated);
             lifecycle_fixture.fake_core.input_enabled = true;
         }
+        if (self.flags.load_python_runtime) {
+            lifecycle_fixture.fake_core.setNextPlan(.python_then_complete);
+            lifecycle_fixture.fake_core.input_enabled = true;
+        }
         if (self.flags.text_events) {
             // Two events per Run: the `run_state` the input gate reports
             // when the Run starts, then the text.
@@ -368,7 +376,6 @@ const FakeRuntime = struct {
     var stashed_image: ?agent.ImageGenerationRunInput = null;
     var stashed_delivery: ?agent.FileDeliveryInput = null;
     var stashed_vision: ?agent.view_image.Input = null;
-    var stashed_office: ?agent.read_office.Input = null;
     var stashed_video: ?agent.MediaJobInput = null;
 
     const CreateFn = @FieldType(agent.RuntimePort.VTable, "create_session_route");
@@ -433,7 +440,6 @@ const FakeRuntime = struct {
         stashed_delivery = delivery;
         stashed_video = video;
         stashed_vision = vision;
-        stashed_office = office;
         var observed_video = video;
         if (observed_video) |*value| value.transport.perform_fn = observeVideoResponse;
         return original_prepare(context, input, image, delivery, mcp, observed_video, audio, vision, office, scheduled, memory);
@@ -458,12 +464,6 @@ const FakeRuntime = struct {
     fn cancelExercised(context: ?*anyopaque, run_id: u64) agent.Error!void {
         var summary_storage: [1024]u8 = undefined;
         var summary = std.Io.Writer.fixed(&summary_storage);
-        if (stashed_office) |office| if (office.python_runtime_fn) |load| {
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer arena.deinit();
-            if (load(office.context, arena.allocator(), run_id)) |answer|
-                summary.print("office={s}:{s}:{s};", .{ @tagName(answer.status), answer.python orelse "", answer.version orelse "" }) catch {};
-        };
         if (stashed_vision) |vision| {
             var cancel: agent.CompletionCancellation = .{};
             const result = vision.read_fn(vision.context, std.heap.page_allocator, "shot.png", &cancel);

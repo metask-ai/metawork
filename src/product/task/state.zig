@@ -915,7 +915,7 @@ pub const Goal = struct {
         /// A turn did not end well or was not saved, the user declined a
         /// step, or something of theirs or the next round could not go out.
         unfinished,
-        /// A video, a background command or the Office download is not over.
+        /// A video or a background command is not over.
         pending,
         /// The user stopped, or the conversation went on elsewhere.
         paused,
@@ -2599,13 +2599,12 @@ pub const ApprovalResult = struct {
     reason: ?ApprovalFailureReason = null,
 };
 
-/// A Run's LoadPythonRuntime found the managed Office Python not ready
-/// while someone could answer. The user's answer ends the request, and so
-/// does what the user did instead (`withdrawn`): a message, an archive, a
-/// deletion.
+/// A Run's LoadPythonRuntime call that waits (office_request.zig).
 pub const OfficeRequest = struct {
-    run_id: u64,
-    state: enum { open, declined, continued, withdrawn } = .open,
+    call: agent.load_python_runtime.Waiting,
+    /// What it waits for: not weighed against the component yet, a job that
+    /// runs, or the user.
+    state: enum { new, working, asks } = .new,
 };
 
 pub const Task = struct {
@@ -2661,9 +2660,11 @@ pub const Task = struct {
     /// Original history frame of a Task restored by ignoring unknown fields.
     /// Such a Task is read-only and commits write this frame back unchanged.
     read_only_history: ?ReadOnlyHistory = null,
-    /// The Office request a Run of this Task raised. Runtime-only: after a
-    /// restart the user asks again (office_request.zig).
+    /// The Office request of the Run under way.
     office_request: ?OfficeRequest = null,
+    /// Where the user last said no to the Office download, and how many of
+    /// the messages they had added to that Run the model had read.
+    office_declined: ?struct { run_id: u64, input_adopted_count: u32 } = null,
     /// Runtime-only: after a restart the user sets it again.
     goal: ?Goal = null,
     /// Runtime-only, for the log: where the active Run's time goes.

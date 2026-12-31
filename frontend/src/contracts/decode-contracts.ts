@@ -9461,28 +9461,11 @@ export function decodeOfficeComponent(
 }
 
 function decodeOfficeRequest(value: unknown, path: string): OfficeRequestView {
-  const item = object(value, path, [
-    "runId",
-    "canDecline",
-    "canContinue",
-    "continueBlocker",
-  ]);
-  const canContinue = booleanValue(item.canContinue, `${path}.canContinue`);
-  const continueBlocker =
-    item.continueBlocker === null
-      ? null
-      : enumValue(
-          item.continueBlocker,
-          `${path}.continueBlocker`,
-          sendInputReasons,
-        );
-  if (canContinue && continueBlocker !== null)
-    fail(path, "a blocked continuation offered");
+  const item = object(value, path, ["runId", "requestId", "canDecline"]);
   return {
     runId: positiveU64WireId(item.runId, `${path}.runId`),
+    requestId: positiveU64WireId(item.requestId, `${path}.requestId`),
     canDecline: booleanValue(item.canDecline, `${path}.canDecline`),
-    canContinue,
-    continueBlocker,
   };
 }
 
