@@ -1,4 +1,12 @@
 // Deterministic protocol replies for real Core integration tests.
+
+/** A request MetaWork makes beside the conversation: a title, a review, a look
+ * at an image or a test of a model. AgentCore offers its tools with every turn;
+ * these offer none. */
+export function besideConversation(payload) {
+  return payload.tools === undefined;
+}
+
 export function protocolTextSse(protocol, answer) {
   let events;
   if (protocol === "chat")
@@ -49,6 +57,7 @@ export function protocolTextSse(protocol, answer) {
               type: "message",
               id: "msg_switch",
               role: "assistant",
+              status: "completed",
               content: [{ type: "output_text", text: answer, annotations: [] }],
             },
           ],

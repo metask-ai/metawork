@@ -195,6 +195,7 @@ pub const CompletionStopReason = completion.StopReason;
 pub const CompletionFailure = completion.Failure;
 pub const CompletionResult = completion.Result;
 pub const CompletionCompleteOutcome = completion.CompleteOutcome;
+pub const CompletionEvents = completion.Events;
 pub const ProviderProbeFailure = provider_probe.Failure;
 pub const ProviderProbeOutcome = provider_probe.Outcome;
 pub const runProviderProbe = provider_probe.run;

@@ -1902,6 +1902,7 @@ const RunEffects = struct {
                 .streams = request.stream != null,
                 .connect_timeout_ms = request.connect_timeout_ms,
                 .idle_timeout_ms = request.idle_timeout_ms,
+                .total_timeout_ms = request.total_timeout_ms,
                 .source = request.source,
             },
             .response_capacity = response_buffer.len,

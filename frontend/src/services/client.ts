@@ -597,7 +597,6 @@ export class BridgeClient {
         report.transcript,
       );
     }
-    if (report.crash) payload.crash = true;
     if (report.automatic) payload.automatic = true;
     if (report.taskId) payload.taskId = report.taskId;
     if (report.runId) payload.runId = report.runId;
@@ -636,8 +635,8 @@ export class BridgeClient {
     return String(offset);
   }
   /**
-   * The size of the previous launch's crash summary while no report has
-   * taken it, and whether the logs a report carries hold detailed ones.
+   * Whether the logs a report carries hold detailed ones, and whether this
+   * build sends automatic reports.
    */
   async describeFeedback(): Promise<FeedbackDescription> {
     return decodeFeedbackDescription(

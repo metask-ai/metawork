@@ -2809,6 +2809,8 @@ const RecordingEffects = struct {
     inspected: [64]u8 = undefined,
     inspected_len: usize = 0,
     sensitive_headers: u32 = 0,
+    /// The bound the execution half gave its image request.
+    request_bound: ?u32 = null,
     image_bytes: [32]u8 = undefined,
     image_len: usize = 0,
     video_bytes: [32]u8 = undefined,
@@ -2869,6 +2871,7 @@ const RecordingEffects = struct {
             receiver.receive_fn(receiver.context, "video/mp4", 8, &reader);
             return .{ .status = 200, .body = buffer[0..0] };
         }
+        self.request_bound = request.total_timeout_ms;
         const body = "{\"ok\":1}";
         @memcpy(buffer[0..body.len], body);
         return .{ .status = 200, .body = buffer[0..body.len] };
@@ -2969,6 +2972,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
     try std.testing.expectEqualStrings("PNGBYTES", effects.image_bytes[0..effects.image_len]);
     try std.testing.expectEqualStrings("MP4BYTES", effects.video_bytes[0..effects.video_len]);
     try std.testing.expectEqual(@as(u32, 1), effects.sensitive_headers);
+    try std.testing.expectEqual(@as(?u32, 30_000), effects.request_bound);
 
     try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
     try port.releaseClosedSession(route.session);
@@ -3055,9 +3059,11 @@ test "an execution process that faults in a Run leaves a record of its own, whic
         // Reported for the process lost, and only for it: another id, or a
         // process spawned after this record was written, finds nothing.
         var summary_storage: [8 * 1024]u8 = undefined;
-        try std.testing.expectEqualStrings("", fault.reportExecutionLoss(io, faults, range.process_id +% 1, range.spawned_unix_ms, &summary_storage));
-        try std.testing.expectEqualStrings("", fault.reportExecutionLoss(io, faults, range.process_id, record.process_started_at_unix_ms + 1, &summary_storage));
-        const summary = fault.reportExecutionLoss(io, faults, range.process_id, range.spawned_unix_ms, &summary_storage);
+        try std.testing.expect(fault.reportExecutionLoss(io, faults, range.process_id +% 1, range.spawned_unix_ms, &summary_storage) == null);
+        try std.testing.expect(fault.reportExecutionLoss(io, faults, range.process_id, record.process_started_at_unix_ms + 1, &summary_storage) == null);
+        const loss = fault.reportExecutionLoss(io, faults, range.process_id, range.spawned_unix_ms, &summary_storage) orelse return error.LossNotReported;
+        try std.testing.expectEqual(record.fault.?.kind, loss.fault.kind);
+        const summary = loss.summary;
         try std.testing.expect(std.mem.startsWith(u8, summary, "The execution process ended with a fault."));
         var task_text: [32]u8 = undefined;
         try std.testing.expect(std.mem.indexOf(u8, summary, try std.fmt.bufPrint(&task_text, "Task {d} Run", .{task_id})) != null);

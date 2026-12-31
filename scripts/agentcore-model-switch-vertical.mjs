@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { protocolTextSse } from "../tests/fixtures/provider_protocol.mjs";
+import {
+  besideConversation,
+  protocolTextSse,
+} from "../tests/fixtures/provider_protocol.mjs";
 
 // Uses the existing desktop automation profile and process-local fixture vault.
 // Page input stays on its owned WebView, independent of OS foreground focus.
@@ -42,34 +45,15 @@ export async function runModelSwitchVertical({
       }
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       assert.equal(body.model, targetModel);
-      if (body.stream === true) {
-        requests.push(body);
-        response.writeHead(200, {
-          "content-type": "text/event-stream",
-          connection: "close",
-        });
-        response.end(protocolTextSse("responses", "TARGET_DESKTOP_CONTEXT"));
-      } else {
-        response.writeHead(200, {
-          "content-type": "application/json",
-          connection: "close",
-        });
-        response.end(
-          JSON.stringify({
-            id: "response_probe",
-            status: "completed",
-            output: [
-              {
-                type: "message",
-                role: "assistant",
-                status: "completed",
-                content: [{ type: "output_text", text: "OK", annotations: [] }],
-              },
-            ],
-            usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-          }),
-        );
-      }
+      const probe = besideConversation(body);
+      if (!probe) requests.push(body);
+      response.writeHead(200, {
+        "content-type": "text/event-stream",
+        connection: "close",
+      });
+      response.end(
+        protocolTextSse("responses", probe ? "OK" : "TARGET_DESKTOP_CONTEXT"),
+      );
     } catch (error) {
       fixtureError ??= error;
       if (!response.headersSent)

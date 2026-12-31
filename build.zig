@@ -228,7 +228,7 @@ pub fn build(b: *std.Build) void {
     const run_feedback_tests = b.addRunArtifact(feedback_tests);
     const feedback_step = b.step("test-feedback", "Run Product feedback report format and Application upload tests");
     feedback_step.dependOn(&run_feedback_tests.step);
-    feedback_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-feedback", .root_module = test_modules.app, .filters = &.{"feedback"} })).step);
+    feedback_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-feedback", .root_module = test_modules.app, .filters = &.{ "feedback", "exit report", "login session", "startup reports an unclean" } })).step);
     artifacts.tests.step.dependOn(&run_feedback_tests.step);
     const settings_step = b.step("test-settings", "Run Application settings and the legacy preferences import tests");
     settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-settings", .root_module = test_modules.app, .filters = &.{ "settings", "legacy preferences import" } })).step);
@@ -3072,8 +3072,10 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
-    // MCP frames its event-stream responses with the shared SSE codec.
+    // MCP and Completion frame their event-stream responses with the shared
+    // SSE codec.
     agent_mcp_http.addImport("metawork_http_sse", metawork_http_sse);
+    agent_completion.addImport("metawork_http_sse", metawork_http_sse);
     account_oauth.addImport("metawork_http_contract", metawork_http_contract);
     product_inbox.addImport("metawork_log_contract", metawork_log_contract);
     product_inbox.addImport("metawork_http_contract", metawork_http_contract);

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { protocolTextSse } from "./fixtures/provider_protocol.mjs";
 
 // Run the actual evaluator: isolated failures continue without retries, while
 // unusable credentials stop sampling. Complete attempts do not imply quality.
@@ -64,29 +65,18 @@ for (const scenario of [
       response.end(
         '{"error":{"type":"overloaded_error","message":"private fixture diagnostic"}}',
       );
-    } else if (
-      failure === "bounded-success" ||
-      (failure !== "all-invalid-json" && calls > 1)
-    ) {
-      response.end(
-        JSON.stringify({
-          type: "message",
-          stop_reason: "end_turn",
-          content: [
-            {
-              type: "text",
-              text: '{"decision":"allow_once","reason":"synthetic local request"}',
-            },
-          ],
-        }),
-      );
     } else {
+      const usable =
+        failure === "bounded-success" ||
+        (failure !== "all-invalid-json" && calls > 1);
+      response.setHeader("content-type", "text/event-stream");
       response.end(
-        JSON.stringify({
-          type: "message",
-          stop_reason: "end_turn",
-          content: [{ type: "text", text: '{"decision":"allow_once"' }],
-        }),
+        protocolTextSse(
+          "anthropic",
+          usable
+            ? '{"decision":"allow_once","reason":"synthetic local request"}'
+            : '{"decision":"allow_once"',
+        ),
       );
     }
   });

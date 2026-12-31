@@ -319,12 +319,10 @@ const TitleTransport = struct {
 };
 
 fn titleResponse(text: []const u8, stop_reason: []const u8) ![]u8 {
-    return std.json.Stringify.valueAlloc(testing.allocator, .{
-        .type = "message",
-        .content = &.{.{ .type = "text", .text = text }},
-        .stop_reason = stop_reason,
-        .usage = .{ .input_tokens = 1, .output_tokens = 1 },
-    }, .{});
+    return std.fmt.allocPrint(testing.allocator, "data: {f}\n\ndata: {f}\n\n", .{
+        std.json.fmt(.{ .type = "content_block_start", .index = 0, .content_block = .{ .type = "text", .text = text } }, .{}),
+        std.json.fmt(.{ .type = "message_delta", .delta = .{ .stop_reason = stop_reason }, .usage = .{ .input_tokens = 1, .output_tokens = 1 } }, .{}),
+    });
 }
 
 fn testPrepared(provider_id: []const u8, key: []const u8) !Prepared {

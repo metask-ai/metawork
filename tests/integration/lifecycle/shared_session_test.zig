@@ -593,14 +593,7 @@ const Reviewer = struct {
                 return error.OutOfMemory;
             };
         }
-        var writer = std.Io.Writer.fixed(output);
-        std.json.Stringify.value(.{
-            .type = "message",
-            .content = .{.{ .type = "text", .text = if (is_review) "{\"decision\":\"allow_once\",\"reason\":\"Asked for.\"}" else title }},
-            .stop_reason = "end_turn",
-            .usage = .{ .input_tokens = 1, .output_tokens = 1 },
-        }, .{}, &writer) catch return error.ResponseTooLarge;
-        return .{ .status = 200, .body = writer.buffered() };
+        return f.completionAnswer(output, if (is_review) "{\"decision\":\"allow_once\",\"reason\":\"Asked for.\"}" else title);
     }
 
     /// The one review sent since the last call, which must have told of

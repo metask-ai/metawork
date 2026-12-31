@@ -253,6 +253,8 @@ pub const HttpRequest = struct {
     streams: bool,
     connect_timeout_ms: u32,
     idle_timeout_ms: u32,
+    /// Since revision 35.
+    total_timeout_ms: ?u32,
     source: []const u8,
 };
 

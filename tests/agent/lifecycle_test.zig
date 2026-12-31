@@ -2244,7 +2244,7 @@ const HeldVision = struct {
     fn reply(context: ?*anyopaque, _: lifecycle.CompletionHttpRequest, _: *const lifecycle.CompletionCancellation, _: []u8) lifecycle.CompletionTransportError!lifecycle.CompletionTransportResponse {
         const self: *@This() = @ptrCast(@alignCast(context.?));
         _ = self.requests.fetchAdd(1, .acq_rel);
-        return .{ .status = 200, .body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"A tree\"}}]}" };
+        return .{ .status = 200, .body = "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{\"content\":\"A tree\"}}]}\n\n" };
     }
     fn credential(_: *anyopaque, buffer: []u8) ?usize {
         @memcpy(buffer[0..13], "synthetic-key");

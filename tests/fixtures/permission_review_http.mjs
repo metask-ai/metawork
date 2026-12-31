@@ -1,5 +1,8 @@
 import { createServer } from "node:http";
 
+const stream = (events) =>
+  events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+
 // Synthetic requests only. No model service, credentials or proposed tools run.
 // `holding`: what the server had sent on the response it now holds, or -1
 // while it holds none.
@@ -41,8 +44,9 @@ const server = createServer(async (request, response) => {
     }
     if (mode === "partial-hold") {
       const before = response.socket.bytesWritten;
-      response.writeHead(200, { "content-type": "application/json" });
-      response.write('{"type":"message","content":[', () => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      const half = stream([{ type: "message_start", message: {} }]);
+      response.write(half, () => {
         if (response.destroyed) return;
         holder = response;
         state.holding = response.socket.bytesWritten - before;
@@ -55,26 +59,29 @@ const server = createServer(async (request, response) => {
       return;
     }
     const text = '{"decision":"allow_once","reason":"synthetic local request"}';
-    const content =
+    const parts =
       mode === "split-json"
-        ? [
-            { type: "text", text: text.slice(0, 17) },
-            { type: "text", text: text.slice(17) },
-          ]
-        : [
-            {
-              type: "text",
-              text: mode === "invalid-json" ? text.slice(0, -1) : text,
-            },
-          ];
-    response.writeHead(200, { "content-type": "application/json" });
+        ? [text.slice(0, 17), text.slice(17)]
+        : [mode === "invalid-json" ? text.slice(0, -1) : text];
+    response.writeHead(200, { "content-type": "text/event-stream" });
     response.end(
-      JSON.stringify({
-        type: "message",
-        content,
-        stop_reason: "end_turn",
-        usage: { input_tokens: 3, output_tokens: 8 },
-      }),
+      stream([
+        {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "text", text: "" },
+        },
+        ...parts.map((part) => ({
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text: part },
+        })),
+        {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn" },
+          usage: { input_tokens: 3, output_tokens: 8 },
+        },
+      ]),
     );
   } catch {
     response.writeHead(400);

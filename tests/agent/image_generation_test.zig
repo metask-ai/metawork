@@ -2341,11 +2341,17 @@ const VisionBudgetFixture = struct {
         };
     }
 
-    fn expectRunUsage(mode: []const u8, protocol: agent.Protocol, base_url: []const u8, body: []const u8) !void {
+    /// The vision model streams `events`.
+    fn expectRunUsage(mode: []const u8, protocol: agent.Protocol, base_url: []const u8, comptime events: []const []const u8) !void {
         var harness: Harness = undefined;
         try harness.init(mode, .{});
         defer harness.deinit();
         const session = try harness.session(.default, false);
+        const body = comptime body: {
+            var stream: []const u8 = "";
+            for (events) |event| stream = stream ++ "data: " ++ event ++ "\n\n";
+            break :body stream;
+        };
         var fixture: @This() = .{ .body = body };
         const id = try session.prepareRunWithVision(.{ .text = "Inspect the fixture image." }, null, null, null, null, fixture.input(protocol, base_url));
         var run = try session.beginRun(id);
@@ -2398,7 +2404,7 @@ fn expectVisionFailure(child_flag: ?[]const u8, mode: []const u8, reason: []cons
     const route = try port.createSessionRoute(open_options);
     const pid = execution.current.?.host.pid;
     var fixture: VisionBudgetFixture = .{ .body =
-        \\{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":81,"completion_tokens":1024}}
+        \\data: {"choices":[{"finish_reason":"length","delta":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":81,"completion_tokens":1024}}
     };
     const vision = fixture.input(.openai_chat_completions, "https://private-log-sentinel.invalid");
     const run_id = try route.session.prepareRunWithVision(.{ .text = "private-log-sentinel" }, null, null, null, null, vision);
@@ -2445,33 +2451,46 @@ fn expectVisionFailure(child_flag: ?[]const u8, mode: []const u8, reason: []cons
 }
 
 test "ViewImage Run receipt retains Anthropic thinking-only usage" {
-    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .anthropic_messages, "https://fixture.example.test/v1/messages",
-        \\{"type":"message","content":[{"type":"thinking","thinking":"fixture reasoning"}],"stop_reason":"max_tokens","usage":{"input_tokens":81,"output_tokens":1024}}
-    );
+    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .anthropic_messages, "https://fixture.example.test/v1/messages", &.{
+        \\{"type":"message_start","message":{"usage":{"input_tokens":81,"output_tokens":1}}}
+        ,
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"fixture reasoning"}}
+        ,
+        \\{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":1024}}
+        ,
+    });
 }
 
 test "ViewImage Run receipt retains Responses thinking-only usage" {
-    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .openai_responses, "https://fixture.example.test/v1/responses",
-        \\{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"reasoning","summary":[]}],"usage":{"input_tokens":81,"output_tokens":1024,"output_tokens_details":{"reasoning_tokens":1024}}}
-    );
+    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .openai_responses, "https://fixture.example.test/v1/responses", &.{
+        \\{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"reasoning","summary":[]}],"usage":{"input_tokens":81,"output_tokens":1024,"output_tokens_details":{"reasoning_tokens":1024}}}}
+        ,
+    });
 }
 
 test "ViewImage Run receipt retains Chat Completions null content usage" {
-    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .openai_chat_completions, "https://fixture.example.test/v1/chat/completions",
-        \\{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":null,"reasoning_content":"fixture reasoning"}}],"usage":{"prompt_tokens":81,"completion_tokens":1024,"completion_tokens_details":{"reasoning_tokens":1024}}}
-    );
+    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .openai_chat_completions, "https://fixture.example.test/v1/chat/completions", &.{
+        \\{"choices":[{"finish_reason":"length","delta":{"role":"assistant","content":null,"reasoning_content":"fixture reasoning"}}]}
+        ,
+        \\{"choices":[],"usage":{"prompt_tokens":81,"completion_tokens":1024,"completion_tokens_details":{"reasoning_tokens":1024}}}
+        ,
+    });
 }
 
 test "ViewImage Run receipt retains Gemini Native thinking-only usage" {
-    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .gemini_native, "https://fixture.example.test/v1beta/models",
+    try VisionBudgetFixture.expectRunUsage("vision-usage-empty", .gemini_native, "https://fixture.example.test/v1beta/models", &.{
         \\{"candidates":[{"finishReason":"MAX_TOKENS","content":{"role":"model","parts":[]}}],"usageMetadata":{"promptTokenCount":81,"candidatesTokenCount":0,"thoughtsTokenCount":1024,"totalTokenCount":1105}}
-    );
+        ,
+    });
 }
 
 test "ViewImage Gemini Run counts candidate and thought tokens once" {
-    try VisionBudgetFixture.expectRunUsage("vision-usage-partial", .gemini_native, "https://fixture.example.test/v1beta/models",
-        \\{"candidates":[{"finishReason":"MAX_TOKENS","content":{"role":"model","parts":[{"text":"fixture reasoning","thought":true},{"text":"A tree"}]}}],"usageMetadata":{"promptTokenCount":81,"candidatesTokenCount":24,"thoughtsTokenCount":1000,"totalTokenCount":1105}}
-    );
+    try VisionBudgetFixture.expectRunUsage("vision-usage-partial", .gemini_native, "https://fixture.example.test/v1beta/models", &.{
+        \\{"candidates":[{"content":{"role":"model","parts":[{"text":"fixture reasoning","thought":true}]}}],"usageMetadata":{"promptTokenCount":81,"thoughtsTokenCount":1000,"totalTokenCount":1081}}
+        ,
+        \\{"candidates":[{"finishReason":"MAX_TOKENS","content":{"role":"model","parts":[{"text":"A tree"}]}}],"usageMetadata":{"promptTokenCount":81,"candidatesTokenCount":24,"thoughtsTokenCount":1000,"totalTokenCount":1105}}
+        ,
+    });
 }
 
 test "ViewImage requests the vision budget and only disables reasoning when declared" {
@@ -2479,7 +2498,7 @@ test "ViewImage requests the vision budget and only disables reasoning when decl
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var fixture: VisionBudgetFixture = .{ .body =
-            \\{"choices":[{"finish_reason":"stop","message":{"content":"A tree"}}]}
+            \\data: {"choices":[{"finish_reason":"stop","delta":{"content":"A tree"}}]}
         , .check_chat_disable = disable };
         var input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
         input.can_disable_reasoning = disable;
@@ -2497,11 +2516,13 @@ test "ViewImage sends again while the gateway refuses for concurrency and no oth
         refusal: []const u8,
         refusals: usize,
         requests: usize = 0,
-        fn perform(context: ?*anyopaque, _: agent.CompletionHttpRequest, _: *const agent.CompletionCancellation, _: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+        fn perform(context: ?*anyopaque, request: agent.CompletionHttpRequest, _: *const agent.CompletionCancellation, _: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             self.requests += 1;
+            // Each time it is sent, it has its own bound.
+            std.testing.expectEqual(agent.view_image.request_timeout_ms, request.total_timeout_ms) catch return error.Unexpected;
             if (self.requests <= self.refusals) return .{ .status = 429, .body = self.refusal };
-            return .{ .status = 200, .body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"A tree\"}}]}" };
+            return .{ .status = 200, .body = "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{\"content\":\"A tree\"}}]}\n\n" };
         }
     };
     const limited = "{\"error\":{\"type\":\"concurrency_limited\",\"code\":\"concurrency_limited\",\"message\":\"该授权的并发已达上限，请稍后重试\"}}";
@@ -2530,11 +2551,35 @@ test "ViewImage sends again while the gateway refuses for concurrency and no oth
     }
 }
 
+test "ViewImage marks a description its model broke off, and one broken off before any text fails" {
+    for ([_]struct { protocol: agent.Protocol, start: []const u8, stop: []const u8 }{
+        .{ .protocol = .openai_chat_completions, .start = "data: {\"choices\":[{\"delta\":{\"content\":\"A tr\"}}],\"usage\":{\"prompt_tokens\":81,\"completion_tokens\":3}}\n\n", .stop = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n" },
+        .{ .protocol = .anthropic_messages, .start = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"A tr\"}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":81,\"output_tokens\":3}}\n\n", .stop = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n" },
+        .{ .protocol = .anthropic_messages, .start = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"A tr\"}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":81,\"output_tokens\":3}}\n\n", .stop = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"stop_sequence\"}}\n\n" },
+    }) |case| {
+        for ([_]bool{ true, false }) |has_text| {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const body = try std.mem.concat(arena.allocator(), u8, &.{ if (has_text) case.start else "", case.stop });
+            var fixture: VisionBudgetFixture = .{ .body = body };
+            const input = fixture.input(case.protocol, "https://fixture.example.test/v1/vision");
+            var usage: agent.view_image.Usage = .{};
+            var cancellation: agent.CompletionCancellation = .init(input.transport);
+            const outcome = agent.view_image.inspect(arena.allocator(), input, "{\"path\":\"a\"}", &cancellation, &usage, vision_memory.memory());
+            if (has_text) {
+                try std.testing.expectEqualStrings("A tr", outcome.described.description);
+                try std.testing.expect(outcome.described.truncated);
+                try std.testing.expectEqual(agent.view_image.Usage{ .input_tokens = 81, .output_tokens = 3 }, usage);
+            } else try std.testing.expectEqual(.malformed_response, std.meta.activeTag(outcome.completion_failed));
+        }
+    }
+}
+
 test "ViewImage clips descriptions at a UTF-8 boundary within 32 KiB" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const prefix = "x" ** (32 * 1024 - 1);
-    var fixture: VisionBudgetFixture = .{ .body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"" ++ prefix ++ "树\"}}]}" };
+    var fixture: VisionBudgetFixture = .{ .body = "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{\"content\":\"" ++ prefix ++ "树\"}}]}\n\n" };
     const input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
     var usage: agent.view_image.Usage = .{};
     var cancellation: agent.CompletionCancellation = .init(input.transport);
@@ -2552,7 +2597,7 @@ test "ViewImage returns bounded failure facts to the calling model" {
         .{ .failure = error.ReadFailed, .expected = "{\"status\":\"transport_failed\",\"stage\":\"read\"}" },
         .{ .failure = error.ResponseTooLarge, .expected = "{\"status\":\"resource_limit\"}" },
         .{ .body = "{", .expected = "{\"status\":\"malformed_response\"}" },
-        .{ .body = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"tool_calls\":[]}}]}", .expected = "{\"status\":\"unsupported_response\"}" },
+        .{ .body = "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{\"tool_calls\":[]}}]}\n\n", .expected = "{\"status\":\"unsupported_response\"}" },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
@@ -2571,7 +2616,7 @@ test "ViewImage distinguishes invalid arguments from input size limits" {
     defer arena.deinit();
     const a = arena.allocator();
     var fixture: VisionBudgetFixture = .{ .body =
-        \\{"choices":[{"finish_reason":"stop","message":{"content":"A tree"}}]}
+        \\data: {"choices":[{"finish_reason":"stop","delta":{"content":"A tree"}}]}
     };
     const input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
     var cancellation = agent.CompletionCancellation.init(input.transport);

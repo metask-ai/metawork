@@ -32,6 +32,31 @@ pub const Kind = enum { suggestion, @"error", bug };
 /// a process the system killed.
 pub const Source = enum { run, connection, crash, abnormal_exit };
 
+/// How a previous launch that did not exit cleanly ended.
+pub const ExitCause = enum {
+    /// It left a fault record.
+    crash,
+    /// It left none, and the user has signed in to the system anew since:
+    /// signed out, shut down or restarted, which ends a launch as well.
+    session_ended,
+    /// It left none, and the user is still signed in as they were: ended
+    /// from outside, or gone before it could write one.
+    unknown,
+};
+
+/// What MetaWork reports a previous exit as on its own, or null when it does
+/// not. Only a release reports, and only a release's exit: which build runs
+/// now says nothing about the one that ended. Whether the user allows it is
+/// asked apart, when the report goes.
+pub fn exitSource(running_release: bool, ended_release: bool, cause: ExitCause) ?Source {
+    if (!running_release or !ended_release) return null;
+    return switch (cause) {
+        .crash => .crash,
+        .unknown => .abnormal_exit,
+        .session_ended => null,
+    };
+}
+
 pub const Diagnostics = struct {
     source: Source,
     category: ?[]const u8 = null,
@@ -41,14 +66,17 @@ pub const Diagnostics = struct {
     attempts: ?u32 = null,
 };
 
+/// The build a report is about: the running one, or the one that ended.
 pub const Environment = struct {
     version: []const u8,
     build: []const u8,
     os: []const u8,
     os_version: []const u8,
     arch: []const u8,
-    agentcore_version: []const u8,
-    abi_revision: u32,
+    /// Null when the build that ended is another version, whose AgentCore
+    /// nothing left behind names.
+    agentcore_version: ?[]const u8,
+    abi_revision: ?u32,
 };
 
 /// What a report the user sends is about, as identifiers only.
@@ -105,9 +133,6 @@ pub const Submission = struct {
     diagnostics: ?Diagnostics = null,
     key: []const u8,
     transcript_bytes: ?u64 = null,
-    /// The previous run's crash summary, which only an automatic report
-    /// carries.
-    crash: bool = false,
     /// Sent by MetaWork on its own, under the user's automatic reporting
     /// setting: no logs, no session and no description.
     automatic: bool = false,
@@ -116,17 +141,15 @@ pub const Submission = struct {
     run_id: ?u64 = null,
 
     /// Whether these fields belong together. An automatic report carries
-    /// closed diagnostics or the crash summary and nothing the user wrote or
-    /// chose; a crash summary goes only that way.
+    /// closed diagnostics and nothing the user wrote or chose.
     pub fn coherent(self: Submission) bool {
         if (self.run_id != null and self.task_id == null) return false;
-        if (self.crash and !self.automatic) return false;
         // Only the Host reports a previous run that did not exit cleanly.
         if (self.diagnostics) |diagnostics| if (diagnostics.source == .crash or diagnostics.source == .abnormal_exit) return false;
         if (!self.automatic) return true;
         return self.delivery == .upload and self.kind == .@"error" and self.description.len == 0 and
             self.transcript_bytes == null and self.task_id == null and
-            (self.crash or self.diagnostics != null);
+            self.diagnostics != null;
     }
 };
 
@@ -194,12 +217,14 @@ fn writeReport(writer: *std.Io.Writer, report: Report) std.Io.Writer.Error!void 
     try json.beginObject();
     try json.objectField("product");
     try json.write(product);
-    inline for (.{ "version", "build", "os", "os_version", "arch", "agentcore_version" }) |field| {
+    inline for (.{ "version", "build", "os", "os_version", "arch" }) |field| {
         try json.objectField(field);
         try json.write(@field(report.environment, field));
     }
-    try json.objectField("abi_revision");
-    try json.write(report.environment.abi_revision);
+    inline for (.{ "agentcore_version", "abi_revision" }) |field| if (@field(report.environment, field)) |value| {
+        try json.objectField(field);
+        try json.write(value);
+    };
     if (report.model) |model| {
         try json.objectField("model");
         try json.write(model);
@@ -492,6 +517,28 @@ test "feedback report carries environment and closed diagnostics only" {
     , json);
 }
 
+test "a previous exit is reported for a release alone, as a crash or as an exit nobody can explain" {
+    for (std.enums.values(ExitCause)) |cause| for ([_]bool{ false, true }) |running| for ([_]bool{ false, true }) |ended| {
+        const expected: ?Source = if (!running or !ended) null else switch (cause) {
+            .crash => .crash,
+            .unknown => .abnormal_exit,
+            .session_ended => null,
+        };
+        try testing.expectEqual(expected, exitSource(running, ended, cause));
+    };
+}
+
+test "a report on another version leaves out the AgentCore nobody can name" {
+    var environment = test_environment;
+    environment.agentcore_version = null;
+    environment.abi_revision = null;
+    const json = try encodeReport(testing.allocator, .{ .kind = .@"error", .description = "", .environment = environment, .diagnostics = .{ .source = .crash } });
+    defer testing.allocator.free(json);
+    try testing.expectEqualStrings(
+        \\{"kind":"error","description":"","client":{"product":"metawork","version":"0.3.2","build":"development","os":"macos","os_version":"26.1","arch":"aarch64"},"diagnostics":{"source":"crash"}}
+    , json);
+}
+
 test "feedback report rejects free text in diagnostics and empty user reports" {
     const free_text: Report = .{ .kind = .@"error", .description = "", .environment = test_environment, .diagnostics = .{ .source = .run, .code = "see my file secret.txt" } };
     try testing.expectError(error.InvalidReport, encodeReport(testing.allocator, free_text));
@@ -580,12 +627,10 @@ test "a report the user sends names the launch, the Task and Run, and what becam
     try testing.expectError(error.InvalidReport, encodeReport(testing.allocator, free_session));
 }
 
-test "an automatic report carries closed diagnostics or the crash summary and nothing the user chose" {
+test "an automatic report carries closed diagnostics and nothing the user chose" {
     const key = "0f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607";
     const run_error: Submission = .{ .delivery = .upload, .request_id = 1, .kind = .@"error", .description = "", .key = key, .automatic = true, .diagnostics = .{ .source = .run } };
     try testing.expect(run_error.coherent());
-    const crash: Submission = .{ .delivery = .upload, .request_id = 1, .kind = .@"error", .description = "", .key = key, .automatic = true, .crash = true };
-    try testing.expect(crash.coherent());
     var changed = run_error;
     changed.description = "words";
     try testing.expect(!changed.coherent());
@@ -605,12 +650,9 @@ test "an automatic report carries closed diagnostics or the crash summary and no
     changed = run_error;
     changed.diagnostics = .{ .source = .abnormal_exit };
     try testing.expect(!changed.coherent());
-    // The crash summary goes only automatically, and a Run needs its Task.
+    // A Run needs its Task.
     var user: Submission = .{ .delivery = .upload, .request_id = 1, .kind = .bug, .description = "x", .key = key, .task_id = 3, .run_id = 7 };
     try testing.expect(user.coherent());
-    user.crash = true;
-    try testing.expect(!user.coherent());
-    user.crash = false;
     user.task_id = null;
     try testing.expect(!user.coherent());
 }

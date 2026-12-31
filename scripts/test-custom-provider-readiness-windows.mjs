@@ -12,6 +12,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { buildAutomationDebugArtifact } from "./build.mjs";
+import { protocolTextSse } from "../tests/fixtures/provider_protocol.mjs";
 
 if (process.platform !== "win32")
   throw new Error("Custom Provider readiness requires Windows");
@@ -602,46 +603,16 @@ function createProvider() {
         const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         if (payload.model !== model || !Array.isArray(payload.messages))
           throw new Error("selected model did not reach the provider exactly");
+        if (payload.stream !== true)
+          throw new Error("the provider was not asked to stream");
         requests.push(payload);
-        if (payload.stream === true) {
-          response.writeHead(200, {
-            "content-type": "text/event-stream",
-            "cache-control": "no-cache",
-            connection: "close",
-          });
-          response.end(
-            [
-              {
-                choices: [
-                  {
-                    index: 0,
-                    delta: {
-                      content: "custom provider readiness complete",
-                    },
-                  },
-                ],
-              },
-              { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
-            ]
-              .map((item) => `data: ${JSON.stringify(item)}\n\n`)
-              .join("") + "data: [DONE]\n\n",
-          );
-          return;
-        }
         response.writeHead(200, {
-          "content-type": "application/json",
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
           connection: "close",
         });
         response.end(
-          JSON.stringify({
-            choices: [
-              {
-                message: { role: "assistant", content: "OK" },
-                finish_reason: "stop",
-              },
-            ],
-            usage: { prompt_tokens: 1, completion_tokens: 1 },
-          }),
+          protocolTextSse("chat", "custom provider readiness complete"),
         );
       } catch (error) {
         providerError ??= error;

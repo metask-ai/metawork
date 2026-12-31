@@ -318,7 +318,6 @@ function AppContent() {
     client,
     bridgeReady,
     snapshot.taskIndex,
-    snapshot.account,
     {
       enabled: hostSettings.settings?.automaticErrorReports ?? null,
       record: recordAutomaticErrorReports,

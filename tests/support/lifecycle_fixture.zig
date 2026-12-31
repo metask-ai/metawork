@@ -553,6 +553,17 @@ pub const CatalogSourceObservation = struct {
     id_len: usize = 0,
 };
 
+/// What a fake Completion transport answers an Anthropic request with: `text`,
+/// streamed whole.
+pub fn completionAnswer(output: []u8, text: []const u8) lifecycle.CompletionTransportError!lifecycle.CompletionTransportResponse {
+    var writer = std.Io.Writer.fixed(output);
+    writer.print("data: {f}\n\ndata: {f}\n\n", .{
+        std.json.fmt(.{ .type = "content_block_start", .index = 0, .content_block = .{ .type = "text", .text = text } }, .{}),
+        std.json.fmt(.{ .type = "message_delta", .delta = .{ .stop_reason = "end_turn" }, .usage = .{ .input_tokens = 1, .output_tokens = 1 } }, .{}),
+    }) catch return error.ResponseTooLarge;
+    return .{ .status = 200, .body = writer.buffered() };
+}
+
 pub const FakeCore = struct {
     input_enabled: bool = false,
     adopt_input_before_receipt: bool = false,
@@ -870,15 +881,8 @@ pub const FakeCore = struct {
         @memset(&self.completion_title, 0);
         @memcpy(self.completion_title[0..title.len], title);
         self.completion_title_len = title.len;
-        const prefix =
-            "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"";
-        const suffix =
-            "\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}";
-        std.debug.assert(prefix.len + title.len + suffix.len <= self.completion_response.len);
-        @memcpy(self.completion_response[0..prefix.len], prefix);
-        @memcpy(self.completion_response[prefix.len..][0..title.len], title);
-        @memcpy(self.completion_response[prefix.len + title.len ..][0..suffix.len], suffix);
-        self.completion_response_len = prefix.len + title.len + suffix.len;
+        const response = completionAnswer(&self.completion_response, title) catch unreachable;
+        self.completion_response_len = response.body.len;
         self.completion_enabled = true;
         self.unlock();
     }

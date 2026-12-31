@@ -332,7 +332,6 @@ pub const FeedbackSubmit = struct {
     model: ?[]const u8 = null,
     diagnostics: ?FeedbackDiagnostics = null,
     transcriptBytes: ?[]const u8 = null,
-    crash: bool = false,
     automatic: bool = false,
     taskId: ?[]const u8 = null,
     runId: ?[]const u8 = null,

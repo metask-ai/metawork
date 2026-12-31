@@ -18,12 +18,12 @@ pub const Backend = struct {
     fn perform(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, response_buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
         const self: *Backend = @ptrCast(@alignCast(context.?));
         if (request.evidence) |evidence| evidence.* = .{ .send = .not_sent };
-        if (request.connect_timeout_ms == 0 or request.idle_timeout_ms == 0) return error.InvalidHttp;
+        if (request.connect_timeout_ms == 0 or request.idle_timeout_ms == 0 or request.total_timeout_ms == 0) return error.InvalidHttp;
         const result = self.http.run(.{
             .consumer = .completion,
             .isolation = .of(.completion_source, request.source),
             // Each owner supplies the longest silent network wait its operation allows.
-            .budget = .{ .progress = .{ .connect = .fromMilliseconds(request.connect_timeout_ms), .idle = .fromMilliseconds(request.idle_timeout_ms) } },
+            .budget = budget(self.http.io, request),
             .cancellation = .event(&cancellation.event),
         }, fetch, .{ request, response_buffer });
         if (request.evidence) |evidence| evidence.* = .{ .send = result.send, .diagnostic = result.diagnostic };
@@ -65,6 +65,14 @@ pub const Backend = struct {
     }
 };
 
+fn budget(io: std.Io, request: agent.CompletionHttpRequest) http.Budget {
+    return .{ .progress = .{
+        .connect = .fromMilliseconds(request.connect_timeout_ms),
+        .idle = .fromMilliseconds(request.idle_timeout_ms),
+        .deadline = if (request.total_timeout_ms) |total| .fromNow(io, .{ .raw = .fromMilliseconds(total), .clock = .boot }) else null,
+    } };
+}
+
 fn mapError(err: http.Error, writing: bool) agent.CompletionTransportError {
     return switch (err) {
         error.Cancelled => error.Cancelled,
@@ -84,6 +92,20 @@ fn mapError(err: http.Error, writing: bool) agent.CompletionTransportError {
 test "Completion HTTP adapter public surface is analyzed" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(Backend);
+}
+
+test "a request's own bound reaches the engine beside its idle limit, and one without has none" {
+    const io = std.testing.io;
+    var request: agent.CompletionHttpRequest = .{ .url = "https://example.test", .headers = &.{}, .body = "{}", .connect_timeout_ms = 1_000, .idle_timeout_ms = 2_000, .source = "fixture-source" };
+    try std.testing.expectEqual(null, budget(io, request).progress.deadline);
+    request.total_timeout_ms = 60_000;
+    const before = std.Io.Clock.boot.now(io).toMilliseconds();
+    const limits = budget(io, request).progress;
+    const after = std.Io.Clock.boot.now(io).toMilliseconds();
+    const end = limits.deadline.?.raw.toMilliseconds();
+    try std.testing.expectEqual(std.Io.Clock.boot, limits.deadline.?.clock);
+    try std.testing.expect(end >= before + 60_000 and end <= after + 60_000);
+    try std.testing.expectEqual(2_000, limits.idle.toMilliseconds());
 }
 
 test "Completion HTTP registration failure settles an already started request" {
