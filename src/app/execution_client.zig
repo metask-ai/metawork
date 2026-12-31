@@ -1914,6 +1914,10 @@ fn performCallback(
                 return encodeAnswer(generation, method, .{ .failed = .{ .output_failed = .resource } });
             var reader = std.Io.Reader.fixed(request.bytes orelse "");
             const output = job.output;
+            if (request.left) |left| {
+                if (output.leave_fn) |leave| leave(output.context, &id, left);
+                return encodeAnswer(generation, method, .{ .failed = .unavailable });
+            }
             return encodeAnswer(generation, method, output.commit_fn(output.context, &id, if (request.bytes != null) &reader else null, request.length, &cancellation));
         },
         .mcp_release => {

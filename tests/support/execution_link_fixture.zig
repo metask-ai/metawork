@@ -441,7 +441,11 @@ const FakeRuntime = struct {
         stashed_video = video;
         stashed_vision = vision;
         var observed_video = video;
-        if (observed_video) |*value| value.transport.perform_fn = observeVideoResponse;
+        if (observed_video) |*value| {
+            value.transport.perform_fn = observeVideoResponse;
+            // The link carries no waits, and four looks at a job take a minute.
+            value.poll_interval_ms = 1;
+        }
         return original_prepare(context, input, image, delivery, mcp, observed_video, audio, vision, office, scheduled, memory);
     }
 
@@ -550,6 +554,7 @@ const FakeRuntime = struct {
                 .saved => |receipt| try summary.print("video_saved={s}:{d};", .{ receipt.path[0..receipt.path_len], receipt.size_bytes }),
                 .failed => |failure| try summary.print("video_failed={s};", .{@tagName(failure)}),
             };
+            value.output.leave_fn.?(value.output.context, &id, .unanswered);
         }
     }
 

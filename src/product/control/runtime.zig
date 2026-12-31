@@ -30800,6 +30800,10 @@ const MediaFetchHarness = struct {
         try self.notes.append(std.testing.allocator, .{ .ended = try .init(id) });
     }
 
+    fn left(self: *MediaFetchHarness, id: []const u8, unanswered: bool) !void {
+        try self.notes.append(std.testing.allocator, .{ .left = .{ .id = try .init(id), .unanswered = unanswered } });
+    }
+
     fn finish(_: *MediaFetchHarness, control: *Runtime) !void {
         const run = &control.testTask(3).?.durable.runs[0].?;
         try std.testing.expect(commitTerminal(run, .stopped, .stopped, .user_cancel, .reusable, "", false));
@@ -31022,10 +31026,11 @@ const MediaFetchHarness = struct {
     }
 };
 
-const making_one_video = "\"mediaJobs\":{\"video\":{\"making\":1,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
-const missing_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":1,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
-const saved_missing_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":1},\"audio\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
-const lost_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"lost\":1,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
+const making_one_video = "\"mediaJobs\":{\"video\":{\"making\":1,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
+const unanswered_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"unanswered\":1,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
+const missing_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":1,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
+const saved_missing_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":1},\"audio\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
+const lost_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"unanswered\":0,\"lost\":1,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
 
 test "media fetch: a Run that ended without one of its videos gets it later, once, at the end of its reply" {
     var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
@@ -31134,6 +31139,54 @@ test "media fetch: media of one absent Workspace share one directory probe per i
     for (run.media_jobs.items) |job| try std.testing.expect(!job.lost);
 }
 
+test "media fetch: a video its call left is fetched while the Run goes on, joins it once, and the ones still followed are left alone" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .unreachable_gateway };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    try harness.submitted("video_one");
+    try harness.submitted("video_two");
+    try harness.settle(&control);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_one") != null);
+    // Asked about at once, the other one not at all. Its call had no answer
+    // about it, and asking again so soon brings none.
+    harness.answer = .refused_download;
+    try harness.left("video_one", true);
+    try harness.settle(&control);
+    try std.testing.expectEqual([3]usize{ 0, 1, 1 }, harness.requests());
+    try MediaFetchHarness.expectView(&control, unanswered_one_video);
+    harness.answer = .pending;
+    try harness.tick(&control, 30_000);
+    try MediaFetchHarness.expectView(&control, making_one_video);
+    harness.answer = .refused_download;
+    try harness.tick(&control, 30_000);
+    try MediaFetchHarness.expectView(&control, making_one_video);
+    harness.answer = .unreachable_gateway;
+    try harness.tick(&control, 30_000);
+    try MediaFetchHarness.expectView(&control, unanswered_one_video);
+    harness.answer = .done;
+    try harness.tick(&control, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 5, 3 }, harness.requests());
+    try std.testing.expect(!run.event_stream_finalized);
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    try std.testing.expectEqualStrings("generated-videos/video-1.mp4", run.outputs.items[0].locator);
+    try std.testing.expectEqual(@as(usize, 1), run.media_jobs.items.len);
+    try MediaFetchHarness.expectView(&control, null);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_one") == null);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "generated-videos/video-1.mp4") != null);
+    try harness.ended("video_two");
+    try harness.finish(&control);
+    for (0..2) |_| try harness.tick(&control, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 5, 3 }, harness.requests());
+    try std.testing.expectEqual(@as(usize, 1), harness.saved_files.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+}
+
 test "media fetch: one root check lets the second ready video pass a still-making first video" {
     var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done, .pending_id = "video_one" };
     defer harness.deinit();
@@ -31227,8 +31280,8 @@ test "media fetch: the log says once why a video did not come, and again when th
     for (0..3) |_| try harness.tick(&control, 30_000);
     try std.testing.expectEqual([3]usize{ 0, 8, 3 }, harness.requests());
     try std.testing.expectEqual(2, records.count);
-    try records.expect(0, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "download_failed", .origin = "unknown", .transport_error = "connect", .attempts = 0 });
-    try records.expect(1, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "download_failed", .origin = "external_service", .http_status = 429, .attempts = 1 });
+    try records.expect(0, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "not_fetched", .origin = "unknown", .stage = "query", .transport_error = "connect" });
+    try records.expect(1, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "not_fetched", .origin = "external_service", .stage = "download", .http_status = 429 });
     harness.answer = .done;
     try harness.tick(&control, 30_000);
     try std.testing.expectEqual(@as(usize, 1), control.testTask(3).?.durable.runs[0].?.outputs.items.len);
@@ -32077,7 +32130,7 @@ test "media fetch: looks go on until the gateway, the file or a day says there i
         try std.testing.expectEqual([3]usize{ 0, case.queries[0], case.downloads }, harness.requests());
         for (0..10) |_| try harness.tick(&control, 30_000);
         try std.testing.expectEqual([3]usize{ 0, case.queries[1], case.downloads }, harness.requests());
-        try MediaFetchHarness.expectView(&control, if (case.lost) lost_one_video else making_one_video);
+        try MediaFetchHarness.expectView(&control, if (case.lost) lost_one_video else if (case.answer == .pending) making_one_video else unanswered_one_video);
         const run = &control.testTask(3).?.durable.runs[0].?;
         if (case.lost) {
             // Kept as what the reply says, and never armed for again.

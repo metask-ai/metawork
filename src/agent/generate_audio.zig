@@ -20,6 +20,7 @@ pub const tool: media_job.Tool = .{
     .endpoint_path = "/v1/audio/generations",
     .media_type = audio_format.Format.mp3.mediaType(),
     .extension = ".mp3",
+    .directory = "generated-audio",
     .max_prompt_bytes = max_prompt_characters * 4,
     .max_prompt_characters = max_prompt_characters,
     .states = .initComptime(.{
@@ -103,13 +104,21 @@ const Fixture = struct {
     /// The Run stops the call as the file's answer begins.
     stops_as_it_comes: bool = false,
     call: ?*images.Call = null,
+    started_ns: i96 = 0,
     creates: usize = 0,
     queried: usize = 0,
+    /// When each of the first queries came, in seconds from the call's start.
+    asked_s: [16]u32 = @splat(0),
     downloaded: usize = 0,
     saved: std.ArrayList(u8) = .empty,
     commits: usize = 0,
     /// Whether the output was told that the job ended without a file.
     ended: bool = false,
+    /// What had been asked and downloaded as the job was left to the Host, and
+    /// what the call's last look came to.
+    left: ?struct { [2]usize, media_job.Left } = null,
+    /// The call runs out of time as its file is saved.
+    expires_as_it_is_saved: bool = false,
 
     const completed =
         \\{"id":"aud_1","status":"completed","duration_ms":1500,"files":[{"type":"text","role":"transcript","url":"https://files.example.test/t"},{"type":"audio","role":"audio","url":"https:\/\/files.example.test\/out\/a.mp3?signature=s%2Bg\u0026expires=1","duration_ms":1500}]}
@@ -132,6 +141,9 @@ const Fixture = struct {
             } else queried: {
                 if (!std.mem.eql(u8, request.url[endpoint.len..], "/aud_1")) return error.Unexpected;
                 defer self.queried += 1;
+                if (self.call) |call| if (self.queried < self.asked_s.len) {
+                    self.asked_s[self.queried] = @intCast(@divTrunc(std.Io.Timestamp.now(call.io, .awake).nanoseconds - self.started_ns, std.time.ns_per_s));
+                };
                 break :queried self.queries[@min(self.queried, self.queries.len - 1)];
             };
             switch (answer) {
@@ -202,11 +214,21 @@ const Fixture = struct {
         self.commits += 1;
         self.saved.clearRetainingCapacity();
         reader.appendRemaining(std.testing.allocator, &self.saved, .limited(1024)) catch return .{ .failed = .download_failed };
+        if (self.expires_as_it_is_saved) {
+            self.call.?.expired.store(true, .release);
+            self.call.?.cancellation.request();
+        }
         return .{ .saved = media_job.Receipt.init("generated-audio/a.mp3", self.saved.items.len) catch unreachable };
     }
 
+    fn leave(context: *anyopaque, id: *const media_job.Id, last: media_job.Left) void {
+        const self: *Fixture = @ptrCast(@alignCast(context));
+        std.debug.assert(self.left == null and std.mem.eql(u8, id.view(), "aud_1"));
+        self.left = .{ .{ self.queried, self.downloaded }, last };
+    }
+
     /// One look from outside the call.
-    fn look(self: *Fixture) !media_job.Fetched {
+    fn look(self: *Fixture, evidence: *media_job.Evidence) !media_job.Look {
         const transport: http.Transport = .{ .context = self, .perform_fn = perform };
         var cancellation: http.Cancellation = .init(transport);
         return media_job.fetch(.audio, std.testing.allocator, std.testing.io, .{
@@ -215,10 +237,10 @@ const Fixture = struct {
             .credential = .{ .context = self, .read_fn = read },
             .transport = transport,
             .output = .{ .context = self, .commit_fn = commit },
-        }, &try media_job.Id.init("aud_1"), &cancellation);
+        }, &try media_job.Id.init("aud_1"), &cancellation, evidence);
     }
 
-    fn run(self: *Fixture, deadline_ms: u32, evidence: *media_job.DownloadEvidence, buffer: []u8) !struct { outcome: media_job.Outcome, sent: bool, text: []const u8 } {
+    fn run(self: *Fixture, deadline_ms: u32, evidence: *media_job.Evidence, buffer: []u8) !struct { outcome: media_job.Outcome, sent: bool, text: []const u8 } {
         const transport: http.Transport = .{ .context = self, .perform_fn = perform };
         const input: media_job.Input = .{
             .endpoint = endpoint,
@@ -226,7 +248,7 @@ const Fixture = struct {
             .model = "fixture-audio",
             .credential = .{ .context = self, .read_fn = read },
             .transport = transport,
-            .output = .{ .context = self, .commit_fn = commit },
+            .output = .{ .context = self, .commit_fn = commit, .leave_fn = leave },
         };
         try input.validate(tool);
         // The waits alone move the time.
@@ -237,6 +259,7 @@ const Fixture = struct {
             .io = io,
         };
         self.call = &call;
+        self.started_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
         const outcome = media_job.perform(tool, std.testing.allocator, input, .{ .prompt = "say hello" }, &call, evidence);
         return .{ .outcome = outcome, .sent = call.sent, .text = try media_job.result(tool, buffer, outcome, .{ .reason = call.reason, .seconds = call.seconds, .ratio = call.ratio }) };
     }
@@ -247,22 +270,26 @@ test "GenerateAudio submits one job, asks until it is done and downloads its fil
         .queries = &.{
             .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"queued\",\"files\":null}" } },
             .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"processing\",\"files\":[]}" } },
-            // Passing failures of the status query are asked again.
+            // A look that learns nothing is made again, later each time, until
+            // one is answered.
             .{ .failure = error.ReadFailed },
-            .{ .json = .{ 429, "{}" } },
-            .{ .json = .{ 502, "bad gateway" } },
+            .{ .json = .{ 400, "{}" } },
+            .{ .json = .{ 404, "{}" } },
+            .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"processing\"}" } },
+            // So is one that does not get the finished file.
             .{ .json = .{ 200, Fixture.completed } },
         },
         .downloads = &.{ .{ .failure = error.ConnectFailed }, .{ .status = 503 }, .{ .broken = Fixture.mp3 }, .{ .body = Fixture.mp3 } },
     };
     defer fixture.saved.deinit(std.testing.allocator);
-    var evidence: media_job.DownloadEvidence = .{};
+    var evidence: media_job.Evidence = .{};
     var buffer: [media_job.result_bytes]u8 = undefined;
     const done = try fixture.run(media_job.timeout_ns / std.time.ns_per_ms, &evidence, &buffer);
     try std.testing.expectEqualStrings("{\"status\":\"saved\",\"path\":\"generated-audio/a.mp3\",\"media_type\":\"audio/mpeg\",\"size_bytes\":31}", done.text);
     try std.testing.expectEqualStrings(Fixture.mp3, fixture.saved.items);
-    try std.testing.expectEqual([4]usize{ 1, 6, 4, 2 }, [4]usize{ fixture.creates, fixture.queried, fixture.downloaded, fixture.commits });
-    try std.testing.expectEqual(media_job.DownloadEvidence{ .attempts = 4, .http_status = 200 }, evidence);
+    try std.testing.expectEqual([4]usize{ 1, 10, 4, 2 }, [4]usize{ fixture.creates, fixture.queried, fixture.downloaded, fixture.commits });
+    try std.testing.expectEqualSlices(u32, &.{ 5, 10, 15, 25, 45, 75, 80, 90, 110, 140 }, fixture.asked_s[0..10]);
+    try std.testing.expectEqual(media_job.Evidence{ .stage = .download, .http_status = 200 }, evidence);
 }
 
 test "every way GenerateAudio fails has one result, and none names the file's address" {
@@ -272,14 +299,14 @@ test "every way GenerateAudio fails has one result, and none names the file's ad
         downloads: []const Fixture.Download = &.{.{ .body = Fixture.mp3 }},
         stop_at_download: ?usize = null,
         stops_as_it_comes: bool = false,
-        deadline_ms: u32 = 60_000,
+        /// What ends the call at `stop_at_download` is its deadline.
+        expires: bool = false,
         text: []const u8,
-        creates: usize = 1,
+        queried: ?usize = null,
         downloaded: usize = 0,
-        sent: bool = true,
     };
     const invalid = "{\"status\":\"invalid_response\"}";
-    const undelivered = "{\"status\":\"download_failed\"}";
+    const submitted = "{\"status\":\"submitted\",\"message\":\"The job was accepted and may be charged, but its file is not here yet. While MetaWork is open it keeps trying to fetch the file, for up to 24 hours from submission. If it succeeds, the file appears in this reply and in generated-audio/. Do not wait for it, check for it repeatedly or submit it again. Tell the user this, and go on with what does not need the file. If the user later asks for something that needs it, look there first.\"}";
     for ([_]Case{
         // The job was never taken.
         .{ .created = .{ .json = .{ 400, "{\"error\":{\"code\":\"content_policy_violation\"}}" } }, .text = "{\"status\":\"provider_rejected\",\"reason\":\"content_rejected\"}" },
@@ -287,23 +314,26 @@ test "every way GenerateAudio fails has one result, and none names the file's ad
         .{ .created = .{ .json = .{ 403, "{\"error\":{\"code\":\"vip_level_insufficient\"}}" } }, .text = "{\"status\":\"provider_rejected\"}" },
         .{ .created = .{ .json = .{ 429, "{\"error\":{\"code\":\"rate_limited\"}}" } }, .text = "{\"status\":\"provider_rejected\"}" },
         .{ .created = .{ .json = .{ 202, "{\"id\":\"aud/1\",\"status\":\"queued\"}" } }, .text = "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}" },
-        // It ended without a file, or nothing says how.
+        // It ended without a file.
         .{ .queries = &.{.{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"failed\"}" } }}, .text = "{\"status\":\"provider_rejected\"}" },
         .{ .queries = &.{.{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"cancelled\"}" } }}, .text = "{\"status\":\"provider_rejected\"}" },
-        .{ .queries = &.{.{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"paused\"}" } }}, .text = "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}" },
-        .{ .queries = &.{.{ .json = .{ 404, "{}" } }}, .text = "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}" },
-        .{ .queries = &.{.{ .json = .{ 200, "{\"id\":\"aud_2\",\"status\":\"completed\"}" } }}, .text = "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}" },
-        .{ .queries = &.{.{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"processing\"}" } }}, .text = "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}" },
+        // Nothing says how it is, four looks in a row: it is left to the Host.
+        .{ .queries = &.{.{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"paused\"}" } }}, .text = submitted, .queried = 4 },
+        .{ .queries = &.{.{ .json = .{ 400, "{}" } }}, .text = submitted, .queried = 4 },
+        .{ .queries = &.{.{ .json = .{ 404, "{}" } }}, .text = submitted, .queried = 4 },
+        .{ .queries = &.{.{ .json = .{ 200, "{\"id\":\"aud_2\",\"status\":\"completed\"}" } }}, .text = submitted, .queried = 4 },
+        .{ .queries = &.{.{ .failure = error.ConnectFailed }}, .text = submitted, .queried = 4 },
+        // Still being made as the call runs out of time.
+        .{ .queries = &.{.{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"processing\"}" } }}, .text = submitted, .queried = 131 },
         // It is done, and names no address a file is taken from.
         .{ .queries = &.{.{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"completed\"}" } }}, .text = invalid },
         .{ .queries = &.{.{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"completed\",\"files\":[{\"role\":\"cover\",\"url\":\"https://files.example.test/c\"}]}" } }}, .text = invalid },
         .{ .queries = &.{.{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"completed\",\"files\":[{\"role\":\"audio\",\"url\":\"http://files.example.test/a.mp3\"}]}" } }}, .text = invalid },
         .{ .queries = &.{.{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"completed\",\"files\":[{\"role\":\"audio\",\"url\":\"https://user@files.example.test/a.mp3\"}]}" } }}, .text = invalid },
-        // The file does not come: tried again only where that may help.
-        .{ .downloads = &.{.{ .status = 403 }}, .text = undelivered, .downloaded = 1 },
-        .{ .downloads = &.{.{ .status = 302 }}, .text = undelivered, .downloaded = 1 },
-        .{ .downloads = &.{.{ .status = 503 }}, .text = undelivered, .downloaded = 4 },
-        .{ .downloads = &.{.{ .broken = Fixture.mp3 }}, .text = undelivered, .downloaded = 4 },
+        // The file does not come.
+        .{ .downloads = &.{.{ .status = 403 }}, .text = submitted, .queried = 4, .downloaded = 4 },
+        .{ .downloads = &.{.{ .broken = Fixture.mp3 }}, .text = submitted, .queried = 4, .downloaded = 4 },
+        .{ .stop_at_download = 0, .expires = true, .text = submitted, .queried = 1, .downloaded = 1 },
         // What comes is too large, or no MP3.
         .{ .downloads = &.{.{ .declared = .{ media_job.max_file_bytes + 1, Fixture.mp3 } }}, .text = invalid, .downloaded = 1 },
         .{ .downloads = &.{.{ .failure = error.ResponseTooLarge }}, .text = invalid, .downloaded = 1 },
@@ -314,60 +344,81 @@ test "every way GenerateAudio fails has one result, and none names the file's ad
         .{ .stops_as_it_comes = true, .text = "{\"status\":\"cancelled\"}", .downloaded = 1 },
     }) |case| {
         errdefer std.debug.print("expected {s}\n", .{case.text});
-        var fixture: Fixture = .{ .downloads = case.downloads, .stop_at_download = case.stop_at_download, .stops_as_it_comes = case.stops_as_it_comes };
+        var fixture: Fixture = .{ .downloads = case.downloads, .stop_at_download = case.stop_at_download, .stops_as_it_comes = case.stops_as_it_comes, .expires = case.expires };
         defer fixture.saved.deinit(std.testing.allocator);
         if (case.created) |created| fixture.created = created;
         if (case.queries) |queries| fixture.queries = queries;
-        var evidence: media_job.DownloadEvidence = .{};
+        var evidence: media_job.Evidence = .{};
         var buffer: [media_job.result_bytes]u8 = undefined;
-        const done = try fixture.run(case.deadline_ms, &evidence, &buffer);
+        const done = try fixture.run(media_job.timeout_ns / std.time.ns_per_ms, &evidence, &buffer);
         try std.testing.expectEqualStrings(case.text, done.text);
-        try std.testing.expectEqual(case.creates, fixture.creates);
+        try std.testing.expectEqual(@as(usize, 1), fixture.creates);
+        if (case.queried) |queried| try std.testing.expectEqual(queried, fixture.queried);
         try std.testing.expectEqual(case.downloaded, fixture.downloaded);
-        try std.testing.expectEqual(@as(u8, @intCast(case.downloaded)), evidence.attempts);
-        try std.testing.expectEqual(case.sent, done.sent);
-        // Only a job that can bring no file any more is let go of.
+        try std.testing.expectEqual(@as(@TypeOf(evidence.stage), if (case.created != null) .submit else if (case.downloaded != 0) .download else .query), evidence.stage);
+        try std.testing.expect(done.sent);
+        // Only a job that can bring no file any more is given up.
         const taken = case.created == null;
         try std.testing.expectEqual(taken and (done.outcome.failed == .provider_rejected or done.outcome.failed == .invalid_response), fixture.ended);
+        // One left to the Host is left once, after the call's last request.
+        try std.testing.expectEqual(done.outcome.failed == .submitted, fixture.left != null);
+        if (fixture.left) |left| {
+            try std.testing.expectEqual([2]usize{ fixture.queried, fixture.downloaded }, left[0]);
+            // Four looks learned nothing, or the call ran out of time.
+            try std.testing.expectEqual(@as(media_job.Left, if (fixture.queried == 4) .unanswered else .making), left[1]);
+        }
     }
 }
 
-test "a file's download has its own time once a slow job is done, and running out of it is no stop" {
-    // The job ends just before the call's deadline, and its file still comes.
-    var slow: Fixture = .{ .downloads = &.{ .{ .status = 503 }, .{ .status = 503 }, .{ .body = Fixture.mp3 } } };
-    defer slow.saved.deinit(std.testing.allocator);
-    var evidence: media_job.DownloadEvidence = .{};
+test "a file the answer to the submission already names is downloaded, whatever the status queries say" {
+    var fixture: Fixture = .{
+        .created = .{ .json = .{ 200, Fixture.completed } },
+        .queries = &.{.{ .json = .{ 400, "{}" } }},
+        .downloads = &.{ .{ .status = 503 }, .{ .body = Fixture.mp3 } },
+    };
+    defer fixture.saved.deinit(std.testing.allocator);
+    var evidence: media_job.Evidence = .{};
     var buffer: [media_job.result_bytes]u8 = undefined;
-    const late = try slow.run(5_001, &evidence, &buffer);
-    try std.testing.expect(late.outcome == .saved);
-    try std.testing.expectEqual(@as(usize, 3), slow.downloaded);
-    var expired: Fixture = .{ .stop_at_download = 0, .expires = true };
-    const cut_off = try expired.run(60_000, &evidence, &buffer);
-    try std.testing.expectEqualStrings("{\"status\":\"download_failed\",\"reason\":\"timeout\"}", cut_off.text);
+    const done = try fixture.run(media_job.timeout_ns / std.time.ns_per_ms, &evidence, &buffer);
+    try std.testing.expect(done.outcome == .saved);
+    try std.testing.expectEqual([4]usize{ 1, 0, 2, 1 }, [4]usize{ fixture.creates, fixture.queried, fixture.downloaded, fixture.commits });
+}
+
+test "a file saved as the call runs out of time is the call's, and the Host is left nothing to fetch" {
+    var fixture: Fixture = .{ .expires_as_it_is_saved = true };
+    defer fixture.saved.deinit(std.testing.allocator);
+    var evidence: media_job.Evidence = .{};
+    var buffer: [media_job.result_bytes]u8 = undefined;
+    const done = try fixture.run(media_job.timeout_ns / std.time.ns_per_ms, &evidence, &buffer);
+    try std.testing.expect(done.outcome == .saved);
+    try std.testing.expectEqual(@as(usize, 1), fixture.commits);
+    try std.testing.expect(fixture.left == null and !fixture.ended);
 }
 
 test "a look from outside the call asks once, only reads, and says what came of the job" {
-    const invalid: media_job.Fetched = .{ .lost = .invalid_response };
+    const invalid: media_job.Look = .{ .lost = .invalid_response };
     const Case = struct {
         query: Fixture.Answer = .{ .json = .{ 200, Fixture.completed } },
         download: Fixture.Download = .{ .body = Fixture.mp3 },
-        found: media_job.Fetched,
+        found: media_job.Look,
+        /// Of a look that learned nothing.
+        got: media_job.Evidence = .{},
         downloaded: usize = 0,
     };
     for ([_]Case{
-        .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"processing\"}" } }, .found = .{ .later = null } },
-        .{ .query = .{ .failure = error.ConnectFailed }, .found = .{ .later = .{ .transport_error = .connect } } },
-        .{ .query = .{ .json = .{ 401, "{}" } }, .found = .{ .later = .{ .http_status = 401 } } },
-        .{ .query = .{ .json = .{ 429, "{}" } }, .found = .{ .later = .{ .http_status = 429 } } },
-        .{ .query = .{ .json = .{ 503, "bad gateway" } }, .found = .{ .later = .{ .http_status = 503 } } },
-        .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_2\",\"status\":\"completed\"}" } }, .found = .{ .later = .{ .http_status = 200 } } },
+        .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"processing\"}" } }, .found = .pending },
+        .{ .query = .{ .failure = error.ConnectFailed }, .found = .unanswered, .got = .{ .stage = .query, .transport_error = .connect } },
+        .{ .query = .{ .json = .{ 401, "{}" } }, .found = .unanswered, .got = .{ .stage = .query, .http_status = 401 } },
+        .{ .query = .{ .json = .{ 429, "{}" } }, .found = .unanswered, .got = .{ .stage = .query, .http_status = 429 } },
+        .{ .query = .{ .json = .{ 503, "bad gateway" } }, .found = .unanswered, .got = .{ .stage = .query, .http_status = 503 } },
+        .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_2\",\"status\":\"completed\"}" } }, .found = .unanswered, .got = .{ .stage = .query, .http_status = 200 } },
         .{ .query = .{ .json = .{ 404, "{}" } }, .found = .unknown_job },
         .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"failed\"}" } }, .found = .{ .lost = .provider_rejected } },
         .{ .query = .{ .json = .{ 200, "{\"id\":\"aud_1\",\"status\":\"completed\"}" } }, .found = invalid },
         // Downloaded once: whatever may pass waits for the next look.
-        .{ .download = .{ .status = 503 }, .found = .{ .later = .{ .attempts = 1, .http_status = 503 } }, .downloaded = 1 },
-        .{ .download = .{ .status = 403 }, .found = .{ .later = .{ .attempts = 1, .http_status = 403 } }, .downloaded = 1 },
-        .{ .download = .{ .broken = Fixture.mp3 }, .found = .{ .later = .{ .attempts = 1, .transport_error = .read } }, .downloaded = 1 },
+        .{ .download = .{ .status = 503 }, .found = .unanswered, .got = .{ .stage = .download, .http_status = 503 }, .downloaded = 1 },
+        .{ .download = .{ .status = 403 }, .found = .unanswered, .got = .{ .stage = .download, .http_status = 403 }, .downloaded = 1 },
+        .{ .download = .{ .broken = Fixture.mp3 }, .found = .unanswered, .got = .{ .stage = .download, .transport_error = .read }, .downloaded = 1 },
         .{ .download = .{ .failure = error.ResponseTooLarge }, .found = invalid, .downloaded = 1 },
         .{ .download = .{ .body = "<html>not found</html>" }, .found = invalid, .downloaded = 1 },
         .{ .found = .{ .saved = try .init("generated-audio/a.mp3", Fixture.mp3.len) }, .downloaded = 1 },
@@ -375,7 +426,9 @@ test "a look from outside the call asks once, only reads, and says what came of 
         errdefer std.debug.print("expected {any}\n", .{case.found});
         var fixture: Fixture = .{ .queries = &.{case.query}, .downloads = &.{case.download} };
         defer fixture.saved.deinit(std.testing.allocator);
-        try std.testing.expectEqualDeep(case.found, try fixture.look());
+        var evidence: media_job.Evidence = .{};
+        try std.testing.expectEqualDeep(case.found, try fixture.look(&evidence));
+        if (case.found == .unanswered) try std.testing.expectEqual(case.got, evidence);
         try std.testing.expectEqual([3]usize{ 0, 1, case.downloaded }, [3]usize{ fixture.creates, fixture.queried, fixture.downloaded });
     }
 }

@@ -1798,10 +1798,9 @@ const RunEffects = struct {
             .lengths = value.lengths,
             .credential = .{ .context = side, .read_fn = readCredential },
             .transport = .{ .context = side, .perform_fn = perform },
-            .output = .{ .context = side, .commit_fn = switch (tool) {
-                .video => CommitJob(.video).commit,
-                .audio => CommitJob(.audio).commit,
-            } },
+            .output = switch (tool) {
+                inline else => |known| .{ .context = side, .commit_fn = CommitJob(known).commit, .leave_fn = CommitJob(known).leave },
+            },
         };
     }
 
@@ -1964,6 +1963,19 @@ const RunEffects = struct {
                 } } };
                 defer answer.deinit();
                 return answer.value;
+            }
+
+            fn leave(context: *anyopaque, id: *const contract.MediaJobId, left: contract.MediaJobLeft) void {
+                const self = sideOf(context).effects;
+                var answer = callBack(self.server, .media_job_commit, self.handle, .{
+                    .run_id = self.run_id,
+                    .tool = tool,
+                    .job_id = id.view(),
+                    .bytes = null,
+                    .length = null,
+                    .left = left,
+                }, null) orelse return;
+                answer.deinit();
             }
         };
     }

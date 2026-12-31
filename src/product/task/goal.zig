@@ -97,7 +97,7 @@ fn stopAfter(task: *const Task, run: *const task_state.RunRecord) ?Goal.Stop {
     };
     // Nobody can tell whether the model has what the user added.
     for (run.additional_inputs) |*entry| if (entry.*) |*record| if (record.state == .unknown) return .unfinished;
-    for (run.leftMediaJobs()) |*job| if (!job.lost) return .pending;
+    for (run.media_jobs.items) |*job| if (!job.lost) return .pending;
     if (run.background_commands == .own) return .pending;
     // Core saves nothing while a command runs, so a server an earlier Run
     // started keeps the turn in the live Session only, where it is safe to go

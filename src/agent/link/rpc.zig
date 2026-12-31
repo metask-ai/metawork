@@ -193,8 +193,8 @@ pub const Callback = enum(u16) {
     media_perform = 10,
     image_commit = 11,
     /// The file a gateway job made, or no file once the job ended without
-    /// one. Named video_commit, and carried only a video, until revision 24;
-    /// names the job since revision 31.
+    /// one or its call left it to the Host. Named video_commit, and carried
+    /// only a video, until revision 24; names the job since revision 31.
     media_job_commit = 12,
     vision_read = 13,
     office_read = 14,
@@ -579,7 +579,7 @@ fn CallbackRequest(comptime callback: Callback) type {
         .media_credential_read => struct { run_id: u64, tool: MediaTool, capacity: u32 },
         .media_perform => struct { run_id: u64, tool: MediaTool, request: HttpRequest, response_capacity: u64 },
         .image_commit => struct { run_id: u64, bytes: []const u8, format: contract.image_generation.Format },
-        .media_job_commit => struct { run_id: u64, tool: MediaJobTool, job_id: []const u8, bytes: ?[]const u8, length: ?u64 },
+        .media_job_commit => struct { run_id: u64, tool: MediaJobTool, job_id: []const u8, bytes: ?[]const u8, length: ?u64, left: ?contract.MediaJobLeft = null },
     };
 }
 

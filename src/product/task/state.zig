@@ -1778,6 +1778,10 @@ pub const MediaJob = struct {
     submitted_at_unix_ms: u64,
     /// Nothing will come of it any more.
     lost: bool = false,
+    /// Runtime-only: its call left it to the Host while the Run goes on.
+    left: bool = false,
+    /// Runtime-only: the last look at it learned nothing.
+    unanswered: bool = false,
     /// Runtime-only: the file the Run's own call saved, which is no output yet.
     saved: ?agent.MediaJobReceipt = null,
     /// Runtime-only: when it was last looked at, on the run clock, whether it
@@ -1801,6 +1805,8 @@ pub const MediaJobNote = union(enum) {
     saved: struct { id: agent.MediaJobId, file: agent.MediaJobReceipt },
     /// There will be no file; the Run was told.
     ended: agent.MediaJobId,
+    /// Its call ended first, and makes no more requests about it.
+    left: struct { id: agent.MediaJobId, unanswered: bool },
 };
 
 /// Worker control and the automatic title's state exist only while a Run owns
@@ -2147,9 +2153,10 @@ pub const RunRecord = struct {
             self.projection_content_version = std.math.add(u64, self.projection_content_version, 1) catch 0;
     }
 
-    /// The jobs the Run ended without their files. None while it goes on.
-    pub fn leftMediaJobs(self: *const RunRecord) []const MediaJob {
-        return if (self.event_stream_finalized and productTerminalFacts(self) != null) self.media_jobs.items else &.{};
+    /// Whether the Host fetches this job of the Run's: its call left it, or
+    /// the Run ended without its file. Else its own call follows it.
+    pub fn leftMediaJob(self: *const RunRecord, job: *const MediaJob) bool {
+        return job.left or (self.event_stream_finalized and productTerminalFacts(self) != null);
     }
 
     pub fn initialRedactionSecrets(self: *const RunRecord) [4][]const u8 {

@@ -9,7 +9,7 @@ import {
 /**
  * The tile of a generation with no file to show: while it works, a quiet
  * placeholder that says it is generating, with no progress or time; once
- * it failed or stopped, why; once its turn ended without it, whether it
+ * it failed or stopped, why; once its call ended without it, whether it
  * still comes.
  */
 export function MediaStatusTile({
@@ -37,7 +37,7 @@ export function MediaStatusTile({
         <span aria-hidden="true">{t("media.generating")}</span>
       </div>
     );
-  const reason = mediaCallFailure(call, kind);
+  const reason = mediaCallFailure(call);
   return (
     <div className="reply-media-status" data-state={call.state}>
       {reason === "media.failed" || reason === "media.stopped" ? (

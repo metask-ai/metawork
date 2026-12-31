@@ -2615,7 +2615,7 @@ fn expectSecondJob(tool: @FieldType(JobGateway, "tool"), first: @FieldType(JobGa
     for (statuses) |status| {
         var invocation: ToolInvocation = .{ .tool = gateway.coreTool(), .identity = imageIdentity(session, id), .arguments = "{\"prompt\":\"a clip\"}" };
         invocation.execute();
-        // A status alone is the whole result; a saved one says more.
+        // A status alone is the whole result; others say more.
         if (std.mem.endsWith(u8, status, "}"))
             try std.testing.expectEqualStrings(status, try invocation.text())
         else
@@ -2635,7 +2635,7 @@ test "GenerateVideo and GenerateAudio submit again after a saved file and after 
 }
 
 test "GenerateVideo and GenerateAudio do not submit again after a job whose outcome is unknown, and say why" {
-    for ([_]@FieldType(JobGateway, "tool"){ .video, .audio }) |tool| try expectSecondJob(tool, .lost, .{ "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}", "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\"}" }, 1, 0);
+    for ([_]@FieldType(JobGateway, "tool"){ .video, .audio }) |tool| try expectSecondJob(tool, .lost, .{ "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}", "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\",\"message\":" }, 1, 0);
 }
 
 test "GenerateVideo sends nothing for a length the model does not make, and the turn has lost nothing by it" {
@@ -2710,7 +2710,7 @@ test "a video job whose outcome is unknown does not hold back an audio job" {
     const expected = [_]struct { *const JobGateway, []const u8 }{
         .{ &videos, "{\"status\":\"outcome_unknown\"" },
         .{ &audio, "{\"status\":\"saved\"" },
-        .{ &videos, "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\"}" },
+        .{ &videos, "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\"," },
         .{ &audio, "{\"status\":\"saved\"" },
     };
     for (expected) |call| {

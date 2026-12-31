@@ -10,14 +10,14 @@ const images = @import("image_generation.zig");
 /// The file preview's limit on what it plays: whatever is saved can be shown.
 pub const max_file_bytes = 64 * 1024 * 1024;
 pub const result_bytes = delivery.Receipt.max_path_bytes * 6 + 256;
+/// How long a call follows its job before it leaves it to the Host.
 pub const timeout_ns = 11 * 60 * std.time.ns_per_s;
 /// DNS, TCP and TLS share at most 15 s of each request's budget.
 const connect_timeout_ms: u32 = 15_000;
-/// Downloads after the first, once the job has completed. From the gateway
-/// the waits before them start at the status-query interval and double up to
-/// its cap: 5, 10 and 20 s by default, 35 s in all, room for a file the
-/// gateway reports complete a few seconds before it can serve it.
-pub const max_download_retries = 3;
+/// Looks in a row that may learn nothing of the job before the call leaves
+/// it to the Host. The waits before them double from the interval up to its
+/// cap: 5, 10, 20 and 30 s, about a minute.
+const max_unanswered = 4;
 
 /// The shortest and the longest of each stretch of lengths a model makes, in
 /// whole seconds; a length on its own is both. Zeros follow the last. All
@@ -35,6 +35,8 @@ pub const Request = struct {
     /// Null when the call names no length.
     seconds: ?u32 = null,
     ratio: Ratio = .@"16:9",
+    /// False only when the call asks for a video without sound.
+    audio: bool = true,
 };
 
 /// One tool whose generation is a job, fixed at compile time.
@@ -45,11 +47,13 @@ pub const Tool = struct {
     media_type: []const u8,
     /// Of the saved file, its dot included.
     extension: []const u8,
+    /// Where in the Workspace its files are saved.
+    directory: []const u8,
     max_prompt_bytes: usize,
     /// In characters, where the gateway counts them.
     max_prompt_characters: ?usize = null,
     /// Whether a call may name a length and a shape, which the finished job
-    /// then tells.
+    /// then tells, and ask for no sound.
     shaped: bool = false,
     /// What each status the gateway reports means. Any other is not an answer.
     states: std.StaticStringMap(State),
@@ -87,14 +91,20 @@ pub const Kind = enum {
     }
 };
 
-/// What the last download of a call got, for the Host's failure record: its
-/// HTTP status when a response came back, the class of the transport error
-/// that failed it, and how many were made. Before the first one it is what the
-/// last status query got. It never holds the URL or anything signed in it.
-pub const DownloadEvidence = struct {
-    attempts: u8 = 0,
+/// What the last request about a job got, for the Host's failure record: what
+/// it was for, its HTTP status when a response came back, and the class of the
+/// transport error that failed it. It never holds the URL or anything signed
+/// in it.
+pub const Evidence = struct {
+    /// Null before the first request.
+    stage: ?enum { submit, query, download } = null,
     http_status: ?u16 = null,
     transport_error: ?images.TransportError = null,
+
+    fn broke(self: *Evidence, err: anyerror) void {
+        // Whoever stopped it says so.
+        if (err != error.Cancelled) self.transport_error = images.transportError(err);
+    }
 };
 
 /// The Run owner retains the immutable strings and effect contexts through
@@ -112,8 +122,7 @@ pub const Input = struct {
     poll_interval_ms: u32 = 5_000,
     max_poll_backoff_ms: u32 = 30_000,
     /// The first wait before submitting again after the gateway refused the
-    /// job for concurrency, and before downloading again from an address the
-    /// job named; the waits double up to ten times this.
+    /// job for concurrency; the waits double up to ten times this.
     retry_delay_ms: u32 = 1_000,
 
     pub fn validate(self: Input, comptime tool: Tool) !void {
@@ -130,7 +139,13 @@ pub const Output = struct {
     /// Saves the file of the job. Null instead of a file says the job ended
     /// with none to save; nothing is saved, and the answer means nothing.
     commit_fn: *const fn (*anyopaque, *const Id, ?*std.Io.Reader, ?u64, *const http.Cancellation) Outcome,
+    /// Leaves the job to the Host: its call ended without the file and makes
+    /// no more requests about it.
+    leave_fn: ?*const fn (*anyopaque, *const Id, Left) void = null,
 };
+
+/// What the last look of a call that left its job came to.
+pub const Left = enum { making, unanswered };
 
 pub const Receipt = struct {
     path: [delivery.Receipt.max_path_bytes]u8 = @splat(0),
@@ -165,7 +180,11 @@ pub const Failure = union(enum) {
     capacity,
     cancelled,
     not_sent,
+    /// A request to submit may have been taken, and no answer names its job.
     outcome_unknown,
+    /// The gateway took the job. The call ended without its file, which the
+    /// Host goes on fetching: no failure of the tool.
+    submitted,
     provider_rejected,
     invalid_response,
     download_failed,
@@ -183,7 +202,7 @@ pub const Failure = union(enum) {
                 .link_closed => .unknown,
             },
             .cleanup_incomplete => .environment,
-            .download_failed, .outcome_unknown, .not_sent, .unavailable => .unknown,
+            .download_failed, .outcome_unknown, .submitted, .not_sent, .unavailable => .unknown,
         };
     }
 };
@@ -206,7 +225,7 @@ const JsonText = Json([]const u8, .string);
 pub fn parse(comptime tool: Tool, allocator: std.mem.Allocator, arguments: []const u8) !Request {
     if (arguments.len > tool.maxArgumentsBytes()) return error.InvalidArguments;
     const Arguments = if (tool.shaped)
-        struct { prompt: JsonText, duration_seconds: ?Json(u32, .number) = null, aspect_ratio: ?JsonText = null }
+        struct { prompt: JsonText, duration_seconds: ?Json(u32, .number) = null, aspect_ratio: ?JsonText = null, audio: ?bool = null }
     else
         struct { prompt: JsonText };
     const parsed = std.json.parseFromSlice(Arguments, allocator, arguments, .{
@@ -223,6 +242,7 @@ pub fn parse(comptime tool: Tool, allocator: std.mem.Allocator, arguments: []con
         if (parsed.value.duration_seconds) |seconds| asked.seconds = seconds.value;
         if (parsed.value.aspect_ratio) |ratio|
             asked.ratio = std.meta.stringToEnum(Ratio, ratio.value) orelse return error.InvalidArguments;
+        if (parsed.value.audio) |audio| asked.audio = audio;
     }
     asked.prompt = try allocator.dupe(u8, value);
     return asked;
@@ -257,6 +277,13 @@ pub const Facts = struct {
     ratio: ?[2]u16 = null,
 };
 
+/// What the model is told beside a status that does not say what to do next.
+fn message(comptime tool: Tool, failure: Failure, reason: ?images.Reason) ?[]const u8 {
+    if (failure == .submitted) return "The job was accepted and may be charged, but its file is not here yet. While MetaWork is open it keeps trying to fetch the file, for up to 24 hours from submission. If it succeeds, the file appears in this reply and in " ++ tool.directory ++ "/. Do not wait for it, check for it repeatedly or submit it again. Tell the user this, and go on with what does not need the file. If the user later asks for something that needs it, look there first.";
+    if (reason == .previous_outcome_unknown) return "This call was not submitted and costs nothing. An earlier one in this turn ended without its file and may still be charged. If the user wants another, ask them to request it after this turn ends.";
+    return null;
+}
+
 pub fn result(comptime tool: Tool, buffer: []u8, outcome: Outcome, facts: Facts) ![]const u8 {
     var writer = std.Io.Writer.fixed(buffer);
     var text_storage: [facts.lengths.len * ", 65535-65535".len]u8 = undefined;
@@ -287,10 +314,17 @@ pub fn result(comptime tool: Tool, buffer: []u8, outcome: Outcome, facts: Facts)
                 .status = @tagName(failure),
                 .reason = if (facts.reason) |value| @tagName(value) else null,
                 .duration_seconds = if (text.end != 0) text.buffered() else null,
+                .message = message(tool, failure, facts.reason),
             }, .{ .emit_null_optional_fields = false }, &writer);
         },
     }
     return writer.buffered();
+}
+
+/// Whether a call's result, as `result` writes it, says that the call left its
+/// job to the Host.
+pub fn leftToHost(content: []const u8) bool {
+    return std.mem.startsWith(u8, content, "{\"status\":\"submitted\"");
 }
 
 const max_json_bytes = 64 * 1024;
@@ -427,20 +461,17 @@ fn fetchFile(input: Input, cancellation: *const http.Cancellation, url: []const 
     }, cancellation, &.{});
 }
 
-/// Sets `call.reason` beside the outcome: a call the deadline ended timed
-/// out, and so did one that lost track of a submitted job, unless the Run
+/// Sets `call.reason` beside the outcome: a submission the deadline ended
+/// timed out, and so did one nobody knows the outcome of, unless the Run
 /// stopped it.
-pub fn perform(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, asked: Request, call: *images.Call, evidence: *DownloadEvidence) Outcome {
-    var outcome = submit(tool, allocator, input, asked, call, evidence);
-    // The deadline breaks a download off the way a stop does. Only the Run's
-    // stop is one.
-    if (outcome == .failed and outcome.failed == .cancelled and !call.stopped()) outcome = .{ .failed = .download_failed };
-    if (outcome == .failed and call.reason == null and (call.timedOut() or
+pub fn perform(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, asked: Request, call: *images.Call, evidence: *Evidence) Outcome {
+    const outcome = submit(tool, allocator, input, asked, call, evidence);
+    if (outcome == .failed and outcome.failed != .submitted and call.reason == null and (call.timedOut() or
         (outcome.failed == .outcome_unknown and !call.stopped()))) call.reason = .timeout;
     return outcome;
 }
 
-fn submit(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, asked: Request, call: *images.Call, evidence: *DownloadEvidence) Outcome {
+fn submit(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, asked: Request, call: *images.Call, evidence: *Evidence) Outcome {
     const body = tool.body_fn(allocator, input.model, asked) catch return .{ .failed = .capacity };
     defer allocator.free(body);
     const buffer = allocator.alloc(u8, max_json_bytes) catch return .{ .failed = .capacity };
@@ -452,11 +483,16 @@ fn submit(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, asked
     // submitted again until the call is stopped or out of time.
     var refusals: u32 = 0;
     const created = while (true) {
-        const response = request(tool, input, &call.cancellation, input.endpoint, body, &call.sent, buffer, null) catch |err| return .{ .failed = if (call.sent) .outcome_unknown else switch (err) {
-            error.Cancelled => if (call.stopped()) .cancelled else .not_sent,
-            error.CredentialUnavailable => .unavailable,
-            else => .not_sent,
-        } };
+        evidence.* = .{ .stage = .submit };
+        const response = request(tool, input, &call.cancellation, input.endpoint, body, &call.sent, buffer, null) catch |err| {
+            evidence.broke(err);
+            return .{ .failed = if (call.sent) .outcome_unknown else switch (err) {
+                error.Cancelled => if (call.stopped()) .cancelled else .not_sent,
+                error.CredentialUnavailable => .unavailable,
+                else => .not_sent,
+            } };
+        };
+        evidence.http_status = response.status;
         if (!images.concurrencyLimited(response.status, response.body)) break response;
         call.sent = false;
         if (!call.pause(images.concurrencyRetryDelayNs(input.retry_delay_ms, refusals))) return .{ .failed = if (call.stopped()) .cancelled else .not_sent };
@@ -468,119 +504,102 @@ fn submit(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, asked
         400, 401, 403, 404, 422, 429 => return .{ .failed = .provider_rejected },
         else => return .{ .failed = .outcome_unknown },
     }
-    const initial = Job.decode(tool, allocator, created.body) catch return .{ .failed = .outcome_unknown };
-    const outcome = follow(tool, allocator, input, call, &initial, created.body, buffer, evidence);
+    const job = Job.decode(tool, allocator, created.body) catch return .{ .failed = .outcome_unknown };
+    const outcome: Outcome = if (job.state == .failed) .{ .failed = .provider_rejected } else follow(tool, allocator, input, call, &job, created.body, evidence);
     // The job ended without a file. Whoever would fetch it after this call
     // need not. What the output refused it knows already.
     if (outcome == .failed) switch (outcome.failed) {
-        .provider_rejected, .invalid_response => _ = input.output.commit_fn(input.output.context, &initial.id, null, null, &call.cancellation),
+        .provider_rejected, .invalid_response => _ = input.output.commit_fn(input.output.context, &job.id, null, null, &call.cancellation),
         else => {},
     };
     return outcome;
 }
 
-fn follow(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, call: *images.Call, initial: *const Job, created: []const u8, buffer: []u8, evidence: *DownloadEvidence) Outcome {
-    var state = initial.state;
-    // The answer that gave the state, which names the file once it is done.
-    var answer = created;
-    const poll_interval_ns = @as(i96, input.poll_interval_ms) * std.time.ns_per_ms;
-    const max_poll_backoff_ns = @as(i96, input.max_poll_backoff_ms) * std.time.ns_per_ms;
-    var interval_ns = poll_interval_ns;
-    while (state == .pending) {
-        if (!call.pause(interval_ns)) return .{ .failed = .outcome_unknown };
-        switch (query(tool, allocator, input, &call.cancellation, &initial.id, buffer, evidence)) {
-            .answered => |job| {
-                state = job.state;
-                answer = job.body;
-                interval_ns = poll_interval_ns;
-            },
-            .again => interval_ns = @min(interval_ns * 2, max_poll_backoff_ns),
-            .unknown_job, .unusable => return .{ .failed = .outcome_unknown },
+/// Looks at the job until something comes of it. The call leaves it to the
+/// Host once it is out of time, or once several looks in a row learned
+/// nothing: it has made no request about it from then on.
+fn follow(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, call: *images.Call, job: *const Job, created: []const u8, evidence: *Evidence) Outcome {
+    const id = &job.id;
+    // A submission answered with the finished job needs no query.
+    const done: ?Answer = if (job.state == .complete) .{ .state = job.state, .body = created } else null;
+    var unanswered: u5 = 0;
+    while (unanswered < max_unanswered) {
+        const wait_ms = if (done != null and unanswered == 0) 0 else @min(@as(i96, input.poll_interval_ms) << unanswered, input.max_poll_backoff_ms);
+        if (!call.pause(wait_ms * std.time.ns_per_ms)) break;
+        switch (look(tool, allocator, call.io, input, id, &call.cancellation, evidence, done, call)) {
+            .saved => |receipt| return .{ .saved = receipt },
+            .lost => |failure| return .{ .failed = failure },
+            .pending => unanswered = 0,
+            .unknown_job, .unanswered => unanswered += 1,
         }
     }
-    if (state == .failed) return .{ .failed = .provider_rejected };
-    if (tool.shaped) describe(allocator, answer, call);
-    // The job is done and charged; downloading its file again creates and
-    // charges nothing. Download again while the file may still be coming, its
-    // server is busy, or the connection failed; stop at anything else.
-    var url_storage: [images.max_image_url_bytes]u8 = undefined;
-    defer std.crypto.secureZero(u8, &url_storage);
-    const url = fileAddress(tool, allocator, input, &initial.id, answer, &url_storage) catch |err|
-        return .{ .failed = if (err == error.OutOfMemory) .capacity else .invalid_response };
-    // A slow job, already charged, leaves its file time to arrive.
-    if (tool.delivery == .file and !call.extend(images.production_limits.download_ms))
-        return .{ .failed = if (call.stopped()) .cancelled else .download_failed };
-    interval_ns = poll_interval_ns;
-    var retries: u32 = 0;
-    while (true) : (retries += 1) {
-        switch (download(tool, input, &call.cancellation, &initial.id, url, evidence)) {
-            .done => |outcome| return outcome,
-            .again => {},
-        }
-        if (retries == max_download_retries) return .{ .failed = .download_failed };
-        const wait_ns = switch (tool.delivery) {
-            .content => interval_ns,
-            .file => images.concurrencyRetryDelayNs(input.retry_delay_ms, retries),
-        };
-        if (!call.pause(wait_ns)) return .{ .failed = if (call.stopped()) .cancelled else .download_failed };
-        interval_ns = @min(interval_ns * 2, max_poll_backoff_ns);
-    }
+    if (call.stopped()) return .{ .failed = .cancelled };
+    if (input.output.leave_fn) |leave| leave(input.output.context, id, if (unanswered == 0) .making else .unanswered);
+    return .{ .failed = .submitted };
 }
 
-/// What one look at a job from outside its call came to.
-pub const Fetched = union(enum) {
+/// What one look at a job came to.
+pub const Look = union(enum) {
     saved: Receipt,
     /// Nothing will come of the job any more.
     lost: Failure,
+    /// The gateway is still making the file, or a stop broke the look off.
+    pending,
     /// The gateway knows no such job under the credential sent.
     unknown_job,
-    /// Not done, or not reachable now: then with what its last request got.
-    later: ?DownloadEvidence,
+    /// The look learned nothing, or did not get the finished file: its
+    /// evidence says what the last request got.
+    unanswered,
 };
 
 /// Looks once at a job that outlived its call, and downloads its file when it
 /// is done. It only reads: nothing is ever submitted. `input` needs no model.
-pub fn fetch(kind: Kind, allocator: std.mem.Allocator, io: std.Io, input: Input, id: *const Id, cancellation: *const http.Cancellation) Fetched {
-    const found = switch (kind) {
-        inline else => |known| fetchJob(comptime known.tool(), allocator, io, input, id, cancellation),
+pub fn fetch(kind: Kind, allocator: std.mem.Allocator, io: std.Io, input: Input, id: *const Id, cancellation: *const http.Cancellation, evidence: *Evidence) Look {
+    return switch (kind) {
+        inline else => |known| look(comptime known.tool(), allocator, io, input, id, cancellation, evidence, null, null),
     };
-    // What a stop broke off is no failure of the gateway's.
-    return if (found == .later and cancellation.isRequested()) .{ .later = null } else found;
 }
 
-fn fetchJob(comptime tool: Tool, allocator: std.mem.Allocator, io: std.Io, input: Input, id: *const Id, cancellation: *const http.Cancellation) Fetched {
-    const buffer = allocator.alloc(u8, max_json_bytes) catch return .{ .later = null };
+/// The one judgement of a submitted job, for its call and for the Host after
+/// it: only what the gateway says of the job, its file or the Workspace ends
+/// it, and anything else is asked again. An answer already `known` is not
+/// asked for. `call` takes what a finished job says of its video.
+fn look(comptime tool: Tool, allocator: std.mem.Allocator, io: std.Io, input: Input, id: *const Id, cancellation: *const http.Cancellation, evidence: *Evidence, known: ?Answer, call: ?*images.Call) Look {
+    const found = lookOnce(tool, allocator, io, input, id, cancellation, evidence, known, call);
+    // What a stop broke off is no failure of the gateway's.
+    return if (found == .unanswered and cancellation.isRequested()) .pending else found;
+}
+
+fn lookOnce(comptime tool: Tool, allocator: std.mem.Allocator, io: std.Io, input: Input, id: *const Id, cancellation: *const http.Cancellation, evidence: *Evidence, known: ?Answer, call: ?*images.Call) Look {
+    const buffer = allocator.alloc(u8, if (known == null) max_json_bytes else 0) catch return .unanswered;
     defer {
         std.crypto.secureZero(u8, buffer);
         allocator.free(buffer);
     }
-    var evidence: DownloadEvidence = .{};
-    const job = switch (query(tool, allocator, input, cancellation, id, buffer, &evidence)) {
+    const job = known orelse switch (query(tool, allocator, input, cancellation, id, buffer, evidence)) {
         .answered => |job| job,
-        .again, .unusable => return .{ .later = evidence },
+        .unanswered => return .unanswered,
         .unknown_job => return .unknown_job,
     };
     switch (job.state) {
-        .pending => return .{ .later = null },
+        .pending => return .pending,
         .failed => return .{ .lost = .provider_rejected },
         .complete => {},
     }
+    if (call) |told| if (tool.shaped) describe(allocator, job.body, told);
     var url_storage: [images.max_image_url_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &url_storage);
     const url = fileAddress(tool, allocator, input, id, job.body, &url_storage) catch |err|
-        return if (err == error.OutOfMemory) .{ .later = null } else .{ .lost = .invalid_response };
+        return if (err == error.OutOfMemory) .unanswered else .{ .lost = .invalid_response };
     // The gateway refuses a second request about one job within 3 s, and a
     // file it serves itself is such a request. A look that asked for it at
     // once would be refused, and so would every look after it.
-    if (tool.delivery == .content and !waited(io, cancellation, input.poll_interval_ms)) return .{ .later = null };
-    return switch (download(tool, input, cancellation, id, url, &evidence)) {
-        .again => .{ .later = evidence },
-        .done => |outcome| switch (outcome) {
-            .saved => |receipt| .{ .saved = receipt },
-            .failed => |failure| switch (failure) {
-                .invalid_response, .output_failed, .cleanup_incomplete => .{ .lost = failure },
-                else => .{ .later = evidence },
-            },
+    if (tool.delivery == .content and !waited(io, cancellation, input.poll_interval_ms)) return .pending;
+    return switch (download(tool, input, cancellation, id, url, evidence)) {
+        .saved => |receipt| .{ .saved = receipt },
+        .failed => |failure| switch (failure) {
+            .invalid_response, .output_failed, .cleanup_incomplete => .{ .lost = failure },
+            else => .unanswered,
         },
     };
 }
@@ -596,32 +615,32 @@ fn waited(io: std.Io, cancellation: *const http.Cancellation, duration_ms: u32) 
     return false;
 }
 
+/// What the gateway says of a job.
+const Answer = struct { state: Tool.State, body: []const u8 };
+
 const Query = union(enum) {
-    answered: struct { state: Tool.State, body: []const u8 },
-    /// The connection failed, or the gateway is busy or failing.
-    again,
+    answered: Answer,
     unknown_job,
-    unusable,
+    /// No answer, or none that says how the job is.
+    unanswered,
 };
 
 /// Asks the gateway once about a job. The answer stays in `buffer`.
-fn query(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, cancellation: *const http.Cancellation, id: *const Id, buffer: []u8, evidence: *DownloadEvidence) Query {
+fn query(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, cancellation: *const http.Cancellation, id: *const Id, buffer: []u8, evidence: *Evidence) Query {
     var url_buffer: [max_job_url_bytes]u8 = undefined;
-    evidence.* = .{};
+    evidence.* = .{ .stage = .query };
     const response = request(tool, input, cancellation, jobUrl(&url_buffer, input.endpoint, id, ""), &.{}, null, buffer, null) catch |err| {
-        const class = images.transportError(err);
-        evidence.transport_error = class;
-        return if (class == .other) .unusable else .again;
+        evidence.broke(err);
+        return .unanswered;
     };
     evidence.http_status = response.status;
     switch (response.status) {
         200 => {},
         404 => return .unknown_job,
-        429, 500...599 => return .again,
-        else => return .unusable,
+        else => return .unanswered,
     }
-    const job = Job.decode(tool, allocator, response.body) catch return .unusable;
-    if (!std.mem.eql(u8, id.view(), job.id.view())) return .unusable;
+    const job = Job.decode(tool, allocator, response.body) catch return .unanswered;
+    if (!std.mem.eql(u8, id.view(), job.id.view())) return .unanswered;
     return .{ .answered = .{ .state = job.state, .body = response.body } };
 }
 
@@ -642,35 +661,24 @@ fn fileAddress(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, 
     };
 }
 
-const DownloadAttempt = union(enum) { done: Outcome, again };
-
-fn download(comptime tool: Tool, input: Input, cancellation: *const http.Cancellation, id: *const Id, url: []const u8, evidence: *DownloadEvidence) DownloadAttempt {
+fn download(comptime tool: Tool, input: Input, cancellation: *const http.Cancellation, id: *const Id, url: []const u8, evidence: *Evidence) Outcome {
     var receiver: Download(tool) = .{ .output = input.output, .id = id, .cancellation = cancellation };
     const stream: http.ResponseStream = .{ .context = &receiver, .receive_fn = Download(tool).receive };
-    evidence.* = .{ .attempts = evidence.attempts +| 1 };
+    evidence.* = .{ .stage = .download };
     const response = switch (tool.delivery) {
         .content => request(tool, input, cancellation, url, &.{}, null, &.{}, stream),
         .file => fetchFile(input, cancellation, url, stream),
     } catch |err| {
         // A cancellation can arrive after the output effect has published the file.
-        if (receiver.outcome != .failed or receiver.outcome.failed != .download_failed) return .{ .done = receiver.outcome };
-        if (err == error.Cancelled) return .{ .done = .{ .failed = .cancelled } };
+        if (receiver.outcome != .failed or receiver.outcome.failed != .download_failed) return receiver.outcome;
         // Longer than any file taken, whether or not its length was declared.
-        if (err == error.ResponseTooLarge) return .{ .done = .{ .failed = .invalid_response } };
-        const class = images.transportError(err);
-        evidence.transport_error = class;
-        return if (class == .other) .{ .done = receiver.outcome } else .again;
+        if (err == error.ResponseTooLarge) return .{ .failed = .invalid_response };
+        evidence.broke(err);
+        return receiver.outcome;
     };
     evidence.http_status = response.status;
-    // A body handed to the output decides the outcome, whatever it was.
-    if (receiver.received) return .{ .done = receiver.outcome };
-    return switch (response.status) {
-        // Rate limited, or a gateway or upstream failure.
-        429, 500...599 => .again,
-        // The gateway's own word for a file it does not have ready yet.
-        409 => if (tool.delivery == .content) .again else .{ .done = receiver.outcome },
-        else => .{ .done = receiver.outcome },
-    };
+    // A body handed to the output decides the outcome, whatever the status.
+    return receiver.outcome;
 }
 
 fn Download(comptime tool: Tool) type {
@@ -679,11 +687,9 @@ fn Download(comptime tool: Tool) type {
         id: *const Id,
         cancellation: *const http.Cancellation,
         outcome: Outcome = .{ .failed = .download_failed },
-        received: bool = false,
 
         fn receive(context: *anyopaque, content_type: ?[]const u8, length: ?u64, reader: *std.Io.Reader) void {
             const self: *@This() = @ptrCast(@alignCast(context));
-            self.received = true;
             if (self.cancellation.isRequested()) {
                 self.outcome = .{ .failed = .cancelled };
                 return;

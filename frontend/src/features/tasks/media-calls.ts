@@ -35,7 +35,7 @@ type MediaFailureReason = (typeof knownReasons)[number];
 export type MediaCall = {
   /** When the call started, in the Task's presentation order. */
   order: string;
-  state: "generating" | "saved" | "failed" | "stopped";
+  state: "generating" | "saved" | "submitted" | "failed" | "stopped";
   /** The files its result referenced: a saved one shows in its place. */
   files: readonly { id: string; path: string }[];
   /** Only for a failed call whose result names a known reason. */
@@ -74,7 +74,12 @@ export function mediaCall(tool: ToolView): MediaCall {
   )
     return { order: tool.order, state: "stopped", files, reason: null };
   if (tool.state === "completed" && !tool.isError)
-    return { order: tool.order, state: "saved", files, reason: null };
+    return {
+      order: tool.order,
+      state: result.status === "submitted" ? "submitted" : "saved",
+      files,
+      reason: null,
+    };
   const reason = knownReasons.find((known) => known === result.reason) ?? null;
   return { order: tool.order, state: "failed", files, reason };
 }
@@ -84,41 +89,32 @@ export function mediaCall(tool: ToolView): MediaCall {
  * the reason its result names, or the plain failure when it names none or
  * one this version does not know.
  */
-export function mediaCallFailure(call: MediaCall, kind: MediaKind): MessageId {
+export function mediaCallFailure(call: MediaCall): MessageId {
   if (call.state === "stopped") return "media.stopped";
-  // What was not repeated is named: each kind is held back on its own.
-  if (call.reason === "previous_outcome_unknown" && kind === "audio")
-    return "media.reason.previous_audio_unknown";
   return call.reason ? `media.reason.${call.reason}` : "media.failed";
 }
 
+const leftStates = [
+  "making",
+  "unanswered",
+  "waitingForWorkspace",
+  "savedWaitingForWorkspace",
+  "lost",
+] as const;
 /**
- * A file the turn ended without: the gateway still makes it and it joins the
- * turn once it is done, or it will not come.
+ * A file its call ended without: the Host still fetches it and it joins the
+ * turn once it has it, or it will not come.
  */
-export type LeftMedia = {
-  state: "making" | "lost" | "waitingForWorkspace" | "savedWaitingForWorkspace";
-};
+export type LeftMedia = { state: (typeof leftStates)[number] };
 export type MediaStatus = MediaCall | LeftMedia;
 
 export function isLeftMedia(call: MediaStatus): call is LeftMedia {
-  return (
-    call.state === "making" ||
-    call.state === "lost" ||
-    call.state === "waitingForWorkspace" ||
-    call.state === "savedWaitingForWorkspace"
-  );
+  return leftStates.some((state) => state === call.state);
 }
 
 export type MediaTile =
   { key: string; output: OutputView } | { key: string; call: MediaStatus };
 
-const leftStates = [
-  "making",
-  "waitingForWorkspace",
-  "savedWaitingForWorkspace",
-  "lost",
-] as const;
 export function leftMedia(counts: LeftMediaCounts | undefined): MediaTile[] {
   return leftStates.flatMap((state) =>
     Array.from({ length: counts?.[state] ?? 0 }, (_, index) => ({
@@ -141,7 +137,8 @@ function compareOrder(left: string | null, right: string | null) {
  * The tiles of one kind in one turn. Every generation holds its tile from
  * the moment it starts, in the order the calls started, and its file takes
  * that tile once saved. A file no generation made (presented, or written by
- * a script) joins where the Host placed it. Once the turn ended only files
+ * a script) joins where the Host placed it. A call that left its file to the
+ * Host has no tile: the Host's count shows it. Once the turn ended only files
  * remain: a call that failed, stopped or never finished leaves no tile.
  * Without the calls (not read yet, or unreadable) files read where the Host
  * placed them.
@@ -172,6 +169,7 @@ export function mediaTiles(
   }
   const placed: { order: string | null; tile: MediaTile }[] = [];
   for (const call of ordered) {
+    if (call.state === "submitted") continue;
     const key = `call:${call.order}`;
     if (call.state === "saved") {
       const output = outputOf(call);
