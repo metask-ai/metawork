@@ -165,8 +165,8 @@ pub const Coordinator = struct {
             .service => |request| self.begin(reply, account, request),
             .pick => |picking| self.materials.pick(reply, picking),
             .begin_upload => |batch| self.materials.begin(reply, account, batch),
-            .read_upload => self.materials.read(reply),
-            .stop_upload => self.materials.stop(reply),
+            .read_upload => self.materials.read(reply, account),
+            .stop_upload => self.materials.stop(reply, account),
         }
         return true;
     }
@@ -283,7 +283,7 @@ pub const Coordinator = struct {
 
     fn launch(self: *Coordinator, job: *Job, work: service.Work) !void {
         job.lease = try self.credentials.take() orelse return error.CredentialUnavailable;
-        job.work = work;
+        job.work = try work.clone(job.arena.allocator());
         job.worker = .{
             .allocator = self.allocator,
             .arena = job.arena.allocator(),
@@ -498,6 +498,34 @@ test "knowledge requests: what one account asked is never answered for the next"
     harness.coordinator.drain();
     try harness.expectAnswer("superseded");
     try testing.expectEqual(0, harness.script.count);
+}
+
+test "knowledge requests: a change goes on by itself when the list it came from is replaced" {
+    var gate: std.Io.Event = .unset;
+    var harness: Harness = .{ .script = .{ .answers = &.{
+        .{ .path = "/me/knowledge-bases", .body = service.testing.spaces_body },
+        .{ .path = "/me/session", .body = service.testing.session_body },
+        .{ .path = "/api/scopes", .body = service.testing.named_scopes_body },
+        .{ .path = "/resource-package", .body = service.testing.package_body },
+        .{ .path = "/api/scopes/entity%3A1", .body = "{}" },
+    } } };
+    harness.init();
+    defer harness.deinit();
+    // It must go before the harness ends the worker behind it.
+    defer gate.set(testing.io);
+    try harness.read(1, list);
+    harness.finishOne();
+    harness.answers.clearRetainingCapacity();
+    harness.entered.reset();
+    harness.gate = &gate;
+    try harness.read(2, .{ .edit = .{ .space = service.parseId(service.testing.own_id).?, .draft = .{ .name = "New", .description = "" } } });
+    harness.entered.waitUncancelable(testing.io);
+    var replaced: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer replaced.deinit();
+    try harness.coordinator.management.answer(&replaced.writer, 3, "7", .{ .spaces = &.{} }, &.{});
+    gate.set(testing.io);
+    harness.finishOne();
+    try harness.expectAnswer("\"outcome\":\"done\"");
 }
 
 /// Uploads into the account's own space, from files in the test's directory.

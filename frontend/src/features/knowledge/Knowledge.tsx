@@ -144,7 +144,7 @@ export function Knowledge({
     const { files, subscribers } = outcome.removal;
     const what = t("knowledge.removal_files", {
       name: nameOf(id),
-      count: String(files ?? "—"),
+      count: String(files),
     });
     return subscribers
       ? what +

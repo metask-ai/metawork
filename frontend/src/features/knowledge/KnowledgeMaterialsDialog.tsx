@@ -31,6 +31,7 @@ export function KnowledgeMaterialsDialog({
   const [custom, setCustom] = useState("");
   const [rows, setRows] = useState<KnowledgeMaterial[]>([]);
   const [error, setError] = useState("");
+  const [picking, setPicking] = useState(false);
   const fileTab = useRef<HTMLButtonElement>(null);
   function addItems(items: KnowledgeMaterial[]) {
     setRows((old) => {
@@ -42,7 +43,9 @@ export function KnowledgeMaterialsDialog({
   }
   async function pick(folder: boolean, paths: string[] = []) {
     const more = rows.some((row) => "pick" in row);
+    setPicking(true);
     const picked = await actions.pickMaterials?.(folder, paths, more);
+    setPicking(false);
     if (!picked) return;
     if ("error" in picked) setError(picked.error);
     else if (picked.items.length) addItems(picked.items);
@@ -287,7 +290,9 @@ export function KnowledgeMaterialsDialog({
                   className="knowledge-secondary"
                   disabled={
                     rows.length > 0 &&
-                    (!!web.trim() || (agent === "custom" && !custom.trim()))
+                    (picking ||
+                      !!web.trim() ||
+                      (agent === "custom" && !custom.trim()))
                   }
                   onClick={() => (rows.length ? commit(false) : onClose())}
                 >
@@ -298,6 +303,7 @@ export function KnowledgeMaterialsDialog({
                   className="knowledge-primary"
                   disabled={
                     !actions.organize ||
+                    picking ||
                     (agent === "custom" && !custom.trim()) ||
                     !!web.trim() ||
                     (!rows.length &&

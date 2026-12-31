@@ -1214,6 +1214,8 @@ const App = struct {
             control.revokeTurnStartWake();
             control.beginShutdown();
         }
+        // Before anything that waits: no further file may go meanwhile.
+        if (self.knowledge) |*coordinator| coordinator.shutdown();
         if (self.office_component) |*component| {
             if (self.control) |control| control.attachOfficeComponentJobs(null);
             component.deinit();
@@ -1222,7 +1224,6 @@ const App = struct {
         if (app_identity.sdk_updates) update_log.detach();
         // Settles every pending inbox read before the Bridge proves quiescence.
         if (self.inbox) |*coordinator| coordinator.shutdown();
-        if (self.knowledge) |*coordinator| coordinator.shutdown();
         // Queued draft writes get a bounded wait; every request is answered
         // before the Bridge proves quiescence.
         if (self.control) |control| control.setDraftsPort(null);

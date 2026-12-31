@@ -327,7 +327,8 @@ export function KnowledgeFilesPanel({
             </Dialog.Title>
             <Dialog.Description>
               {t("knowledge.delete_folder_confirm", {
-                count: String(inFolder.length),
+                // The folder goes whole, with what the list left out.
+                count: `${inFolder.length}${space.omittedFiles ? "+" : ""}`,
               })}
             </Dialog.Description>
             <footer>

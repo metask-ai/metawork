@@ -92,8 +92,8 @@ export type SpaceChange = {
 /** What deleting a space takes with it, to be confirmed by its number. */
 export type SpaceRemoval = {
   confirmation: string;
-  files: number | null;
-  subscribers: number | null;
+  files: number;
+  subscribers: number;
 };
 /** `removal` answers a deletion that was not confirmed, and not made. */
 export type KnowledgeChange =
@@ -251,16 +251,17 @@ export function decodeKnowledgeChange(value: unknown): KnowledgeChange {
         "files",
         "subscribers",
       ]);
-      const count = (field: "files" | "subscribers") =>
-        nullable(item[field], `${path}.${field}`, nonNegativeNumber);
       return {
         removal: {
           confirmation: positiveWireId(
             item.confirmation,
             `${path}.confirmation`,
           ),
-          files: count("files"),
-          subscribers: count("subscribers"),
+          files: nonNegativeNumber(item.files, `${path}.files`),
+          subscribers: nonNegativeNumber(
+            item.subscribers,
+            `${path}.subscribers`,
+          ),
         },
       };
     });

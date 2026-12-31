@@ -23,9 +23,9 @@ pub const Own = struct { id: Id, name: []const u8 };
 /// been told to.
 pub const Removal = struct {
     space: Id,
-    files: ?service.Count,
+    files: service.Count,
     /// Others who added the space and lose it.
-    subscribers: ?service.Count,
+    subscribers: service.Count,
     proof: []const u8,
 };
 
@@ -90,12 +90,15 @@ pub fn remove(worker: *Worker, space: Id, proof: ?[]const u8) Error!Removed {
         if (proof != null) return .{ .change = .uncertain };
         return worker.fault(.delete, err);
     };
-    if (!answer.confirmed) return .{ .unconfirmed = .{
-        .space = space,
-        .files = answer.file_count,
-        .subscribers = answer.subscribers,
-        .proof = answer.confirm_token orelse return worker.fault(.delete, error.InvalidResponse),
-    } };
+    if (!answer.confirmed) return .{
+        .unconfirmed = .{
+            .space = space,
+            // What nobody can tell the user, they cannot confirm.
+            .files = answer.file_count orelse return worker.fault(.delete, error.InvalidResponse),
+            .subscribers = answer.subscribers orelse return worker.fault(.delete, error.InvalidResponse),
+            .proof = answer.confirm_token orelse return worker.fault(.delete, error.InvalidResponse),
+        },
+    };
     return .{ .change = if (answer.deleted) .done else if (answer.deleting) .deleting else .{ .refused = worker.words(answer.message) } };
 }
 

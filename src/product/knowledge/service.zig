@@ -117,6 +117,21 @@ pub const Work = union(enum) {
     leave: Id,
     remove: struct { space: Id, proof: ?[]const u8 },
     remove_material: struct { space: changes.Own, path: []const u8, folder: bool },
+
+    /// The same work with nothing borrowed of the list or the confirmation,
+    /// which may be gone before it is done.
+    pub fn clone(self: Work, arena: Allocator) Allocator.Error!Work {
+        var owned = self;
+        switch (owned) {
+            .edit => |*edit| edit.space.name = try arena.dupe(u8, edit.space.name),
+            .remove_material => |*material| material.space.name = try arena.dupe(u8, material.space.name),
+            .remove => |*remove| if (remove.proof) |proof| {
+                remove.proof = try arena.dupe(u8, proof);
+            },
+            else => {},
+        }
+        return owned;
+    }
 };
 
 pub const Result = union(enum) {
@@ -215,6 +230,8 @@ pub const Worker = struct {
     control: Control,
     account: []const u8,
     token: []const u8,
+    /// The last answer to a change has in it what let that in.
+    repeats_secret: bool = false,
     faults: [max_faults]Fault = undefined,
     fault_count: usize = 0,
 
@@ -484,8 +501,9 @@ pub const Worker = struct {
     }
 
     /// What the service said to the user, as far as it is shown.
-    pub fn words(_: *Worker, message: ?[]const u8) []const u8 {
+    pub fn words(self: *Worker, message: ?[]const u8) []const u8 {
         const text = message orelse return "";
+        if (self.repeats_secret) return "";
         return if (text.len <= Limits.message_bytes) text else wholeCharacters(.{ .status = 0, .body = text[0..Limits.message_bytes], .whole = false }) orelse "";
     }
 
@@ -502,6 +520,7 @@ pub const Worker = struct {
             const ended = self.note(.{ .step = step, .err = err, .http_request = trace.http_request }, err);
             return if (trace.sent and err != error.Unreadable) .{ .ended = .uncertain } else ended;
         };
+        self.repeats_secret = std.mem.indexOf(u8, response.body, self.secretOf(request)) != null;
         switch (response.status) {
             200 => return .{ .ok = response.body },
             400, 404, 409, 413 => {},
@@ -560,13 +579,16 @@ pub const Worker = struct {
         };
         if (refusal) |err| return self.note(.{ .step = step, .err = err, .http_status = response.status, .http_request = trace.http_request }, err);
         // No answer may hand on what let the request in.
-        const used = switch (request.credential orelse Credential{ .bearer = self.token }) {
-            .bearer, .ticket => |value| value,
-            .address => return response,
-        };
-        if (std.mem.indexOf(u8, response.body, used) != null)
+        if (std.mem.indexOf(u8, response.body, self.secretOf(request)) != null)
             return self.note(.{ .step = step, .err = error.InvalidResponse, .http_status = response.status, .http_request = trace.http_request }, error.InvalidResponse);
         return response;
+    }
+
+    fn secretOf(self: *const Worker, request: Ask) []const u8 {
+        return switch (request.credential orelse Credential{ .bearer = self.token }) {
+            .bearer, .ticket => |value| value,
+            .address => request.url,
+        };
     }
 
     pub fn fault(self: *Worker, step: Step, err: Error) Error {

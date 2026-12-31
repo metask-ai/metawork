@@ -150,7 +150,7 @@ pub const Runtime = struct {
 
     /// What the user was shown would be deleted, and the service's word for
     /// having been told to. Another space's, or an older one's, is nobody's.
-    const Confirmation = struct { number: u64, space: service.Id, proof: []u8 };
+    const Confirmation = struct { number: u64, space: service.Id, proof: []u8, used: bool = false };
 
     /// The last list of one account, for what names a space differently.
     const Listed = struct {
@@ -232,8 +232,9 @@ pub const Runtime = struct {
                 const space = self.entry(account, remove.space) orelse return stale;
                 if (space.shared) return .{ .work = .{ .leave = space.id } };
                 const wanted = remove.confirmation orelse return .{ .work = .{ .remove = .{ .space = space.id, .proof = null } } };
-                const confirmed = self.confirmation orelse return stale;
-                if (confirmed.number != wanted or !std.mem.eql(u8, &confirmed.space, &space.id)) return stale;
+                const confirmed = if (self.confirmation) |*value| value else return stale;
+                if (confirmed.used or confirmed.number != wanted or !std.mem.eql(u8, &confirmed.space, &space.id)) return stale;
+                confirmed.used = true;
                 return .{ .work = .{ .remove = .{ .space = space.id, .proof = confirmed.proof } } };
             },
             .spaces => |read| return .{ .work = .{ .spaces = .{ .fresh = read.fresh } } },
@@ -270,11 +271,7 @@ pub const Runtime = struct {
                 };
                 writeFiles(writer, request_id, files) catch return error.OutOfMemory;
             },
-            .change => |change| {
-                // It was used up, or never will be.
-                self.dropConfirmation();
-                writeChange(writer, request_id, change, self.credentials.?) catch return error.OutOfMemory;
-            },
+            .change => |change| writeChange(writer, request_id, change, self.credentials.?) catch return error.OutOfMemory,
             .removal => |removal| {
                 const proof = try self.allocator.dupe(u8, removal.proof);
                 self.dropConfirmation();
@@ -685,10 +682,14 @@ test "knowledge: a space is deleted only with the confirmation the user was show
     try std.testing.expectEqual(1, script.count);
     try std.testing.expectEqualStrings("{\"requestId\":\"3\",\"state\":\"ready\",\"change\":{\"outcome\":\"done\",\"message\":null}}", try harness.ask(&script, 3, .{ .remove = .{ .space = own, .confirmation = 1 } }));
     try std.testing.expectEqual(Refusal.superseded, port.admit(.{ .account = "7" }, .{ .remove = .{ .space = own, .confirmation = 1 } }).refused);
+    // Once it is on its way it is used, whatever comes of it.
+    _ = try harness.ask(&script, 4, .{ .remove = .{ .space = own, .confirmation = null } });
+    try std.testing.expect(port.admit(.{ .account = "7" }, .{ .remove = .{ .space = own, .confirmation = 2 } }) == .work);
+    try std.testing.expectEqual(Refusal.superseded, port.admit(.{ .account = "7" }, .{ .remove = .{ .space = own, .confirmation = 2 } }).refused);
     // Another account confirms nothing of this one's.
     _ = try harness.ask(&script, 4, .{ .remove = .{ .space = own, .confirmation = null } });
     port.follow("8");
-    try std.testing.expectEqual(Refusal.superseded, port.admit(.{ .account = "8" }, .{ .remove = .{ .space = own, .confirmation = 2 } }).refused);
+    try std.testing.expectEqual(Refusal.superseded, port.admit(.{ .account = "8" }, .{ .remove = .{ .space = own, .confirmation = 3 } }).refused);
 }
 
 test "knowledge: a change nobody answered for is said to be open, and is not sent again" {
@@ -700,6 +701,8 @@ test "knowledge: a change nobody answered for is said to be open, and is not sen
         // Nothing left this computer.
         .{ .{ .path = "/me/knowledge-bases", .err = error.Network }, "{\"requestId\":\"2\",\"state\":\"unavailable\"}" },
         .{ .{ .path = "/me/knowledge-bases", .status = 409, .body = "{\"detail\":\"Name taken\"}" }, outcome ++ "\"refused\",\"message\":\"Name taken\"}}" },
+        // Not when they repeat what let the request in.
+        .{ .{ .path = "/me/knowledge-bases", .status = 409, .body = "{\"detail\":\"Not with " ++ service.testing.Service.token ++ "\"}" }, outcome ++ "\"refused\",\"message\":null}}" },
         .{ .{ .path = "/me/knowledge-bases", .status = 413, .body = "{\"detail\":{\"code\":\"x\",\"message\":\"No space\"}}" }, outcome ++ "\"refused\",\"message\":\"No space\"}}" },
     }) |case| {
         var harness: Harness = .{};

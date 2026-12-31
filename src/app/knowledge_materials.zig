@@ -54,6 +54,7 @@ const Walk = struct {
     }
 
     fn addPicked(self: *Walk, path: []const u8) !void {
+        if (self.cancelled.load(.acquire)) return error.Cancelled;
         if (!std.fs.path.isAbsolute(path)) return error.InvalidPath;
         const stat = std.Io.Dir.cwd().statFile(self.owner.io, path, .{}) catch |err|
             return if (err == error.IsDir) self.addFolder(path) else err;
@@ -244,6 +245,8 @@ pub const Materials = struct {
         defer allocator.free(paths);
         var lines = std.mem.splitScalar(u8, files.paths, '\n');
         for (paths) |*path| path.* = lines.next() orelse return error.InvalidDialogResult;
+        // A name with a line break would be another file's.
+        if (lines.next() != null) return error.InvalidDialogResult;
         try self.startWalk(reply, paths);
     }
 
@@ -281,7 +284,7 @@ pub const Materials = struct {
         if (self.walk != null or (self.batch != null and self.batch.?.thread != null)) return reply.refuse(.unavailable);
         self.start(account, asked) catch |err| return reply.refuse(if (err == error.Superseded) .superseded else .unavailable);
         self.clear();
-        self.read(reply);
+        self.read(reply, account);
     }
 
     fn start(self: *Materials, account: []const u8, asked: @FieldType(KnowledgeAsk, "begin_upload")) !void {
@@ -330,18 +333,24 @@ pub const Materials = struct {
         batch.lease = fresh;
     }
 
-    pub fn read(self: *Materials, reply: Reply) void {
+    /// The latest batch, when it is `account`'s.
+    fn batchOf(self: *Materials, account: []const u8) ?*Batch {
+        const batch = self.batch orelse return null;
+        return if (!batch.gone and std.mem.eql(u8, batch.account, account)) batch else null;
+    }
+
+    pub fn read(self: *Materials, reply: Reply, account: []const u8) void {
         const owner = self.parent();
-        const batch = if (self.batch) |latest| if (latest.gone) null else latest else null;
+        const batch = self.batchOf(account);
         if (batch) |shown| shown.mutex.lockUncancelable(owner.io);
         defer if (batch) |shown| shown.mutex.unlock(owner.io);
         reply.answer(owner.allocator, knowledge.Management.writeUpload, .{ owner.management, if (batch) |shown| upload.View{ .id = shown.id, .space = shown.space.id, .running = shown.thread != null, .items = shown.items } else null });
     }
 
     /// Nothing more goes, and what is going is cut off.
-    pub fn stop(self: *Materials, reply: Reply) void {
-        if (self.batch) |batch| batch.cancellation.set(self.parent().io);
-        self.read(reply);
+    pub fn stop(self: *Materials, reply: Reply, account: []const u8) void {
+        if (self.batchOf(account)) |batch| batch.cancellation.set(self.parent().io);
+        self.read(reply, account);
     }
 
     /// Gives up everything of the account or the connection that is gone.
@@ -384,6 +393,8 @@ pub const Materials = struct {
         const batch = self.batch.?;
         batch.thread.?.join();
         batch.thread = null;
+        batch.lease.?.deinit();
+        batch.lease = null;
         self.parent().management.recordUpload(batch.items);
         if (batch.gone) self.forgetBatch();
     }
