@@ -101,7 +101,9 @@ pub const CaptureKind = enum(u8) {
     zig_panic = 5,
     /// `std.debug`'s own fault handler, through its documented root hook.
     standard_segfault = 6,
-    _,
+    /// A byte this build does not know: a damaged record, or one a later
+    /// version wrote. It reads as this tag, so naming the kind is safe.
+    unrecognized = 255,
 };
 
 pub const BreadcrumbPhase = enum(u8) {
@@ -130,6 +132,8 @@ pub const Options = struct {
     /// Where records and reports are kept, absolute; made when missing.
     directory: []const u8,
     identity: Identity,
+    /// Whether this launch made the data root (`Marker.new_data_root`).
+    new_data_root: bool = false,
 };
 
 pub const record_file_name = "last-fault.bin";
@@ -849,7 +853,7 @@ const Posix = struct {
 // own: the lease is the only authority for "this data root has one owner", and
 // this machine shares a data root between the installed build and the
 // development build. A marker read under the exclusive lease belongs to a
-// previous owner. Its phase says how far shutdown got before that owner left.
+// previous owner. Its phase says how far that owner got before it left.
 // ---------------------------------------------------------------------------
 
 pub const marker_magic = "MWMARK01".*;
@@ -865,11 +869,19 @@ pub const markerLayout = struct {
     pub const role: usize = 24; // u8
     pub const artifact_kind: usize = 25; // u8
     pub const phase: usize = 26; // u8
-    // 27..32 reserved.
+    pub const new_data_root: usize = 27; // u8
+    // 28..32 reserved.
     pub const version: usize = 32; // [32]u8, zero padded
 };
 
-pub const MarkerPhase = enum(u8) { running = 0, shutdown_complete = 1 };
+/// How far its owner got. `starting` until the launch has lasted
+/// `starting_ms`; releases before it wrote `running` from the start, and
+/// read it as `running`.
+pub const MarkerPhase = enum(u8) { running = 0, shutdown_complete = 1, starting = 2 };
+
+/// How long a launch counts as starting. A launch that ends sooner may be
+/// one of several that all do, so the next one reports it early.
+pub const starting_ms = 10_000;
 
 pub const Marker = struct {
     pid: u32,
@@ -877,6 +889,11 @@ pub const Marker = struct {
     role: Role,
     artifact_kind: ArtifactKind,
     phase: MarkerPhase = .running,
+    /// Set when no release before the one that wrote it used this data root:
+    /// that launch made it, or the marker it replaced said so. Zero, which
+    /// earlier releases wrote and a clean exit leaves, says nothing.
+    /// Transition T6 (src/app/legacy_preferences_import.zig) alone reads it.
+    new_data_root: bool = false,
     version_storage: [version_bytes]u8,
 
     pub fn version(self: *const Marker) []const u8 {
@@ -893,7 +910,8 @@ pub fn encodeMarker(output: *[marker_bytes]u8, options: Options, started_at_unix
     std.mem.writeInt(i64, output[markerLayout.started_at_unix_ms..][0..8], started_at_unix_ms, .little);
     output[markerLayout.role] = @intFromEnum(options.role);
     output[markerLayout.artifact_kind] = @intFromEnum(options.identity.artifact_kind);
-    output[markerLayout.phase] = @intFromEnum(MarkerPhase.running);
+    output[markerLayout.phase] = @intFromEnum(MarkerPhase.starting);
+    output[markerLayout.new_data_root] = @intFromBool(options.new_data_root);
     const version_len = @min(options.identity.version.len, version_bytes);
     @memcpy(output[markerLayout.version..][0..version_len], options.identity.version[0..version_len]);
 }
@@ -909,6 +927,7 @@ pub fn decodeMarker(bytes: []const u8) ?Marker {
         .role = std.enums.fromInt(Role, bytes[markerLayout.role]) orelse return null,
         .artifact_kind = artifactKind(bytes[markerLayout.artifact_kind]),
         .phase = std.enums.fromInt(MarkerPhase, bytes[markerLayout.phase]) orelse .running,
+        .new_data_root = bytes[markerLayout.new_data_root] == 1,
         .version_storage = undefined,
     };
     @memcpy(&result.version_storage, bytes[markerLayout.version..][0..version_bytes]);
@@ -916,7 +935,7 @@ pub fn decodeMarker(bytes: []const u8) ?Marker {
 }
 
 /// Reads any marker the previous owner left behind and publishes this
-/// process's running marker, in that order. Only the lease holder may call it.
+/// process's starting marker, in that order. Only the lease holder may call it.
 pub fn adoptInstanceMarker(lease: std.Io.File, options: Options) ?Marker {
     var storage: [marker_bytes]u8 = @splat(0);
     const read = readAt(lease.handle, &storage, 0);
@@ -926,9 +945,17 @@ pub fn adoptInstanceMarker(lease: std.Io.File, options: Options) ?Marker {
         record_storage[recordLayout.process_started_at_unix_ms..][0..8],
         .little,
     );
-    encodeMarker(&storage, options, if (started_at != 0) started_at else currentUnixMs());
+    var own = options;
+    if (previous) |marker| own.new_data_root = own.new_data_root or marker.new_data_root;
+    encodeMarker(&storage, own, if (started_at != 0) started_at else currentUnixMs());
     writeAt(lease.handle, &storage, 0);
     return previous;
+}
+
+/// The launch has lasted `starting_ms`. Never after its shutdown began:
+/// `markShutdownComplete` is the last phase written.
+pub fn markRunning(lease: std.Io.File) void {
+    writeAt(lease.handle, &.{@intFromEnum(MarkerPhase.running)}, markerLayout.phase);
 }
 
 /// Keep the process identity for faults during teardown after the SDK stops.
@@ -1054,6 +1081,13 @@ pub const Record = struct {
         return std.mem.sliceTo(&self.version_storage, 0);
     }
 
+    /// The fault as numbers and closed names, which is what a log may say.
+    pub fn faultSummary(self: *const Record) ?FaultSummary {
+        const fault = self.fault orelse return null;
+        const inside = fault.ip >= self.module_base and fault.ip - self.module_base < self.module_bytes;
+        return .{ .kind = fault.kind, .code = fault.code, .offset = if (inside) fault.ip - self.module_base else null };
+    }
+
     /// The Runs this record says were still executing.
     pub fn interruptedRuns(self: *const Record, output: []Breadcrumb) []Breadcrumb {
         var count: usize = 0;
@@ -1080,6 +1114,9 @@ pub const Record = struct {
         return if (chosen) |entry| entry.task_id else null;
     }
 };
+
+/// `offset` is where in MetaWork's own image the fault was; null outside it.
+pub const FaultSummary = struct { kind: CaptureKind, code: u32, offset: ?u64 };
 
 pub const DecodeError = error{ Malformed, UnsupportedFormat };
 
@@ -1123,7 +1160,7 @@ pub fn decodeRecord(bytes: []const u8) DecodeError!Record {
     @memcpy(&result.version_storage, bytes[recordLayout.version..][0..version_bytes]);
     @memcpy(&result.core_manifest_sha256, bytes[recordLayout.core_manifest_sha256..][0..32]);
     @memcpy(&result.debug_id, bytes[recordLayout.debug_id..][0..16]);
-    const kind: CaptureKind = @enumFromInt(bytes[recordLayout.capture_kind]);
+    const kind = std.enums.fromInt(CaptureKind, bytes[recordLayout.capture_kind]) orelse .unrecognized;
     if (kind != .none) {
         const access = readInt(u32, bytes, recordLayout.access_kind);
         var fault: Record.Fault = .{
@@ -1186,9 +1223,15 @@ pub const PreviousRun = struct {
     marker: ?Marker,
     record: ?Record,
 
-    fn isUnclean(self: *const PreviousRun) bool {
+    pub fn isUnclean(self: *const PreviousRun) bool {
         const marker = self.marker orelse return false;
-        return marker.phase == .running or self.faultOfLastExit() != null;
+        return marker.phase != .shutdown_complete or self.faultOfLastExit() != null;
+    }
+
+    /// Whether it ended before it had lasted `starting_ms`.
+    pub fn endedStarting(self: *const PreviousRun) bool {
+        const marker = self.marker orelse return false;
+        return marker.phase == .starting;
     }
 
     /// A record only describes this marker's process when both agree on who
@@ -1225,12 +1268,13 @@ pub fn reportPreviousRun(
 /// fault. That process is the one with `pid` that started no earlier than
 /// `spawned_unix_ms`, so an older record left by a process whose id has since
 /// been reused is not mistaken for it. A process ended from outside, or one
-/// that died without dispatching anything, leaves none, and this returns "".
-pub fn reportExecutionLoss(io: std.Io, directory: []const u8, pid: u32, spawned_unix_ms: i64, storage: []u8) []const u8 {
+/// that died without dispatching anything, leaves none, and this returns null.
+pub fn reportExecutionLoss(io: std.Io, directory: []const u8, pid: u32, spawned_unix_ms: i64, storage: []u8) ?ExecutionLoss {
     var stored: [record_bytes]u8 = undefined;
-    const record = readRoleRecord(io, directory, .execution, &stored) orelse return "";
-    if (record.role != .execution or record.pid != pid or record.fault == null) return "";
-    if (record.process_started_at_unix_ms < spawned_unix_ms) return "";
+    const record = readRoleRecord(io, directory, .execution, &stored) orelse return null;
+    if (record.role != .execution or record.pid != pid) return null;
+    if (record.process_started_at_unix_ms < spawned_unix_ms) return null;
+    const summarized = record.faultSummary() orelse return null;
     var writer = std.Io.Writer.fixed(storage);
     writer.print(
         "The execution process ended with a fault.\n" ++
@@ -1240,8 +1284,10 @@ pub fn reportExecutionLoss(io: std.Io, directory: []const u8, pid: u32, spawned_
     describeFault(&writer, record);
     const summary = writer.buffered();
     writeReport(io, directory, .execution, summary);
-    return summary;
+    return .{ .summary = summary, .fault = summarized };
 }
+
+pub const ExecutionLoss = struct { summary: []const u8, fault: FaultSummary };
 
 fn writeReport(io: std.Io, directory: []const u8, role: Role, summary: []const u8) void {
     var path_storage: [4096]u8 = undefined;
@@ -1272,6 +1318,7 @@ pub fn describePreviousRun(previous: PreviousRun, storage: []u8) []const u8 {
             "  build: {s} {s} (pid {d}, started at unix ms {d})\n",
         .{ marker.version(), @tagName(marker.artifact_kind), marker.pid, marker.started_at_unix_ms },
     ) catch {};
+    if (previous.endedStarting()) writer.print("  it ended within {d} seconds of starting.\n", .{starting_ms / 1000}) catch {};
     if (previous.faultOfLastExit()) |record| {
         describeFault(&writer, record);
     } else {
@@ -1768,8 +1815,59 @@ test "format 1 markers with zero reserved bytes still mean running" {
     bytes[24] = 1; // UI
     const marker = decodeMarker(&bytes) orelse return error.MissingLegacyMarker;
     try std.testing.expectEqual(MarkerPhase.running, marker.phase);
+    try std.testing.expect(!marker.new_data_root);
     const previous: PreviousRun = .{ .marker = marker, .record = null };
     try std.testing.expect(previous.isUnclean());
+    try std.testing.expect(!previous.endedStarting());
+}
+
+test "a launch that ends while starting is unclean, says so, and hands on that the data root is new" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const lease = try tmp.dir.createFile(std.testing.io, "lease", .{ .read = true, .truncate = false });
+    defer lease.close(std.testing.io);
+    const options: Options = .{ .role = .ui, .directory = "", .identity = test_identity };
+    var made = options;
+    made.new_data_root = true;
+    fillIdentity(options);
+    try std.testing.expect(adoptInstanceMarker(lease, made) == null);
+    var report_storage: [4096]u8 = undefined;
+    // Two launches in a row, neither of which made the data root itself.
+    for (0..2) |_| {
+        const left: PreviousRun = .{ .marker = adoptInstanceMarker(lease, options), .record = null };
+        try std.testing.expect(left.isUnclean() and left.endedStarting());
+        try std.testing.expect(left.marker.?.new_data_root);
+        try std.testing.expect(std.mem.indexOf(u8, describePreviousRun(left, &report_storage), "within 10 seconds of starting") != null);
+    }
+    markRunning(lease);
+    const ran: PreviousRun = .{ .marker = adoptInstanceMarker(lease, options), .record = null };
+    try std.testing.expect(ran.isUnclean() and !ran.endedStarting());
+    try std.testing.expect(std.mem.indexOf(u8, describePreviousRun(ran, &report_storage), "of starting") == null);
+    // An orderly exit while starting is clean, and what it knew goes with it.
+    markShutdownComplete(lease);
+    const quit: PreviousRun = .{ .marker = adoptInstanceMarker(lease, options), .record = null };
+    try std.testing.expect(!quit.isUnclean() and !quit.endedStarting());
+    clearInstanceMarker(lease);
+    try std.testing.expect(adoptInstanceMarker(lease, options) == null);
+    try std.testing.expect(!(adoptInstanceMarker(lease, options) orelse return error.MissingMarker).new_data_root);
+}
+
+test "a fault kind this build does not know is described, not a crash of its own" {
+    resetBreadcrumbs();
+    capture_attempts.store(0, .monotonic);
+    record_handle = null;
+    fillIdentity(.{ .role = .ui, .directory = "", .identity = test_identity });
+    capture(.{ .kind = .posix_signal, .code = 11 });
+    var bytes = record_storage;
+    bytes[recordLayout.capture_kind] = 77;
+    const record = try decodeRecord(&bytes);
+    const previous: PreviousRun = .{
+        .marker = .{ .pid = record.pid, .started_at_unix_ms = record.process_started_at_unix_ms, .role = .ui, .artifact_kind = .release, .version_storage = @splat(0) },
+        .record = record,
+    };
+    var report_storage: [4096]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, describePreviousRun(previous, &report_storage), "fault: unrecognized code 0xb") != null);
+    try std.testing.expectEqual(CaptureKind.unrecognized, record.faultSummary().?.kind);
 }
 
 test "normal runner teardown clears the completed marker on the asynchronous lease handle" {

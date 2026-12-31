@@ -87,7 +87,7 @@ npm test
 | 本机网页服务、右侧栏网页 | `test-web-sites`、`test-loopback-listen`、`test-web-pages`、`node --test scripts/web-page.test.mjs` | 真实窗口里的位置、焦点和权限 |
 | HTTP 引擎 | `test-http-transport` | 真实网络和代理 |
 | Native SDK 的用法 | `test-sdk-consumption`、`test-native-dialogs`、`test-single-instance`、`test-window-chrome` | 真实窗口 |
-| 崩溃记录、日志 | `test-fault-capture`、`test-logging` | |
+| 崩溃记录、日志 | `test-fault-capture`、`test-logging`；上次异常退出的上报加 `test-feedback` | 服务端收得到 |
 | 应用内更新、产品身份 | `test-distribution-updates -Dartifact=release`、`test-identity`、`test-identity-migration` | 安装和换版，见[应用内更新](#应用内更新工作区与-task-历史) |
 | 界面 | typecheck 和相关的 Node 测试 | 真实窗口、读屏 |
 

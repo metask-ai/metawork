@@ -262,8 +262,6 @@ pub const FeedbackHost = struct {
 };
 
 pub const FeedbackDescription = struct {
-    /// The previous launch's crash summary, until a report has taken it.
-    crash_bytes: ?usize,
     /// Whether the logs a report carries include detailed diagnostics.
     detail_logs: bool,
     /// Whether this build sends automatic reports at all.
@@ -1429,7 +1427,6 @@ pub const Dispatcher = struct {
             .diagnostics = diagnostics,
             .key = value.key,
             .transcript_bytes = if (value.transcriptBytes) |text| try handlers.parseWireId(text) else null,
-            .crash = value.crash,
             .automatic = value.automatic,
             .task_id = if (value.taskId) |text| try handlers.parseWireId(text) else null,
             .run_id = if (value.runId) |text| try handlers.parseWireId(text) else null,
@@ -1445,11 +1442,8 @@ pub const Dispatcher = struct {
         if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
         var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
         defer parsed.deinit();
-        const description: FeedbackDescription = if (self.feedback_host) |host| host.describe_fn(host.context) else .{ .crash_bytes = null, .detail_logs = false, .automatic_reports = false };
-        return if (description.crash_bytes) |bytes|
-            std.fmt.bufPrint(output, "{{\"crashBytes\":\"{d}\",\"detailLogs\":{},\"automaticReports\":{}}}", .{ bytes, description.detail_logs, description.automatic_reports })
-        else
-            std.fmt.bufPrint(output, "{{\"crashBytes\":null,\"detailLogs\":{},\"automaticReports\":{}}}", .{ description.detail_logs, description.automatic_reports });
+        const description: FeedbackDescription = if (self.feedback_host) |host| host.describe_fn(host.context) else .{ .detail_logs = false, .automatic_reports = false };
+        return std.fmt.bufPrint(output, "{{\"detailLogs\":{},\"automaticReports\":{}}}", .{ description.detail_logs, description.automatic_reports });
     }
 
     fn describeSettings(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -10465,7 +10459,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
             return offset + text.len;
         }
         fn describeFeedback(_: *anyopaque) FeedbackDescription {
-            return .{ .crash_bytes = null, .detail_logs = false, .automatic_reports = true };
+            return .{ .detail_logs = false, .automatic_reports = true };
         }
         fn sendInbox(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, id: []const u8, send: inbox.SendRequest) bool {
             const self: *@This() = @ptrCast(@alignCast(context));
@@ -11060,7 +11054,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         defer std.testing.allocator.free(staged_request);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(staged_request, source, &response), "\"stagedBytes\":\"5\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"stage\",\"command\":\"metawork.feedback.stage\",\"payload\":{\"generation\":\"999\",\"key\":\"k\",\"offset\":\"0\",\"text\":\"x\"}}", source, &response), "stagedBytes") == null);
-        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"crashBytes\":null,\"detailLogs\":false,\"automaticReports\":true}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"describe\",\"command\":\"metawork.feedback.describe\",\"payload\":{}}", source, &response), "{\"detailLogs\":false,\"automaticReports\":true}") != null);
         const SettingsHarness = struct {
             view: SettingsView = .{ .display_language = null, .automatic_error_reports = true, .model_setup_introduced = false, .available = true },
             accept: bool = true,

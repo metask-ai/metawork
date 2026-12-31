@@ -312,32 +312,21 @@ test("a report the service refused as too large is exported with the same key an
   );
 });
 
-test("the description names the crash summary while untaken and whether logs hold detail", () => {
-  assert.deepEqual(
+test("the description says whether logs hold detail and whether this build reports", () => {
+  for (const description of [
+    { detailLogs: false, automaticReports: true },
+    { detailLogs: true, automaticReports: false },
+  ])
+    assert.deepEqual(decodeFeedbackDescription(description), description);
+  assert.throws(() => decodeFeedbackDescription({ detailLogs: true }));
+  assert.throws(() =>
+    decodeFeedbackDescription({ detailLogs: "yes", automaticReports: true }),
+  );
+  assert.throws(() =>
     decodeFeedbackDescription({
-      crashBytes: "120",
+      crashBytes: null,
       detailLogs: false,
       automaticReports: true,
-    }),
-    { crashBytes: "120", detailLogs: false, automaticReports: true },
-  );
-  assert.deepEqual(
-    decodeFeedbackDescription({
-      crashBytes: null,
-      detailLogs: true,
-      automaticReports: false,
-    }),
-    { crashBytes: null, detailLogs: true, automaticReports: false },
-  );
-  assert.throws(() => decodeFeedbackDescription({ crashBytes: "120" }));
-  assert.throws(() =>
-    decodeFeedbackDescription({ crashBytes: null, detailLogs: "yes" }),
-  );
-  assert.throws(() =>
-    decodeFeedbackDescription({
-      crashBytes: null,
-      crashTaskId: null,
-      detailLogs: false,
     }),
   );
 });
@@ -361,13 +350,11 @@ test("a report names its Task and Run, and an automatic one says so", async () =
     kind: "error",
     description: "",
     key,
-    crash: true,
     automatic: true,
   });
   assert.equal(calls[0].taskId, "3");
   assert.equal(calls[0].runId, "7");
   assert.equal("automatic" in calls[0], false);
   assert.equal(calls[1].automatic, true);
-  assert.equal(calls[1].crash, true);
   assert.equal("taskId" in calls[1], false);
 });
