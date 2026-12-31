@@ -2456,6 +2456,80 @@ test "equal-sized chunks keep a buffered socket read alive past its idle budget"
     try serving.await(io);
 }
 
+test "an answer that never stops arriving ends at the call's cap, however long it is not idle" {
+    const io = std.testing.io;
+    const Endless = struct {
+        const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        const piece = "4\r\nping\r\n";
+        const cap: Io.Duration = .fromSeconds(2);
+        var sent: usize = 0;
+        /// Takes the request and stays until the engine closes the connection.
+        fn serve(listener: *Io.net.Server) !void {
+            var connection = try listener.accept(std.testing.io);
+            defer connection.close(std.testing.io);
+            var reads: [4096]u8 = undefined;
+            var writes: [4096]u8 = undefined;
+            var reader = connection.reader(std.testing.io, &reads);
+            var writer = connection.writer(std.testing.io, &writes);
+            var server: std.http.Server = .init(&reader.interface, &writer.interface);
+            _ = try server.receiveHead();
+            _ = reader.interface.takeByte() catch return;
+        }
+        fn discard(operation: *http.Operation, url: []const u8) http.Error!void {
+            var request = try operation.open(.GET, std.Uri.parse(url) catch return error.InvalidRequest, .{});
+            defer request.deinit();
+            try request.send(null);
+            var response = try request.receiveHead();
+            var buffer: [64]u8 = undefined;
+            var sink: Io.Writer.Discarding = .init(&buffer);
+            try request.stream(&response, &sink.writer);
+        }
+        /// The answer, one piece more on every read for as long as it is read.
+        /// Each read takes 30 ms on the frozen clock, far inside the idle
+        /// budget. The one that reaches the cap waits for the engine to end the
+        /// call; an engine that does not is let go after a real while.
+        fn read(_: ?*anyopaque, _: Io.net.Socket.Handle, data: [][]u8) Io.net.Stream.Reader.Error!usize {
+            Faults.advanceBy(.fromMilliseconds(30));
+            if (Faults.frozen_ns.load(.acquire) >= cap.nanoseconds) {
+                try Io.sleep(Faults.original, .fromSeconds(30), .awake);
+                return error.ConnectionResetByPeer;
+            }
+            const part = data[0][0..@min(data[0].len, piece.len)];
+            for (part) |*byte| {
+                byte.* = if (sent < head.len) head[sent] else piece[(sent - head.len) % piece.len];
+                sent += 1;
+            }
+            return part.len;
+        }
+    };
+    Endless.sent = 0;
+    const loopback: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try loopback.listen(io, .{});
+    defer listener.deinit(io);
+    var serving = try io.concurrent(Endless.serve, .{&listener});
+    defer serving.cancel(io) catch {};
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var vtable: Io.VTable = undefined;
+    const engine_io = faultIo(&threaded, &vtable, .direct);
+    Faults.freeze();
+    var engine: http.Engine = undefined;
+    engine.init(std.testing.allocator, engine_io);
+    defer engine.deinit();
+    engine.socket_vtable.netRead = Endless.read;
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    const result = engine.run(.{ .consumer = .completion, .isolation = .public, .budget = .{ .progress = .{
+        .connect = .fromSeconds(5),
+        .idle = .fromMilliseconds(500),
+        .deadline = .fromNow(engine.io, .{ .raw = Endless.cap, .clock = .boot }),
+    } } }, Endless.discard, .{url});
+    try std.testing.expect(result.outcome == .failed);
+    try std.testing.expectEqual(error.DeadlineExceeded, result.outcome.failed);
+    try std.testing.expectEqual(contract.Phase.body, result.diagnostic.?.phase);
+    try serving.await(io);
+}
+
 test "a suspend jump expires a blocked network read on the next boot clock check" {
     const Sleep = struct {
         var jumped: std.atomic.Value(bool) = .init(false);

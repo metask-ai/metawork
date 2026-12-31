@@ -1,7 +1,8 @@
 //! MetaWork-owned one-shot text Completion.
 //!
 //! Provider JSON belongs here. DNS, HTTP, TLS and request cancellation are
-//! supplied through the injected Transport.
+//! supplied through the injected Transport. Every answer is streamed, received
+//! whole and only then read.
 
 const std = @import("std");
 const types = @import("completion/types.zig");
@@ -33,6 +34,8 @@ pub const StopReason = types.StopReason;
 pub const Failure = types.Failure;
 pub const Result = types.Result;
 pub const CompleteOutcome = types.CompleteOutcome;
+/// For the evaluations, which observe an answer beside the codecs.
+pub const Events = codec.Events;
 pub const max_messages = types.max_messages;
 pub const max_output_tokens = types.max_output_tokens;
 pub const max_request_bytes = types.max_request_bytes;
@@ -125,10 +128,10 @@ pub const Completion = struct {
         } };
 
         const result = switch (self.protocol) {
-            .openai_responses => responses.decode(self.allocator, response.body),
-            .openai_chat_completions => openai.decode(self.allocator, response.body),
-            .anthropic_messages => anthropic.decode(self.allocator, response.body),
-            .gemini_native => gemini.decode(self.allocator, response.body),
+            .openai_responses => responses.decode(self.allocator, response.body, response_buffer),
+            .openai_chat_completions => openai.decode(self.allocator, response.body, response_buffer),
+            .anthropic_messages => anthropic.decode(self.allocator, response.body, response_buffer),
+            .gemini_native => gemini.decode(self.allocator, response.body, response_buffer),
         } catch |failure| return .{ .failure = codecFailure(failure) };
         return .{ .result = result };
     }
@@ -219,6 +222,7 @@ const FakeTransport = struct {
     perform_count: usize = 0,
     saw_sensitive_header: bool = false,
     request_streaming: bool = false,
+    request_uncompressed: bool = false,
     request_has_responses_input: bool = false,
 
     fn port(self: *FakeTransport) Transport {
@@ -249,7 +253,8 @@ const FakeTransport = struct {
             return error.Unexpected;
         defer parsed.deinit();
         const fields = parsed.value.object;
-        if (fields.get("stream")) |stream| self.request_streaming = stream.bool;
+        self.request_streaming = if (fields.get("stream")) |stream| stream.bool else std.mem.endsWith(u8, request.url, ":streamGenerateContent?alt=sse");
+        self.request_uncompressed = request.require_identity_encoding;
         self.request_has_responses_input = fields.contains("input") and !fields.contains("messages");
         if (self.response.len > response_buffer.len) return error.ResponseTooLarge;
         @memcpy(response_buffer[0..self.response.len], self.response);
@@ -331,72 +336,171 @@ test "invalid config and request fail before Transport" {
     try std.testing.expectEqual(@as(usize, 0), fake.perform_count);
 }
 
-test "explicit protocols complete through one non-streaming path" {
-    const Fixture = struct {
-        protocol: Protocol,
-        base_url: []const u8,
-        response: []const u8,
-        expected: []const u8,
+/// One whole answer of each protocol. `stop` ends the event that says why the
+/// model stopped; everything before it is an answer still being written.
+const StreamedAnswer = struct {
+    protocol: Protocol,
+    base_url: []const u8,
+    response: []const u8,
+    stop: []const u8,
+    usage: Usage,
+    /// What must never follow the stop.
+    more_text: []const u8,
+    other_stop: []const u8,
+};
+const streamed_answers = [_]StreamedAnswer{
+    .{
+        .protocol = .anthropic_messages,
+        .base_url = "https://api.anthropic.com/v1/messages",
+        .response = codec.testStream(&.{
+            "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":1,\"cache_read_input_tokens\":4}}}",
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hidden\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":0}",
+            "{\"type\":\"ping\"}",
+            "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+            "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"two \"}}",
+            "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"parts\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":1}",
+            "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":6}}",
+            "{\"type\":\"message_stop\"}",
+        }),
+        .stop = "\"usage\":{\"output_tokens\":6}}",
+        .usage = .{ .input_tokens = 9, .output_tokens = 6, .cache_read_input_tokens = 4 },
+        .more_text = codec.testStream(&.{"{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"more\"}}"}),
+        .other_stop = codec.testStream(&.{"{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}"}),
+    },
+    .{
+        .protocol = .openai_chat_completions,
+        .base_url = "https://api.openai.com/v1/chat/completions",
+        .response = codec.testStream(&.{
+            "{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"hidden\"},\"finish_reason\":null}],\"usage\":null}",
+            "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"two \"},\"finish_reason\":null}],\"usage\":null}",
+            "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"parts\"},\"finish_reason\":null}],\"usage\":null}",
+            "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":null}",
+            "{\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":6,\"prompt_tokens_details\":{\"cached_tokens\":4}}}",
+            "[DONE]",
+        }),
+        .stop = "\"finish_reason\":\"stop\"}],\"usage\":null}",
+        .usage = .{ .input_tokens = 9, .output_tokens = 6, .cache_read_input_tokens = 4 },
+        .more_text = codec.testStream(&.{"{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"more\"}}]}"}),
+        .other_stop = codec.testStream(&.{"{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}"}),
+    },
+    .{
+        .protocol = .openai_responses,
+        // A custom endpoint must not select or rewrite the protocol.
+        .base_url = "https://example.test/custom-endpoint",
+        .response = codec.testStream(&.{
+            "{\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\",\"output\":[],\"usage\":null}}",
+            "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"two parts\"}",
+            "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"two \"},{\"type\":\"output_text\",\"text\":\"parts\"}]}],\"usage\":{\"input_tokens\":9,\"output_tokens\":6,\"input_tokens_details\":{\"cached_tokens\":4}}}}",
+        }),
+        .stop = "\"cached_tokens\":4}}}}",
+        .usage = .{ .input_tokens = 9, .output_tokens = 6, .cache_read_input_tokens = 4 },
+        .more_text = codec.testStream(&.{"{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"more\"}"}),
+        .other_stop = codec.testStream(&.{"{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"output\":[]}}"}),
+    },
+    .{
+        .protocol = .gemini_native,
+        .base_url = "https://generativelanguage.googleapis.com",
+        .response = codec.testStream(&.{
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hidden\",\"thought\":true},{\"text\":\"two \"}]},\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":9,\"cachedContentTokenCount\":4,\"thoughtsTokenCount\":2}}",
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"parts\"}]},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":4,\"thoughtsTokenCount\":2}}",
+        }),
+        .stop = "\"candidatesTokenCount\":4,\"thoughtsTokenCount\":2}}",
+        .usage = .{ .input_tokens = 9, .output_tokens = 6, .cache_read_input_tokens = 4 },
+        .more_text = codec.testStream(&.{"{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"more\"}]}}]}"}),
+        .other_stop = codec.testStream(&.{"{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}"}),
+    },
+};
+
+/// The request these tests complete, answered with `response`.
+fn completeStreamed(answer: StreamedAnswer, response: []const u8) !CompleteOutcome {
+    var fake = FakeTransport{ .response = response };
+    const owner = try Completion.init(std.testing.allocator, fake.port(), .{
+        .target = .{
+            .provider_id = "fixture-provider",
+            .protocol = answer.protocol,
+            .base_url = answer.base_url,
+            .model = "model",
+        },
+        .credential = "secret",
+    });
+    defer owner.deinit();
+    var cancellation = owner.newCancellation();
+    const outcome = owner.complete(.{
+        .messages = &.{.{ .role = .user, .text = "hello" }},
+        .max_output_tokens = 4096,
+        .connect_timeout_ms = 1_000,
+        .idle_timeout_ms = 1_000,
+    }, &cancellation);
+    try std.testing.expect(fake.saw_sensitive_header);
+    try std.testing.expect(fake.request_streaming);
+    try std.testing.expect(fake.request_uncompressed);
+    try std.testing.expectEqual(answer.protocol == .openai_responses, fake.request_has_responses_input);
+    try std.testing.expectEqual(@as(usize, 1), fake.perform_count);
+    return outcome;
+}
+
+/// Only the reading of `response`, in memory of its own size.
+fn readStreamed(protocol: Protocol, response: []const u8) codec.Error!types.Result {
+    return switch (protocol) {
+        .openai_responses => codec.testDecode(responses.decode, response),
+        .openai_chat_completions => codec.testDecode(openai.decode, response),
+        .anthropic_messages => codec.testDecode(anthropic.decode, response),
+        .gemini_native => codec.testDecode(gemini.decode, response),
     };
-    const fixtures = [_]Fixture{
-        .{
-            .protocol = .anthropic_messages,
-            .base_url = "https://api.anthropic.com/v1/messages",
-            .response = "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"anthropic\"}],\"stop_reason\":\"end_turn\",\"usage\":{}}",
-            .expected = "anthropic",
-        },
-        .{
-            .protocol = .openai_chat_completions,
-            .base_url = "https://api.openai.com/v1/chat/completions",
-            .response = "{\"choices\":[{\"message\":{\"content\":\"openai\"},\"finish_reason\":\"stop\"}],\"usage\":{}}",
-            .expected = "openai",
-        },
-        .{
-            .protocol = .openai_responses,
-            // A custom endpoint must not select or rewrite the protocol.
-            .base_url = "https://example.test/custom-endpoint",
-            .response = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"responses\"}]}]}",
-            .expected = "responses",
-        },
-        .{
-            .protocol = .gemini_native,
-            .base_url = "https://generativelanguage.googleapis.com",
-            .response = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gemini\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{}}",
-            .expected = "gemini",
-        },
-    };
-    for (fixtures) |fixture| {
-        var fake = FakeTransport{ .response = fixture.response };
-        const owner = try Completion.init(std.testing.allocator, fake.port(), .{
-            .target = .{
-                .provider_id = "fixture-provider",
-                .protocol = fixture.protocol,
-                .base_url = fixture.base_url,
-                .model = "model",
-            },
-            .credential = "secret",
-        });
-        defer owner.deinit();
-        var cancellation = owner.newCancellation();
-        var result = switch (owner.complete(.{
-            .messages = &.{.{
-                .role = .user,
-                .text = "hello",
-            }},
-            .max_output_tokens = 4096,
-            .connect_timeout_ms = 1_000,
-            .idle_timeout_ms = 1_000,
-        }, &cancellation)) {
-            .result => |value| value,
-            .failure => return error.TestUnexpectedResult,
-        };
+}
+
+fn expectMalformed(answer: StreamedAnswer, response: []const u8) !void {
+    var result = readStreamed(answer.protocol, response) catch |failure| return std.testing.expectEqual(error.MalformedResponse, failure);
+    result.deinit();
+    return error.UnfinishedAnswerAccepted;
+}
+
+test "every protocol streams one answer: its text without the thinking, how it ended and its last usage" {
+    for (streamed_answers) |answer| {
+        var outcome = try completeStreamed(answer, answer.response);
+        if (outcome != .result) return error.TestUnexpectedResult;
+        defer outcome.result.deinit();
+        try std.testing.expectEqualStrings("two parts", outcome.result.text);
+        try std.testing.expectEqual(StopReason.end_turn, outcome.result.stop_reason);
+        try std.testing.expectEqual(answer.usage, outcome.result.usage);
+    }
+}
+
+test "an answer cut anywhere before its model said why it stopped is a failure, never a shorter answer" {
+    for (streamed_answers) |answer| {
+        const whole = std.mem.lastIndexOf(u8, answer.response, answer.stop).? + answer.stop.len;
+        for (0..whole) |length| {
+            try expectMalformed(answer, answer.response[0..length]);
+        }
+        // What only closes the stream may be missing.
+        var result = try readStreamed(answer.protocol, answer.response[0..whole]);
         defer result.deinit();
-        try std.testing.expectEqualStrings(fixture.expected, result.text);
-        try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
-        try std.testing.expect(fake.saw_sensitive_header);
-        try std.testing.expect(!fake.request_streaming);
-        try std.testing.expectEqual(fixture.protocol == .openai_responses, fake.request_has_responses_input);
-        try std.testing.expectEqual(@as(usize, 1), fake.perform_count);
+        try std.testing.expectEqualStrings("two parts", result.text);
+    }
+}
+
+test "after the stop, more text, another reason or an error fails the answer" {
+    for (streamed_answers) |answer| {
+        const ending = std.mem.lastIndexOf(u8, answer.response, answer.stop).? + answer.stop.len;
+        for ([_][]const u8{ answer.more_text, answer.other_stop, "event: error\ndata:\n\n" }) |late| {
+            const response = try std.mem.concat(std.testing.allocator, u8, &.{ answer.response[0..ending], "\n\n", late });
+            defer std.testing.allocator.free(response);
+            try expectMalformed(answer, response);
+        }
+    }
+}
+
+test "a provider that ignores streaming and answers with one JSON document fails" {
+    for (streamed_answers, [_][]const u8{
+        "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"whole\"}],\"stop_reason\":\"end_turn\"}",
+        "{\"choices\":[{\"message\":{\"content\":\"whole\"},\"finish_reason\":\"stop\"}]}",
+        "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"whole\"}]}]}",
+        "[{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"whole\"}]},\"finishReason\":\"STOP\"}]}]",
+    }) |answer, document| {
+        try expectMalformed(answer, document);
     }
 }
 
@@ -405,7 +509,7 @@ test "service instances share a protocol without sharing identity or sending it 
     for (&identities, [_][]const u8{ "service-instance-a", "service-instance-b" }) |*id, expected| {
         var fake = FakeTransport{
             .private_provider_id = expected,
-            .response = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{}}",
+            .response = codec.testStream(&.{"{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{}}}"}),
         };
         const owner = try Completion.init(std.testing.allocator, fake.port(), .{
             .target = .{
@@ -554,9 +658,9 @@ test "image requests encode the ordered parts in all four provider dialects" {
 test "Completion omits reasoning control by default and encodes disabling per protocol" {
     const cfg = types.CodecConfig{ .credential = "fixture", .model = "m", .base_url = "https://example.test" };
     inline for (.{
-        .{ responses, "{\"model\":\"m\",", "\"instructions\":\"s\",", "\"input\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_output_tokens\":8", ",\"reasoning\":{\"effort\":\"none\"}", ",\"stream\":false,\"store\":false}" },
-        .{ openai, "{\"model\":\"m\",\"messages\":[", "{\"role\":\"system\",\"content\":\"s\"},", "{\"role\":\"user\",\"content\":\"hi\"}],\"max_completion_tokens\":8", ",\"reasoning_effort\":\"none\"", "}" },
-        .{ anthropic, "{\"model\":\"m\",", "\"system\":\"s\",", "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8", ",\"thinking\":{\"type\":\"disabled\"}", "}" },
+        .{ responses, "{\"model\":\"m\",", "\"instructions\":\"s\",", "\"input\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_output_tokens\":8", ",\"reasoning\":{\"effort\":\"none\"}", ",\"stream\":true,\"store\":false}" },
+        .{ openai, "{\"model\":\"m\",\"messages\":[", "{\"role\":\"system\",\"content\":\"s\"},", "{\"role\":\"user\",\"content\":\"hi\"}],\"max_completion_tokens\":8", ",\"reasoning_effort\":\"none\"", ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}" },
+        .{ anthropic, "{\"model\":\"m\",", "\"system\":\"s\",", "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8", ",\"thinking\":{\"type\":\"disabled\"}", ",\"stream\":true}" },
         .{ gemini, "{", "\"systemInstruction\":{\"parts\":[{\"text\":\"s\"}]},", "\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8", ",\"thinkingConfig\":{\"thinkingBudget\":0}", "}}" },
     }) |fixture| {
         const encoder, const prefix, const system_field, const messages, const disabled_field, const suffix = fixture;

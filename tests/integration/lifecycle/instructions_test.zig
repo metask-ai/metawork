@@ -442,14 +442,7 @@ const FixtureReviewer = struct {
 
     fn perform(_: ?*anyopaque, request: f.lifecycle.CompletionHttpRequest, _: *const f.lifecycle.CompletionCancellation, output: []u8) f.lifecycle.CompletionTransportError!f.lifecycle.CompletionTransportResponse {
         const is_review = std.mem.indexOf(u8, request.body, "allow_once") != null;
-        var writer = std.Io.Writer.fixed(output);
-        std.json.Stringify.value(.{
-            .type = "message",
-            .content = .{.{ .type = "text", .text = if (is_review) "{\"decision\":\"allow_once\",\"reason\":\"Fixture review approves the operation.\"}" else "Instruction fixture" }},
-            .stop_reason = "end_turn",
-            .usage = .{ .input_tokens = 1, .output_tokens = 1 },
-        }, .{}, &writer) catch return error.ResponseTooLarge;
-        return .{ .status = 200, .body = writer.buffered() };
+        return f.completionAnswer(output, if (is_review) "{\"decision\":\"allow_once\",\"reason\":\"Fixture review approves the operation.\"}" else "Instruction fixture");
     }
 };
 

@@ -8,7 +8,11 @@ import {
   symlinkSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
+import {
+  besideConversation,
+  protocolTextSse,
+  protocolToolSse,
+} from "./provider_protocol.mjs";
 
 // One listener, two independent protocols. Only synthetic credentials are accepted.
 const [tracePath, mode = "success", imageReadLimit] = process.argv.slice(2);
@@ -575,19 +579,9 @@ const server = createServer(async (request, response) => {
           ).slice(0, 200),
         })),
       });
-      if (payload.stream !== true) {
-        response.writeHead(200, { "content-type": "application/json" });
-        return response.end(
-          JSON.stringify({
-            type: "message",
-            role: "assistant",
-            content: [{ type: "text", text: "Fixture title" }],
-            stop_reason: "end_turn",
-            usage: { input_tokens: 1, output_tokens: 1 },
-          }),
-        );
-      }
       response.writeHead(200, { "content-type": "text/event-stream" });
+      if (besideConversation(payload))
+        return response.end(protocolTextSse("anthropic", "Fixture title"));
       if (results.length !== 0 || blocks.some((p) => p.type === "tool_use"))
         return response.end(protocolTextSse("anthropic", "Reads answered."));
       const reads = ["identical_read_1", "identical_read_2"].flatMap(
@@ -663,7 +657,7 @@ const server = createServer(async (request, response) => {
       const texts = blocks.filter((p) => p.type === "text").map((p) => p.text);
       if (
         mode === "tool-image-rejected" &&
-        payload.stream === true &&
+        !besideConversation(payload) &&
         !messageBlocks.some((p) => p.type === "tool_use")
       ) {
         trace({ kind: "dialogue_request", images: images.length });
@@ -714,19 +708,9 @@ const server = createServer(async (request, response) => {
           t.startsWith("[The provider rejected the image this tool returned"),
         ).length,
       });
-      if (payload.stream !== true) {
-        response.writeHead(200, { "content-type": "application/json" });
-        return response.end(
-          JSON.stringify({
-            type: "message",
-            role: "assistant",
-            content: [{ type: "text", text: "Fixture title" }],
-            stop_reason: "end_turn",
-            usage: { input_tokens: 1, output_tokens: 1 },
-          }),
-        );
-      }
       response.writeHead(200, { "content-type": "text/event-stream" });
+      if (besideConversation(payload))
+        return response.end(protocolTextSse("anthropic", "Fixture title"));
       return response.end(protocolTextSse("anthropic", "Images received."));
     }
     if (mode === "read-office") {
@@ -925,7 +909,7 @@ const server = createServer(async (request, response) => {
         .map((p) => p.text)
         .join("\n");
       const image = blocks.find((p) => p.type === "image");
-      if (payload.stream !== true && payload.model === "fixture-vision") {
+      if (besideConversation(payload) && payload.model === "fixture-vision") {
         if (text === "Hold the request") {
           trace({ kind: "vision_hold" });
           response.on("close", () => trace({ kind: "vision_cancelled" }));
@@ -934,6 +918,7 @@ const server = createServer(async (request, response) => {
         const general = text === "Describe the image.";
         const partial = text === "Read the heading again.";
         if (
+          payload.stream !== true ||
           request.headers["x-api-key"] !== "synthetic-dialogue-key" ||
           image?.source?.media_type !== "image/png" ||
           Buffer.from(image.source.data, "base64").readUInt32BE(0) !==
@@ -944,22 +929,37 @@ const server = createServer(async (request, response) => {
         )
           throw Error("vision request");
         trace({ kind: general ? "vision_thinking_only" : "vision_request" });
-        response.writeHead(200, { "content-type": "application/json" });
+        response.writeHead(200, { "content-type": "text/event-stream" });
         return response.end(
-          JSON.stringify({
-            type: "message",
-            role: "assistant",
-            content: general
-              ? [{ type: "thinking", thinking: "fixture reasoning" }]
-              : [{ type: "text", text: "Heading reads Orchid." }],
-            stop_reason: general || partial ? "max_tokens" : "end_turn",
-            usage: {
-              input_tokens: 81,
-              output_tokens: general || partial ? 8192 : 6,
-              cache_read_input_tokens: 7,
-              cache_creation_input_tokens: 3,
+          [
+            {
+              type: "message_start",
+              message: {
+                usage: {
+                  input_tokens: 81,
+                  output_tokens: 1,
+                  cache_read_input_tokens: 7,
+                  cache_creation_input_tokens: 3,
+                },
+              },
             },
-          }),
+            {
+              type: "content_block_start",
+              index: 0,
+              content_block: general
+                ? { type: "thinking", thinking: "fixture reasoning" }
+                : { type: "text", text: "Heading reads Orchid." },
+            },
+            {
+              type: "message_delta",
+              delta: {
+                stop_reason: general || partial ? "max_tokens" : "end_turn",
+              },
+              usage: { output_tokens: general || partial ? 8192 : 6 },
+            },
+          ]
+            .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+            .join(""),
         );
       }
       if (request.headers.authorization !== "Bearer synthetic-dialogue-key")

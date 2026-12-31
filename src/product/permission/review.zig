@@ -435,7 +435,7 @@ const FakeTransport = struct {
         std.testing.expectEqualStrings("frozen-model", fields.get("model").?.string) catch return error.Unexpected;
         std.testing.expectEqual(@as(i64, max_output_tokens), fields.get("max_tokens").?.integer) catch return error.Unexpected;
         std.testing.expectEqualStrings(self.system, fields.get("system").?.string) catch return error.Unexpected;
-        std.testing.expect(!fields.contains("tools") and !fields.contains("stream")) catch return error.Unexpected;
+        std.testing.expect(!fields.contains("tools") and fields.get("stream").?.bool) catch return error.Unexpected;
         if (self.disables_reasoning) {
             std.testing.expectEqualStrings("disabled", fields.get("thinking").?.object.get("type").?.string) catch return error.Unexpected;
         } else std.testing.expect(!fields.contains("thinking")) catch return error.Unexpected;
@@ -468,13 +468,13 @@ const FakeTransport = struct {
     }
 };
 
-fn providerResponse(text: []const u8, stop_reason: []const u8) ![]u8 {
-    return std.json.Stringify.valueAlloc(std.testing.allocator, .{
-        .type = "message",
-        .content = &.{.{ .type = "text", .text = text }},
-        .stop_reason = stop_reason,
-        .usage = .{ .input_tokens = 3, .output_tokens = 5 },
-    }, .{});
+/// A streamed answer. Without a stop reason the stream ends before the model
+/// said it was done.
+fn providerResponse(text: []const u8, stop_reason: ?[]const u8) ![]u8 {
+    return std.fmt.allocPrint(std.testing.allocator, "data: {f}\n\ndata: {f}\n\n", .{
+        std.json.fmt(.{ .type = "content_block_start", .index = 0, .content_block = .{ .type = "text", .text = text } }, .{}),
+        std.json.fmt(.{ .type = "message_delta", .delta = .{ .stop_reason = stop_reason }, .usage = .{ .input_tokens = 3, .output_tokens = 5 } }, .{}),
+    });
 }
 
 test "policy embeds only one explicit body and rejects malformed boundaries" {
@@ -514,8 +514,9 @@ const sent_before =
     \\{"host":{"delegation":"current_request_only","constraints":"Workspace only; no secrets.","authorization":"Run local validation."},"evidence":{"user_intent":"Validate the application.","earlier_user_instructions":[{"run_id":"1","messages":["Keep the existing files"]}],"omitted_earlier_user_messages":2,"request":{"tool_namespace":"builtin","tool_name":"Bash","arguments":{"command":"node --check app.js","note":null},"working_directory":"C:/workspace"},"context":""}}
 ;
 /// SHA-256 of the whole request with that, and of the policy in it. A change of
-/// the policy changes both, and then they are to be taken anew.
-const request_before_sha256 = "a6f3dd8f9170a9a418f7b0d656b8031b7e8ff749fe2fe0d1f8d9fee497ec2717";
+/// the policy changes both, and then they are to be taken anew; a change of
+/// the request around the policy changes the first alone.
+const request_before_sha256 = "60e41d50853588a541aae786c7663be83f7918c942b6f7ce5e710c0bf15f9810";
 const policy_before_sha256 = "505458ac4caa951726e062636eb16f2923427fe5535ad3aef3ede6ab6ec8245d";
 
 fn sha256(bytes: []const u8) [64]u8 {
@@ -845,6 +846,18 @@ test "invalid model output and incomplete output are failures not deny or needs_
         try std.testing.expectEqual(replied, outcome.failure.usage().?);
         try std.testing.expectEqual(@as(usize, 1), fake.calls);
     }
+}
+
+test "an allow whose stream ended before the model stopped is a failure and never a suggestion" {
+    const wire = try providerResponse("{\"decision\":\"allow_once\",\"reason\":\"ok\"}", null);
+    defer std.testing.allocator.free(wire);
+    var fake = FakeTransport{ .response = wire };
+    const owner = try fake.owner();
+    defer owner.deinit();
+    var token = owner.newCancellation();
+    const outcome = review(std.testing.allocator, std.testing.io, testRoute(owner), test_input, &token, testDeadline(60_000));
+    try std.testing.expect(outcome == .failure);
+    try std.testing.expectEqual(completion.Failure.malformed_response, outcome.failure.completion);
 }
 
 test "Completion failures are preserved with no retry or response body diagnostic" {

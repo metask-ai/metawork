@@ -2932,14 +2932,7 @@ const AllowingReviewer = struct {
         const self: *AllowingReviewer = @ptrCast(@alignCast(context.?));
         const is_review = std.mem.indexOf(u8, request.body, "allow_once") != null;
         if (is_review) _ = self.reviews.fetchAdd(1, .acq_rel);
-        var writer = std.Io.Writer.fixed(output);
-        std.json.Stringify.value(.{
-            .type = "message",
-            .content = .{.{ .type = "text", .text = if (is_review) "{\"decision\":\"allow_once\",\"reason\":\"Only echoes text.\"}" else "Batch fixture" }},
-            .stop_reason = "end_turn",
-            .usage = .{ .input_tokens = 1, .output_tokens = 1 },
-        }, .{}, &writer) catch return error.ResponseTooLarge;
-        return .{ .status = 200, .body = writer.buffered() };
+        return @import("lifecycle_fixture").completionAnswer(output, if (is_review) "{\"decision\":\"allow_once\",\"reason\":\"Only echoes text.\"}" else "Batch fixture");
     }
 };
 

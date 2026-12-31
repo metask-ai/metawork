@@ -2052,6 +2052,7 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
         .stream = if (wire.streams) .{ .context = &capture, .receive_fn = StreamCapture.receive } else null,
         .connect_timeout_ms = wire.connect_timeout_ms,
         .idle_timeout_ms = wire.idle_timeout_ms,
+        .total_timeout_ms = wire.total_timeout_ms,
         .source = wire.source,
     }, &cancellation, buffer);
     const response = result.outcome catch |err| {

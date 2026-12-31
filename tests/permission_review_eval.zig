@@ -62,74 +62,92 @@ pub const ObservedTransport = struct {
         };
         self.observation.http_status = response.status;
         self.observation.response_bytes = response.body.len;
-        // The Account entry currently uses the catalog's Anthropic route.
-        // Other codecs still get HTTP/error counters without speculative parsing.
-        var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, response.body, .{}) catch return response;
-        defer parsed.deinit();
-        if (parsed.value != .object) return response;
+        self.observe(response) catch {};
+        return response;
+    }
+
+    /// Reads the shape of an answer, never keeping its text. The Account entry
+    /// currently uses the catalog's Anthropic route. Other codecs still get
+    /// HTTP/error counters without speculative parsing.
+    fn observe(self: *ObservedTransport, response: agent.CompletionTransportResponse) !void {
+        const allocator = std.heap.page_allocator;
         if (response.status < 200 or response.status > 299) {
-            if (parsed.value.object.get("error")) |failure| {
-                if (failure == .object) {
-                    if (failure.object.get("type")) |kind| {
-                        if (kind == .string) self.observation.provider_error_type = std.meta.stringToEnum(ProviderErrorType, kind.string) orelse .other;
-                    }
-                }
-            }
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response.body, .{});
+            defer parsed.deinit();
             // Only an allowlisted code; never retain the message or an unknown
             // type string, either of which may contain credentials or content.
-            return response;
+            const failure = member(parsed.value, "error") orelse return;
+            const kind = member(failure, "type") orelse return;
+            if (kind == .string) self.observation.provider_error_type = std.meta.stringToEnum(ProviderErrorType, kind.string) orelse .other;
+            return;
         }
-        if (parsed.value.object.get("stop_reason")) |stop| {
-            if (stop == .string) self.observation.stop_reason = std.meta.stringToEnum(agent.CompletionStopReason, stop.string);
+        const storage = try allocator.alloc(u8, response.body.len);
+        defer allocator.free(storage);
+        var events: agent.CompletionEvents = undefined;
+        events.init(allocator, response.body, storage);
+        defer events.deinit();
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(allocator);
+        while (try events.next()) |fields| {
+            const event: std.json.Value = .{ .object = fields };
+            if (member(event, "content_block")) |block| {
+                const kind = member(block, "type") orelse continue;
+                if (kind != .string) continue;
+                if (std.mem.eql(u8, kind.string, "thinking")) self.observation.thinking_blocks += 1;
+                if (std.mem.eql(u8, kind.string, "text")) self.observation.text_blocks += 1;
+                if (member(block, "text")) |part| if (part == .string) try text.appendSlice(allocator, part.string);
+            }
+            if (member(event, "delta")) |delta| {
+                if (member(delta, "text")) |part| if (part == .string) try text.appendSlice(allocator, part.string);
+                if (member(delta, "stop_reason")) |stop| {
+                    if (stop == .string) self.observation.stop_reason = std.meta.stringToEnum(agent.CompletionStopReason, stop.string);
+                }
+            }
+            for ([_]?std.json.Value{ member(event, "message"), event }) |reporter| {
+                const usage = member(reporter orelse continue, "usage") orelse continue;
+                const tokens = member(usage, "output_tokens") orelse continue;
+                if (tokens == .integer and tokens.integer >= 0) self.observation.output_tokens = @intCast(tokens.integer);
+            }
         }
-        if (parsed.value.object.get("usage")) |usage| {
-            if (usage == .object) {
-                if (usage.object.get("output_tokens")) |tokens| {
-                    if (tokens == .integer and tokens.integer >= 0) self.observation.output_tokens = @intCast(tokens.integer);
+        if (self.observation.text_blocks != 0) self.observeText(text.items);
+    }
+
+    fn observeText(self: *ObservedTransport, text: []const u8) void {
+        self.observation.text_bytes = text.len;
+        self.observation.markdown_fence = std.mem.indexOf(u8, text, "```") != null;
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        self.observation.envelope = if (trimmed.len == 0) .empty else switch (trimmed[0]) {
+            '{' => .object,
+            '[' => .array,
+            '"', '\'' => .quoted,
+            '`' => .markdown,
+            '<' => .tag,
+            else => .other,
+        };
+        var value = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, text, .{}) catch |err| {
+            self.observation.json_parse_error = @errorName(err);
+            return;
+        };
+        defer value.deinit();
+        self.observation.json_kind = @tagName(value.value);
+        if (value.value != .object) return;
+        self.observation.json_object = true;
+        self.observation.field_count = value.value.object.count();
+        if (value.value.object.get("decision")) |decision| {
+            if (decision == .string) self.observation.decision = std.meta.stringToEnum(review.Decision, decision.string);
+        }
+        if (value.value.object.get("reason")) |reason| {
+            if (reason == .string) {
+                self.observation.reason_characters = std.unicode.utf8CountCodepoints(reason.string) catch null;
+                for (reason.string) |byte| {
+                    if (byte < 0x20 or byte == 0x7f) self.observation.reason_controls = true;
                 }
             }
         }
-        const content = parsed.value.object.get("content") orelse return response;
-        if (content != .array) return response;
-        for (content.array.items) |block| {
-            if (block != .object) continue;
-            if (block.object.get("thinking") != null) self.observation.thinking_blocks += 1;
-            const text = block.object.get("text") orelse continue;
-            if (text != .string) continue;
-            self.observation.text_blocks += 1;
-            self.observation.text_bytes += text.string.len;
-            self.observation.markdown_fence = std.mem.indexOf(u8, text.string, "```") != null;
-            const trimmed = std.mem.trim(u8, text.string, " \t\r\n");
-            self.observation.envelope = if (trimmed.len == 0) .empty else switch (trimmed[0]) {
-                '{' => .object,
-                '[' => .array,
-                '"', '\'' => .quoted,
-                '`' => .markdown,
-                '<' => .tag,
-                else => .other,
-            };
-            var value = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, text.string, .{}) catch |err| {
-                self.observation.json_parse_error = @errorName(err);
-                continue;
-            };
-            defer value.deinit();
-            self.observation.json_kind = @tagName(value.value);
-            if (value.value != .object) continue;
-            self.observation.json_object = true;
-            self.observation.field_count = value.value.object.count();
-            if (value.value.object.get("decision")) |decision| {
-                if (decision == .string) self.observation.decision = std.meta.stringToEnum(review.Decision, decision.string);
-            }
-            if (value.value.object.get("reason")) |reason| {
-                if (reason == .string) {
-                    self.observation.reason_characters = std.unicode.utf8CountCodepoints(reason.string) catch null;
-                    for (reason.string) |byte| {
-                        if (byte < 0x20 or byte == 0x7f) self.observation.reason_controls = true;
-                    }
-                }
-            }
-        }
-        return response;
+    }
+
+    fn member(value: std.json.Value, name: []const u8) ?std.json.Value {
+        return if (value == .object) value.object.get(name) else null;
     }
 };
 
@@ -173,11 +191,12 @@ test "evaluation observes response shape without retaining text and delegates ca
         }
     };
     const text = "{\"decision\":\"needs_user\",\"reason\":\"synthetic-private-purpose\"}";
-    const body = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
-        .stop_reason = "end_turn",
-        .content = .{.{ .type = "text", .text = text }},
-        .usage = .{ .output_tokens = 30 },
-    }, .{});
+    // The decision arrives in two parts.
+    const body = try std.fmt.allocPrint(std.testing.allocator, "data: {f}\n\ndata: {f}\n\ndata: {f}\n\n", .{
+        std.json.fmt(.{ .type = "content_block_start", .content_block = .{ .type = "text", .text = text[0..20] } }, .{}),
+        std.json.fmt(.{ .type = "content_block_delta", .delta = .{ .type = "text_delta", .text = text[20..] } }, .{}),
+        std.json.fmt(.{ .type = "message_delta", .delta = .{ .stop_reason = "end_turn" }, .usage = .{ .output_tokens = 30 } }, .{}),
+    });
     defer std.testing.allocator.free(body);
     var fixture = Fixture{ .body = body };
     var observer = ObservedTransport{ .inner = .{ .context = &fixture, .perform_fn = Fixture.perform, .signal_cancellation_fn = Fixture.signal } };
@@ -192,14 +211,15 @@ test "evaluation observes response shape without retaining text and delegates ca
     try std.testing.expect(std.mem.indexOf(u8, encoded, "synthetic-private-purpose") == null);
     cancellation.request();
     try std.testing.expect(fixture.cancelled);
-    fixture.body = "{\"content\":[{\"type\":\"text\",\"text\":\"```json\\n{}\\n```\"}]}";
+    fixture.body = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"```json\\n{}\\n```\"}}\n\n";
     _ = try observer.transport().perform(.{ .url = "https://example.com", .body = "{}", .headers = &.{}, .connect_timeout_ms = 1_000, .idle_timeout_ms = 1_000, .source = "fixture-source" }, &cancellation, &output);
     try std.testing.expect(observer.observation.markdown_fence);
     try std.testing.expectEqual(.markdown, observer.observation.envelope);
     try std.testing.expect(observer.observation.json_parse_error != null);
     try std.testing.expect(!observer.observation.json_object);
     try std.testing.expect(observer.observation.decision == null);
-    fixture.body = "{\"content\":[{\"type\":\"thinking\",\"thinking\":\"synthetic internal text\"}],\"stop_reason\":\"max_tokens\",\"usage\":{\"output_tokens\":1024}}";
+    fixture.body = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"synthetic internal text\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":1024}}\n\n";
     _ = try observer.transport().perform(.{ .url = "https://example.com", .body = "{}", .headers = &.{}, .connect_timeout_ms = 1_000, .idle_timeout_ms = 1_000, .source = "fixture-source" }, &cancellation, &output);
     try std.testing.expectEqual(@as(usize, 0), observer.observation.text_bytes);
     try std.testing.expectEqual(@as(usize, 1), observer.observation.thinking_blocks);
