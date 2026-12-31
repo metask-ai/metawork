@@ -348,8 +348,8 @@ summary::-webkit-details-marker {
   flex: 1 1 auto;
   min-height: 0;
   align-content: start;
-  gap: 4px;
-  padding: 4px 1.5px;
+  justify-items: center;
+  padding: 5px 0;
   overflow: auto;
   scrollbar-width: none;
   grid-template-columns: minmax(0, 1fr);
@@ -357,33 +357,25 @@ summary::-webkit-details-marker {
 
 .primary-navigation-item {
   position: relative;
-  display: flex;
-  width: 100%;
-  min-height: 60px;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  justify-self: center;
-  gap: 4px;
-  padding: 7px 0;
-  border: 0;
-  border-radius: 8px;
+  display: grid;
+  width: 44px;
+  height: 44px;
+  place-items: center;
+  padding: 0;
+  border: 4px solid transparent;
+  border-radius: 12px;
   background: transparent;
   color: var(--ui-content-muted);
 }
 
-.primary-navigation-label {
-  max-width: 100%;
-  font-size: var(--text-reading);
-  font-weight: 400;
-  line-height: 19px;
-  text-align: center;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  text-wrap: balance;
+.primary-navigation-item svg {
+  font-size: 20px;
 }
 
-.primary-navigation-item svg,
+.primary-navigation-item:focus-visible {
+  outline-offset: -2px;
+}
+
 .account-identity-trigger svg {
   font-size: 18px;
 }
@@ -7230,7 +7222,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .account-identity-trigger[data-active="true"],
 .account-update-trigger:hover:not(:disabled),
 .primary-navigation-item:hover,
-.primary-navigation-item[aria-current="page"],
 .inbox-list-row:hover,
 .inbox-list-row[aria-current="true"],
 .sidebar-action:hover:where(:not(:disabled)),
@@ -7254,6 +7245,15 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
     var(--ui-surface-panel-2) 96%,
     var(--ui-content-primary)
   );
+}
+
+.primary-navigation-item[aria-current="page"] {
+  color: var(--ui-action-selected-content);
+  background: var(--ui-action-selected-surface);
+}
+
+.primary-navigation-item:is(:hover, [aria-current="page"]) {
+  background-clip: padding-box;
 }
 
 .task-list-entry:hover

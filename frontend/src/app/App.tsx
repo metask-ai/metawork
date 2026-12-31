@@ -1286,12 +1286,6 @@ function AppContent() {
                     }}
                   >
                     <Icon name={icon} />
-                    <span
-                      className="primary-navigation-label"
-                      aria-hidden="true"
-                    >
-                      {t(label)}
-                    </span>
                   </Tooltip.Trigger>
                   <Tooltip.Portal>
                     <Tooltip.Positioner side="right">

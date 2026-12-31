@@ -1730,7 +1730,7 @@ test("New tasks and conversations share the same composer dock and autosized inp
   assert.match(css, /\.composer-message > textarea\s*\{[^}]*flex: auto;/);
 });
 
-test("Navigation and task titles share the reading size without bold selection", async () => {
+test("Task sidebar labels and titles share the reading size without bold selection", async () => {
   const stylesheet = await readFile(
     new URL("../frontend/src/index.css", import.meta.url),
     "utf8",
@@ -1742,7 +1742,6 @@ test("Navigation and task titles share the reading size without bold selection",
   assert.match(tokens, /--metask-text-reading: 14px;/);
   assert.match(tokens, /--text-reading: var\(--metask-text-reading\);/);
   for (const selector of [
-    ".primary-navigation-label",
     ".sidebar-action",
     ".workspace-sidebar .section-label",
     ".task-project-heading",

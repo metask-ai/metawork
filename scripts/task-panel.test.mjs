@@ -15667,12 +15667,18 @@ test("App keeps plugin tools in primary navigation and restores the task sidebar
     name: "Workbench",
   });
   const plugins = within(navigation).getByRole("button", { name: "Plugins" });
+  const entries = within(navigation).getAllByRole("button");
   assert.equal(
-    within(navigation).getAllByRole("button").length,
+    entries.length,
     snapshot.capabilities.scheduledTaskPersistenceHealth === "unavailable"
       ? 3
       : 4,
   );
+  for (const entry of entries) {
+    assert.ok(entry.getAttribute("aria-label"));
+    assert.ok(entry.querySelector("svg"));
+    assert.equal(entry.textContent, "");
+  }
   const knowledge = within(navigation).getByRole("button", {
     name: "Knowledge Spaces",
   });
@@ -15688,12 +15694,6 @@ test("App keeps plugin tools in primary navigation and restores the task sidebar
     screen.getByRole("button", { name: "Toggle task sidebar" }).disabled,
     true,
   );
-  assert.equal(workbench.textContent, "Workbench");
-  assert.equal(
-    plugins.querySelector(".primary-navigation-label").textContent,
-    "Plugins",
-  );
-  assert.ok(workbench.querySelector("svg"));
   assert.equal(
     screen.queryByRole("navigation", { name: "Workbench tools" }),
     null,
