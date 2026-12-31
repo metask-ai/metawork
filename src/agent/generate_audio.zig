@@ -370,6 +370,20 @@ test "every way GenerateAudio fails has one result, and none names the file's ad
     }
 }
 
+test "a file the answer to the submission already names is downloaded, whatever the status queries say" {
+    var fixture: Fixture = .{
+        .created = .{ .json = .{ 200, Fixture.completed } },
+        .queries = &.{.{ .json = .{ 400, "{}" } }},
+        .downloads = &.{ .{ .status = 503 }, .{ .body = Fixture.mp3 } },
+    };
+    defer fixture.saved.deinit(std.testing.allocator);
+    var evidence: media_job.Evidence = .{};
+    var buffer: [media_job.result_bytes]u8 = undefined;
+    const done = try fixture.run(media_job.timeout_ns / std.time.ns_per_ms, &evidence, &buffer);
+    try std.testing.expect(done.outcome == .saved);
+    try std.testing.expectEqual([4]usize{ 1, 0, 2, 1 }, [4]usize{ fixture.creates, fixture.queried, fixture.downloaded, fixture.commits });
+}
+
 test "a file saved as the call runs out of time is the call's, and the Host is left nothing to fetch" {
     var fixture: Fixture = .{ .expires_as_it_is_saved = true };
     defer fixture.saved.deinit(std.testing.allocator);

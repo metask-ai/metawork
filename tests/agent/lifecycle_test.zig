@@ -2506,8 +2506,8 @@ test "ViewImage Stop ends the reads and the waits for memory, and nothing is des
     work.result.?.deinit();
 }
 
-/// A Metask video gateway whose job is done when first asked about, with a
-/// fault on the first create request, and the output that saves what it streams.
+/// A Metask video gateway whose job completes at once, with a fault on the
+/// first create request, and the output that saves what it streams.
 const JobGateway = struct {
     const mp4 = "\x00\x00\x00\x10ftypisom\x00\x00\x00\x00";
     const mp3 = "ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x64";
@@ -2541,23 +2541,20 @@ const JobGateway = struct {
                 .lost => return error.ReadFailed,
             };
             if (self.answered.fetchAdd(1, .acq_rel) + 1 >= self.together) self.arrived.set(std.testing.io) else self.arrived.waitUncancelable(std.testing.io);
-            return self.done(buffer);
+            const body = switch (self.tool) {
+                .video => "{\"task_id\":\"video_fixture\",\"status\":\"completed\"}",
+                .audio => "{\"id\":\"aud_fixture\",\"status\":\"completed\",\"files\":[{\"type\":\"audio\",\"role\":\"audio\",\"url\":\"https://files.example.test/a.mp3\"}]}",
+            };
+            @memcpy(buffer[0..body.len], body);
+            return .{ .status = 200, .body = buffer[0..body.len] };
         }
-        const stream = request.stream orelse return self.done(buffer);
+        const stream = request.stream orelse return error.Unexpected;
         // Only the gateway is told whose request it is.
         if ((request.headers.len != 0) != (self.tool == .video)) return error.Unexpected;
         const bytes = if (self.tool == .video) mp4 else mp3;
         var reader: std.Io.Reader = .fixed(bytes);
         stream.receive_fn(stream.context, if (self.tool == .video) "video/mp4" else null, bytes.len, &reader);
         return .{ .status = 200, .body = &.{} };
-    }
-    fn done(self: *const @This(), buffer: []u8) lifecycle.CompletionTransportResponse {
-        const body = switch (self.tool) {
-            .video => "{\"task_id\":\"video_fixture\",\"status\":\"completed\"}",
-            .audio => "{\"id\":\"aud_fixture\",\"status\":\"completed\",\"files\":[{\"type\":\"audio\",\"role\":\"audio\",\"url\":\"https://files.example.test/a.mp3\"}]}",
-        };
-        @memcpy(buffer[0..body.len], body);
-        return .{ .status = 200, .body = buffer[0..body.len] };
     }
     fn commit(context: *anyopaque, _: *const lifecycle.MediaJobId, file: ?*std.Io.Reader, _: ?u64, _: *const lifecycle.CompletionCancellation) lifecycle.MediaJobOutcome {
         const self: *@This() = @ptrCast(@alignCast(context));

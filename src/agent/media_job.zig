@@ -321,6 +321,12 @@ pub fn result(comptime tool: Tool, buffer: []u8, outcome: Outcome, facts: Facts)
     return writer.buffered();
 }
 
+/// Whether a call's result, as `result` writes it, says that the call left its
+/// job to the Host.
+pub fn leftToHost(content: []const u8) bool {
+    return std.mem.startsWith(u8, content, "{\"status\":\"submitted\"");
+}
+
 const max_json_bytes = 64 * 1024;
 
 /// What the gateway calls a job. It never enters a log, a result or a view.
@@ -499,7 +505,7 @@ fn submit(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, asked
         else => return .{ .failed = .outcome_unknown },
     }
     const job = Job.decode(tool, allocator, created.body) catch return .{ .failed = .outcome_unknown };
-    const outcome: Outcome = if (job.state == .failed) .{ .failed = .provider_rejected } else follow(tool, allocator, input, call, &job.id, evidence);
+    const outcome: Outcome = if (job.state == .failed) .{ .failed = .provider_rejected } else follow(tool, allocator, input, call, &job, created.body, evidence);
     // The job ended without a file. Whoever would fetch it after this call
     // need not. What the output refused it knows already.
     if (outcome == .failed) switch (outcome.failed) {
@@ -512,12 +518,15 @@ fn submit(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, asked
 /// Looks at the job until something comes of it. The call leaves it to the
 /// Host once it is out of time, or once several looks in a row learned
 /// nothing: it has made no request about it from then on.
-fn follow(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, call: *images.Call, id: *const Id, evidence: *Evidence) Outcome {
+fn follow(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, call: *images.Call, job: *const Job, created: []const u8, evidence: *Evidence) Outcome {
+    const id = &job.id;
+    // A submission answered with the finished job needs no query.
+    const done: ?Answer = if (job.state == .complete) .{ .state = job.state, .body = created } else null;
     var unanswered: u5 = 0;
     while (unanswered < max_unanswered) {
-        const wait_ms = @min(@as(i96, input.poll_interval_ms) << unanswered, input.max_poll_backoff_ms);
+        const wait_ms = if (done != null and unanswered == 0) 0 else @min(@as(i96, input.poll_interval_ms) << unanswered, input.max_poll_backoff_ms);
         if (!call.pause(wait_ms * std.time.ns_per_ms)) break;
-        switch (look(tool, allocator, call.io, input, id, &call.cancellation, evidence, call)) {
+        switch (look(tool, allocator, call.io, input, id, &call.cancellation, evidence, done, call)) {
             .saved => |receipt| return .{ .saved = receipt },
             .lost => |failure| return .{ .failed = failure },
             .pending => unanswered = 0,
@@ -547,27 +556,27 @@ pub const Look = union(enum) {
 /// is done. It only reads: nothing is ever submitted. `input` needs no model.
 pub fn fetch(kind: Kind, allocator: std.mem.Allocator, io: std.Io, input: Input, id: *const Id, cancellation: *const http.Cancellation, evidence: *Evidence) Look {
     return switch (kind) {
-        inline else => |known| look(comptime known.tool(), allocator, io, input, id, cancellation, evidence, null),
+        inline else => |known| look(comptime known.tool(), allocator, io, input, id, cancellation, evidence, null, null),
     };
 }
 
 /// The one judgement of a submitted job, for its call and for the Host after
 /// it: only what the gateway says of the job, its file or the Workspace ends
-/// it, and anything else is asked again. `call` takes what a finished job
-/// says of its video.
-fn look(comptime tool: Tool, allocator: std.mem.Allocator, io: std.Io, input: Input, id: *const Id, cancellation: *const http.Cancellation, evidence: *Evidence, call: ?*images.Call) Look {
-    const found = lookOnce(tool, allocator, io, input, id, cancellation, evidence, call);
+/// it, and anything else is asked again. An answer already `known` is not
+/// asked for. `call` takes what a finished job says of its video.
+fn look(comptime tool: Tool, allocator: std.mem.Allocator, io: std.Io, input: Input, id: *const Id, cancellation: *const http.Cancellation, evidence: *Evidence, known: ?Answer, call: ?*images.Call) Look {
+    const found = lookOnce(tool, allocator, io, input, id, cancellation, evidence, known, call);
     // What a stop broke off is no failure of the gateway's.
     return if (found == .unanswered and cancellation.isRequested()) .pending else found;
 }
 
-fn lookOnce(comptime tool: Tool, allocator: std.mem.Allocator, io: std.Io, input: Input, id: *const Id, cancellation: *const http.Cancellation, evidence: *Evidence, call: ?*images.Call) Look {
-    const buffer = allocator.alloc(u8, max_json_bytes) catch return .unanswered;
+fn lookOnce(comptime tool: Tool, allocator: std.mem.Allocator, io: std.Io, input: Input, id: *const Id, cancellation: *const http.Cancellation, evidence: *Evidence, known: ?Answer, call: ?*images.Call) Look {
+    const buffer = allocator.alloc(u8, if (known == null) max_json_bytes else 0) catch return .unanswered;
     defer {
         std.crypto.secureZero(u8, buffer);
         allocator.free(buffer);
     }
-    const job = switch (query(tool, allocator, input, cancellation, id, buffer, evidence)) {
+    const job = known orelse switch (query(tool, allocator, input, cancellation, id, buffer, evidence)) {
         .answered => |job| job,
         .unanswered => return .unanswered,
         .unknown_job => return .unknown_job,
@@ -606,8 +615,11 @@ fn waited(io: std.Io, cancellation: *const http.Cancellation, duration_ms: u32) 
     return false;
 }
 
+/// What the gateway says of a job.
+const Answer = struct { state: Tool.State, body: []const u8 };
+
 const Query = union(enum) {
-    answered: struct { state: Tool.State, body: []const u8 },
+    answered: Answer,
     unknown_job,
     /// No answer, or none that says how the job is.
     unanswered,

@@ -3751,6 +3751,15 @@ test "GenerateVideo leaves a job whose file cannot be downloaded to the Host, an
     defer output.deinit();
     var input = gateway.input(output.port());
     input.poll_interval_ms = 1;
+    const Left = struct {
+        var times: usize = 0;
+        fn note(_: *anyopaque, id: *const agent.MediaJobId, left: agent.MediaJobLeft) void {
+            std.debug.assert(std.mem.eql(u8, id.view(), "video_fixture") and left == .unanswered);
+            times += 1;
+        }
+    };
+    Left.times = 0;
+    input.output.leave_fn = Left.note;
     const id = try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input);
     try std.testing.expectEqual(@as(usize, 1), try permissionRunPrepared(h.runtime, session, id, .allow_once, true));
     try h.evidence(0, 0, "submitted");
@@ -3760,6 +3769,7 @@ test "GenerateVideo leaves a job whose file cannot be downloaded to the Host, an
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_create\""));
     try std.testing.expectEqual(@as(usize, 4), count(trace, "\"kind\":\"video_poll\""));
     try std.testing.expectEqual(@as(usize, 4), count(trace, "\"kind\":\"video_download\""));
+    try std.testing.expectEqual(@as(usize, 1), Left.times);
     try std.testing.expectEqual(@as(usize, 1), h.failures.count);
     try h.failures.expect(0, .@"host_tool.failed", .warn, .{
         .tool = "GenerateVideo",

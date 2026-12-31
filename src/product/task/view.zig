@@ -2193,7 +2193,9 @@ fn writeProcessSegments(w: *std.Io.Writer, text: TextProjection, run: *const tas
                     segment.kind_count += 1;
                 }
                 segment.tools.getPtr(kind).* += 1;
-                if (tool.state == .completed) try segment.completed.add(text, tool, kind, &files, scratch);
+                // A generation left to the Host has made no file: its count shows it.
+                const left = (kind == .generate_video or kind == .generate_audio) and agent.mediaJobLeftToHost(tool.content);
+                if (tool.state == .completed and !left) try segment.completed.add(text, tool, kind, &files, scratch);
                 if (tool.state == .failed) segment.failed += 1;
                 if (!active and tool.state == .running) segment.unfinished += 1;
                 if (active and tool.state == .running) for (run.in_flight.items, 0..) |digest, i| {
@@ -3720,6 +3722,21 @@ test "Product view process tool kinds and in-flight groups match the Renderer fi
     const stopped_tool = try std.json.Stringify.valueAlloc(allocator, fixture.value.stoppedTool, .{});
     defer allocator.free(stopped_tool);
     try std.testing.expectEqualStrings(stopped_tool, writer.buffered());
+
+    // One left to the Host generated nothing yet; a saved one did.
+    for ([_][2][]const u8{
+        .{ "{\"status\":\"submitted\",\"message\":\"\"}", "\"completed\":{}" },
+        .{ "{\"status\":\"saved\",\"path\":\"generated-videos/a.mp4\"}", "\"completed\":{\"generate_video\":1}" },
+    }) |case| {
+        var made = video;
+        made.content = @constCast(case[0]);
+        made.state = .completed;
+        made.is_error = false;
+        writer = std.Io.Writer.fixed(&storage);
+        _ = try writeProcessSegments(&writer, text.projection(), &run, false, &.{.{ .tool = &made }}, &.{}, allocator);
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), case[1]) != null);
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"tools\":{\"generate_video\":1}") != null);
+    }
 
     // A single call names the same Skill in the live step, group and record.
     var skill: ToolProjection = .{

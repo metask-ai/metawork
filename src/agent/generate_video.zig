@@ -138,7 +138,7 @@ test "a length is sent as it was asked for or not at all, and one nobody asked f
 
 test "GenerateVideo asks for the length, shape and sound of the call, and tells of the video only what the gateway said" {
     const Gateway = struct {
-        /// Added to the answer that says the job is done.
+        /// Added to the answer, which says at once that the job is done.
         said: []const u8,
         body: [256]u8 = undefined,
         body_len: usize = 0,
@@ -150,10 +150,9 @@ test "GenerateVideo asks for the length, shape and sound of the call, and tells 
                 stream.receive_fn(stream.context, "video/mp4", null, &reader);
                 return .{ .status = 200, .body = &.{} };
             }
-            if (request.method == .post) {
-                @memcpy(self.body[0..request.body.len], request.body);
-                self.body_len = request.body.len;
-            }
+            if (request.method != .post) return error.Unexpected;
+            @memcpy(self.body[0..request.body.len], request.body);
+            self.body_len = request.body.len;
             return .{ .status = 200, .body = std.fmt.bufPrint(buffer, "{{\"task_id\":\"vid_1\",\"status\":\"completed\"{s}}}", .{self.said}) catch unreachable };
         }
         fn read(_: *anyopaque, out: []u8) ?usize {
