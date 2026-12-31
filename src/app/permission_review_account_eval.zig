@@ -77,6 +77,8 @@ const Host = struct {
             .availability = history.availability,
             .error_code = history.error_code,
             .latest_day = if (history.days.len > 0) history.days[history.days.len - 1] else null,
+            // A run that crosses midnight needs the day before as well.
+            .recent_days = history.days[history.days.len -| 3..],
             .attribution = "whole-account recorded cost; concurrent usage and delayed billing may affect the delta",
         });
     }
@@ -182,10 +184,12 @@ const Host = struct {
         var backend = CompletionHttp{ .http = &engine };
         const protocol = protocol_adapter.toAgent(input.target.protocol);
         if (std.mem.eql(u8, self.init.environ_map.get("METAWORK_REVIEW_EVAL_SCHEMA_PROBE") orelse "", "1")) {
+            var budget = try evaluation.Budget.fromEnvironment(self.init.environ_map);
+            var capped = evaluation.ObservedTransport{ .inner = backend.transport(), .budget = &budget };
             return @import("permission_schema_probe").run(self.init, .{
                 .target = .{ .provider_id = input.target.provider_id, .protocol = protocol, .base_url = input.target.base_url, .model = input.target.model },
                 .credential = input.api_key,
-            }, backend.transport(), self.revision);
+            }, capped.transport(), self.revision);
         }
         var observed = evaluation.ObservedTransport{ .inner = trace.wrap(backend.transport()), .trace = &trace };
         const completion = try agent.Completion.init(self.init.gpa, observed.transport(), .{
@@ -193,7 +197,12 @@ const Host = struct {
             .credential = input.api_key,
         });
         defer completion.deinit();
-        try evaluation.runWithCompletion(self.init, .{ .completion = completion, .can_disable_reasoning = input.target.declared().can_disable_reasoning }, self.revision, protocol, input.target.model, self.repeats, &self.stop_requested, &observed);
+        const declared = input.target.declared();
+        try evaluation.runWithCompletion(self.init, .{
+            .completion = completion,
+            .can_disable_reasoning = declared.can_disable_reasoning,
+            .lowest_effort = if (declared.lowest_effort) |effort| protocol_adapter.toAgentEffort(effort) else null,
+        }, self.revision, protocol, input.target.model, self.repeats, &self.stop_requested, &observed);
     }
 
     fn stop(context: *anyopaque, runtime: *native.Runtime) !void {
@@ -218,6 +227,8 @@ pub fn run(init: std.process.Init) !void {
     const revision = init.environ_map.get("METAWORK_REVIEW_EVAL_REVISION") orelse return error.MissingEvaluationRevision;
     const repeats = try std.fmt.parseInt(usize, init.environ_map.get("METAWORK_REVIEW_EVAL_REPEATS") orelse "3", 10);
     if (model.len == 0 or repeats < 1 or repeats > 5) return error.InvalidEvaluationConfiguration;
+    // Before the login is touched: without prices and a cap nothing is sent.
+    _ = try evaluation.Budget.fromEnvironment(init.environ_map);
     try line(init, .{ .kind = "account_evaluation_stage", .stage = "starting" });
     var paths: Paths = undefined;
     try paths.init(init.io, init.gpa, init.environ_map, null);

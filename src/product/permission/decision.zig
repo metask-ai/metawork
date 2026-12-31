@@ -43,8 +43,10 @@
 //!  10. Otherwise a person (or the reviewer) decides; in full access, what
 //!      still reaches here is AgentCore's own safety ceiling (protected file
 //!      writes, or stored passwords written into files) or costlier host
-//!      tools, which stay a person's call; outside full access, a command or
-//!      MCP arguments naming a sensitive place always goes to a person.
+//!      tools, which stay a person's call; outside full access, MCP arguments
+//!      naming a sensitive place always go to a person, and so does a command
+//!      naming one only a person decides (`sensitive.personOnly`) or one that
+//!      also reaches an OS credential store.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -387,9 +389,11 @@ pub fn decide(request: Request, facts: Facts) Outcome {
     {
         return .{ .allow = .routine };
     }
-    // A person decides what a command or an MCP tool's arguments name.
+    // The reviewer reads what a command does with the place it names: using a
+    // key is not reading it. An MCP tool's arguments do not tell, so a person
+    // decides those.
     const command: Ask = if (request.command_place) |place|
-        .{ .reason = .{ .sensitive_command = place }, .reviewable = false }
+        .{ .reason = .{ .sensitive_command = place }, .reviewable = !sensitive.personOnly(place) and !request.reaches_credential_store }
     else if (request.mcp) |mcp| switch (mcp.arguments) {
         .none => .{},
         .place => |place| .{ .reason = .{ .sensitive_location = place }, .reviewable = false },
@@ -949,10 +953,16 @@ test "a command naming a place asks in approval_required, runs as routine in ful
     const grants = [_]Grant{testGrant(1, .allow, .exact_call, "Bash", "aa")};
     const deny_grants = [_]Grant{testGrant(2, .deny, .exact_call, "Bash", "aa")};
 
-    // Outside full access, a sensitive-word command goes to a person unless remembered.
+    // Outside full access, a sensitive-word command asks unless remembered, and
+    // the reviewer may decide it. The card keeps the place either way.
     const reasoned = decide(request, .{ .mode = .approval_required });
     try testing.expectEqual(sensitive.Id.aws, reasoned.ask.reason.?.sensitive_command);
-    try testing.expect(!reasoned.ask.reviewable);
+    try testing.expect(reasoned.ask.reviewable);
+    for ([_]sensitive.Id{ .os_credentials, .metawork_data }) |place| {
+        var kept = request;
+        kept.command_place = place;
+        try testing.expectEqualDeep(Outcome{ .ask = .{ .reason = .{ .sensitive_command = place }, .reviewable = false } }, decide(kept, .{ .mode = .approval_required }));
+    }
     try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(request, .{ .mode = .approval_required, .grants = &grants }));
 
     // In full access, a non-credential-store Bash command runs as routine (after remembered denials).
@@ -960,10 +970,13 @@ test "a command naming a place asks in approval_required, runs as routine in ful
     try testing.expectEqual(Outcome{ .deny = .{ .grant = 2 } }, decide(request, .{ .mode = .full_access, .grants = &deny_grants }));
 
     // A compound command that also reaches an OS credential store never auto-allows as routine.
+    // Nor does the reviewer decide it.
     request.reaches_credential_store = true;
-    const cred_ask = decide(request, .{ .mode = .full_access });
-    try testing.expectEqual(sensitive.Id.aws, cred_ask.ask.reason.?.sensitive_command);
-    try testing.expect(!cred_ask.ask.reviewable);
+    for ([_]Mode{ .full_access, .approval_required }) |mode| {
+        const cred_ask = decide(request, .{ .mode = mode });
+        try testing.expectEqual(sensitive.Id.aws, cred_ask.ask.reason.?.sensitive_command);
+        try testing.expect(!cred_ask.ask.reviewable);
+    }
     try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(request, .{ .mode = .full_access, .grants = &grants }));
     request.hard_to_undo = true;
     try testing.expect(decide(request, .{ .mode = .full_access, .grants = &grants }) == .ask);

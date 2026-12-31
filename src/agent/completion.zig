@@ -25,6 +25,8 @@ pub const TransportResponse = transport.Response;
 pub const ModelBinding = model_binding.ModelBinding;
 pub const Message = types.Message;
 pub const Request = types.Request;
+pub const Reasoning = types.Reasoning;
+pub const Effort = types.Effort;
 pub const Role = types.Role;
 pub const Part = types.Part;
 pub const Image = types.Image;
@@ -551,15 +553,15 @@ test "image requests encode the ordered parts in all four provider dialects" {
     }
 }
 
-test "Completion omits reasoning control by default and encodes disabling per protocol" {
+test "Completion states nothing of reasoning by default, and turns it off or asks for an effort in each protocol's own field" {
     const cfg = types.CodecConfig{ .credential = "fixture", .model = "m", .base_url = "https://example.test" };
     inline for (.{
-        .{ responses, "{\"model\":\"m\",", "\"instructions\":\"s\",", "\"input\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_output_tokens\":8", ",\"reasoning\":{\"effort\":\"none\"}", ",\"stream\":false,\"store\":false}" },
-        .{ openai, "{\"model\":\"m\",\"messages\":[", "{\"role\":\"system\",\"content\":\"s\"},", "{\"role\":\"user\",\"content\":\"hi\"}],\"max_completion_tokens\":8", ",\"reasoning_effort\":\"none\"", "}" },
-        .{ anthropic, "{\"model\":\"m\",", "\"system\":\"s\",", "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8", ",\"thinking\":{\"type\":\"disabled\"}", "}" },
-        .{ gemini, "{", "\"systemInstruction\":{\"parts\":[{\"text\":\"s\"}]},", "\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8", ",\"thinkingConfig\":{\"thinkingBudget\":0}", "}}" },
+        .{ responses, "{\"model\":\"m\",", "\"instructions\":\"s\",", "\"input\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_output_tokens\":8", ",\"reasoning\":{\"effort\":\"none\"}", ",\"reasoning\":{\"effort\":\"low\"}", ",\"stream\":false,\"store\":false}" },
+        .{ openai, "{\"model\":\"m\",\"messages\":[", "{\"role\":\"system\",\"content\":\"s\"},", "{\"role\":\"user\",\"content\":\"hi\"}],\"max_completion_tokens\":8", ",\"reasoning_effort\":\"none\"", ",\"reasoning_effort\":\"low\"", "}" },
+        .{ anthropic, "{\"model\":\"m\",", "\"system\":\"s\",", "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8", ",\"thinking\":{\"type\":\"disabled\"}", ",\"output_config\":{\"effort\":\"low\"},\"thinking\":{\"type\":\"adaptive\"}", "}" },
+        .{ gemini, "{", "\"systemInstruction\":{\"parts\":[{\"text\":\"s\"}]},", "\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8", ",\"thinkingConfig\":{\"thinkingBudget\":0}", ",\"thinkingConfig\":{\"thinkingLevel\":\"LOW\"}", "}}" },
     }) |fixture| {
-        const encoder, const prefix, const system_field, const messages, const disabled_field, const suffix = fixture;
+        const encoder, const prefix, const system_field, const messages, const disabled_field, const effort_field, const suffix = fixture;
         inline for (.{ false, true }) |with_system| {
             const body = prefix ++ (if (with_system) system_field else "") ++ messages;
             var request: Request = .{ .system = if (with_system) "s" else "", .messages = &.{.{ .role = .user, .text = "hi" }}, .max_output_tokens = 8, .connect_timeout_ms = 1000, .idle_timeout_ms = 1000 };
@@ -567,10 +569,15 @@ test "Completion omits reasoning control by default and encodes disabling per pr
             defer original.deinit();
             try std.testing.expectEqualStrings(body ++ suffix, original.body);
 
-            request.disable_reasoning = true;
+            request.reasoning = .off;
             var disabled = try encoder.encode(std.testing.allocator, cfg, request);
             defer disabled.deinit();
             try std.testing.expectEqualStrings(body ++ disabled_field ++ suffix, disabled.body);
+
+            request.reasoning = .{ .effort = .low };
+            var least = try encoder.encode(std.testing.allocator, cfg, request);
+            defer least.deinit();
+            try std.testing.expectEqualStrings(body ++ effort_field ++ suffix, least.body);
         }
     }
 }

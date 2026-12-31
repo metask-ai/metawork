@@ -31,11 +31,16 @@ pub fn encode(
         };
         index += 1;
     }
+    const reasoning_effort: ?[]const u8 = switch (request.reasoning) {
+        .unstated => null,
+        .off => "none",
+        .effort => |effort| @tagName(effort),
+    };
     const body = std.json.Stringify.valueAlloc(allocator, .{
         .model = config.model,
         .messages = messages,
         .max_completion_tokens = request.max_output_tokens,
-        .reasoning_effort = if (request.disable_reasoning) @as(?[]const u8, "none") else null,
+        .reasoning_effort = reasoning_effort,
     }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
     var encoded = try codec.EncodedRequest.init(allocator, config.base_url, body);
     errdefer encoded.deinit();

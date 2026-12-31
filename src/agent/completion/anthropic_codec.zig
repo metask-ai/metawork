@@ -24,13 +24,25 @@ pub fn encode(
             .content = .{ .text = message.text, .parts = message.parts },
         };
     }
-    const Thinking = struct { type: []const u8 = "disabled" };
+    const Thinking = struct { type: []const u8 };
+    const OutputConfig = struct { effort: []const u8 };
+    // An effort is both fields, as AgentCore's Metask route sends it.
+    const thinking: ?Thinking = switch (request.reasoning) {
+        .unstated => null,
+        .off => .{ .type = "disabled" },
+        .effort => .{ .type = "adaptive" },
+    };
+    const output_config: ?OutputConfig = switch (request.reasoning) {
+        .unstated, .off => null,
+        .effort => |effort| .{ .effort = @tagName(effort) },
+    };
     const body = std.json.Stringify.valueAlloc(allocator, .{
         .model = config.model,
         .system = if (request.system.len != 0) request.system else @as(?[]const u8, null),
         .messages = messages,
         .max_tokens = request.max_output_tokens,
-        .thinking = if (request.disable_reasoning) @as(?Thinking, .{}) else null,
+        .output_config = output_config,
+        .thinking = thinking,
     }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
     var encoded = try codec.EncodedRequest.init(allocator, config.base_url, body);
     errdefer encoded.deinit();

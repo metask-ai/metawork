@@ -19,10 +19,12 @@ const Usage = completion.Usage;
 pub const Route = struct {
     completion: *completion.Completion,
     /// The route's own statement that this model can answer without
-    /// reasoning. When it can, every auxiliary call turns reasoning off: each
-    /// asks for a short, direct answer. When it cannot, the request carries no
-    /// reasoning control and the model keeps its default.
+    /// reasoning.
     can_disable_reasoning: bool,
+    /// The lowest effort the route states the model can be asked for; null
+    /// when it states none to choose from. It matters only to a question that
+    /// asks to be reasoned about (`Request.reasoning`).
+    lowest_effort: ?completion.Effort = null,
     /// Masking applied to the reply before it leaves the call.
     redaction: ?Redaction = null,
 };
@@ -37,11 +39,23 @@ pub const Redaction = struct {
     pub const Masked = struct { len: usize, redacted: bool };
 };
 
+/// How much the model reasons before it answers.
+pub const Reasoning = enum {
+    /// Not at all where the route can turn it off: a short, direct answer.
+    /// Where it cannot, the request says nothing and the model keeps its
+    /// default.
+    off,
+    /// With the route's lowest effort, neither less nor the model's default.
+    /// Where the route states no effort, as `off`.
+    lowest,
+};
+
 /// The question and its budget. Every caller states its own budget: none is
 /// inherited from the Run or from another caller.
 pub const Request = struct {
     system: []const u8 = "",
     messages: []const completion.Message,
+    reasoning: Reasoning = .off,
     max_output_tokens: u64,
     /// DNS, TCP and TLS.
     connect_timeout_ms: u32,
@@ -146,6 +160,11 @@ pub const Outcome = union(enum) {
     }
 };
 
+fn asked(route: Route, reasoning: Reasoning) completion.Reasoning {
+    if (reasoning == .lowest) if (route.lowest_effort) |effort| return .{ .effort = effort };
+    return if (route.can_disable_reasoning) .off else .unstated;
+}
+
 /// Makes one call. It returns once the Completion and the watchdog are both
 /// quiescent, so the route and the cancellation may go as soon as it does.
 /// Each call takes a fresh cancellation token; whoever holds it may cancel
@@ -163,7 +182,7 @@ pub fn call(route: Route, request: Request, cancellation: *Cancellation, deadlin
         .system = request.system,
         .messages = request.messages,
         .max_output_tokens = request.max_output_tokens,
-        .disable_reasoning = route.can_disable_reasoning,
+        .reasoning = asked(route, request.reasoning),
         .connect_timeout_ms = request.connect_timeout_ms,
         .idle_timeout_ms = request.idle_timeout_ms,
     }, cancellation);
@@ -434,6 +453,42 @@ test "a route that declares it can turn reasoning off sends the protocol's own c
         _ = owner.complete(.{ .system = test_request.system, .messages = test_request.messages, .max_output_tokens = test_request.max_output_tokens, .connect_timeout_ms = test_request.connect_timeout_ms, .idle_timeout_ms = test_request.idle_timeout_ms }, &cancellation);
         try testing.expectEqualStrings(direct.sent(), plain);
     }
+}
+
+test "only a question that asks to be reasoned about is sent with the route's lowest effort, and is sent as any other where the route states none" {
+    for ([_]struct { protocol: completion.Protocol, effort: []const u8, disabled: []const u8 }{
+        .{ .protocol = .openai_responses, .effort = ",\"reasoning\":{\"effort\":\"low\"}", .disabled = ",\"reasoning\":{\"effort\":\"none\"}" },
+        .{ .protocol = .openai_chat_completions, .effort = ",\"reasoning_effort\":\"low\"", .disabled = ",\"reasoning_effort\":\"none\"" },
+        .{ .protocol = .anthropic_messages, .effort = ",\"output_config\":{\"effort\":\"low\"},\"thinking\":{\"type\":\"adaptive\"}", .disabled = ",\"thinking\":{\"type\":\"disabled\"}" },
+        .{ .protocol = .gemini_native, .effort = ",\"thinkingConfig\":{\"thinkingLevel\":\"LOW\"}", .disabled = ",\"thinkingConfig\":{\"thinkingBudget\":0}" },
+    }) |case| for ([_]struct { reasoning: Reasoning, lowest: ?completion.Effort, can_disable: bool, field: enum { effort, disabled, none } }{
+        .{ .reasoning = .lowest, .lowest = .low, .can_disable = true, .field = .effort },
+        .{ .reasoning = .lowest, .lowest = .low, .can_disable = false, .field = .effort },
+        .{ .reasoning = .lowest, .lowest = null, .can_disable = true, .field = .disabled },
+        .{ .reasoning = .lowest, .lowest = null, .can_disable = false, .field = .none },
+        .{ .reasoning = .off, .lowest = .low, .can_disable = true, .field = .disabled },
+        .{ .reasoning = .off, .lowest = .low, .can_disable = false, .field = .none },
+    }) |asks| {
+        var plain: FakeTransport = .{ .failure = error.ConnectFailed };
+        var fake: FakeTransport = .{ .failure = error.ConnectFailed };
+        for ([_]*FakeTransport{ &plain, &fake }, 0..) |transport, index| {
+            const owner = try transport.owner(case.protocol);
+            defer owner.deinit();
+            var cancellation = owner.newCancellation();
+            var request = test_request;
+            if (index == 1) request.reasoning = asks.reasoning;
+            const route: Route = if (index == 0) .{ .completion = owner, .can_disable_reasoning = false } else .{ .completion = owner, .can_disable_reasoning = asks.can_disable, .lowest_effort = asks.lowest };
+            _ = call(route, request, &cancellation, null);
+        }
+        const field = switch (asks.field) {
+            .effort => case.effort,
+            .disabled => case.disabled,
+            .none => "",
+        };
+        const at = std.mem.indexOf(u8, fake.sent(), field) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(plain.sent()[0..at], fake.sent()[0..at]);
+        try testing.expectEqualStrings(plain.sent()[at..], fake.sent()[at + field.len ..]);
+    };
 }
 
 test "a reply comes back with its usage and how the model stopped" {

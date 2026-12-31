@@ -66,14 +66,14 @@ Responses Completion 固定 `stream: false`、`store: false`，仅返回最终�
 - 解码最终文本、usage 和 stop reason；
 - tool/function call、未知 terminal reason 或非文本结果 fail closed。
 
-Completion 默认省略思考控制字段。调用方显式请求关闭思考时，codec 使用该协议的标准字段。
+Completion 默认省略思考控制字段。调用方显式请求关闭思考，或指定思考档位时，codec 使用该协议的标准字段。档位的写法和 AgentCore 在 Metask 路由上发的一致；Metask 目录不使用 Gemini 协议。
 
-| Protocol | 输出预算字段 | 显式关闭思考 |
-| --- | --- | --- |
-| `openai_responses` | `max_output_tokens` | `reasoning.effort = "none"` |
-| `openai_chat_completions` | `max_completion_tokens` | `reasoning_effort = "none"` |
-| `anthropic_messages` | `max_tokens` | `thinking.type = "disabled"` |
-| `gemini_native` | `generationConfig.maxOutputTokens` | `generationConfig.thinkingConfig.thinkingBudget = 0` |
+| Protocol | 输出预算字段 | 显式关闭思考 | 指定思考档位 |
+| --- | --- | --- | --- |
+| `openai_responses` | `max_output_tokens` | `reasoning.effort = "none"` | `reasoning.effort` |
+| `openai_chat_completions` | `max_completion_tokens` | `reasoning_effort = "none"` | `reasoning_effort` |
+| `anthropic_messages` | `max_tokens` | `thinking.type = "disabled"` | `output_config.effort`，同时 `thinking.type = "adaptive"` |
+| `gemini_native` | `generationConfig.maxOutputTokens` | `generationConfig.thinkingConfig.thinkingBudget = 0` | `generationConfig.thinkingConfig.thinkingLevel` |
 
 Completion 不为某个 codec 私设默认预算；每个消费者显式提供自己的有界预算，不从 Provider 或主 Agent 请求继承预算。
 
@@ -148,7 +148,9 @@ Transport 的取消、响应缓冲超限和 host allocation failure 分别投影
 辅助调用是主任务之外单独问模型的一个小问题：自动评审的建议、首个 Run 的自动标题和 `ViewImage` 的看图描述。`src/agent/completion/auxiliary.zig` 只负责怎么调，三处共用：
 
 - 路由由调用方给出：调用方交来已绑定模型与凭据的 Completion，以及路由对该模型的能力声明。这里不选模型，也不回退到其他路由。
-- 路由声明模型可以关闭思考时一律关闭，请求使用上表中该协议的字段；没有声明时请求不带思考控制字段，与直接调用 Completion 相同。能否关闭只看 Models 的 `can_disable_reasoning`：Metask 目录中 `capabilities.reasoning.disable.supported` 为 `true` 且 `status` 不是 `unknown`；自定义服务商不声明，沿用模型默认行为。
+- 要不要思考由提问的一方说明，默认不要。自动标题和 `ViewImage` 不要：路由声明模型可以关闭思考时一律关闭，请求使用上表中该协议的字段；没有声明时请求不带思考控制字段，与直接调用 Completion 相同。
+- 自动评审要思考，固定用路由声明的最低档，不用模型的默认档，也不跟随用户给任务选的档位；路由没有声明可选档位时，和上一条一样处理。档位取自 Metask 目录里该模型提供给用户选择的那些；自定义服务商不声明。
+- 能否关闭只看 Models 的 `can_disable_reasoning`：Metask 目录中 `capabilities.reasoning.disable.supported` 为 `true` 且 `status` 不是 `unknown`；自定义服务商不声明，沿用模型默认行为。
 - 每次调用使用独立取消 token，持有者可以从其他线程取消。调用方给出整次调用的期限（awake 时钟）时，看门狗线程等到调用结束或期限到达，不轮询，到期即请求取消。调用返回前 Completion 与看门狗都已静止。没有期限的调用由空闲超时和取消约束。
 - 失败分为调用方取消（`cancelled`）、到期（`timeout`）、看门狗无法运行（`watchdog_unavailable`）和 Completion 自身的 typed failure。取消或到期之后才到达的回复不交给调用方。回复带停止原因：完整、到达输出上限、被停止序列/拒答/内容过滤截断；是否接纳由调用方决定。
 - 有回复就有用量，包括回复到达后才到期或被取消的那次；没有回复的失败没有用量。
@@ -179,7 +181,7 @@ MetaWork 产品代码不调用或 re-export AgentCore Completion API，也不保
 - 连接预算的零值与超限在 Transport 前拒绝；
 - Transport cancellation、response limit、allocation failure 与 unknown failure 保持各自的 typed 结果；
 - Provider Probe、自动标题与 permission 审核器使用各自对应的冻结模型执行绑定；
-- 辅助调用在路由声明可关闭思考时四种协议都发送关闭字段，不能关闭时请求体与直接调用 Completion 逐字节相同；期限到达取消阻塞的调用并等 transport 返回，调用方取消同样收口，取消或到期之后才到的回复不交出；去密钥钩子在回复离开前生效；job 池满时拒绝启动，回收、取消与 shutdown 都先 join 线程；
+- 辅助调用在路由声明可关闭思考时四种协议都发送关闭字段，不能关闭时请求体与直接调用 Completion 逐字节相同；只有要求思考的调用发送路由的最低档，路由没有声明档位时与其他调用相同；期限到达取消阻塞的调用并等 transport 返回，调用方取消同样收口，取消或到期之后才到的回复不交出；去密钥钩子在回复离开前生效；job 池满时拒绝启动，回收、取消与 shutdown 都先 join 线程；
 - architecture guard 证明 Completion/Protocol 不导入 AgentCore SDK；
 - lifecycle 与 shutdown 验证。
 

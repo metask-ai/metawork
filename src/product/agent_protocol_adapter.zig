@@ -17,6 +17,17 @@ pub fn toAgent(protocol: models_contract.Protocol) agent.Protocol {
     };
 }
 
+pub fn toAgentEffort(effort: models_contract.ReasoningEffort) agent.CompletionEffort {
+    return switch (effort) {
+        .minimal => .minimal,
+        .low => .low,
+        .medium => .medium,
+        .high => .high,
+        .xhigh => .xhigh,
+        .max => .max,
+    };
+}
+
 test "every admitted Product protocol maps to an explicit Agent codec" {
     try std.testing.expectEqual(
         agent.Protocol.openai_responses,
@@ -34,4 +45,10 @@ test "every admitted Product protocol maps to an explicit Agent codec" {
         agent.Protocol.gemini_native,
         toAgent(.gemini_native),
     );
+}
+
+test "every Product effort maps to the Agent's of the same rank" {
+    try std.testing.expectEqual(std.enums.values(models_contract.ReasoningEffort).len, std.enums.values(agent.CompletionEffort).len);
+    for (std.enums.values(models_contract.ReasoningEffort), std.enums.values(agent.CompletionEffort)) |effort, expected|
+        try std.testing.expectEqual(expected, toAgentEffort(effort));
 }

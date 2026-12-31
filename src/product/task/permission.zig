@@ -886,7 +886,7 @@ pub fn endWithoutAnswer(
 }
 
 pub fn latestReviewContext(run: *const task_state.RunRecord) []const u8 {
-    if (run.commentary_count == 0) return "No closed Agent commentary is available; prior Tool output is omitted.";
+    if (run.commentary_count == 0) return permission_review.review_no_commentary;
     const end: usize = @intCast(run.commentary_ends[run.commentary_count - 1]);
     const start: usize = if (run.commentary_count < 2) 0 else @intCast(run.commentary_ends[run.commentary_count - 2]);
     return run.assistant.list.items[start..end];
@@ -1555,11 +1555,14 @@ fn bashCommandFacts(allocator: std.mem.Allocator, arguments_json: []const u8, sh
         .string => |value| value,
         else => return .{},
     };
+    const sensitive = permission_decision.sensitive;
+    const named = if (sensitive.currentPlatform()) |platform| sensitive.commandPlace(platform, command) else null;
     const place = place: {
-        if (permission_decision.sensitive.currentPlatform()) |platform|
-            if (permission_decision.sensitive.commandPlace(platform, command)) |named| break :place named;
-        for (shared_sessions) |directory| if (agent.permission_facts.namesSharedSessions(command, directory)) break :place .metawork_data;
-        break :place null;
+        // Naming another place as well does not take it to the reviewer.
+        if (named == null or !sensitive.personOnly(named.?)) for (shared_sessions) |directory| {
+            if (agent.permission_facts.namesSharedSessions(command, directory)) break :place .metawork_data;
+        };
+        break :place named;
     };
     const reaches = try permission_decision.credential_store.mentions(allocator, command);
     return .{

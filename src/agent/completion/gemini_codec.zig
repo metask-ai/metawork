@@ -17,7 +17,7 @@ const WireSystemInstruction = struct {
 
 const WireGenerationConfig = struct {
     maxOutputTokens: u64,
-    thinkingConfig: ?struct { thinkingBudget: u32 = 0 } = null,
+    thinkingConfig: ?struct { thinkingBudget: ?u32 = null, thinkingLevel: ?[]const u8 = null } = null,
 };
 
 pub fn encode(
@@ -43,7 +43,11 @@ pub fn encode(
         .contents = contents,
         .generationConfig = WireGenerationConfig{
             .maxOutputTokens = request.max_output_tokens,
-            .thinkingConfig = if (request.disable_reasoning) .{} else null,
+            .thinkingConfig = switch (request.reasoning) {
+                .unstated => null,
+                .off => .{ .thinkingBudget = 0 },
+                .effort => |effort| .{ .thinkingLevel = thinkingLevel(effort) },
+            },
         },
     }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
     const encoded_model = try encodePathSegment(allocator, config.model);
@@ -61,6 +65,16 @@ pub fn encode(
     try encoded.addHeader("accept", "application/json", false);
     try encoded.addHeader("x-goog-api-key", config.credential, true);
     return encoded;
+}
+
+/// Gemini 3 has three levels every model takes; an effort beyond them goes to
+/// the nearest, as AgentCore sends it.
+fn thinkingLevel(effort: types.Effort) []const u8 {
+    return switch (effort) {
+        .minimal, .low => "LOW",
+        .medium => "MEDIUM",
+        .high, .xhigh, .max => "HIGH",
+    };
 }
 
 pub fn decode(
