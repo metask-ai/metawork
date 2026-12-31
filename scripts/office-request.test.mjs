@@ -99,9 +99,8 @@ const notInstalled = {
 };
 const request = {
   runId: "7",
+  requestId: "2",
   canDecline: true,
-  canContinue: false,
-  continueBlocker: null,
 };
 
 /** The card left mounted across generations, as a keyless parent would. */
@@ -196,13 +195,8 @@ test("the card shows the snapshot's facts and offers only what the Host publishe
   // Mounting asks the Host nothing; the card is the snapshot's.
   assert.deepEqual(sent, []);
 
-  // Ready: only Continue, never "Don't download now".
-  rerender({
-    component: { ...notInstalled, phase: "ready", actions: [] },
-    request: { ...request, canDecline: false, canContinue: true },
-  });
-  assert.deepEqual(buttons(), ["Continue"]);
-  // Failed: a retry and why, nothing to decline.
+  assert.match(card().textContent, /goes on by itself once it is installed\./);
+  // Failed: a retry and why, or without it.
   rerender({
     component: {
       ...notInstalled,
@@ -210,9 +204,8 @@ test("the card shows the snapshot's facts and offers only what the Host publishe
       reason: "network",
       actions: ["install"],
     },
-    request: { ...request, canDecline: false },
   });
-  assert.deepEqual(buttons(), ["Retry"]);
+  assert.deepEqual(buttons(), ["Retry", "Don't download now"]);
   assert.match(card().textContent, /The network could not be reached\./);
   // Damaged: repair and why.
   rerender({
@@ -222,9 +215,8 @@ test("the card shows the snapshot's facts and offers only what the Host publishe
       reason: "checksum",
       actions: ["repair"],
     },
-    request: { ...request, canDecline: false },
   });
-  assert.deepEqual(buttons(), ["Repair"]);
+  assert.deepEqual(buttons(), ["Repair", "Don't download now"]);
   assert.match(card().textContent, /needs repair\.A downloaded file did not/);
   assert.deepEqual(sent, []);
 });
@@ -272,7 +264,7 @@ test("downloading shows progress as a progress bar, and only the phase is announ
       cancelledStage: "installing",
       actions: ["install"],
     },
-    request: { ...request, canDecline: false },
+    request,
   });
   assert.match(card().textContent, /The installation was cancelled\./);
   rerender({
@@ -304,10 +296,10 @@ test("the card speaks the interface language", async (ctx) => {
       cancelledStage: "downloading",
       actions: ["install"],
     },
-    request: { ...request, canDecline: false },
+    request,
   });
   assert.match(zhCard().textContent, /已取消下载。/);
-  assert.deepEqual(buttons(), ["重试"]);
+  assert.deepEqual(buttons(), ["重试", "暂不下载"]);
 });
 
 test("a disabled card offers nothing to click", async (ctx) => {
@@ -316,7 +308,7 @@ test("a disabled card offers nothing to click", async (ctx) => {
   assert.ok(button("Don't download now").disabled);
 });
 
-test("the card shows only under the Run that raised the request", async (ctx) => {
+test("the card shows only under the Run that waits", async (ctx) => {
   const { rerender } = await renderCard(ctx, { runId: "6" });
   assert.ok(card() === null);
   rerender({ runId: "7" });
@@ -333,7 +325,7 @@ test("a download is sent once for the revision shown, and the card waits for the
     download.click();
     download.click();
   });
-  assert.deepEqual(sent, [["3", "7", 3, "install", null]]);
+  assert.deepEqual(sent, [["3", "7", "2", 3, "install"]]);
   await waitFor(() => assert.equal(refreshes.length, 1));
   assert.ok(button("Download").disabled);
   await act(async () => refreshes[0].resolve());
@@ -341,76 +333,23 @@ test("a download is sent once for the revision shown, and the card waits for the
   assert.ok(screen.queryByRole("alert") === null);
 });
 
-test("continuing sends the sentence of the interface language, or shows why it cannot", async (ctx) => {
-  const ready = { ...notInstalled, phase: "ready", actions: [] };
-  const continuing = { ...request, canDecline: false, canContinue: true };
-  for (const [locale, label, text] of [
-    [
-      "en-US",
-      "Continue",
-      "I approved the Office component download. Continue the Office task.",
-    ],
-    ["zh-CN", "继续", "我已同意下载 Office 组件，请继续完成 Office 任务。"],
-  ]) {
-    const { refreshes, sent } = await renderCard(
-      ctx,
-      { component: ready, request: continuing },
-      { locale },
-    );
-    fireEvent.click(button(label));
-    fireEvent.click(button(label));
-    assert.deepEqual(sent, [["3", "7", 3, "continue", text]]);
-    await waitFor(() => assert.equal(refreshes.length, 1));
-    await act(async () => refreshes[0].resolve());
-    cleanup();
-  }
-  // The Host says the Task would refuse the message, in the Composer's words.
-  await renderCard(ctx, {
-    component: ready,
-    request: {
-      ...continuing,
-      canContinue: false,
-      continueBlocker: "workspace_unavailable",
-    },
-  });
-  assert.ok(button("Continue") === null);
-  assert.match(
-    card().textContent,
-    new RegExp(translate("en-US", "mutation.reason.workspace_unavailable")),
+test("a card for a new request has nothing of the earlier one in flight, and answers for itself", async (ctx) => {
+  const reply = deferred();
+  const { rerender, sent } = await renderCard(
+    ctx,
+    {},
+    { reply: () => reply.promise },
   );
-});
-
-test("Continue waits on the card while the conversation takes no message, and goes once it does", async (ctx) => {
-  const ready = { ...notInstalled, phase: "ready", actions: [] };
-  const free = { ...request, canDecline: false, canContinue: true };
-  const held = {
-    ...free,
-    canContinue: false,
-    continueBlocker: "shared_conversation_unavailable",
-  };
-  const { rerender, sent } = await renderCard(ctx, {
-    component: ready,
-    request: held,
-  });
-  const why = translate("en-US", "office.request.conversation_held");
-  assert.deepEqual(buttons(), ["Continue"]);
-  assert.equal(button("Continue").disabled, true);
-  assert.ok(card().textContent.includes(why));
-  // Not what is said of a message that came back.
-  assert.ok(
-    !card().textContent.includes(
-      translate("en-US", "mutation.reason.shared_conversation_unavailable"),
-    ),
-  );
-  fireEvent.click(button("Continue"));
-  assert.deepEqual(sent, []);
-
-  rerender({ request: free });
-  assert.ok(!card().textContent.includes(why));
-  assert.equal(button("Continue").disabled, false);
-  fireEvent.click(button("Continue"));
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0][3], "continue");
+  fireEvent.click(button("Don't download now"));
+  assert.ok(button("Download").disabled);
+  // The Run went on and asked again.
+  rerender({ request: { ...request, requestId: "3" } });
+  assert.ok(!button("Download").disabled);
+  fireEvent.click(button("Download"));
+  assert.deepEqual(sent, [
+    ["3", "7", "2", 3, "decline"],
+    ["3", "7", "3", 3, "install"],
+  ]);
 });
 
 test("an answer the Host does not take says so, and a failed one too", async (ctx) => {
@@ -499,13 +438,8 @@ test("the snapshot decoder holds the component's facts and the card to the Task'
   assert.equal(decodeAppSnapshot(wire(null)).taskPage.officeRequest, null);
   for (const broken of [
     { ...request, runId: String(BigInt(latest) + 1n) },
-    {
-      ...request,
-      runId: latest,
-      canContinue: true,
-      continueBlocker: "task_busy",
-    },
-    { ...request, runId: latest, continueBlocker: "not_a_reason" },
+    { ...request, runId: latest, requestId: "0" },
+    { ...request, runId: latest, canContinue: true },
   ])
     assert.throws(() => decodeAppSnapshot(wire(broken)));
 });
@@ -574,34 +508,23 @@ test("the client sends the payload the Host's dispatcher test decodes", async ()
     sent.push([command, JSON.stringify(payload)]);
     return { accepted: false };
   });
-  assert.deepEqual(await requests.answerRequest("3", "7", 1, "install", null), {
+  assert.deepEqual(await requests.answerRequest("3", "7", "2", 1, "install"), {
     accepted: false,
   });
-  await requests.answerRequest(
-    "3",
-    "7",
-    1,
-    "continue",
-    "I approved the Office component download. Continue the Office task.",
-  );
-  // The same literals src/bridge/dispatcher.zig's Office test dispatches.
+  // The same literal src/bridge/dispatcher.zig's Office test dispatches.
   assert.deepEqual(sent, [
     [
       "metawork.office.answerRequest",
-      '{"taskId":"3","runId":"7","revision":1,"action":"install","text":null}',
-    ],
-    [
-      "metawork.office.answerRequest",
-      '{"taskId":"3","runId":"7","revision":1,"action":"continue","text":"I approved the Office component download. Continue the Office task."}',
+      '{"taskId":"3","runId":"7","requestId":"2","revision":1,"action":"install"}',
     ],
   ]);
   await assert.rejects(() =>
     new OfficeRequests(async () => ({ accepted: "yes" })).answerRequest(
       "3",
       "7",
+      "2",
       1,
       "install",
-      null,
     ),
   );
 });

@@ -1846,16 +1846,6 @@ fn performCallback(
             defer if (result == .page) allocator.free(result.page);
             return encodeAnswer(generation, method, result);
         },
-        .python_runtime => {
-            const loan = EffectsLoan.take(generation, handle, request.run_id) orelse
-                return encodeAnswer(generation, method, null);
-            defer loan.giveBack();
-            const input = loan.effects.office orelse return encodeAnswer(generation, method, null);
-            const load = input.python_runtime_fn orelse return encodeAnswer(generation, method, null);
-            var arena = std.heap.ArenaAllocator.init(allocator);
-            defer arena.deinit();
-            return encodeAnswer(generation, method, load(input.context, arena.allocator(), request.run_id));
-        },
         .vision_read, .image_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
@@ -3406,9 +3396,17 @@ fn sessionFailUiRequestIdentityContract(context: ?*anyopaque, run_id: u64) Error
     return sessionCall(remoteOf(context), .fail_ui_request_identity_contract, Error, .{ .run_id = run_id });
 }
 
-fn sessionPendingUiObservation(context: ?*anyopaque) ?port.SessionPort.PendingUiObservation {
+fn sessionAnswerPythonRuntime(context: ?*anyopaque, run_id: u64, request_id: u64, outcome: contract.load_python_runtime.Outcome) Allocating!void {
+    return sessionCall(remoteOf(context), .answer_python_runtime, Allocating, .{
+        .run_id = run_id,
+        .request_id = request_id,
+        .outcome = outcome,
+    });
+}
+
+fn sessionPendingObservation(context: ?*anyopaque) port.SessionPort.PendingObservation {
     const remote = remoteOf(context);
-    var reply = call(remote.generation, .pending_ui_observation, remote.handle, .{}) orelse return null;
+    var reply = call(remote.generation, .pending_observation, remote.handle, .{}) orelse return .{};
     defer reply.deinit();
     return reply.answer.ok;
 }
@@ -3505,7 +3503,8 @@ const session_vtable: port.SessionPort.VTable = .{
     .answer_scheduled_tasks = sessionAnswerScheduledTasks,
     .answer_memory = sessionAnswerMemory,
     .fail_ui_request_identity_contract = sessionFailUiRequestIdentityContract,
-    .pending_ui_observation = sessionPendingUiObservation,
+    .answer_python_runtime = sessionAnswerPythonRuntime,
+    .pending_observation = sessionPendingObservation,
     .copy_pending_ui_request = sessionCopyPendingUiRequest,
     .answer_handoff = sessionAnswerHandoff,
     .export_checkpoint = sessionExportCheckpoint,

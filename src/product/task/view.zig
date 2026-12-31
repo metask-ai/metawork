@@ -1630,7 +1630,8 @@ pub fn writeRun(
     writer.writeByte(']') catch return error.SnapshotTooLarge;
     try writeRunOutput(writer, text_projection, run);
     writer.writeAll(",\"activity\":") catch return error.SnapshotTooLarge;
-    try writeRunActivity(writer, projection.activity);
+    const asks = run.id == task.runtime.active_run_id and task_policy.officeWaitingOnUser(task);
+    try writeRunActivity(writer, if (asks) .waiting_user else projection.activity);
     writer.writeAll(",\"terminal\":") catch return error.SnapshotTooLarge;
     if (terminal) |value| {
         try writeTerminal(writer, text_projection, run, value);

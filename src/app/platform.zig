@@ -507,6 +507,11 @@ pub const Adapter = struct {
         return self.requestRequiredWake();
     }
 
+    /// The Office installer's thread: a Run may wait for what it reports.
+    pub fn wakeForComponent(context: ?*anyopaque) anyerror!void {
+        if (!notifyAgentEvents(context)) return error.WakeFailed;
+    }
+
     /// A local web site's own threads: a wake they lose at exit tells nobody
     /// anything any more.
     pub fn notifySites(context: *anyopaque) void {

@@ -72,11 +72,14 @@ const server = createServer(async (request, response) => {
             .map((part) => part.text)
             .join("\n")
         : last.content;
-      trace({
-        kind: "turn",
-        text,
-        tools: payload.tools.map((tool) => tool.name),
-      });
+      // What LoadPythonRuntime answered before the user's words came in.
+      const told = payload.messages
+        .flatMap((message) =>
+          Array.isArray(message.content) ? message.content : [],
+        )
+        .filter((part) => part.type === "tool_result")
+        .map((part) => JSON.stringify(part.content));
+      trace({ kind: "turn", text, told });
       return response.end(toolCall());
     }
     const result = results.at(-1);

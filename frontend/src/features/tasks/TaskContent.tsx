@@ -2400,7 +2400,10 @@ export function TaskContent({
                   })
                 }
                 reviewingPermission={
-                  isCurrent && task.permissionReviewState === "reviewing"
+                  // Something else may wait on the user beside the review.
+                  isCurrent &&
+                  task.permissionReviewState === "reviewing" &&
+                  task.signal !== "attention"
                 }
                 snapshotReceivedAt={
                   runPlan.presentation.active ? snapshotReceivedAt : null

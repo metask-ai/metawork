@@ -3110,17 +3110,16 @@ export type OfficeComponentView = {
   actions: OfficeComponentAction[];
 };
 /**
- * A Task's Office request, `taskPage.officeRequest`: its card's Run and what
- * it allows. `continueBlocker` is why the Task would refuse the continuation
- * as a message now, in the Composer's reasons.
+ * The call a Task's Run waits with, `taskPage.officeRequest`: whose card it
+ * is and whether the user may do without the download now. A Run that asks
+ * again asks under a new `requestId`.
  */
 export type OfficeRequestView = {
   runId: string;
+  requestId: string;
   canDecline: boolean;
-  canContinue: boolean;
-  continueBlocker: SendInputReason | null;
 };
-export type OfficeAnswerAction = OfficeComponentAction | "decline" | "continue";
+export type OfficeAnswerAction = OfficeComponentAction | "decline";
 export type OfficeAnswerResult = { accepted: boolean };
 export const mcpInstallationPhases = [
   "preparing",

@@ -19,6 +19,7 @@ const commit_headroom = @import("metawork_commit_headroom");
 const agent_link = @import("metawork_agent_link");
 const lifecycle = @import("lifecycle_fixture");
 const fault = @import("app_fault");
+const product_office_component = @import("metawork_product_office_component");
 
 const agent = lifecycle.lifecycle;
 const product_control = lifecycle.product_control;
@@ -786,6 +787,20 @@ fn waitSnapshot(control: *product_control.Runtime, owner: *execution_client.Owne
     return error.SnapshotNeverMatched;
 }
 
+/// The same of the page a Task's view shows.
+fn waitPage(control: *product_control.Runtime, owner: *execution_client.Owner, task_id: u64, needle: []const u8) !void {
+    const output = try allocator.alloc(u8, 256 * 1024);
+    defer allocator.free(output);
+    var waited: u64 = 0;
+    while (waited < wait_limit_ms) : (waited += wait_tick_ms) {
+        try turn(control, owner);
+        if (std.mem.indexOf(u8, try control.writeViewFixture(output, .{ .task_id = task_id }), needle) != null) return;
+        try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+    }
+    std.debug.print("never saw {s}\n", .{needle});
+    return error.PageNeverMatched;
+}
+
 fn waitDetached(control: *product_control.Runtime, owner: *execution_client.Owner, task_id: u64) !void {
     var waited: u64 = 0;
     while (waited < wait_limit_ms) : (waited += wait_tick_ms) {
@@ -916,6 +931,82 @@ test "an inserted message ends requests waiting in the execution process, the on
     try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
     for (task.durable.ui_history[0..2]) |record| try std.testing.expectEqual(.skipped_for_input, record.?.state);
     try std.testing.expect(session.pendingUiObservation() == null);
+}
+
+/// Application's side of the Office component, whose install does nothing by
+/// itself: the test reports how it went.
+const OfficeJobs = struct {
+    var context: u8 = 0;
+    fn run(_: *anyopaque, _: product_office_component.Command) void {}
+    fn interpreter(_: *anyopaque, _: product_office_component.Generation, buffer: []u8) ?[]const u8 {
+        return std.fmt.bufPrint(buffer, "/managed/python", .{}) catch unreachable;
+    }
+    fn port() product_office_component.Jobs {
+        return .{ .context = &context, .run_fn = run, .interpreter_fn = interpreter };
+    }
+    fn unusedOpen(_: std.Io, _: []const u8, _: []const u8) anyerror!std.Io.File {
+        return error.AccessDenied;
+    }
+    fn unusedRead(_: std.Io, _: std.mem.Allocator, _: std.Io.File, _: agent.read_office.Arguments, _: [32]u8, _: *const std.atomic.Value(bool)) agent.read_office.Outcome {
+        return .{ .failed = .unavailable };
+    }
+    fn unusedPerform(_: ?*anyopaque, _: agent.CompletionHttpRequest, _: *const agent.CompletionCancellation, _: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+        return error.Unexpected;
+    }
+};
+
+test "LoadPythonRuntime waits in the execution process for the user, and for a Stop or the process's end" {
+    const component: product_office_component.Description = .{ .version = "2026.12.12", .python = "3.14.11", .bytes = 100, .installed_bytes = 400 };
+    for ([_]enum { install, decline, stop, killed }{ .install, .decline, .stop, .killed }) |ending| {
+        errdefer std.debug.print("ending: {s}\n", .{@tagName(ending)});
+        const fixture = try fixturePath();
+        defer allocator.free(fixture);
+        var wake: Wake = .{};
+        var owner: execution_client.Owner = undefined;
+        try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--load-python-runtime" }, fixture_message_limits, null);
+        defer owner.deinit();
+        var configuration = lifecycle.productControlConfiguration();
+        configuration.file_readers = .{
+            .transport = .{ .perform_fn = OfficeJobs.unusedPerform },
+            .decoder = .{ .decode_fn = product_control.TestSupport.attachment_images.decode },
+            .office_reader = OfficeJobs.unusedRead,
+            .open_file = OfficeJobs.unusedOpen,
+        };
+        var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, configuration);
+        defer control.deinit();
+        control.attachOfficeComponentJobs(OfficeJobs.port());
+        const management = control.officeComponentManagement();
+        const recovery = management.recover_fn(management.context, component).?;
+        management.report_fn(management.context, 1, recovery.recover, .{ .finished = .absent }, null);
+        const task_id = try createRunningTask(&control, "Write a report");
+        const run_id = control.testTask(task_id).?.runtime.active_run_id;
+        var expected: [96]u8 = undefined;
+        try waitPage(&control, &owner, task_id, try std.fmt.bufPrint(&expected, "\"officeRequest\":{{\"runId\":\"{d}\",\"requestId\":\"1\",\"canDecline\":true}}", .{run_id}));
+        const revision = control.office_python.snapshot().revision;
+        switch (ending) {
+            .install => {
+                try std.testing.expect(try control.answerOfficeRequest(task_id, run_id, 1, revision, .install));
+                try std.testing.expectEqual(run_id, control.testTask(task_id).?.runtime.active_run_id);
+                management.report_fn(management.context, 2, control.office_python.job.?, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } }, null);
+                try waitSnapshot(&control, &owner, "{\\\"status\\\":\\\"ready\\\",\\\"python\\\":\\\"/managed/python\\\",\\\"version\\\":\\\"2026.12.12\\\"}");
+                try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"completed\"");
+            },
+            .decline => {
+                try std.testing.expect(try control.answerOfficeRequest(task_id, run_id, 1, revision, .decline));
+                try waitSnapshot(&control, &owner, "{\\\"status\\\":\\\"declined\\\"}");
+                try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"completed\"");
+            },
+            .stop => {
+                try control.cancel(task_id, run_id);
+                try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"cancelled\"");
+            },
+            .killed => {
+                execution_client.TestSupport.killCurrent(&owner);
+                try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"interrupted\"");
+            },
+        }
+        try waitPage(&control, &owner, task_id, "\"officeRequest\":null");
+    }
 }
 
 test "a stop ends a batch in the execution process, whether the next request comes after it or already waits" {
@@ -2817,7 +2908,6 @@ const RecordingEffects = struct {
     video_len: usize = 0,
     report: [1024]u8 = undefined,
     report_len: usize = 0,
-    office_run_id: u64 = 0,
 
     fn of(context: ?*anyopaque) *RecordingEffects {
         return @ptrCast(@alignCast(context.?));
@@ -2825,12 +2915,6 @@ const RecordingEffects = struct {
 
     fn readOffice(_: *anyopaque, _: std.mem.Allocator, _: agent.read_office.Arguments, _: *const std.atomic.Value(bool)) agent.read_office.Outcome {
         return .{ .failed = .unavailable };
-    }
-
-    fn pythonRuntime(context: *anyopaque, a: std.mem.Allocator, run_id: u64) ?agent.load_python_runtime.Outcome {
-        const self = of(context);
-        self.office_run_id = run_id;
-        return .{ .status = .ready, .python = a.dupe(u8, "/managed/python") catch return null, .version = a.dupe(u8, "2026.12.12") catch return null };
     }
 
     fn inspect(context: *anyopaque, path: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
@@ -2951,7 +3035,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
         .transport = transport,
         .can_disable_reasoning = true,
         .target = .{ .provider_id = "fixture-source", .protocol = .anthropic_messages, .model = "vision", .base_url = "https://media.example.test/v1/messages" },
-    }, .{ .context = &effects, .read_fn = RecordingEffects.readOffice, .python_runtime_fn = RecordingEffects.pythonRuntime });
+    }, .{ .context = &effects, .read_fn = RecordingEffects.readOffice });
 
     const run_id = prepared catch |err| {
         std.debug.print("prepare: {s}\n", .{@errorName(err)});
@@ -2962,12 +3046,11 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
 
     // What the execution half got back from each effect, as it reported it.
     try std.testing.expectEqualStrings(
-        "office=ready:/managed/python:2026.12.12;vision=vision:true:jpeg:ffd8ff;inspect=verified:42;image_credential=renewed-key;image_http=200:{\"ok\":1};image_saved=images/a.png;" ++
+        "vision=vision:true:jpeg:ffd8ff;inspect=verified:42;image_credential=renewed-key;image_http=200:{\"ok\":1};image_saved=images/a.png;" ++
             "video_credential=renewed-key;video_stream=MP4BYTES;video_saved=videos/a.mp4:1024;video_failed=unavailable;",
         effects.report[0..effects.report_len],
     );
-    // And what reached the Host's: the Office answer is for the Run itself.
-    try std.testing.expectEqual(run_id, effects.office_run_id);
+    // And what reached the Host's.
     try std.testing.expectEqualStrings("out/report.txt", effects.inspected[0..effects.inspected_len]);
     try std.testing.expectEqualStrings("PNGBYTES", effects.image_bytes[0..effects.image_len]);
     try std.testing.expectEqualStrings("MP4BYTES", effects.video_bytes[0..effects.video_len]);

@@ -16,7 +16,6 @@ const findConst = runtime.findTaskConst;
 const OperationEffects = runtime.OperationEffects;
 const Leaves = runtime.Leaves;
 const protocol = @import("protocol.zig");
-const office_request = @import("office_request.zig");
 const shared_changes = @import("shared_changes.zig");
 const beginDetach = @import("session.zig").beginDetach;
 const DurableCommit = runtime.DurableCommit;
@@ -62,7 +61,6 @@ pub fn requestDeletion(self: *Runtime, task_id: u64) DeletionError!bool {
     task.runtime.permission_review.invalidate();
     task.deletion = .deleting;
     shared_changes.noteDeletionRequested(task);
-    office_request.withdraw(task);
     _ = self.cancelWaitingInputs(task_id, .continuation_cancelled, .all);
     _ = self.cancelInputContinuation(task_id, null, .continuation_cancelled);
     return true;

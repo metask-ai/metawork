@@ -401,7 +401,8 @@ const Deferred = struct {
     correlation: u64,
     result: union(enum) {
         terminal: []u8,
-        pending_ui: contract.port.SessionPort.PendingUiObservation,
+        /// With a UI request, whose events go before it.
+        pending: contract.port.SessionPort.PendingObservation,
     },
 };
 
@@ -914,9 +915,10 @@ fn dispatch(
     // that is not the UI half this process was started by.
     const entry = self.registry.acquire(handle) orelse self.fail(.protocol_violation);
     defer self.registry.release(entry);
-    if (comptime method == .pending_ui_observation) {
-        const observation = entry.session.pendingUiObservation() orelse return send(self, correlation, reply(self, method, null));
-        return deferReply(self, .{ .route_id = entry.route_id, .correlation = correlation, .result = .{ .pending_ui = observation } });
+    if (comptime method == .pending_observation) {
+        const observation = entry.session.pendingObservation();
+        if (observation.ui == null) return send(self, correlation, reply(self, method, observation));
+        return deferReply(self, .{ .route_id = entry.route_id, .correlation = correlation, .result = .{ .pending = observation } });
     }
     const bytes = answerSession(self, method, handle, entry, request, arena);
     if (comptime method.isTerminal())
@@ -1167,7 +1169,7 @@ fn answerSession(
                 if (request.video != null) effects.jobInput(.video) else null,
                 if (request.audio != null) effects.jobInput(.audio) else null,
                 if (request.vision != null) effects.visionInput() else null,
-                if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice, .python_runtime_fn = RunEffects.loadPythonRuntime } else null,
+                if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice } else null,
                 scheduled_tasks,
                 memory,
             ) catch |err| {
@@ -1192,7 +1194,8 @@ fn answerSession(
         .answer_scheduled_tasks => reply(self, method, session.answerScheduledTasks(request.run_id, request.request_id, request.succeeded, request.bytes)),
         .answer_memory => reply(self, method, session.answerMemory(request.run_id, request.request_id, request.succeeded, request.bytes)),
         .fail_ui_request_identity_contract => reply(self, method, session.failUiRequestIdentityContract(request.run_id)),
-        .pending_ui_observation => unreachable, // answered on the forwarder
+        .answer_python_runtime => reply(self, method, session.answerPythonRuntime(request.run_id, request.request_id, request.outcome)),
+        .pending_observation => unreachable, // answered on the forwarder
         .capture_restore_inputs => captured: {
             var inputs = session.captureRestoreInputs() catch |err| break :captured replyError(self, err);
             defer inputs.release() catch {};
@@ -1812,20 +1815,6 @@ const RunEffects = struct {
         };
     }
 
-    /// The Host froze the answer when the Run started; it is read back here.
-    fn loadPythonRuntime(ctx: *anyopaque, allocator: std.mem.Allocator, _: u64) ?contract.load_python_runtime.Outcome {
-        const self: *RunEffects = @ptrCast(@alignCast(ctx));
-        var answer = callBack(self.server, .python_runtime, self.handle, .{ .run_id = self.run_id }, null) orelse return null;
-        defer answer.deinit();
-        const outcome = answer.value orelse return null;
-        return .{
-            .status = outcome.status,
-            .reason = outcome.reason,
-            .python = if (outcome.python) |path| allocator.dupe(u8, path) catch return null else null,
-            .version = if (outcome.version) |version| allocator.dupe(u8, version) catch return null else null,
-        };
-    }
-
     fn visionInput(self: *RunEffects) contract.view_image.Input {
         const vision = self.vision.?;
         return .{
@@ -2092,7 +2081,7 @@ fn flushOrderedReplies(self: *Server, held: ?contract.OwnedCoreEvent) bool {
         const item = waiting.items[index];
         const through: ?u64 = switch (item.result) {
             .terminal => null,
-            .pending_ui => |observed| observed.preceding_event_sequence,
+            .pending => |observed| observed.ui.?.preceding_event_sequence,
         };
         const held_for_it = if (held) |event|
             event.session_id == item.route_id and event.sequence <= (through orelse std.math.maxInt(u64))
@@ -2104,10 +2093,10 @@ fn flushOrderedReplies(self: *Server, held: ?contract.OwnedCoreEvent) bool {
                 index += 1;
                 continue;
             },
-            .pending_ui => |value| observation: {
+            .pending => |value| observation: {
                 var observed = value;
-                observed.events_forwarded = forwarded;
-                break :observation reply(self, .pending_ui_observation, observed);
+                observed.ui.?.events_forwarded = forwarded;
+                break :observation reply(self, .pending_observation, observed);
             },
         };
         send(self, item.correlation, bytes);
@@ -2390,7 +2379,7 @@ test "UI observation reports queued and held events of its Session without waiti
     try testServer(&server_state, &fake, file);
     defer server_state.deferred.deinit(std.testing.allocator);
     var forwarding: Forwarding = .{};
-    const query: Deferred = .{ .route_id = 5, .correlation = 1, .result = .{ .pending_ui = .{ .run_id = 1, .request_id = 2, .preceding_event_sequence = fake.last_sequence } } };
+    const query: Deferred = .{ .route_id = 5, .correlation = 1, .result = .{ .pending = .{ .ui = .{ .run_id = 1, .request_id = 2, .preceding_event_sequence = fake.last_sequence } } } };
 
     try fake.add(5); // A later event of the same Session stays queued after the prefix is sent.
     deferReply(&server_state, query);
@@ -2417,8 +2406,8 @@ test "UI observation reports queued and held events of its Session without waiti
         const body = try reader.interface.take(header.payload_len);
         if (ready) |expected| {
             try std.testing.expectEqual(agent_link.Kind.response, header.kind);
-            const response = try rpc.decodeResponse(rpc.Method.pending_ui_observation, std.testing.allocator, body);
-            try std.testing.expectEqual(expected, response.ok.?.events_forwarded);
+            const response = try rpc.decodeResponse(rpc.Method.pending_observation, std.testing.allocator, body);
+            try std.testing.expectEqual(expected, response.ok.ui.?.events_forwarded);
         } else {
             try std.testing.expectEqual(agent_link.Kind.event, header.kind);
         }

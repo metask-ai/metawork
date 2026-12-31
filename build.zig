@@ -1411,6 +1411,7 @@ pub fn build(b: *std.Build) void {
     execution_link_module.addImport("metawork_commit_headroom", existingImport(test_modules.app_execution_client, "metawork_commit_headroom"));
     execution_link_module.addImport("metawork_agent_link", test_modules.agent_link);
     execution_link_module.addImport("lifecycle_fixture", lifecycle_fixture);
+    execution_link_module.addImport("metawork_product_office_component", existingImport(test_modules.app, "metawork_product_office_component"));
     execution_link_module.addImport("starvation", starvation);
     execution_link_module.addImport("app_logging", logging);
     execution_link_module.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));

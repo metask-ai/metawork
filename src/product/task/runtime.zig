@@ -496,7 +496,7 @@ pub const FileReaderPreparation = struct {
     workspace_root: []const u8,
     /// The last two arguments say whether someone can answer the Run, and name
     /// the sensitive places, which outlive every Run.
-    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput, task_state.PermissionInteraction, []const sensitive_places.Root) std.mem.Allocator.Error!?task_state.OwnedFileReaders,
+    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput, []const sensitive_places.Root) std.mem.Allocator.Error!?task_state.OwnedFileReaders,
 };
 
 pub const MemoryPreparation = task_state.MemoryPreparation;
@@ -1130,16 +1130,12 @@ pub const RestoreOrigin = recovery_runtime.RestoreOrigin;
 pub const RestoreEnd = recovery_runtime.RestoreEnd;
 pub const runtimeAdmission = recovery_runtime.runtimeAdmission;
 
-/// The user's answer to an Office request itself. The component's own
-/// actions on its card only ask whether it stands (`officeRequestStands`).
-pub const OfficeAnswer = union(enum) {
-    decline,
-    /// The Renderer's sentence in the interface language, and the input's
-    /// operation id.
-    @"continue": struct { operation_id: []const u8, text: []const u8 },
+/// What settling the Office requests came to.
+pub const OfficeSettled = struct {
+    changed: bool = false,
+    /// A call still waits for an answer that did not reach it.
+    undelivered: bool = false,
 };
-
-pub const OfficeAnswerResult = enum { refused, declined, continued };
 
 pub const ProjectionEffects = struct {
     /// A borrowed, process-local fact for the Task page. Control computes it
@@ -1168,8 +1164,6 @@ pub const ProjectionEffects = struct {
     catalog: task_view.CatalogProjection,
     max_pending_ui_json_bytes: usize,
     turn_start: ?TurnStart = null,
-    /// The Office component's facts, for the card of the Task's request.
-    office: office_request.Facts = .{},
 
     pub fn authority(
         self: ProjectionEffects,
@@ -1926,54 +1920,49 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// A Run's LoadPythonRuntime raised an Office request. Only the
-    /// Task's latest Run raises one (office_request.zig). False when nothing
-    /// changed.
-    pub fn raiseOfficeRequest(self: *Runtime, task_id: u64, run_id: u64) bool {
-        const task = self.find(task_id) orelse return false;
-        return office_request.raise(task, run_id);
-    }
-
-    /// Whether the Task's Office request for `run_id` still stands, for the
-    /// component's own actions on its card.
-    pub fn officeRequestStands(self: *const Runtime, task_id: u64, run_id: u64) bool {
-        const task = self.findConst(task_id) orelse return false;
-        return office_request.standsFor(task, run_id);
-    }
-
-    /// What the user chose on an Office request's card. Declining and
-    /// continuing end the request; continuing takes `text` as an ordinary
-    /// input, with every check a sent message meets, in the same step, so a
-    /// refused input changes nothing. A request that does not admit the
-    /// answer is refused, logged with why, and nothing changes.
-    pub fn answerOfficeRequest(
-        self: *Runtime,
-        task_id: u64,
-        run_id: u64,
-        answer: OfficeAnswer,
-        facts: office_request.Facts,
-        effects: OperationEffects,
-    ) RunError!OfficeAnswerResult {
-        const task = self.find(task_id) orelse return .refused;
-        const kind: office_request.Answer = switch (answer) {
-            .decline => .decline,
-            .@"continue" => .@"continue",
+    /// Answers each waiting LoadPythonRuntime call that has an answer now,
+    /// and notes what the others wait for. An answer that does not arrive
+    /// leaves the call waiting, for a next pass to answer again.
+    pub fn settleOfficeRequests(self: *Runtime, component: office_request.Component) OfficeSettled {
+        var settled: OfficeSettled = .{};
+        for (self.tasks) |entry| if (entry) |task| switch (office_request.verdict(task, component) orelse continue) {
+            .answer => |outcome| {
+                const call = task.office_request.?.call;
+                var delivered = false;
+                defer if (!delivered) {
+                    settled.undelivered = true;
+                };
+                var access = task.runtime.acquireAccess() catch continue;
+                defer access.deinit();
+                access.answerPythonRuntime(call.run_id, call.request_id, outcome) catch continue;
+                delivered = true;
+                settled.changed = office_request.observe(task, null) or settled.changed;
+            },
+            .wait => |state| settled.changed = office_request.setState(task, state) or settled.changed,
         };
-        if (office_request.refusal(task, run_id, kind, facts)) |why| {
-            if (self.log_sink) |sink| sink.record(.info, .@"office.request_refused", .{ .task_id = task_id, .run_id = run_id, .action = kind, .reason = why, .origin = if (why == .conversation_held) log.Origin.environment else log.Origin.user });
-            return .refused;
-        }
-        switch (answer) {
-            .decline => {
-                office_request.settle(task, .decline);
-                return .declined;
-            },
-            .@"continue" => |input| {
-                _ = try input_queue.receiveInput(self, task_id, input.operation_id, .{ .text = input.text }, effects);
-                office_request.settle(self.find(task_id).?, .@"continue");
-                return .continued;
-            },
-        }
+        return settled;
+    }
+
+    /// Whether the Office request the user acted on still waits, for the
+    /// component's own actions on its card.
+    pub fn officeRequestStands(self: *const Runtime, task_id: u64, run_id: u64, request_id: u64) bool {
+        return office_request.stands(self.findConst(task_id) orelse return false, run_id, request_id);
+    }
+
+    /// The user chose not to download it. The next settling tells the call.
+    /// Refused, logged with why, once the request is over or a job runs.
+    pub fn declineOfficeRequest(self: *Runtime, task_id: u64, run_id: u64, request_id: u64, component: office_request.Component) bool {
+        const task = self.find(task_id) orelse return false;
+        const why: enum { request_unavailable, not_offered } = if (!office_request.stands(task, run_id, request_id))
+            .request_unavailable
+        else if (component != .asks)
+            .not_offered
+        else {
+            office_request.decline(task);
+            return true;
+        };
+        if (self.log_sink) |sink| sink.record(.info, .@"office.request_refused", .{ .task_id = task_id, .run_id = run_id, .action = .decline, .reason = why, .origin = log.Origin.user });
+        return false;
     }
 
     fn findConst(self: *const Runtime, task_id: u64) ?*const task_state.Task {
@@ -4086,7 +4075,6 @@ pub const Runtime = struct {
         task.durable.archived = archived;
         self.noteSearchChange();
         if (archived) {
-            office_request.withdraw(task);
             _ = self.cancelWaitingInputs(task_id, .continuation_cancelled, .all);
             _ = self.cancelInputContinuation(task_id, null, .continuation_cancelled);
             task.runtime.permission_review.invalidate();
@@ -4300,7 +4288,8 @@ pub const Runtime = struct {
         self.notifyUserWaits(notifier);
     }
 
-    /// Announces each request that has come to wait on the user, once. A
+    /// Announces each request that has come to wait on the user, once: an
+    /// approval, and an Office download each time it asks. A
     /// pass asks twice: with its other announcements, and after the reviews,
     /// so a request the reviewer hands over is announced in that same pass
     /// rather than on whatever wakes the next one.
@@ -4308,13 +4297,19 @@ pub const Runtime = struct {
         for (self.tasks) |entry| {
             const task = entry orelse continue;
             const marks = if (task.notification_marks) |*value| value else continue;
+            var news = false;
+            if (task_policy.officeWaitingOnUser(task) and !task.office_request.?.announced) {
+                task.office_request.?.announced = true;
+                news = true;
+            }
             // The mark stays for as long as its request is pending, whoever
             // holds it meanwhile, so one request is never announced twice.
             if (marks.approval_request_id != task.runtime.pending_ui_request_id) marks.approval_request_id = 0;
-            const request_id = task_policy.requestWaitingOnUser(task) orelse continue;
-            if (marks.approval_request_id == request_id) continue;
-            marks.approval_request_id = request_id;
-            if (!announceable(task)) continue;
+            if (task_policy.requestWaitingOnUser(task)) |request_id| if (marks.approval_request_id != request_id) {
+                marks.approval_request_id = request_id;
+                news = true;
+            };
+            if (!news or !announceable(task)) continue;
             _ = notifier.notify(.{
                 .task_id = task.durable.id,
                 .run_id = task.runtime.active_run_id,
@@ -6621,14 +6616,12 @@ pub const Runtime = struct {
                 .skillSkipped = turn.skill_skipped,
             }, .{}, writer) catch return error.SnapshotTooLarge;
         } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-        // The card of the Task's Office request, under the Run that raised
-        // it. Continuing is a message: what would refuse one refuses it.
+        // The card of the Task's Office request, under the Run that waits.
         writer.writeAll(",\"officeRequest\":") catch return error.SnapshotTooLarge;
-        const input_blocker = self.inputAcceptanceReason(task, external, effects.max_pending_inputs_per_task) orelse metaskInput(task, external).blocker;
-        if (office_request.projection(task, effects.office, input_blocker)) |card| {
-            writer.print("{{\"runId\":\"{d}\",\"canDecline\":{},\"canContinue\":{},\"continueBlocker\":", .{ card.run_id, card.can_decline, card.can_continue }) catch return error.SnapshotTooLarge;
-            if (card.continue_blocker) |reason| writer.print("\"{s}\"}}", .{@tagName(reason)}) catch return error.SnapshotTooLarge else writer.writeAll("null}") catch return error.SnapshotTooLarge;
-        } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+        if (office_request.shown(task)) |request|
+            writer.print("{{\"runId\":\"{d}\",\"requestId\":\"{d}\",\"canDecline\":{}}}", .{ request.call.run_id, request.call.request_id, request.state == .asks }) catch return error.SnapshotTooLarge
+        else
+            writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeByte('}') catch return error.SnapshotTooLarge;
     }
 
@@ -6800,9 +6793,12 @@ pub const Runtime = struct {
     }
 
     fn noteUserWait(self: *Runtime, task: *task_state.Task) bool {
-        if (task.runtime.pending_ui_ranked or task_policy.requestWaitingOnUser(task) == null) return false;
+        const approves = !task.runtime.pending_ui_ranked and task_policy.requestWaitingOnUser(task) != null;
+        const downloads = task_policy.officeWaitingOnUser(task) and !task.office_request.?.ranked;
+        if (!approves and !downloads) return false;
         task.durable.recent_order = self.takeRecentOrder();
-        task.runtime.pending_ui_ranked = true;
+        if (approves) task.runtime.pending_ui_ranked = true;
+        if (downloads) task.office_request.?.ranked = true;
         return true;
     }
 
@@ -6829,10 +6825,9 @@ pub const Runtime = struct {
             else
                 null;
             defer if (observation_access) |*access| access.deinit();
-            const observed_pending = if (observation_access) |*access|
-                access.pendingUiObservation()
-            else
-                null;
+            const observed = if (observation_access) |*access| access.pendingObservation() else agent.SessionPort.PendingObservation{};
+            result.changed = office_request.observe(task, observed.python) or result.changed;
+            const observed_pending = observed.ui;
             var pending = observed_pending;
             if (observed_pending) |observation| switch (classifyUiRecordIdentity(
                 task.durable.ui_history,
@@ -11268,72 +11263,6 @@ test "Task receives ordered owned messages during maintenance and stop only canc
     try std.testing.expectEqual(InputAction.none, runtime.inputAction(1));
 }
 
-test "an Office request is continued by the Task's own input once, and stays answered when that input fails" {
-    var runtime = try Runtime.init(std.testing.allocator, 1);
-    defer runtime.deinitStorage();
-    var runs = [_]?task_state.RunRecord{office_request.completedRun(4)};
-    var task_fixture = testModelIntentTask();
-    task_fixture.durable.runs = &runs;
-    runtime.tasks[0] = &task_fixture;
-    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
-    defer projection.clear(&runtime);
-    const effects = projection.effects();
-    const text = "I approved the Office component download. Continue the Office task.";
-    const continuation: OfficeAnswer = .{ .@"continue" = .{ .operation_id = "office-continue-4", .text = text } };
-    try std.testing.expect(runtime.raiseOfficeRequest(1, 4));
-    // Not ready: refused, and nothing is taken.
-    try std.testing.expectEqual(OfficeAnswerResult.refused, try runtime.answerOfficeRequest(1, 4, continuation, .{}, effects));
-    try std.testing.expectEqual(@as(usize, 0), runtime.find(1).?.input_submissions.items.len);
-    // The component's own actions only ask whether it stands.
-    try std.testing.expect(runtime.officeRequestStands(1, 4));
-    try std.testing.expect(!runtime.officeRequestStands(1, 3));
-    try std.testing.expectEqual(OfficeAnswerResult.continued, try runtime.answerOfficeRequest(1, 4, continuation, .{ .ready = true }, effects));
-    const task = runtime.find(1).?;
-    try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
-    try std.testing.expectEqualStrings(text, task.input_submissions.items[0].input.text.value);
-    try std.testing.expectEqual(OfficeAnswerResult.refused, try runtime.answerOfficeRequest(1, 4, continuation, .{ .ready = true }, effects));
-    // The continuation fails before it starts a Run: the request stays
-    // answered, so the card does not come back to continue again.
-    runtime.failWaitingInput(1, 0, .{ .reason = .admission_failed });
-    try std.testing.expectEqual(OfficeAnswerResult.refused, try runtime.answerOfficeRequest(1, 4, continuation, .{ .ready = true }, effects));
-    try std.testing.expectEqual(@as(?office_request.Projection, null), office_request.projection(task, .{ .ready = true }, null));
-    try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
-}
-
-test "an Office request goes for good when the user sends a message, archives or deletes" {
-    var runtime = try Runtime.init(std.testing.allocator, 1);
-    defer runtime.deinitStorage();
-    var runs = [_]?task_state.RunRecord{office_request.completedRun(4)};
-    var task_fixture = testModelIntentTask();
-    task_fixture.durable.runs = &runs;
-    runtime.tasks[0] = &task_fixture;
-    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
-    defer projection.clear(&runtime);
-    const effects = projection.effects();
-    try std.testing.expect(runtime.raiseOfficeRequest(1, 4));
-    // A message, even one that fails later, ends the card.
-    _ = try runtime.receiveInput(1, "next", .{ .text = "Make it a spreadsheet instead." }, effects);
-    try std.testing.expect(!runtime.officeRequestStands(1, 4));
-    runtime.failWaitingInput(1, 0, .{ .reason = .admission_failed });
-    try std.testing.expect(!runtime.officeRequestStands(1, 4));
-    // An archive undone does not bring it back.
-    runtime.find(1).?.office_request = .{ .run_id = 4 };
-    try std.testing.expect(try runtime.setArchived(1, true));
-    try std.testing.expect(try runtime.setArchived(1, false));
-    try std.testing.expect(!runtime.officeRequestStands(1, 4));
-    // Nor does a deletion that fails: the request is withdrawn when it
-    // begins, not hidden while it runs.
-    runtime.find(1).?.office_request = .{ .run_id = 4 };
-    try std.testing.expect(try runtime.requestDeletion(1));
-    try std.testing.expectEqual(office_request.State.withdrawn, runtime.find(1).?.office_request.?.state);
-    runtime.find(1).?.deletion = .idle;
-    try std.testing.expect(!runtime.officeRequestStands(1, 4));
-    // Declining is refused for a component that is not asking to download.
-    runtime.find(1).?.office_request = .{ .run_id = 4 };
-    try std.testing.expectEqual(OfficeAnswerResult.refused, try runtime.answerOfficeRequest(1, 4, .decline, .{ .ready = true }, effects));
-    try std.testing.expectEqual(OfficeAnswerResult.declined, try runtime.answerOfficeRequest(1, 4, .decline, .{ .not_installed = true }, effects));
-}
-
 test "Task message acceptance rejects real limits atomically without depending on a Session" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
@@ -14112,6 +14041,63 @@ test "a scheduled task owns its Task's terminal announcement but not its approva
     try std.testing.expectEqual(@as(usize, 1), spy.count);
     try std.testing.expectEqual(RunNotificationKind.needs_approval, spy.take()[0].kind);
     try std.testing.expectEqual(@as(u64, 3), spy.take()[0].run_id);
+}
+
+test "an Office download that asks waits on the user as an approval does, and a job that runs does not" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(1, "live")};
+    runs[0].?.active_phase = .running;
+    runs[0].?.agent_phase = .executing_tools;
+    task.durable.runs = &runs;
+    task.runtime.active_run_id = 1;
+    task.runtime.active_operation = .{ .run = 1 };
+    var spy: RunNotificationSpy = .{};
+    const context: u8 = 0;
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expect(office_request.observe(&task, .{ .run_id = 1, .request_id = 1, .input_adopted_count = 0 }));
+    // Asking, downloading, and asking again after that failed.
+    var told: usize = 0;
+    var ranked: usize = 0;
+    for ([_]struct { @FieldType(task_state.OfficeRequest, "state"), bool }{ .{ .new, false }, .{ .asks, true }, .{ .working, false }, .{ .asks, true } }) |step| {
+        const state, const asks = step;
+        if (state != .new) try std.testing.expect(office_request.setState(&task, state));
+        for (0..2) |_| {
+            ranked += @intFromBool(runtime.noteReviewedUserWaits());
+            runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+        }
+        told += @intFromBool(asks);
+        try std.testing.expectEqual(told, spy.count);
+        try std.testing.expectEqual(@as(task_policy.NavigationSignal, if (asks) .attention else .running), task_policy.navigationSignal(&task).?);
+        try std.testing.expectEqual(@as(task_state.run_phases.Phase, if (asks) .user else .tools), task_policy.timedPhase(&task, &runs[0].?));
+    }
+    // Each time, and only then, it took its place in the list.
+    try std.testing.expectEqual(told, ranked);
+    // The reviewer has an approval of the same Run: the download still asks.
+    task.durable.permission_review_delegated = true;
+    task.runtime.attachment = .{ .attached = .{ .binding = task_agent_session.Binding.testFixture(1), .execution = undefined, .pinned_catalog = null } };
+    runs[0].?.active_phase = .waiting_ui;
+    task.runtime.pending_ui_request_id = 4;
+    try std.testing.expectEqual(null, task_policy.requestWaitingOnUser(&task));
+    try std.testing.expectEqual(.attention, task_policy.navigationSignal(&task).?);
+    try std.testing.expect(office_request.setState(&task, .working));
+    try std.testing.expectEqual(.running, task_policy.navigationSignal(&task).?);
+    // And an approval the user has asks while a download runs.
+    task.runtime.permission_review.settle(4, .{ .cause = .capacity });
+    try std.testing.expectEqual(.attention, task_policy.navigationSignal(&task).?);
+    // Both at once are one piece of news, and the user's time whatever Core
+    // is known to do.
+    try std.testing.expect(office_request.setState(&task, .asks));
+    runtime.notifyUserWaits(spy.notifier());
+    try std.testing.expectEqual(told + 1, spy.count);
+    runs[0].?.core_activity_degraded = true;
+    try std.testing.expectEqual(.user, task_policy.timedPhase(&task, &runs[0].?));
+    // A Stop takes both out of the user's hands.
+    task.runtime.cancel_requested = true;
+    try std.testing.expectEqual(.running, task_policy.navigationSignal(&task).?);
 }
 
 test "a request the reviewer has not started on is not announced, and no change of hands announces it twice" {
@@ -18037,16 +18023,6 @@ test "a goal stops for what a turn left behind, the user's own turn included, an
             fn call(_: *GoalFixture, run: *task_state.RunRecord) void {
                 run.background_commands = .earlier;
                 run.coverage = .excluded;
-            }
-        }.call },
-        .{ .name = "an Office download nobody answered", .stop = .pending, .change = struct {
-            fn call(fixture: *GoalFixture, run: *task_state.RunRecord) void {
-                fixture.task.office_request = .{ .run_id = run.id };
-            }
-        }.call },
-        .{ .name = "an Office download the user declined", .stop = null, .change = struct {
-            fn call(fixture: *GoalFixture, run: *task_state.RunRecord) void {
-                fixture.task.office_request = .{ .run_id = run.id, .state = .declined };
             }
         }.call },
     }) |case| for ([_]bool{ false, true }) |of_round| {

@@ -20,13 +20,19 @@ export function useOfficeRequestCommands() {
     answer: (
       taskId: string,
       runId: string,
+      requestId: string,
       revision: number,
       action: OfficeAnswerAction,
-      text: string | null,
     ) =>
       settledValue(
         command.run(() =>
-          client.office.answerRequest(taskId, runId, revision, action, text),
+          client.office.answerRequest(
+            taskId,
+            runId,
+            requestId,
+            revision,
+            action,
+          ),
         ),
       ),
   };

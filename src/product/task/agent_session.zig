@@ -391,6 +391,10 @@ pub const Access = struct {
         return self.get().answerMemory(run_id, request_id, succeeded, bytes);
     }
 
+    pub fn answerPythonRuntime(self: *Access, run_id: u64, request_id: u64, outcome: agent.load_python_runtime.Outcome) !void {
+        return self.get().answerPythonRuntime(run_id, request_id, outcome);
+    }
+
     pub fn beginRunOutcome(self: *Access, run_id: u64) agent.BeginRunOutcome {
         return self.get().beginRunOutcome(run_id);
     }
@@ -441,6 +445,10 @@ pub const Access = struct {
 
     pub fn failUiRequestIdentityContract(self: *Access, run_id: u64) !void {
         return self.get().failUiRequestIdentityContract(run_id);
+    }
+
+    pub fn pendingObservation(self: *Access) agent.SessionPort.PendingObservation {
+        return self.get().pendingObservation();
     }
 
     pub fn pendingUiObservation(

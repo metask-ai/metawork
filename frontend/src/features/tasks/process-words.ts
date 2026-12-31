@@ -87,6 +87,9 @@ function words(
     case "memory":
       return { verb, object: null, full: null };
     default:
+      // The tool waits for as long as the component takes: its card's name.
+      if (kind === "other" && target === "LoadPythonRuntime")
+        return said(verb, t("office.request.title"));
       return said(verb, target);
   }
 }

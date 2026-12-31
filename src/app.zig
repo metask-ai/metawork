@@ -766,7 +766,7 @@ const App = struct {
                 // coordinator runs its jobs.
                 self.component_downloads = .{ .engine = self.completion_transport.http };
                 const component_management = control_storage.officeComponentManagement();
-                self.office_component = office_component.Coordinator.init(std.heap.c_allocator, self.io, components, @embedFile("office_input_lock"), self.component_downloads.?.fetcher(), .{ .context = host.context, .wake_fn = host.wake_fn }, component_management, self.control_configuration.log_sink) catch |err| unavailable: {
+                self.office_component = office_component.Coordinator.init(std.heap.c_allocator, self.io, components, @embedFile("office_input_lock"), self.component_downloads.?.fetcher(), .{ .context = &self.platform, .wake_fn = app_platform.Adapter.wakeForComponent }, component_management, self.control_configuration.log_sink) catch |err| unavailable: {
                     if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
                     office_component.reportUnavailable(std.heap.c_allocator, component_management, @embedFile("office_input_lock"), @intCast(@max(0, std.Io.Timestamp.now(self.io, .awake).toMilliseconds())));
                     break :unavailable null;

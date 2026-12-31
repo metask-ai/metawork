@@ -1105,7 +1105,7 @@ export const zhCN: Record<MessageId, string> = {
   "office.request.cancel_install": "取消安装",
   "office.request.refused": "没有执行，卡片显示的是当前状态。",
   "office.request.phase.not_installed":
-    "处理 Office 文件需要 Office 组件（{version}，Python {python}）：下载 {download}，安装后占用 {installed}。",
+    "处理 Office 文件需要 Office 组件（{version}，Python {python}）：下载 {download}，安装后占用 {installed}。装好后会自动接着做。",
   "office.request.phase.downloading": "正在下载…",
   "office.request.phase.verifying": "正在校验…",
   "office.request.phase.installing": "正在安装…",
@@ -1124,11 +1124,6 @@ export const zhCN: Record<MessageId, string> = {
   "office.request.retry": "重试",
   "office.request.repair": "修复",
   "office.request.decline": "暂不下载",
-  "office.request.continue": "继续",
-  "office.request.conversation_held":
-    "这条会话现在不能发送消息，可以发送时再继续。",
-  "office.request.continue_text":
-    "我已同意下载 Office 组件，请继续完成 Office 任务。",
   "office.request.action_failed": "操作未完成。",
   "mcp.install.submit": "安全提交",
   "mcp.install.cancel": "取消安装",
@@ -1913,7 +1908,7 @@ export const zhCN: Record<MessageId, string> = {
     "这一轮没有再动手，可能已经做完，也可能在等你回答。",
   "goal.stopped.limit": "已自动续满 10 轮。",
   "goal.stopped.unfinished": "上一轮没有完成，或有步骤被你拒绝，没有接着做。",
-  "goal.stopped.pending": "还有视频、后台命令或下载在等，没有接着做。",
+  "goal.stopped.pending": "还有视频或后台命令在等，没有接着做。",
   "goal.stopped.paused": "已暂停。",
   "goal.note.empty": "在 /goal 后面写上目标，再发送。",
   "goal.note.too_long": "目标最多 4000 字，请写短一些。",
