@@ -81,6 +81,7 @@ npm test
 | 连接器 | `test-product-mcp-runtime`、`test-mcp-app`、`test-mcp-platform`、`test-mcp-interop`；登录加 `test-mcp-oauth`，npx 用 `test-mcp-npx` | 第三方服务、真实的登录网页 |
 | 定时任务 | `test-product-schedule`、`test-product-control`；在对话里管理加 `test-scheduled-tasks-tool`、`test-mcp-interop` | 真实睡眠、关窗后的长时间运行 |
 | 收件箱 | `test-inbox`、`test-inbox-host`、`test-http-transport`、`node --test scripts/inbox.test.mjs` | 真实的 MetaTeam 账号 |
+| 知识空间 | `test-knowledge`、`test-knowledge-host`、`node --test scripts/knowledge.test.mjs scripts/knowledge-host.test.mjs` | 真实的知识服务和账号 |
 | 记忆 | `test-product-memory`、`test-mcp-interop -Dinterop-filter="ManageMemory across"`、`node --test scripts/memory-task.test.mjs scripts/memory-settings.test.mjs` | 真实模型会不会用 |
 | 附件 | `test-attachments` | 系统选文件框、真实拖放和粘贴 |
 | 文件预览、成果 | `test-file-preview`、`test-output-file`、`node --test scripts/reply-files.test.mjs scripts/task-panel.test.mjs scripts/file-preview-transfer.test.mjs scripts/office-document.test.mjs` | 组件画得对不对、内存够不够 |
@@ -156,6 +157,7 @@ npm test
 - **生成图片、视频、音频**：改到哪一种，就得到用户同意后用真实服务验哪一种。视频和音频要在提交后停止一次，确认文件回到原来那一轮、只扣一次费。参考图和修改图片的效果只能看真实结果。图片发版前也要做一次；内置工具有增减时，再在两个平台确认旧任务还能恢复。
 - **全局指令**：在专用的测试用户或虚拟机里做，免得改到用户自己的指令。安装页要写明把规则加进全局规则文件，并带其他客户端的配置示例。让真实模型照着装，看它把规则写进 `~/.metawork/AGENTS.md`。重复安装只替换自己那一段，其他内容不动；其他客户端的配置既不改，也不读。
 - **收件箱**：未读、会话、回复、新会话、下载和授权被拒，由用户用真实账号验收。
+- **知识空间**：开始使用、自己的和分享来的列表、三个统计、打开文件和图片、断网重试、换账号，由用户用真实账号验收。
 - **流式回复**：在真实 WebView 里连续输出 256 KiB 的混合内容，跟随到底、上滚、选字和输入焦点都正常。
 
 ### 自动审批质量与可读性
