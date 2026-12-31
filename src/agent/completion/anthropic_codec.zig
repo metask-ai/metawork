@@ -31,68 +31,70 @@ pub fn encode(
         .messages = messages,
         .max_tokens = request.max_output_tokens,
         .thinking = if (request.disable_reasoning) @as(?Thinking, .{}) else null,
+        .stream = true,
     }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
     var encoded = try codec.EncodedRequest.init(allocator, config.base_url, body);
     errdefer encoded.deinit();
     try encoded.addHeader("content-type", "application/json", false);
-    try encoded.addHeader("accept", "application/json", false);
     try encoded.addHeader("anthropic-version", "2023-06-01", false);
     try encoded.addHeader("x-api-key", config.credential, true);
     return encoded;
 }
 
+/// `storage` is `codec.Events`'.
 pub fn decode(
     allocator: std.mem.Allocator,
     body: []const u8,
+    storage: []u8,
 ) codec.Error!types.Result {
-    var parsed = try codec.parseJson(allocator, body);
-    defer parsed.deinit();
-    const root = try codec.object(parsed.value);
-    if (root.get("type")) |value| {
-        const root_type = try codec.string(value);
-        if (std.mem.eql(u8, root_type, "error")) return error.MalformedResponse;
-        if (!std.mem.eql(u8, root_type, "message")) return error.MalformedResponse;
-    }
-    const blocks = try codec.array(root.get("content") orelse
-        return error.MalformedResponse);
-    var output: std.ArrayList(u8) = .empty;
-    defer output.deinit(allocator);
-    for (blocks.items) |block_value| {
-        const block = try codec.object(block_value);
-        const block_type = try codec.string(block.get("type") orelse
-            return error.MalformedResponse);
-        if (std.mem.eql(u8, block_type, "text")) {
-            try codec.appendText(
-                allocator,
-                &output,
-                try codec.string(block.get("text") orelse
-                    return error.MalformedResponse),
-            );
-        } else if (std.mem.eql(u8, block_type, "thinking")) {
-            _ = try codec.string(block.get("thinking") orelse
+    var events: codec.Events = undefined;
+    events.init(allocator, body, storage);
+    defer events.deinit();
+    var answer: codec.Answer = .{};
+    defer answer.deinit(allocator);
+    var started = false;
+    var thinking = false;
+    while (try events.next()) |event| {
+        const kind = try codec.string(codec.present(event, "type") orelse continue);
+        if (std.mem.eql(u8, kind, "message_start")) {
+            // Another message: what was read so far is not the start of it.
+            if (started) return error.MalformedResponse;
+            started = true;
+            try updateUsage(&answer.usage, try codec.object(event.get("message") orelse
+                return error.MalformedResponse));
+        } else if (std.mem.eql(u8, kind, "content_block_start")) {
+            const block = try codec.object(event.get("content_block") orelse
                 return error.MalformedResponse);
-        } else if (std.mem.eql(u8, block_type, "redacted_thinking")) {
-            _ = block.get("data") orelse return error.MalformedResponse;
-        } else {
-            return error.UnsupportedResponse;
+            const block_type = try codec.string(block.get("type") orelse
+                return error.MalformedResponse);
+            thinking = std.mem.eql(u8, block_type, "thinking") or std.mem.eql(u8, block_type, "redacted_thinking");
+            if (thinking) continue;
+            if (!std.mem.eql(u8, block_type, "text")) return error.UnsupportedResponse;
+            if (codec.present(block, "text")) |text| try answer.append(allocator, try codec.string(text));
+        } else if (std.mem.eql(u8, kind, "content_block_delta")) {
+            const delta = try codec.object(event.get("delta") orelse
+                return error.MalformedResponse);
+            const delta_type = try codec.string(delta.get("type") orelse
+                return error.MalformedResponse);
+            // Thinking, signatures and citations are not the answer's text.
+            if (!std.mem.eql(u8, delta_type, "text_delta")) continue;
+            if (thinking) return error.MalformedResponse;
+            try answer.append(allocator, try codec.string(delta.get("text") orelse
+                return error.MalformedResponse));
+        } else if (std.mem.eql(u8, kind, "message_delta")) {
+            try updateUsage(&answer.usage, event);
+            const delta = try codec.object(codec.present(event, "delta") orelse continue);
+            const reason = try codec.string(codec.present(delta, "stop_reason") orelse continue);
+            if (reason.len != 0) try answer.stop(try stopReason(reason));
         }
     }
-    const reason = try stopReason(try codec.string(root.get("stop_reason") orelse
-        return error.MalformedResponse));
-    const usage = if (root.get("usage")) |value|
-        try decodeUsage(try codec.object(value))
-    else
-        types.Usage{};
-    return codec.finishResult(allocator, &output, usage, reason);
+    return answer.finish(allocator);
 }
 
-fn decodeUsage(value: std.json.ObjectMap) codec.Error!types.Usage {
-    return .{
-        .input_tokens = try codec.usageField(value, "input_tokens"),
-        .output_tokens = try codec.usageField(value, "output_tokens"),
-        .cache_read_input_tokens = try codec.usageField(value, "cache_read_input_tokens"),
-        .cache_creation_input_tokens = try codec.usageField(value, "cache_creation_input_tokens"),
-    };
+fn updateUsage(usage: *types.Usage, reporter: std.json.ObjectMap) codec.Error!void {
+    const value = try codec.object(codec.present(reporter, "usage") orelse return);
+    inline for (@typeInfo(types.Usage).@"struct".fields) |field|
+        try codec.updateCount(&@field(usage, field.name), value, field.name);
 }
 
 fn stopReason(value: []const u8) codec.Error!types.StopReason {
@@ -116,43 +118,42 @@ test "Anthropic codec uses the caller's explicit output budget" {
         .idle_timeout_ms = 1_000,
     });
     defer encoded.deinit();
-    var parsed = try codec.parseJson(std.testing.allocator, encoded.body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, encoded.body, .{});
     defer parsed.deinit();
-    const root = try codec.object(parsed.value);
+    const root = parsed.value.object;
     try std.testing.expectEqual(@as(i64, 1234), root.get("max_tokens").?.integer);
-}
-
-test "Anthropic codec decodes one non-streaming text result" {
-    var result = try decode(
-        std.testing.allocator,
-        "{\"type\":\"message\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hidden\"},{\"type\":\"text\",\"text\":\"hello\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}",
-    );
-    defer result.deinit();
-    try std.testing.expectEqualStrings("hello", result.text);
-    try std.testing.expectEqual(types.StopReason.end_turn, result.stop_reason);
+    try std.testing.expect(root.get("stream").?.bool);
 }
 
 test "Anthropic codec rejects tool use" {
-    try std.testing.expectError(
-        error.UnsupportedResponse,
-        decode(
-            std.testing.allocator,
-            "{\"type\":\"message\",\"content\":[{\"type\":\"tool_use\"}],\"stop_reason\":\"tool_use\"}",
-        ),
-    );
+    for ([_][]const u8{
+        codec.testStream(&.{"{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\"}}"}),
+        codec.testStream(&.{"{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}"}),
+    }) |body| try std.testing.expectError(error.UnsupportedResponse, codec.testDecode(decode, body));
+}
+
+test "Anthropic codec takes no text from a thinking block and no second message" {
+    const thinking = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}";
+    const text = "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hidden\"}}";
+    const start = "{\"type\":\"message_start\",\"message\":{}}";
+    const stop = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}";
+    for ([_][]const u8{
+        codec.testStream(&.{ start, thinking, text, stop }),
+        codec.testStream(&.{ start, text, start, stop }),
+    }) |body| try std.testing.expectError(error.MalformedResponse, codec.testDecode(decode, body));
 }
 
 test "Anthropic thinking-only budget exhaustion preserves stop reason and usage" {
-    var result = try decode(
-        std.testing.allocator,
-        "{\"type\":\"message\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"synthetic private reasoning\"}],\"stop_reason\":\"max_tokens\",\"usage\":{\"input_tokens\":7,\"output_tokens\":2048}}",
-    );
+    const thinking = [_][]const u8{
+        "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}",
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"synthetic private reasoning\"}}",
+    };
+    var result = try codec.testDecode(decode, codec.testStream(&(thinking ++ .{"{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":2048}}"})));
     defer result.deinit();
     try std.testing.expectEqual(types.StopReason.max_tokens, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 0), result.text.len);
+    try std.testing.expectEqual(@as(u64, 7), result.usage.input_tokens);
     try std.testing.expectEqual(@as(u64, 2048), result.usage.output_tokens);
-    try std.testing.expectError(error.MalformedResponse, decode(
-        std.testing.allocator,
-        "{\"type\":\"message\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"synthetic private reasoning\"}],\"stop_reason\":\"end_turn\"}",
-    ));
+    try std.testing.expectError(error.MalformedResponse, codec.testDecode(decode, codec.testStream(&(thinking ++ .{"{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}"}))));
 }

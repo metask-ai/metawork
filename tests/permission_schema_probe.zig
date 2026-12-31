@@ -45,27 +45,36 @@ const FormatTransport = struct {
         formatted.body = encoded;
         const response = try self.inner.perform(formatted, cancellation, output);
         self.status = response.status;
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, response.body, .{}) catch return response;
-        defer parsed.deinit();
-        if (parsed.value != .object) return response;
-        const content = parsed.value.object.get("content") orelse return response;
-        if (content != .array) return response;
-        var text: ?[]const u8 = null;
-        for (content.array.items) |block| {
-            if (block != .object) continue;
-            const block_type = block.object.get("type") orelse continue;
-            if (block_type != .string or !std.mem.eql(u8, block_type.string, "text")) continue;
-            const value = block.object.get("text") orelse continue;
-            if (value != .string) continue;
-            if (text != null) return response; // Multiple blocks are inconclusive.
-            text = value.string;
-        }
-        var value = std.json.parseFromSlice(std.json.Value, self.allocator, text orelse return response, .{ .duplicate_field_behavior = .@"error" }) catch return response;
-        defer value.deinit();
-        if (value.value != .object or value.value.object.count() != 1) return response;
-        const probe = value.value.object.get("probe") orelse return response;
-        self.matches_schema = probe == .string and std.mem.eql(u8, probe.string, marker);
+        self.matches_schema = matches(self.allocator, response.body) catch false;
         return response;
+    }
+
+    /// Whether the streamed answer is exactly the object the schema asks for.
+    fn matches(allocator: std.mem.Allocator, body: []const u8) !bool {
+        const storage = try allocator.alloc(u8, body.len);
+        defer allocator.free(storage);
+        var events: agent.CompletionEvents = undefined;
+        events.init(allocator, body, storage);
+        defer events.deinit();
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(allocator);
+        var blocks: usize = 0;
+        while (try events.next()) |event| {
+            for ([_][]const u8{ "content_block", "delta" }) |name| {
+                const part = event.get(name) orelse continue;
+                if (part != .object) continue;
+                const value = part.object.get("text") orelse continue;
+                if (value != .string) continue;
+                if (std.mem.eql(u8, name, "content_block")) blocks += 1;
+                try text.appendSlice(allocator, value.string);
+            }
+        }
+        if (blocks > 1) return false; // Multiple blocks are inconclusive.
+        var value = try std.json.parseFromSlice(std.json.Value, allocator, text.items, .{ .duplicate_field_behavior = .@"error" });
+        defer value.deinit();
+        if (value.value != .object or value.value.object.count() != 1) return false;
+        const probe = value.value.object.get("probe") orelse return false;
+        return probe == .string and std.mem.eql(u8, probe.string, marker);
     }
 };
 
@@ -159,7 +168,8 @@ test "format probe preserves frozen headers and body fields without copying cred
             std.testing.expect(value.value.object.contains("messages")) catch return error.Unexpected;
             const format = value.value.object.get("output_config").?.object.get("format").?.object;
             std.testing.expectEqualStrings("json_schema", format.get("type").?.string) catch return error.Unexpected;
-            return .{ .status = 200, .body = "{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"probe\\\":\\\"" ++ marker ++ "\\\"}\"}]}" };
+            return .{ .status = 200, .body = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"{\\\"probe\\\":\"}}\n\n" ++
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"\\\"" ++ marker ++ "\\\"}\"}}\n\n" };
         }
     };
     var format = FormatTransport{ .allocator = std.testing.allocator, .inner = .{ .perform_fn = Fixture.perform } };

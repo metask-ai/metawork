@@ -334,8 +334,13 @@ pub fn Jobs(comptime Work: type, comptime capacity: usize) type {
 
 const testing = std.testing;
 
+fn streamed(comptime text: []const u8, comptime stop: []const u8) []const u8 {
+    return "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"" ++ text ++ "\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" ++ stop ++ "\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":5}}\n\n";
+}
+
 const FakeTransport = struct {
-    response: []const u8 = "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"answer\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":3,\"output_tokens\":5}}",
+    response: []const u8 = streamed("answer", "end_turn"),
     status: u16 = 200,
     failure: ?completion.TransportError = null,
     block_until_cancel: bool = false,
@@ -437,15 +442,13 @@ test "a route that declares it can turn reasoning off sends the protocol's own c
 }
 
 test "a reply comes back with its usage and how the model stopped" {
-    for ([_]struct { stop: []const u8, ending: Ending }{
+    inline for ([_]struct { stop: []const u8, ending: Ending }{
         .{ .stop = "end_turn", .ending = .finished },
         .{ .stop = "max_tokens", .ending = .output_limit },
         .{ .stop = "stop_sequence", .ending = .incomplete },
         .{ .stop = "refusal", .ending = .incomplete },
     }) |case| {
-        const wire = try std.fmt.allocPrint(testing.allocator, "{{\"type\":\"message\",\"content\":[{{\"type\":\"text\",\"text\":\"answer\"}}],\"stop_reason\":\"{s}\",\"usage\":{{\"input_tokens\":3,\"output_tokens\":5}}}}", .{case.stop});
-        defer testing.allocator.free(wire);
-        var fake: FakeTransport = .{ .response = wire };
+        var fake: FakeTransport = .{ .response = streamed("answer", case.stop) };
         const owner = try fake.owner(.anthropic_messages);
         defer owner.deinit();
         var cancellation = owner.newCancellation();
@@ -525,7 +528,7 @@ test "masking runs on the reply before it leaves and may shorten it" {
             return .{ .len = text.len - sent.len + 3, .redacted = true };
         }
     };
-    var fake: FakeTransport = .{ .response = "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"key fixture-credential here\"}],\"stop_reason\":\"end_turn\",\"usage\":{}}" };
+    var fake: FakeTransport = .{ .response = streamed("key fixture-credential here", "end_turn") };
     const owner = try fake.owner(.anthropic_messages);
     defer owner.deinit();
     var mask: Mask = .{};

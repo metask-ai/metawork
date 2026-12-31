@@ -49,6 +49,7 @@ import { runMemoryGrowthVertical } from "./memory-growth-vertical.mjs";
 import { runExecutionLinkVertical } from "./execution-link-vertical.mjs";
 import { runTaskProjectMembershipVertical } from "./task-project-membership-vertical.mjs";
 import { runTaskArchiveVertical } from "./task-archive-vertical.mjs";
+import { protocolTextSse } from "../tests/fixtures/provider_protocol.mjs";
 import { runModelSwitchVertical } from "./agentcore-model-switch-vertical.mjs";
 import { runModelErrorVertical } from "./agentcore-model-error-vertical.mjs";
 import { runMcpLifecycleVertical } from "./mcp-lifecycle-vertical.mjs";
@@ -4790,7 +4791,7 @@ function createProvider(
           );
           assert.equal(request.headers.authorization, undefined);
           assert.equal(payload.model, "claude-sonnet-4-20250514");
-          assert.equal(payload.stream, undefined);
+          assert.equal(payload.stream, true);
           assert.equal(payload.tools, undefined);
           const review = JSON.parse(payload.messages[0].content);
           if (review.evidence.request.tool_namespace === "mcp") {
@@ -4807,24 +4808,17 @@ function createProvider(
             );
             mcpReviewRequests++;
             response.writeHead(200, {
-              "content-type": "application/json",
+              "content-type": "text/event-stream",
               connection: "close",
             });
             response.end(
-              JSON.stringify({
-                type: "message",
-                content: [
-                  {
-                    type: "text",
-                    text: JSON.stringify({
-                      decision: "allow_once",
-                      reason: "当前任务内的本地合成 MCP 回显。",
-                    }),
-                  },
-                ],
-                stop_reason: "end_turn",
-                usage: { input_tokens: 1, output_tokens: 1 },
-              }),
+              protocolTextSse(
+                "anthropic",
+                JSON.stringify({
+                  decision: "allow_once",
+                  reason: "当前任务内的本地合成 MCP 回显。",
+                }),
+              ),
             );
             return;
           }
@@ -4908,26 +4902,19 @@ function createProvider(
             });
           }
           response.writeHead(200, {
-            "content-type": "application/json",
+            "content-type": "text/event-stream",
             connection: "close",
           });
           response.end(
-            JSON.stringify({
-              type: "message",
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify({
-                    decision: readability ? "needs_user" : "allow_once",
-                    reason: readability
-                      ? "用途说明与实际命令不一致，需要你确认是否执行。"
-                      : "bounded fixture command",
-                  }),
-                },
-              ],
-              stop_reason: "end_turn",
-              usage: { input_tokens: 1, output_tokens: 1 },
-            }),
+            protocolTextSse(
+              "anthropic",
+              JSON.stringify({
+                decision: readability ? "needs_user" : "allow_once",
+                reason: readability
+                  ? "用途说明与实际命令不一致，需要你确认是否执行。"
+                  : "bounded fixture command",
+              }),
+            ),
           );
           return;
         }
@@ -4938,21 +4925,13 @@ function createProvider(
           assert.equal(payload.model, "claude-sonnet-4-20250514");
           assert.equal(payload.messages.length, 1);
           assert.equal(payload.messages[0].role, "user");
-          assert.equal(payload.stream, undefined);
+          assert.equal(payload.stream, true);
           assert.equal(payload.tools, undefined);
           response.writeHead(200, {
-            "content-type": "application/json",
+            "content-type": "text/event-stream",
             connection: "close",
           });
-          response.end(
-            JSON.stringify({
-              type: "message",
-              role: "assistant",
-              content: [{ type: "text", text: "OK" }],
-              stop_reason: "end_turn",
-              usage: { input_tokens: 1, output_tokens: 1 },
-            }),
-          );
+          response.end(protocolTextSse("anthropic", "OK"));
           return;
         }
         if (request.headers["x-api-key"] !== undefined) {
@@ -4982,17 +4961,10 @@ function createProvider(
             await held.promise;
           }
           response.writeHead(200, {
-            "content-type": "application/json",
+            "content-type": "text/event-stream",
             connection: "close",
           });
-          response.end(
-            JSON.stringify({
-              type: "message",
-              content: [{ type: "text", text: "Review fixture" }],
-              stop_reason: "end_turn",
-              usage: { input_tokens: 1, output_tokens: 1 },
-            }),
-          );
+          response.end(protocolTextSse("anthropic", "Review fixture"));
           return;
         }
         if (

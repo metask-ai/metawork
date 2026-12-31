@@ -318,71 +318,81 @@ fn integer(value: ?std.json.Value) ?u64 {
     };
 }
 
-fn addTokens(thinking: *Thinking, tokens: ?u64) void {
-    const value = tokens orelse return;
-    thinking.tokens = (thinking.tokens orelse 0) + value;
-}
-
 /// Reads every protocol's reasoning shapes: Anthropic thinking blocks,
 /// OpenAI Chat `reasoning_content`/`reasoning`, Responses reasoning items
-/// and Gemini thought parts, plus each one's reasoning-token count.
+/// and Gemini thought parts, plus each one's reasoning-token count. Null when
+/// the body is no stream of answer events.
 pub fn inspectThinking(allocator: std.mem.Allocator, body: []const u8) ?Thinking {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return null;
-    defer parsed.deinit();
-    const root = parsed.value;
-    if (root != .object) return null;
+    return readThinking(allocator, body) catch null;
+}
+
+fn readThinking(allocator: std.mem.Allocator, body: []const u8) !?Thinking {
+    const storage = try allocator.alloc(u8, body.len);
+    defer allocator.free(storage);
+    var events: agent.CompletionEvents = undefined;
+    events.init(allocator, body, storage);
+    defer events.deinit();
     var result: Thinking = .{};
-    if (field(root, "content")) |content| if (content == .array) for (content.array.items) |block| {
-        const kind = field(block, "type") orelse continue;
-        if (kind != .string) continue;
-        if (std.mem.eql(u8, kind.string, "thinking")) {
-            result.present = true;
-            result.chars += stringLength(field(block, "thinking"));
-        } else if (std.mem.eql(u8, kind.string, "redacted_thinking")) {
-            result.present = true;
-        } else if (std.mem.eql(u8, kind.string, "text")) {
-            if (field(block, "text")) |text| if (text == .string and std.mem.indexOf(u8, text.string, "<think>") != null) {
-                result.inline_tag = true;
-            };
-        }
-    };
-    if (field(root, "choices")) |choices| if (choices == .array and choices.array.items.len != 0) {
-        const message = field(choices.array.items[0], "message") orelse json_null;
-        for ([_][]const u8{ "reasoning_content", "reasoning" }) |name| {
-            const length = stringLength(field(message, name));
-            if (length != 0) {
+    var seen = false;
+    // The answer's own text, only to look for an inline tag in it.
+    var answer: std.ArrayList(u8) = .empty;
+    defer answer.deinit(allocator);
+    while (try events.next()) |fields| {
+        seen = true;
+        const event: std.json.Value = .{ .object = fields };
+        for ([_][]const u8{ "content_block", "delta" }) |name| {
+            const part = field(event, name) orelse continue;
+            if (field(part, "type")) |kind| if (kind == .string and
+                (std.mem.eql(u8, kind.string, "thinking") or std.mem.eql(u8, kind.string, "redacted_thinking")))
+            {
                 result.present = true;
-                result.chars += length;
+            };
+            result.chars += stringLength(field(part, "thinking"));
+            try appendString(allocator, &answer, field(part, "text"));
+        }
+        if (first(field(event, "choices"))) |choice| {
+            const delta = field(choice, "delta") orelse json_null;
+            for ([_][]const u8{ "reasoning_content", "reasoning" }) |name| result.chars += stringLength(field(delta, name));
+            try appendString(allocator, &answer, field(delta, "content"));
+        }
+        // Responses reports the whole answer in the event that ends it.
+        const response = field(event, "response") orelse json_null;
+        for (items(field(response, "output"))) |item| {
+            const kind = field(item, "type") orelse continue;
+            if (kind != .string or !std.mem.eql(u8, kind.string, "reasoning")) continue;
+            result.present = true;
+            for (items(field(item, "summary"))) |part| result.chars += stringLength(field(part, "text"));
+        }
+        if (first(field(event, "candidates"))) |candidate| {
+            for (items(field(field(candidate, "content") orelse json_null, "parts"))) |part| {
+                const thought = field(part, "thought") orelse continue;
+                if (thought == .bool and thought.bool) result.chars += stringLength(field(part, "text"));
             }
         }
-        if (field(message, "content")) |text| if (text == .string and std.mem.indexOf(u8, text.string, "<think>") != null) {
-            result.inline_tag = true;
-        };
-    };
-    if (field(root, "output")) |output| if (output == .array) for (output.array.items) |item| {
-        const kind = field(item, "type") orelse continue;
-        if (kind != .string or !std.mem.eql(u8, kind.string, "reasoning")) continue;
-        result.present = true;
-        if (field(item, "summary")) |summary| if (summary == .array) for (summary.array.items) |part| {
-            result.chars += stringLength(field(part, "text"));
-        };
-    };
-    if (field(root, "candidates")) |candidates| if (candidates == .array and candidates.array.items.len != 0) {
-        const parts = field(field(candidates.array.items[0], "content") orelse json_null, "parts");
-        if (parts) |items| if (items == .array) for (items.array.items) |part| {
-            const thought = field(part, "thought") orelse continue;
-            if (thought != .bool or !thought.bool) continue;
-            result.present = true;
-            result.chars += stringLength(field(part, "text"));
-        };
-    };
-    if (field(root, "usage")) |usage| {
-        addTokens(&result, integer(field(field(usage, "completion_tokens_details") orelse json_null, "reasoning_tokens")));
-        addTokens(&result, integer(field(field(usage, "output_tokens_details") orelse json_null, "reasoning_tokens")));
+        // Totals: the latest report stands.
+        if (integer(field(field(field(event, "usage") orelse json_null, "completion_tokens_details") orelse json_null, "reasoning_tokens"))) |tokens| result.tokens = tokens;
+        if (integer(field(field(field(response, "usage") orelse json_null, "output_tokens_details") orelse json_null, "reasoning_tokens"))) |tokens| result.tokens = tokens;
+        if (integer(field(field(event, "usageMetadata") orelse json_null, "thoughtsTokenCount"))) |tokens| result.tokens = tokens;
     }
-    addTokens(&result, integer(field(field(root, "usageMetadata") orelse json_null, "thoughtsTokenCount")));
+    if (!seen) return null;
+    result.inline_tag = std.mem.indexOf(u8, answer.items, "<think>") != null;
     if ((result.tokens orelse 0) != 0 or result.chars != 0) result.present = true;
     return result;
+}
+
+fn items(value: ?std.json.Value) []const std.json.Value {
+    const found = value orelse return &.{};
+    return if (found == .array) found.array.items else &.{};
+}
+
+fn first(value: ?std.json.Value) ?std.json.Value {
+    const found = items(value);
+    return if (found.len == 0) null else found[0];
+}
+
+fn appendString(allocator: std.mem.Allocator, output: *std.ArrayList(u8), value: ?std.json.Value) !void {
+    const found = value orelse return;
+    if (found == .string) try output.appendSlice(allocator, found.string);
 }
 
 /// Why the generated title was not taken: the Task keeps its provisional,
@@ -802,11 +812,11 @@ test "a returned title is judged as the Task judges it" {
 
 test "thinking is read from each protocol's shape without keeping it" {
     const bodies = [_]struct { body: []const u8, present: bool, chars: usize, tokens: ?u64 }{
-        .{ .body = "{\"content\":[{\"type\":\"thinking\",\"thinking\":\"abc\"},{\"type\":\"text\",\"text\":\"t\"}],\"usage\":{\"output_tokens\":9}}", .present = true, .chars = 3, .tokens = null },
-        .{ .body = "{\"choices\":[{\"message\":{\"content\":\"t\",\"reasoning_content\":\"想一想\"}}],\"usage\":{\"completion_tokens_details\":{\"reasoning_tokens\":12}}}", .present = true, .chars = 3, .tokens = 12 },
-        .{ .body = "{\"output\":[{\"type\":\"reasoning\",\"summary\":[]},{\"type\":\"message\"}],\"usage\":{\"output_tokens_details\":{\"reasoning_tokens\":0}}}", .present = true, .chars = 0, .tokens = 0 },
-        .{ .body = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hm\",\"thought\":true},{\"text\":\"t\"}]}}],\"usageMetadata\":{\"thoughtsTokenCount\":5}}", .present = true, .chars = 2, .tokens = 5 },
-        .{ .body = "{\"choices\":[{\"message\":{\"content\":\"t\"}}],\"usage\":{\"completion_tokens_details\":{\"reasoning_tokens\":0}}}", .present = false, .chars = 0, .tokens = 0 },
+        .{ .body = "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"abc\"}}\n\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"t\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n", .present = true, .chars = 3, .tokens = null },
+        .{ .body = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想一\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"t\",\"reasoning_content\":\"想\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"completion_tokens_details\":{\"reasoning_tokens\":12}}}\n\n", .present = true, .chars = 3, .tokens = 12 },
+        .{ .body = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"reasoning\",\"summary\":[]},{\"type\":\"message\"}],\"usage\":{\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n", .present = true, .chars = 0, .tokens = 0 },
+        .{ .body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hm\",\"thought\":true}]}}],\"usageMetadata\":{\"thoughtsTokenCount\":3}}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"t\"}]}}],\"usageMetadata\":{\"thoughtsTokenCount\":5}}\n\n", .present = true, .chars = 2, .tokens = 5 },
+        .{ .body = "data: {\"choices\":[{\"delta\":{\"content\":\"t\"}}],\"usage\":{\"completion_tokens_details\":{\"reasoning_tokens\":0}}}\n\n", .present = false, .chars = 0, .tokens = 0 },
     };
     for (bodies) |case| {
         const found = inspectThinking(testing.allocator, case.body).?;
@@ -814,8 +824,15 @@ test "thinking is read from each protocol's shape without keeping it" {
         try testing.expectEqual(case.chars, found.chars);
         try testing.expectEqual(case.tokens, found.tokens);
     }
-    try testing.expect(inspectThinking(testing.allocator, "{\"choices\":[{\"message\":{\"content\":\"<think>x</think>\\nt\"}}]}").?.inline_tag);
+    try testing.expect(inspectThinking(testing.allocator, "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"nk>x</think>\\nt\"}}]}\n\n").?.inline_tag);
     try testing.expect(inspectThinking(testing.allocator, "not json") == null);
+}
+
+/// A streamed Anthropic answer that thought first. `text` is JSON-escaped.
+fn answered(comptime text: []const u8, comptime stop: []const u8) []const u8 {
+    return "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"x\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"" ++ text ++ "\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" ++ stop ++ "\"},\"usage\":{\"input_tokens\":30,\"output_tokens\":7}}\n\n";
 }
 
 const FakeProvider = struct {
@@ -890,9 +907,9 @@ fn fixtureRoute(can_disable_reasoning: bool) ModelRoute {
 test "a sample asks through the P0 or P1 request and names why a title was not taken" {
     const stop: std.atomic.Value(bool) = .init(false);
     const replies = [_]struct { body: []const u8, fail: ?agent.CompletionTransportError = null, failure: ?Failure, title: []const u8 = "" }{
-        .{ .body = "{\"type\":\"message\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"x\"},{\"type\":\"text\",\"text\":\"查看文件内容\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":30,\"output_tokens\":7}}", .failure = null, .title = "查看文件内容" },
-        .{ .body = "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"标题\\n说明\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":30,\"output_tokens\":7}}", .failure = .multiline },
-        .{ .body = "{\"type\":\"message\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"x\"}],\"stop_reason\":\"max_tokens\",\"usage\":{\"input_tokens\":30,\"output_tokens\":4096}}", .failure = .incomplete },
+        .{ .body = answered("查看文件内容", "end_turn"), .failure = null, .title = "查看文件内容" },
+        .{ .body = answered("标题\\n说明", "end_turn"), .failure = .multiline },
+        .{ .body = answered("", "max_tokens"), .failure = .incomplete },
         .{ .body = "", .fail = error.ConnectFailed, .failure = .connect_failure },
     };
     for ([_]bool{ true, false }) |declared| for (replies) |reply| for ([_]Variant{ .P0, .P1 }) |variant| {
@@ -914,7 +931,7 @@ test "a sample asks through the P0 or P1 request and names why a title was not t
 
 test "the P0 comparison differs from the product's request only in the system prompt and the bare message" {
     const stop: std.atomic.Value(bool) = .init(false);
-    const body = "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"t\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}";
+    const body = answered("t", "end_turn");
     var requests: [2]std.json.Parsed(std.json.Value) = undefined;
     for ([_]Variant{ .P0, .P1 }, 0..) |variant, index| {
         var provider: FakeProvider = .{ .body = body };
@@ -1014,7 +1031,7 @@ test "every scope runs exactly its planned calls, B included, when each block's 
     var source: ReleasingRoutes = .{ .models = .{fixtureRoute(true)} };
     defer source.deinit();
     _ = try ReleasingRoutes.fresh(&source, 0);
-    const body = "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"t\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}";
+    const body = answered("t", "end_turn");
     for ([_]Scope{ .p1_a, .matrix, .p1_b }) |scope| {
         var provider: FakeProvider = .{ .body = body };
         var counter: Counted = .{};

@@ -1874,7 +1874,7 @@ const ReviewProbe = struct {
     fn create(context: ?*anyopaque, allocator: std.mem.Allocator, binding: fixture.lifecycle.ModelBinding) anyerror!*fixture.lifecycle.Completion {
         return fixture.lifecycle.Completion.init(allocator, .{ .context = context, .perform_fn = perform }, binding);
     }
-    fn perform(context: ?*anyopaque, request: fixture.lifecycle.CompletionHttpRequest, _: *const fixture.lifecycle.CompletionCancellation, _: []u8) fixture.lifecycle.CompletionTransportError!fixture.lifecycle.CompletionTransportResponse {
+    fn perform(context: ?*anyopaque, request: fixture.lifecycle.CompletionHttpRequest, _: *const fixture.lifecycle.CompletionCancellation, output: []u8) fixture.lifecycle.CompletionTransportError!fixture.lifecycle.CompletionTransportResponse {
         const self: *@This() = @ptrCast(@alignCast(context.?));
         if (std.mem.indexOf(u8, request.body, "allow_once") != null) {
             _ = self.calls.fetchAdd(1, .acq_rel);
@@ -1887,7 +1887,7 @@ const ReviewProbe = struct {
                 self.title_credential_matched.store(std.mem.eql(u8, header.value, access_a), .release);
             };
             // The title echoes the key the request carried.
-            if (self.title_success) return .{ .status = 200, .body = "{\"id\":\"title\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"glm-5.3-flash\",\"content\":[{\"type\":\"text\",\"text\":\"safe " ++ access_a ++ " title\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}" };
+            if (self.title_success) return fixture.completionAnswer(output, "safe " ++ access_a ++ " title");
         }
         return .{ .status = 400, .body = "synthetic reviewer rejection" };
     }

@@ -2,7 +2,7 @@
 
 > 状态：Agent-owned one-shot Completion 的 source of truth
 
-本文定义 MetaWork 自有的无 Tool、非流式 Completion 边界。它不属于 Metask AgentCore Run/Event 协议，也不建立第二套 AgentLoop；测试归属和持续回归入口见[验证规范](validation.md)。
+本文定义 MetaWork 自有的无 Tool Completion 边界：流式接收，收完再整体返回。它不属于 Metask AgentCore Run/Event 协议，也不建立第二套 AgentLoop；测试归属和持续回归入口见[验证规范](validation.md)。
 
 ## 1. 目标
 
@@ -19,7 +19,12 @@ Completion.complete(request, cancellation) -> Result | Failure
 - 首个 Run 的自动标题生成；
 - 用户选择自动评审后的本次 permission 建议；接纳、授权与历史仍归 Product Task，见 [Product 架构](product-architecture.md#3-并发与生命周期)。
 
-这些消费者都只消费最终文本，不消费 token delta、thinking delta 或其他流式事件。因此 Completion 使用 Provider 的非流式 JSON 接口，不提供 `Stream`、`next()` 或 SSE。
+这些消费者都只要最终文本，所以 Completion 不提供 `Stream` 或 `next()`。但它向 Provider 一律请求流式，不保留非流式分支：
+
+- 有的模型只支持流式，对话也一直是流式。自定义模型的测试和对话用同一种方式，测试通过才说明对话能用。
+- 流式能分清模型还在写和连接断了，非流式在写完之前一个字节都没有。
+
+服务不理会流式、返回一整段 JSON 时算 malformed，对话同样用不了这种服务。
 
 ## 2. Owner 与配置
 
@@ -50,14 +55,14 @@ endpoint policy 是显式的：Completion 与 Provider Probe 使用
 
 | Protocol | Completion 接口 |
 | --- | --- |
-| `openai_responses` | 非流式 `POST /v1/responses` |
-| `openai_chat_completions` | 非流式 `POST /v1/chat/completions` |
-| `anthropic_messages` | 非流式 `POST /v1/messages` |
-| `gemini_native` | 非流式 `generateContent` |
+| `openai_responses` | `POST /v1/responses` |
+| `openai_chat_completions` | `POST /v1/chat/completions` |
+| `anthropic_messages` | `POST /v1/messages` |
+| `gemini_native` | `streamGenerateContent?alt=sse` |
 
 协议推荐和选择由 MetaWork 决定，OpenAI 新接入优先采用 Responses；已有连接仍使用其明确配置的协议，不能因默认策略变化而隐式切换。Session 在创建和恢复时将协议映射为 AgentCore 的 provider/protocol ABI 编码；Core provider 只选择执行适配器，不表示用户配置的服务身份，也不能成为 MetaWork 默认策略。Completion 直接按 `Protocol` 选择 codec，不消费 AgentCore enum。
 
-Responses Completion 固定 `stream: false`、`store: false`，仅返回最终文本，不返回或续传 reasoning items，不引入服务端会话状态。
+Responses Completion 固定 `store: false`，仅返回最终文本，不返回或续传 reasoning items，不引入服务端会话状态。
 
 用户消息可以携带有序的文字和图片。Responses 编码 `input_image.image_url`，Chat Completions 编码 `image_url.url`，两者均使用 data URL。Anthropic 编码 base64 `image.source`，Gemini 编码 `inlineData`。请求按 base64 膨胀后的大小和实际序列化结果执行 16 MiB 上限。
 
@@ -65,6 +70,13 @@ Responses Completion 固定 `stream: false`、`store: false`，仅返回最终�
 - 编码调用方给出的非零、有界 `max_output_tokens`；
 - 解码最终文本、usage 和 stop reason；
 - tool/function call、未知 terminal reason 或非文本结果 fail closed。
+
+流用 Foundation 的 SSE 解码器分帧，四种协议按同一条规则判断答案是否完整：模型自己报了停止原因才算说完，否则失败，已收到的文字不交出去。
+
+- 停止原因是 Chat Completions 的 `finish_reason`、Anthropic 的 `stop_reason`、Gemini 的 `finishReason`，以及 Responses 结束流的那个事件。空串和 `FINISH_REASON_UNSPECIFIED` 都算还没停。`[DONE]` 和 `message_stop` 不带信息，不要求有。
+- 报停以后再来正文或换一个停止原因，任何位置的错误事件，不止一个候选，都算失败。
+- Responses 的文字、用量和结束状态只从结束事件自带的完整结果里读，不拼增量。
+- 用量是累计值，可能分几次报：逐个字段取最新的，没报的保留原值，都没报就是 0。Chat Completions 要用 `stream_options.include_usage` 才会报，和 AgentCore 一样固定带上。
 
 Completion 默认省略思考控制字段。调用方显式请求关闭思考时，codec 使用该协议的标准字段。
 
@@ -88,13 +100,14 @@ perform(http_request, cancellation, response_buffer)
     -> { status, body } | TransportError
 ```
 
-`http_request` 携带必填的 `connect_timeout_ms`，约束 DNS、TCP 与 TLS 建立。`idle_timeout_ms` 由同一消费者提供，约束一次没有 socket 字节进展的等待。两者均计入系统睡眠，取消覆盖整次调用。与输出预算相同，每个消费者显式提供自己的连接预算，不由 codec 或 Application adapter 私设默认值；`Completion.Request` 在 Transport 前拒绝零预算及超过 60 秒的连接预算。`http_request` 同时携带必填的 `source`，即所绑定的 `provider_id`，只用于 Application 的连接复用隔离，不进入 HTTP 请求，codec 从类型上不可见。
+`http_request` 携带必填的 `connect_timeout_ms`，约束 DNS、TCP 与 TLS 建立。`idle_timeout_ms` 由同一消费者提供，约束一次没有 socket 字节进展的等待；Provider 只为保持连接而发的心跳也算进展。可选的 `total_timeout_ms` 约束这一次请求从头到尾的时间，给没有整次期限的消费者挡住只有心跳、没有内容的流。三者均计入系统睡眠，取消覆盖整次调用。与输出预算相同，每个消费者显式提供自己的连接预算，不由 codec 或 Application adapter 私设默认值；`Completion.Request` 在 Transport 前拒绝零预算及超过 60 秒的连接预算。`http_request` 同时携带必填的 `source`，即所绑定的 `provider_id`，只用于 Application 的连接复用隔离，不进入 HTTP 请求，codec 从类型上不可见。
 
 调用方可通过 `performWithEvidence` 同步取得每次调用的 `send` 及可选 HTTP 诊断，成功与失败均可读取。Application 从共享 HTTP 引擎取得这些事实。媒体 RPC 将它们与响应或错误一起传给执行进程。
 
 Application 的 Completion adapter 通过共享 HTTP 执行层完成一次请求：
 
-- 响应完整写入有界 caller-owned buffer；
+- 响应完整写入有界 caller-owned buffer，收完才解析；放不下时整次失败；
+- 请求声明不要压缩，压缩会攒着小片段不发，让正在写的模型看起来像断了；
 - 多地址连接必须在共享异步额度耗尽时仍能取得进展；POST 从不重放，GET 只在复用连接未收到任何响应字节时换新连接重试一次；
 - 发送许可与取消竞争；返回前等待所有能访问调用方数据的 I/O 和借用回调静止，具体约束见 Foundation HTTP 生命周期合同；
 - 执行容量不足归类为资源限制，DNS、连接、TLS 与读写失败保持各自的 typed 原因；
@@ -149,7 +162,7 @@ Transport 的取消、响应缓冲超限和 host allocation failure 分别投影
 
 - 路由由调用方给出：调用方交来已绑定模型与凭据的 Completion，以及路由对该模型的能力声明。这里不选模型，也不回退到其他路由。
 - 路由声明模型可以关闭思考时一律关闭，请求使用上表中该协议的字段；没有声明时请求不带思考控制字段，与直接调用 Completion 相同。能否关闭只看 Models 的 `can_disable_reasoning`：Metask 目录中 `capabilities.reasoning.disable.supported` 为 `true` 且 `status` 不是 `unknown`；自定义服务商不声明，沿用模型默认行为。
-- 每次调用使用独立取消 token，持有者可以从其他线程取消。调用方给出整次调用的期限（awake 时钟）时，看门狗线程等到调用结束或期限到达，不轮询，到期即请求取消。调用返回前 Completion 与看门狗都已静止。没有期限的调用由空闲超时和取消约束。
+- 每次调用使用独立取消 token，持有者可以从其他线程取消。调用方给出整次调用的期限（awake 时钟）时，看门狗线程等到调用结束或期限到达，不轮询，到期即请求取消。调用返回前 Completion 与看门狗都已静止。没有期限的调用由空闲超时、单次请求上限和取消约束。`ViewImage` 就是这样：空闲 15 分钟，单次请求 30 分钟。因并发满被网关拒绝后再发，上限重新算，等待不计入。
 - 失败分为调用方取消（`cancelled`）、到期（`timeout`）、看门狗无法运行（`watchdog_unavailable`）和 Completion 自身的 typed failure。取消或到期之后才到达的回复不交给调用方。回复带停止原因：完整、到达输出上限、被停止序列/拒答/内容过滤截断；是否接纳由调用方决定。
 - 有回复就有用量，包括回复到达后才到期或被取消的那次；没有回复的失败没有用量。
 - 调用方可以给出去密钥钩子。它在回复离开调用前原位遮掉不该出现的内容，例如这次请求带的凭据；钩子只能缩短文本，遮掉后剩下的尾部清零。
@@ -168,7 +181,7 @@ MetaWork 产品代码不调用或 re-export AgentCore Completion API，也不保
 最小充分验证包括：
 
 - 不同服务实例共享协议、实例引用深拷贝且不进入 HTTP 请求；
-- 显式 protocol 的非流式请求与脱敏 JSON response fixture；
+- 显式 protocol 的流式请求与脱敏 SSE fixture；在报停之前任何位置截断都失败，报停之后的正文、换原因和错误事件都失败；
 - Session 创建、恢复的 Host 调用路径传递所选协议对应的 Core 适配器和协议码，包括 Responses 不被默认码替换的回归；
 - tool/function/未知 stop reason fail closed；
 - 非 2xx typed rejection；
@@ -177,7 +190,7 @@ MetaWork 产品代码不调用或 re-export AgentCore Completion API，也不保
 - model binding 单字段边界、两种 endpoint policy，以及所有 Session/Completion/Probe 入口在外部调用前的一致拒绝；
 - 四种 codec 精确编码调用方的输出预算，零值与超限在 Transport 前拒绝；
 - 连接预算的零值与超限在 Transport 前拒绝；
-- Transport cancellation、response limit、allocation failure 与 unknown failure 保持各自的 typed 结果；
+- Transport cancellation、response limit、allocation failure 与 unknown failure 保持各自的 typed 结果；单次请求上限在字节不断到来时仍然生效；
 - Provider Probe、自动标题与 permission 审核器使用各自对应的冻结模型执行绑定；
 - 辅助调用在路由声明可关闭思考时四种协议都发送关闭字段，不能关闭时请求体与直接调用 Completion 逐字节相同；期限到达取消阻塞的调用并等 transport 返回，调用方取消同样收口，取消或到期之后才到的回复不交出；去密钥钩子在回复离开前生效；job 池满时拒绝启动，回收、取消与 shutdown 都先 join 线程；
 - architecture guard 证明 Completion/Protocol 不导入 AgentCore SDK；

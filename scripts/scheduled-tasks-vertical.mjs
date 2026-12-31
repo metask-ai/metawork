@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { protocolTextSse } from "../tests/fixtures/provider_protocol.mjs";
+import {
+  besideConversation,
+  protocolTextSse,
+} from "../tests/fixtures/provider_protocol.mjs";
 
 // The desktop, Product, persistence, OS timer and installed Core are real. Only
 // Provider replies are scripted; this does not measure model output quality.
@@ -378,36 +381,18 @@ export async function runScheduledTasksVertical({
           chunks.push(chunk);
         }
         const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        if (body.stream) {
-          streams++;
-          response.writeHead(200, {
-            "content-type": "text/event-stream",
-            connection: "close",
-          });
-          response.end(protocolTextSse("responses", "Custom scheduled result"));
-        } else {
-          response.writeHead(200, {
-            "content-type": "application/json",
-            connection: "close",
-          });
-          response.end(
-            JSON.stringify({
-              id: "probe",
-              status: "completed",
-              output: [
-                {
-                  type: "message",
-                  role: "assistant",
-                  status: "completed",
-                  content: [
-                    { type: "output_text", text: "OK", annotations: [] },
-                  ],
-                },
-              ],
-              usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-            }),
-          );
-        }
+        const beside = besideConversation(body);
+        if (!beside) streams++;
+        response.writeHead(200, {
+          "content-type": "text/event-stream",
+          connection: "close",
+        });
+        response.end(
+          protocolTextSse(
+            "responses",
+            beside ? "OK" : "Custom scheduled result",
+          ),
+        );
       } catch (error) {
         failure = error;
         response.destroy(error);

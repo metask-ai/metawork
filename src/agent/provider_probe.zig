@@ -226,17 +226,17 @@ test "provider probe selects the OpenAI protocol and requires a completed result
     const cases = [_]struct { protocol: Protocol, response: []const u8, expected: Outcome }{
         .{
             .protocol = .openai_chat_completions,
-            .response = "{\"choices\":[{\"message\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}",
+            .response = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n",
             .expected = .connected,
         },
         .{
             .protocol = .openai_responses,
-            .response = "{\"status\":\"completed\",\"output\":[" ++ text_item ++ "]}",
+            .response = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[" ++ text_item ++ "]}}\n\n",
             .expected = .connected,
         },
         .{
             .protocol = .openai_responses,
-            .response = "{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[" ++ text_item ++ "]}",
+            .response = "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[" ++ text_item ++ "]}}\n\n",
             .expected = .{ .failed = .{ .reason = .provider_rejected } },
         },
     };

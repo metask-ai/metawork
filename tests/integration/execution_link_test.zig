@@ -2809,6 +2809,8 @@ const RecordingEffects = struct {
     inspected: [64]u8 = undefined,
     inspected_len: usize = 0,
     sensitive_headers: u32 = 0,
+    /// The bound the execution half gave its image request.
+    request_bound: ?u32 = null,
     image_bytes: [32]u8 = undefined,
     image_len: usize = 0,
     video_bytes: [32]u8 = undefined,
@@ -2869,6 +2871,7 @@ const RecordingEffects = struct {
             receiver.receive_fn(receiver.context, "video/mp4", 8, &reader);
             return .{ .status = 200, .body = buffer[0..0] };
         }
+        self.request_bound = request.total_timeout_ms;
         const body = "{\"ok\":1}";
         @memcpy(buffer[0..body.len], body);
         return .{ .status = 200, .body = buffer[0..body.len] };
@@ -2969,6 +2972,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
     try std.testing.expectEqualStrings("PNGBYTES", effects.image_bytes[0..effects.image_len]);
     try std.testing.expectEqualStrings("MP4BYTES", effects.video_bytes[0..effects.video_len]);
     try std.testing.expectEqual(@as(u32, 1), effects.sensitive_headers);
+    try std.testing.expectEqual(@as(?u32, 30_000), effects.request_bound);
 
     try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
     try port.releaseClosedSession(route.session);

@@ -500,6 +500,7 @@ const FakeRuntime = struct {
                 .body = "{\"prompt\":\"x\"}",
                 .connect_timeout_ms = 1000,
                 .idle_timeout_ms = 1000,
+                .total_timeout_ms = 30_000,
                 .source = "fixture-source",
             }, &cancellation, &body) catch |err| {
                 try summary.print("image_http={s};", .{@errorName(err)});

@@ -25,7 +25,12 @@ pub const HttpRequest = struct {
     /// Bound for DNS, TCP and TLS. The overall request is bounded by the
     /// caller's own cancellation, so every caller states this explicitly.
     connect_timeout_ms: u32,
+    /// The longest wait with no progress on the socket. What a provider sends
+    /// only to keep the connection open counts as progress.
     idle_timeout_ms: u32,
+    /// Bound for this one exchange, connecting included, however much keeps
+    /// arriving. Null when the caller bounds it by its own cancellation.
+    total_timeout_ms: ?u32 = null,
     /// The execution source (`provider_id`) that owns this request. It only
     /// isolates connection reuse and never enters the HTTP request.
     source: []const u8,

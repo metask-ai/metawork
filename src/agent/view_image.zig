@@ -24,6 +24,16 @@ pub const call_bytes: usize = 8 * 1024 * 1024;
 /// beside many being described. A call waits for its share.
 pub const memory_bytes: usize = 256 * 1024 * 1024;
 
+const max_output_tokens: u64 = 8192;
+/// The longest silence on the connection. Some models send nothing while they
+/// think, for as long as it takes to use up the output budget: 100 ms a token,
+/// as AgentCore allows a conversation, is 819 s, rounded up.
+const idle_timeout_ms: u32 = 15 * std.time.ms_per_min;
+/// One request, however much keeps arriving: a provider can keep a connection
+/// open for good while its model writes nothing, and a scheduled Run has no
+/// one to stop it. Waiting to send again after a refusal does not count.
+pub const request_timeout_ms: u32 = 30 * std.time.ms_per_min;
+
 pub const Budget = media.Budget;
 /// Where a call's working memory comes from, and the clock it waits on.
 pub const Memory = struct { budget: *Budget, io: std.Io };
@@ -157,14 +167,14 @@ pub fn inspect(arena: std.mem.Allocator, input: Input, raw: []const u8, cancella
     } };
     defer client.deinit();
     const parts = [_]completion.Part{ .{ .image = image }, .{ .text = if (args.question.len != 0) args.question else "Describe the image." } };
-    // No deadline: the Run's own cancellation bounds the call, with the idle
-    // timeout for a stalled connection.
+    // No deadline: the Run's own cancellation bounds the call, and each
+    // request has its own bounds.
     var outcome = completion.auxiliary.call(.{ .completion = client, .can_disable_reasoning = input.can_disable_reasoning }, .{
         .system = "Answer the question about the image. Transcribe visible text verbatim. Say when a detail is uncertain.",
         .messages = &.{.{ .role = .user, .parts = &parts }},
-        .max_output_tokens = 8192,
+        .max_output_tokens = max_output_tokens,
         .connect_timeout_ms = 10_000,
-        .idle_timeout_ms = 30 * std.time.ms_per_min,
+        .idle_timeout_ms = idle_timeout_ms,
     }, cancellation, null);
     if (outcome.usage()) |used| usage.* = used;
     const reply = switch (outcome) {
@@ -185,9 +195,9 @@ pub fn inspect(arena: std.mem.Allocator, input: Input, raw: []const u8, cancella
     } };
 }
 
-/// The vision transport, sending a request again while the gateway refuses
-/// it for concurrency, until the call is stopped. Such a refusal reached no
-/// provider: nothing was described or charged.
+/// The vision transport, bounding each request and sending it again while the
+/// gateway refuses it for concurrency, until the call is stopped. Such a
+/// refusal reached no provider: nothing was described or charged.
 const Retrying = struct {
     inner: completion.Transport,
     io: std.Io,
@@ -199,9 +209,11 @@ const Retrying = struct {
 
     fn perform(context: ?*anyopaque, request: http.HttpRequest, cancellation: *const completion.Cancellation, buffer: []u8) completion.TransportError!completion.TransportResponse {
         const self: *Retrying = @ptrCast(@alignCast(context.?));
+        var bounded = request;
+        bounded.total_timeout_ms = request_timeout_ms;
         var refusals: u32 = 0;
         while (true) {
-            const response = try self.inner.perform(request, cancellation, buffer);
+            const response = try self.inner.perform(bounded, cancellation, buffer);
             if (!media.concurrencyLimited(response.status, response.body)) return response;
             const end = std.Io.Timestamp.now(self.io, .awake).nanoseconds + media.concurrencyRetryDelayNs(self.first_delay_ms, refusals);
             while (true) {

@@ -728,14 +728,7 @@ const ReviewerTransport = struct {
             if (cancellation.isRequested()) return error.Cancelled;
             if (self.status != 200) return .{ .status = self.status, .body = "private-log-sentinel" };
         }
-        var writer = std.Io.Writer.fixed(buffer);
-        std.json.Stringify.value(.{
-            .type = "message",
-            .content = .{.{ .type = "text", .text = if (is_review) self.result else "Task title" }},
-            .stop_reason = "end_turn",
-            .usage = .{ .input_tokens = 1, .output_tokens = 1 },
-        }, .{}, &writer) catch return error.ResponseTooLarge;
-        return .{ .status = 200, .body = writer.buffered() };
+        return fixture.completionAnswer(buffer, if (is_review) self.result else "Task title");
     }
 
     /// Control's passes start the review; the reviewer's call entering wakes
@@ -769,14 +762,7 @@ const SentReview = struct {
             self.body.appendSlice(std.testing.allocator, request.body) catch return error.OutOfMemory;
             self.sent.mark();
         }
-        var writer = std.Io.Writer.fixed(buffer);
-        std.json.Stringify.value(.{
-            .type = "message",
-            .content = .{.{ .type = "text", .text = if (is_review) "{\"decision\":\"needs_user\",\"reason\":\"Which files may change?\"}" else "Task title" }},
-            .stop_reason = "end_turn",
-            .usage = .{ .input_tokens = 1, .output_tokens = 1 },
-        }, .{}, &writer) catch return error.ResponseTooLarge;
-        return .{ .status = 200, .body = writer.buffered() };
+        return fixture.completionAnswer(buffer, if (is_review) "{\"decision\":\"needs_user\",\"reason\":\"Which files may change?\"}" else "Task title");
     }
 };
 
@@ -1133,14 +1119,7 @@ const TitleTransport = struct {
             }
             @constCast(cancellation).event.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }) catch {};
         }
-        var writer = std.Io.Writer.fixed(buffer);
-        std.json.Stringify.value(.{
-            .type = "message",
-            .content = .{.{ .type = "text", .text = title }},
-            .stop_reason = "end_turn",
-            .usage = .{ .input_tokens = 1, .output_tokens = 1 },
-        }, .{}, &writer) catch return error.ResponseTooLarge;
-        return .{ .status = 200, .body = writer.buffered() };
+        return fixture.completionAnswer(buffer, title);
     }
 
     /// Runs Control's passes until `reached` is marked; the request's own
