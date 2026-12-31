@@ -3063,6 +3063,8 @@ const VideoGateway = struct {
     harness: *Harness,
     fail_next_poll_tls: bool = false,
     created: std.Io.Event = .unset,
+    /// The first request for the file is over.
+    downloaded: std.Io.Event = .unset,
 
     fn transport(self: *VideoGateway) agent.CompletionTransport {
         return .{ .context = self, .perform_fn = send, .signal_cancellation_fn = signal };
@@ -3085,6 +3087,7 @@ const VideoGateway = struct {
         local.url = std.fmt.bufPrint(&url, "{s}/v1/videos{s}", .{ origin, suffix }) catch return error.InvalidHttp;
         const response = try self.harness.network.transport().perform(local, cancellation, output);
         if (request.method == .post and suffix.len == 0) self.created.set(std.testing.io);
+        if (std.mem.endsWith(u8, suffix, "/content")) self.downloaded.set(std.testing.io);
         return response;
     }
 
@@ -3828,15 +3831,9 @@ test "GenerateVideo stops waiting to download again when the Run is stopped" {
         thread.join();
         if (work.result) |*result| result.deinit();
     }
-    const deadline = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds + 10 * std.time.ns_per_s;
-    while (std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds < deadline) {
-        if (h.trace()) |trace| {
-            defer std.testing.allocator.free(trace);
-            if (count(trace, "\"kind\":\"video_download\"") == 1) break;
-        } else |err| if (err != error.FileNotFound) return err;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    } else return error.TestUnexpectedResult;
-    // Let the 409 arrive: the next request is 4 s away.
+    // The 409 has arrived: the next request is 4 s away.
+    try gateway.downloaded.waitTimeout(std.testing.io, video_test_timeout);
+    // Time to begin that wait. A stop before it begins ends the call as well.
     try std.Io.sleep(std.testing.io, .fromMilliseconds(300), .awake);
     const stopped_at = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
     _ = try session.requestTermination(work.id, .{ .interrupted = .user_cancel });
@@ -4255,7 +4252,12 @@ test "GenerateAudio saves its job's file or leaves nothing, sends the file's ser
         };
         try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, case.mode, "audio-lost")) 2 else 1), h.failures.count);
         const level: @import("metawork_log_contract").Level = if (std.mem.eql(u8, failure.reason, "cancelled")) .info else if (std.mem.eql(u8, failure.reason, "submitted")) .warn else .@"error";
-        try h.failures.expect(0, .@"host_tool.failed", level, .{ .tool = "GenerateAudio", .reason = failure.reason, .origin = failure.origin, .stage = failure.stage, .http_status = failure.http_status, .transport_error = failure.transport_error });
+        // Stopped between two queries, the Run records the last one's status;
+        // stopped during one, it records none.
+        if (std.mem.eql(u8, case.mode, "audio-poll-hold"))
+            try h.failures.expect(0, .@"host_tool.failed", level, .{ .tool = "GenerateAudio", .reason = failure.reason, .origin = failure.origin, .stage = failure.stage, .transport_error = failure.transport_error })
+        else
+            try h.failures.expect(0, .@"host_tool.failed", level, .{ .tool = "GenerateAudio", .reason = failure.reason, .origin = failure.origin, .stage = failure.stage, .http_status = failure.http_status, .transport_error = failure.transport_error });
     }
 }
 
