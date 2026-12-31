@@ -845,6 +845,7 @@ pub const PreparedRun = struct {
         self.runtime.noteSearchChange();
         const run_record = &self.task.durable.runs[self.slot].?;
         run_record.admitted_at_ms = self.effects.run_clock.now();
+        self.task.run_phases = .begin(run_record.id, run_record.admitted_at_ms);
         run_record.execution.?.automatic_title.submitted = true;
         if (self.runtime.log_sink) |sink| sink.record(.info, .@"run.started", .{
             .task_id = self.task.durable.id,
@@ -3120,7 +3121,7 @@ pub const Runtime = struct {
         );
         try ensureCancellationHistory(self.allocator, task, record);
         var identity_collision = false;
-        const dispatch = requestRunTermination(self.log_sink, task.durable.id, run_record, origin);
+        const dispatch = requestRunTermination(self.log_sink, task.durable.id, run_record, origin, task.run_phases.current(run_id, self.log_clock.now()));
         if (effects.executor.cancel(run_record)) {
             task.runtime.permission_review.invalidate();
             run_record.terminal_observed = true;
@@ -5009,10 +5010,16 @@ pub const Runtime = struct {
         if (application_result == .applied) {
             const run = task_state.findRun(task.durable.runs, envelope.run_id).?;
             if (self.log_sink) |sink| switch (envelope.event.value.known) {
-                .run_state => |observed| run.compacting_since_ms = if (observed.phase == .compacting)
-                    run.compacting_since_ms orelse self.log_clock.now()
-                else
-                    null,
+                .run_state => |observed| {
+                    run.compacting_since_ms = if (observed.phase == .compacting)
+                        run.compacting_since_ms orelse self.log_clock.now()
+                    else
+                        null;
+                    const now = self.log_clock.now();
+                    self.timeRunPhase(task, run.id, task_policy.timedPhase(task, run), if (now) |at| @min(at, envelope.queued_boot_ms orelse at) else null);
+                    if (task.run_phases.run_id == run.id and task.run_phases.phase == .tools and observed.in_flight_tools.len != 0)
+                        task.run_phases.tool = task_view.toolKind(observed.in_flight_tools[0].name);
+                },
                 .auto_compact => |compact| run_logging.contextCompacted(sink, task.durable.id, run.id, compact, self.log_clock.elapsed(run.compacting_since_ms)),
                 else => {},
             };
@@ -5034,6 +5041,24 @@ pub const Runtime = struct {
                 .durable_boundary = application.durable_boundary,
                 .task_id = task.durable.id,
             } },
+        };
+    }
+
+    /// Moves the Run's timing on, and records a phase that took over a minute
+    /// as it ends.
+    fn timeRunPhase(self: *const Runtime, task: *task_state.Task, run_id: u64, phase: ?task_state.run_phases.Phase, at_ms: ?u64) void {
+        const ended = task.run_phases.enter(run_id, phase, at_ms) orelse return;
+        if (ended.elapsed_ms <= std.time.ms_per_min) return;
+        if (self.log_sink) |sink| run_logging.phase(sink, .@"run.phase_slow", task.durable.id, run_id, ended);
+    }
+
+    /// The user sends a report, whose log ends before these Runs do.
+    pub fn recordRunsInProgress(self: *const Runtime) void {
+        const sink = self.log_sink orelse return;
+        for (self.tasks) |entry| if (entry) |task| {
+            const run_id = task.run_phases.run_id;
+            const during = task.run_phases.current(run_id, self.log_clock.now()) orelse continue;
+            run_logging.phase(sink, .@"run.in_progress", task.durable.id, run_id, during);
         };
     }
 
@@ -5315,8 +5340,15 @@ pub const Runtime = struct {
         if (changed) effects.publish_failure_fn(effects.context);
     }
 
-    fn recordFinishedRun(self: *Runtime, task: *const task_state.Task, run: *const task_state.RunRecord, source: run_logging.Finalization) void {
+    fn recordFinishedRun(self: *Runtime, task: *task_state.Task, run: *const task_state.RunRecord, source: run_logging.Finalization) void {
+        defer if (task.run_phases.run_id == run.id) {
+            task.run_phases = .{};
+        };
         const sink = self.log_sink orelse return;
+        // The Run ended when its elapsed time was taken, so its phases add up
+        // to that.
+        const ended_at = if (run.admitted_at_ms) |started| if (run.elapsed_ms) |elapsed| started +| elapsed else null else null;
+        self.timeRunPhase(task, run.id, null, ended_at);
         run_logging.finished(sink, task, run, source, self.process_number_for_session);
     }
 
@@ -5779,7 +5811,7 @@ pub const Runtime = struct {
                     const run = task_state.findRun(task.durable.runs, run_id) orelse
                         continue;
                     if (task_state.isTerminalPhase(task_state.runPhase(run))) continue;
-                    _ = requestRunTermination(self.log_sink, task.durable.id, run, .app_shutdown);
+                    _ = requestRunTermination(self.log_sink, task.durable.id, run, .app_shutdown, task.run_phases.current(run_id, self.log_clock.now()));
                     if (executor.cancel(run)) run.terminal_observed = true;
                 },
             }
@@ -6776,9 +6808,11 @@ pub const Runtime = struct {
 
     pub fn noteReviewedUserWaits(self: *Runtime) bool {
         var changed = false;
-        for (self.tasks) |entry| {
-            if (entry) |task| changed = self.noteUserWait(task) or changed;
-        }
+        for (self.tasks) |entry| if (entry) |task| {
+            changed = self.noteUserWait(task) or changed;
+            const run = task_state.findRunConst(task.durable.runs, task.run_phases.run_id) orelse continue;
+            self.timeRunPhase(task, run.id, task_policy.timedPhase(task, run), self.log_clock.now());
+        };
         return changed;
     }
 
@@ -8339,6 +8373,8 @@ pub fn requestRunTermination(
     task_id: u64,
     run: *task_state.RunRecord,
     pending: task_state.PendingInterruption,
+    /// What the Run was doing, for the log.
+    during: ?task_state.run_phases.Stay,
 ) task_state.RunTerminationDispatch {
     // Detaching an idle Session can still name its last Run.
     if (run.terminal_publication.load(.acquire) != .open) return .already_terminal;
@@ -8349,7 +8385,14 @@ pub fn requestRunTermination(
         .acquire,
     );
     if (previous == null) {
-        if (log_sink) |sink| sink.record(.info, .@"run.stop_requested", .{ .task_id = task_id, .run_id = run.id, .reason = pending });
+        if (log_sink) |sink| sink.record(.info, .@"run.stop_requested", .{
+            .task_id = task_id,
+            .run_id = run.id,
+            .reason = pending,
+            .phase = if (during) |stay| @as(?task_state.run_phases.Phase, stay.phase) else null,
+            .phase_ms = if (during) |stay| @as(?u64, stay.elapsed_ms) else null,
+            .tool = if (during) |stay| stay.tool else null,
+        });
     }
     switch (run.agent_handoff.load(.seq_cst)) {
         .queued, .starting => return .pending,
@@ -14280,7 +14323,7 @@ test "a termination request that never arrived starts no stop and panics nowhere
 
     try std.testing.expectEqual(
         task_state.RunTerminationDispatch.dependency_contract,
-        requestRunTermination(null, 1, &run, .user_cancel),
+        requestRunTermination(null, 1, &run, .user_cancel, null),
     );
 
     // Both callers put it with the answers that mean the request did not

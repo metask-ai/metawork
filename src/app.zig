@@ -793,6 +793,7 @@ const App = struct {
                     .directory = launch.directory,
                     .session = &self.log_session_hex,
                     .flush_fn = flushLogs,
+                    .note_runs_fn = noteRuns,
                 };
             }
             self.feedback.?.automatic_reports = app_identity.build_kind == .distribution;
@@ -1077,6 +1078,10 @@ const App = struct {
     /// worker thread.
     fn flushLogs(_: ?*anyopaque, until: std.Io.Clock.Timestamp) bool {
         return logging.flush(until) orelse true;
+    }
+    fn noteRuns(context: ?*anyopaque) void {
+        const self: *App = @ptrCast(@alignCast(context.?));
+        if (self.control) |control| control.recordRunsInProgress();
     }
     fn closeMainWindowLog(self: *App) void {
         if (!self.window_logged) return;
@@ -2201,6 +2206,7 @@ pub fn run(init: std.process.Init) !void {
 
     var stores_state: app_stores.Stores = undefined;
     const log_sink = logging.sink();
+    app.platform.window.log_sink = log_sink;
     const configs: ConfigFiles = .init(init.io, fs_engine_state.files(@intFromEnum(fs_clients.Client.config_files)), log_sink, &paths_state.directories);
     app.configs = &configs;
     var history_relocation: ?product_control.HistoryRelocation = null;

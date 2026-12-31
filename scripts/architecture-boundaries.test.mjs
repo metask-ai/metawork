@@ -5599,6 +5599,7 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
     "app.fault_capture_unavailable": "origin reason",
     "app.office_skill_unavailable": "error origin",
     "app.shared_sessions_resolved": "source reason origin",
+    "app.notification": "kind task_id result origin",
   };
   const seen = new Set();
   for (const path of [
@@ -5607,6 +5608,7 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
     "src/app/update_log.zig",
     "src/app/feedback_coordinator.zig",
     "src/app/shared_sessions.zig",
+    "src/app/window.zig",
     "src/app.zig",
   ]) {
     for (const [, event, args] of read(path).matchAll(
@@ -6598,7 +6600,8 @@ test("transition T2 is reached only from the installer hooks' four places", () =
  * (src/app/identity_migration/legacy_import.zig): Application's composition
  * imports it once and installs its Bridge host only in a release build of
  * the release identity on macOS; its command is one entry of the command
- * table and one handler.
+ * table, one handler, and one entry among the failures the Bridge does not
+ * record.
  */
 const legacyCredentialsImport = `${identityMigration}legacy_import.zig`;
 const legacyCredentialsCommand = "metawork.identity.legacyCredentials";
@@ -6655,7 +6658,7 @@ test("transition T4's import of what was left for the user has one command and o
   assert.equal(
     [...dispatcher.matchAll(/commands\.identity_legacy_credentials\b/gu)]
       .length,
-    1,
+    2,
   );
   assert.equal(
     [...read("app.zon").matchAll(/"metawork\.identity\.legacyCredentials"/gu)]
