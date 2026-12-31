@@ -36,6 +36,7 @@ pub const generate_audio = @import("generate_audio.zig");
 pub const mcp_manage = @import("mcp_manage.zig");
 pub const scheduled_tasks = @import("scheduled_tasks.zig");
 pub const manage_memory = @import("manage_memory.zig");
+pub const search_knowledge = @import("search_knowledge.zig");
 
 // Namespaces the implementation keeps naming as its own files.
 const catalog = @import("agent_catalog");
@@ -269,4 +270,5 @@ test {
     _ = manage_memory;
     _ = read_office;
     _ = load_python_runtime;
+    _ = search_knowledge;
 }
