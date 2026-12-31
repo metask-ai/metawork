@@ -209,6 +209,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "returnSharedMessages", .category = .command },
     .{ .name = "dropSharingJobs", .category = .command },
     .{ .name = "onlyOpensShared", .category = .query },
+    .{ .name = "recordRunsInProgress", .category = .query },
     .{ .name = "openSharedForCompact", .category = .command },
     .{ .name = "noteSharedFromCopy", .category = .command },
     .{ .name = "noteSharedWriter", .category = .command },

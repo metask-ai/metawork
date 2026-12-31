@@ -59,6 +59,25 @@ pub fn contextCompacted(sink: log.Sink, task_id: u64, run_id: u64, compact: anyt
     });
 }
 
+/// What a Run is doing, or was doing until now.
+pub fn phase(sink: log.Sink, comptime event: log.Event, task_id: u64, run_id: u64, stay: state.run_phases.Stay) void {
+    sink.record(.info, event, .{ .task_id = task_id, .run_id = run_id, .phase = stay.phase, .phase_ms = stay.elapsed_ms, .tool = stay.tool });
+}
+
+fn phaseTimes(meter: *const state.run_phases.Meter, run_id: u64) ?log.RunPhaseTimes {
+    if (meter.run_id != run_id) return null;
+    const spent = &meter.spent_ms;
+    return .{
+        .model_ms = spent.get(.model),
+        .tools_ms = spent.get(.tools),
+        .review_ms = spent.get(.review),
+        .user_ms = spent.get(.user),
+        .retry_ms = spent.get(.retry),
+        .compact_ms = spent.get(.compact),
+        .other_ms = spent.get(.other),
+    };
+}
+
 pub const Classification = struct { level: log.Level, origin: ?log.Origin, interruption: Interruption };
 
 pub fn classify(run: *const state.RunRecord, facts: state.ProductTerminalFacts, source: Finalization) Classification {
@@ -122,6 +141,7 @@ pub fn finished(sink: log.Sink, task: *const state.Task, run: *const state.RunRe
         .input_tokens = run.usage.input_tokens,
         .output_tokens = run.usage.output_tokens,
         .cache_read_tokens = run.usage.cache_read_input_tokens,
+        .phases = phaseTimes(&task.run_phases, run.id),
     });
     if (source == .live and run.observed_budget != null and (run.budget_status == .checkpoint_budget_required or run.budget_stop == .checkpoint_budget_exhausted or run.budget_stop == .checkpoint_resource_limit)) {
         const outcome: enum { budget_required, budget_exhausted, resource_limit } = if (run.budget_status == .checkpoint_budget_required) .budget_required else if (run.budget_stop == .checkpoint_budget_exhausted) .budget_exhausted else .resource_limit;

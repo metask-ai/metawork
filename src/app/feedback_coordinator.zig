@@ -47,6 +47,9 @@ pub const Logs = struct {
     /// execution process's writer writes each record at once, and its file
     /// holds little, so it is not asked.
     flush_fn: *const fn (?*anyopaque, std.Io.Clock.Timestamp) bool,
+    /// Records what the Runs still going are doing, before a report takes the
+    /// log. Main thread.
+    note_runs_fn: *const fn (?*anyopaque) void,
 };
 
 /// What `metawork.feedback.describe` tells the Renderer.
@@ -521,6 +524,7 @@ pub const Coordinator = struct {
         const job = self.prepare(reply, request, report, transcript) catch
             return self.failNow(reply, request.delivery, .preparation);
         slot.* = job;
+        if (job.logs) |logs| logs.note_runs_fn(logs.context);
         switch (request.delivery) {
             .upload => self.start(slot),
             .archive => {
@@ -1133,6 +1137,7 @@ const LogsFixture = struct {
     /// Hold the flush until its deadline, as a writer that never finishes.
     hold: bool = false,
     calls: usize = 0,
+    noted: usize = 0,
     /// What the flush was given to finish by.
     until: ?std.Io.Clock.Timestamp = null,
 
@@ -1165,7 +1170,12 @@ const LogsFixture = struct {
     }
 
     fn logs(self: *LogsFixture) Logs {
-        return .{ .context = self, .directory = self.directory, .session = session, .flush_fn = flush };
+        return .{ .context = self, .directory = self.directory, .session = session, .flush_fn = flush, .note_runs_fn = noteRuns };
+    }
+
+    fn noteRuns(context: ?*anyopaque) void {
+        const self: *LogsFixture = @ptrCast(@alignCast(context.?));
+        self.noted += 1;
     }
 
     fn flush(context: ?*anyopaque, until: std.Io.Clock.Timestamp) bool {
@@ -1216,7 +1226,12 @@ test "feedback a report the user sends carries this launch's logs, and its expor
     var request = submission(.archive);
     request.task_id = 3;
     request.run_id = 7;
+    request.crash = true;
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge", request));
+    try std.testing.expectEqual(0, fixture.noted);
+    request.crash = false;
+    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", request));
+    try std.testing.expectEqual(1, fixture.noted);
     const path = try std.fs.path.join(std.testing.allocator, &.{ fixture.directory, "export.zip" });
     defer std.testing.allocator.free(path);
     const asked: std.Io.Clock.Timestamp = .now(std.testing.io, .awake);
@@ -1338,6 +1353,7 @@ test "feedback a report MetaWork sends on its own names the signed-in account an
         try std.testing.expectEqual(login == .signed_in, harness.authorized);
         // The account is in the request alone: the report has no field for it.
         try std.testing.expectEqual(0, fixture.calls);
+        try std.testing.expectEqual(0, fixture.noted);
         try std.testing.expectEqualStrings("application/json", harness.content_type[0..harness.content_type_len]);
         try std.testing.expectEqualStrings("{\"kind\":\"error\",\"description\":\"\"," ++ client ++ ",\"diagnostics\":{\"source\":\"run\",\"category\":\"server_error\"}}", sentBody(&harness));
     }

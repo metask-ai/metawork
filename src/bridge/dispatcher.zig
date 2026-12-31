@@ -7894,9 +7894,20 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.StaleWindowChromeDocument => null,
             else => .internal,
         },
-        @field(commands.Name, commands.read_run_process), @field(commands.Name, commands.read_shared_messages), @field(commands.Name, commands.snapshot) => switch (err) {
+        @field(commands.Name, commands.read_run_process), @field(commands.Name, commands.read_shared_messages) => switch (err) {
             // Read before the first projection was published.
             error.InvalidViewRequest => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.snapshot) => switch (err) {
+            // Read before the first projection was published, or while what it
+            // reads was replaced: the Renderer reads again.
+            error.InvalidViewRequest, error.StaleSnapshot => null,
+            else => .internal,
+        },
+        @field(commands.Name, commands.identity_legacy_credentials), @field(commands.Name, commands.settings_describe), @field(commands.Name, commands.config_recovery_describe), @field(commands.Name, commands.read_global_instructions) => switch (err) {
+            // A reloaded page asks once before it connects again.
+            error.NoConnection => null,
             else => .internal,
         },
         else => .internal,
@@ -12626,11 +12637,27 @@ test "Bridge diagnostics skip a command's normal outcomes and what its owner alr
         .{ commands.reset_automatic_workspace_root, error.AutomaticWorkspaceRootGenerationMismatch },
         .{ commands.window_chrome_refresh, error.StaleWindowChromeDocument },
         .{ commands.read_run_process, error.InvalidViewRequest },
+        .{ commands.snapshot, error.InvalidViewRequest },
+        .{ commands.snapshot, error.StaleSnapshot },
+        .{ commands.identity_legacy_credentials, error.NoConnection },
+        .{ commands.settings_describe, error.NoConnection },
+        .{ commands.config_recovery_describe, error.NoConnection },
+        .{ commands.read_global_instructions, error.NoConnection },
     };
     inline for (skipped) |case| try std.testing.expectEqual(@as(?log.Origin, null), commandFailureOrigin(@field(commands.Name, case[0]), case[1]));
     try std.testing.expectEqual(@as(?log.Origin, .user), commandFailureOrigin(@field(commands.Name, commands.create_scheduled_task), error.InvalidSchedule));
     try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(@field(commands.Name, commands.respond_ui), error.UiRequestIdentityCollision));
     try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(@field(commands.Name, commands.run), error.OutOfMemory));
+    // The same errors elsewhere, and other errors of the same commands, are
+    // still failures.
+    const recorded = .{
+        .{ commands.snapshot, error.OutOfMemory },
+        .{ commands.snapshot, error.NoConnection },
+        .{ commands.snapshot_chunk, error.StaleSnapshot },
+        .{ commands.settings_describe, error.OutOfMemory },
+        .{ commands.settings_update, error.NoConnection },
+    };
+    inline for (recorded) |case| try std.testing.expectEqual(@as(?log.Origin, .internal), commandFailureOrigin(@field(commands.Name, case[0]), case[1]));
 }
 
 test "Bridge diagnostics classify runNow resource failures as internal and skip TaskBusy" {

@@ -13,6 +13,9 @@ pub const OwnedCoreEvent = struct {
     output_receipts: []output.OutputReceipt = &.{},
     /// Enqueue order at the source, preserved across the execution link.
     sequence: u64 = 0,
+    /// When this process queued it, in milliseconds on the boot clock, which
+    /// Product's log clock also reads. The main thread may take it later.
+    queued_boot_ms: ?u64 = null,
     session_id: u64,
     run_id: u64,
     encoded_bytes: usize,

@@ -1373,6 +1373,20 @@ pub fn requestWaitingOnUser(task: *const task_state.Task) ?u64 {
     };
 }
 
+/// What the Run spends its time on, for the log only. Waiting counts once the
+/// reviewer or a person has the request.
+pub fn timedPhase(task: *const task_state.Task, run: *const task_state.RunRecord) task_state.run_phases.Phase {
+    if (run.core_activity_degraded) return .other;
+    return switch (run.agent_phase orelse return .other) {
+        .generating => .model,
+        .executing_tools => .tools,
+        .waiting_ui => if (requestWaitingOnUser(task) != null) .user else if (task.permissionReviewPhase() == .reviewing) .review else .other,
+        .retrying => .retry,
+        .compacting => .compact,
+        .starting, .waiting, .finalizing, .completed, .failed, .aborted, .poisoned => .other,
+    };
+}
+
 pub const NavigationSignal = enum { attention, running, failed, interrupted };
 
 pub fn navigationSignal(task: *const task_state.Task) ?NavigationSignal {
