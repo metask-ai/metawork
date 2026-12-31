@@ -3648,32 +3648,62 @@ test("terminal transition preserves an explicitly expanded failure detail", asyn
   assert.ok(screen.getByRole("region", { name: "Details for Read" }));
 });
 
-test("reply typography targets only final and partial Markdown and preserves its structure", () => {
+test("a reply looks the same from its first word to its end, apart from commentary", () => {
   const response = [
     "已完成 **Report**。",
+    "时间：周一\n地点：三楼",
     "## 结果",
     "**说明**",
     "| 名称 | 描述 |\n| --- | --- |\n| A | B |",
     "1. Parent\n   - Child with `code`",
   ].join("\n\n");
-  for (const responseKind of ["final", "partial"]) {
+  const classNames = new Set();
+  for (const disposition of ["provisional", "final", "partial"]) {
+    const arriving = disposition === "provisional";
     const output = {
       ...run().output,
       commentary: ["## Progress"],
-      response,
-      responseKind,
+      ...(arriving
+        ? { response: "", responseKind: null, provisional: response }
+        : { response, responseKind: disposition }),
     };
-    const view = render(taskContentElement(task({ runs: [run({ output })] })));
+    const view = render(
+      taskContentElement(
+        arriving
+          ? task({
+              currentRunId: "9",
+              currentRunPhase: "running",
+              runs: [
+                run({
+                  phase: "running",
+                  terminal: null,
+                  activity: { kind: "writing_response" },
+                  output,
+                }),
+              ],
+            })
+          : task({ runs: [run({ output })] }),
+      ),
+    );
+    if (arriving)
+      assert.equal(
+        view.container.querySelectorAll(
+          ".run-commentary-item:not(.agent-response)",
+        ).length,
+        1,
+      );
     const replies = view.container.querySelectorAll(
       ".run-assistant-output .ai-markdown.agent-response",
     );
     assert.equal(replies.length, 1);
     const reply = replies[0];
-    assert.equal(reply.dataset.outputDisposition, responseKind);
+    assert.equal(reply.dataset.outputDisposition, disposition);
+    classNames.add(reply.className);
     assert.equal(
       reply.querySelector(":scope > p:first-child").textContent,
       "已完成 Report。",
     );
+    assert.equal(reply.querySelectorAll(":scope > p > br").length, 1);
     assert.equal(reply.querySelector(":scope > h2").textContent, "结果");
     assert.ok(reply.querySelector(":scope > p + table th"));
     assert.equal(
@@ -3683,6 +3713,7 @@ test("reply typography targets only final and partial Markdown and preserves its
     assert.equal(reply.querySelector(".message-info-bar"), null);
     cleanup();
   }
+  assert.equal(classNames.size, 1);
 });
 
 test("reply metadata closes its reply before a later user interjection", () => {
@@ -10923,7 +10954,7 @@ test("file preview actions and content remain independently composable", () => {
 
 test("Markdown preview renders documents, switches to source, and preserves mode while refreshing", async () => {
   const content =
-    "# API guide\n\n**Strong**\n\n| key | value |\n| --- | --- |\n| page | 1 |\n\n- [x] done\n\n> note\n\n```\nGET /users\n```\n\n![Remote image](https://example.com/track.png)\n\n[local](relative.md)\n\n<script>alert(1)</script>";
+    "# API guide\n\n**Strong**\nwrapped by hand\n\n| key | value |\n| --- | --- |\n| page | 1 |\n\n- [x] done\n\n> note\n\n```\nGET /users\n```\n\n![Remote image](https://example.com/track.png)\n\n[local](relative.md)\n\n<script>alert(1)</script>";
   const state = {
     selected: { id: "doc", displayPath: "doc.MD", title: "doc.MD" },
     phase: "settled",
@@ -10934,6 +10965,7 @@ test("Markdown preview renders documents, switches to source, and preserves mode
   const view = render(element(state));
   assert.ok(screen.getByRole("heading", { name: "API guide" }));
   assert.ok(screen.getByRole("table"));
+  assert.equal(document.querySelectorAll(".ai-markdown br").length, 0);
   assert.ok(document.querySelector("blockquote"));
   assert.equal(document.querySelector("input[type=checkbox]").disabled, true);
   assert.equal(

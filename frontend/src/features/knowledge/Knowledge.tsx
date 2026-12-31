@@ -72,7 +72,7 @@ function KnowledgeContent({
         </p>
       )}
       {/* Nothing in it is loaded or opened: others wrote it. */}
-      <Markdown interactive={false} textResourcesOnly>
+      <Markdown interactive={false} textResourcesOnly typedLines>
         {content.markdown ? content.text : verbatim(content.text)}
       </Markdown>
     </>
