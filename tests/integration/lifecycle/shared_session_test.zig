@@ -3614,6 +3614,10 @@ const Rig = struct {
             .directory => try target.createDirPath(io, entry.path),
             // The database makes its shared memory anew from its log.
             .file => if (!std.mem.endsWith(u8, entry.path, "-shm")) source.copyFile(entry.path, target, entry.path, io, .{}) catch |err| {
+                // A lock and a file not yet under its own name are there only
+                // while they are written, by an app that goes on meanwhile.
+                if (err == error.FileNotFound and
+                    (std.mem.endsWith(u8, entry.path, ".lock") or std.mem.endsWith(u8, entry.path, ".tmp"))) continue;
                 std.debug.print("copyStore failed: from={s} path={s} err={t}\n", .{ from, entry.path, err });
                 return err;
             },
