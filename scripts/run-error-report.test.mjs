@@ -125,7 +125,7 @@ test.after(async () => {
  */
 async function renderApp(
   ctx,
-  describe = { crashBytes: null, detailLogs: false, automaticReports: true },
+  describe = { detailLogs: false, automaticReports: true },
   runCount = 1,
 ) {
   const snapshot = structuredClone(fixture);
@@ -813,7 +813,6 @@ test("a suggestion can preview a selected conversation and send it without confi
 
 test("the report dialog says when the logs hold detailed diagnostics", async (ctx) => {
   const app = await renderApp(ctx, {
-    crashBytes: null,
     detailLogs: true,
     automaticReports: true,
   });
@@ -836,7 +835,6 @@ test("the report dialog says when the logs hold detailed diagnostics", async (ct
 
 test("a development build sends no automatic reports", async (ctx) => {
   const app = await renderApp(ctx, {
-    crashBytes: null,
     detailLogs: false,
     automaticReports: false,
   });

@@ -500,8 +500,7 @@ pub const Coordinator = struct {
         if (bridge_id.len > max_bridge_id_bytes or !feedback.validKey(request.key)) return self.reject(responder, bridge_id, request.delivery);
         var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request.request_id };
         @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
-        // The Host reports the previous exit itself (exit_report.zig).
-        if (!request.coherent() or request.crash or (request.automatic and !(self.automatic_reports and self.consent.allowed())))
+        if (!request.coherent() or (request.automatic and !(self.automatic_reports and self.consent.allowed())))
             return self.reject(responder, bridge_id, request.delivery);
         const transcript = if (request.transcript_bytes) |len| self.stagedTranscript(request.key, len) orelse return self.reject(responder, bridge_id, request.delivery) else null;
         const report: feedback.Report = .{
@@ -907,8 +906,8 @@ test "feedback submit records each direct refusal once for either delivery" {
                     try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.archive)));
                 },
                 .invalid_report => request.description = "",
-                // The previous exit is not the Renderer's to report.
-                .incoherent => request.crash = true,
+                // A Run without its Task.
+                .incoherent => request.run_id = 7,
                 .preparation => {
                     failing.fail_index = 0;
                     coordinator.allocator = failing.allocator();
@@ -1224,12 +1223,11 @@ test "feedback a report the user sends carries this launch's logs, and its expor
     coordinator.logs = fixture.logs();
     defer coordinator.shutdown();
     var request = submission(.archive);
-    request.task_id = 3;
+    // Refused: a Run without its Task.
     request.run_id = 7;
-    request.crash = true;
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge", request));
     try std.testing.expectEqual(0, fixture.noted);
-    request.crash = false;
+    request.task_id = 3;
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge", request));
     try std.testing.expectEqual(1, fixture.noted);
     const path = try std.fs.path.join(std.testing.allocator, &.{ fixture.directory, "export.zip" });

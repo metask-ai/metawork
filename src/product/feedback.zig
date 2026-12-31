@@ -133,9 +133,6 @@ pub const Submission = struct {
     diagnostics: ?Diagnostics = null,
     key: []const u8,
     transcript_bytes: ?u64 = null,
-    /// The previous run's crash summary, which only an automatic report
-    /// carries.
-    crash: bool = false,
     /// Sent by MetaWork on its own, under the user's automatic reporting
     /// setting: no logs, no session and no description.
     automatic: bool = false,
@@ -144,17 +141,15 @@ pub const Submission = struct {
     run_id: ?u64 = null,
 
     /// Whether these fields belong together. An automatic report carries
-    /// closed diagnostics or the crash summary and nothing the user wrote or
-    /// chose; a crash summary goes only that way.
+    /// closed diagnostics and nothing the user wrote or chose.
     pub fn coherent(self: Submission) bool {
         if (self.run_id != null and self.task_id == null) return false;
-        if (self.crash and !self.automatic) return false;
         // Only the Host reports a previous run that did not exit cleanly.
         if (self.diagnostics) |diagnostics| if (diagnostics.source == .crash or diagnostics.source == .abnormal_exit) return false;
         if (!self.automatic) return true;
         return self.delivery == .upload and self.kind == .@"error" and self.description.len == 0 and
             self.transcript_bytes == null and self.task_id == null and
-            (self.crash or self.diagnostics != null);
+            self.diagnostics != null;
     }
 };
 
@@ -632,12 +627,10 @@ test "a report the user sends names the launch, the Task and Run, and what becam
     try testing.expectError(error.InvalidReport, encodeReport(testing.allocator, free_session));
 }
 
-test "an automatic report carries closed diagnostics or the crash summary and nothing the user chose" {
+test "an automatic report carries closed diagnostics and nothing the user chose" {
     const key = "0f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607";
     const run_error: Submission = .{ .delivery = .upload, .request_id = 1, .kind = .@"error", .description = "", .key = key, .automatic = true, .diagnostics = .{ .source = .run } };
     try testing.expect(run_error.coherent());
-    const crash: Submission = .{ .delivery = .upload, .request_id = 1, .kind = .@"error", .description = "", .key = key, .automatic = true, .crash = true };
-    try testing.expect(crash.coherent());
     var changed = run_error;
     changed.description = "words";
     try testing.expect(!changed.coherent());
@@ -657,12 +650,9 @@ test "an automatic report carries closed diagnostics or the crash summary and no
     changed = run_error;
     changed.diagnostics = .{ .source = .abnormal_exit };
     try testing.expect(!changed.coherent());
-    // The crash summary goes only automatically, and a Run needs its Task.
+    // A Run needs its Task.
     var user: Submission = .{ .delivery = .upload, .request_id = 1, .kind = .bug, .description = "x", .key = key, .task_id = 3, .run_id = 7 };
     try testing.expect(user.coherent());
-    user.crash = true;
-    try testing.expect(!user.coherent());
-    user.crash = false;
     user.task_id = null;
     try testing.expect(!user.coherent());
 }

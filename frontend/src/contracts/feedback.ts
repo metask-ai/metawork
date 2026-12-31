@@ -29,8 +29,6 @@ export type FeedbackReport = {
   diagnostics?: FeedbackDiagnostics;
   /** The redacted conversation the user chose to attach. */
   transcript?: string;
-  /** The previous run's crash summary, sent only automatically. */
-  crash?: boolean;
   /**
    * Sent by MetaWork on its own under the automatic reporting setting: the
    * Host adds no logs, and it carries nothing the user wrote.
@@ -60,8 +58,6 @@ export type FeedbackResult = {
 };
 
 export type FeedbackDescription = {
-  /** The previous run's crash summary, until a report has taken it. */
-  crashBytes: string | null;
   /** Whether the logs a report carries include detailed diagnostics. */
   detailLogs: boolean;
   /** Whether this build sends automatic reports; a development build does not. */
@@ -87,17 +83,8 @@ export function decodeFeedbackResult(value: unknown): FeedbackResult {
 }
 
 export function decodeFeedbackDescription(value: unknown): FeedbackDescription {
-  const item = object(value, "$", [
-    "crashBytes",
-    "detailLogs",
-    "automaticReports",
-  ]);
-  const crashBytes =
-    item.crashBytes === null
-      ? null
-      : u64WireInteger(item.crashBytes, "$.crashBytes");
+  const item = object(value, "$", ["detailLogs", "automaticReports"]);
   return {
-    crashBytes,
     detailLogs: booleanValue(item.detailLogs, "$.detailLogs"),
     automaticReports: booleanValue(item.automaticReports, "$.automaticReports"),
   };

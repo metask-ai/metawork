@@ -1108,9 +1108,9 @@ const App = struct {
     }
     fn describeFeedback(context: *anyopaque) bridge_api.FeedbackDescription {
         const self: *App = @ptrCast(@alignCast(context));
-        const coordinator = if (self.feedback) |*value| value else return .{ .crash_bytes = null, .detail_logs = false, .automatic_reports = false };
+        const coordinator = if (self.feedback) |*value| value else return .{ .detail_logs = false, .automatic_reports = false };
         const description = coordinator.describe();
-        return .{ .crash_bytes = null, .detail_logs = description.detail_logs, .automatic_reports = description.automatic_reports };
+        return .{ .detail_logs = description.detail_logs, .automatic_reports = description.automatic_reports };
     }
     /// This process writes out its log before a report packs it, until
     /// `until`. A process that keeps no log has nothing to miss. A report's
@@ -4382,7 +4382,7 @@ test "Bridge diagnostics record connection outcomes and Host failures through re
             .{ .id = "x" ** 129, .payload = prefix ++ "upload\",\"key\":\"" ++ key ++ "\"}", .event = .@"feedback.upload_finished" },
             .{ .id = "2", .payload = prefix ++ "archive\",\"key\":\"invalid\"}", .event = .@"feedback.archive_finished" },
             .{ .id = "3", .payload = prefix ++ "upload\",\"key\":\"" ++ key ++ "\",\"transcriptBytes\":\"1\"}", .event = .@"feedback.upload_finished" },
-            .{ .id = "4", .payload = prefix ++ "archive\",\"key\":\"" ++ key ++ "\",\"crash\":true}", .event = .@"feedback.archive_finished" },
+            .{ .id = "4", .payload = prefix ++ "archive\",\"key\":\"" ++ key ++ "\",\"runId\":\"7\"}", .event = .@"feedback.archive_finished" },
         }, 0..) |case, index| {
             host.expected = "Feedback was not sent";
             try submit.invoke_fn(submit.context, .{ .request = .{ .id = case.id, .command = submit.name, .payload = case.payload }, .source = source }, .{ .context = &host, .source = source, .respond_fn = Host.respond });
