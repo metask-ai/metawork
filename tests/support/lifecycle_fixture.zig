@@ -2807,7 +2807,15 @@ fn callPythonRuntime(session: *FakeSession, handle: ?*wire.SessionHandle, run_id
         .session_id = sdk.bytesView(session.session_id[0..session.session_id_len]),
         .job_id = sdk.bytesView(""),
     }, sdk.bytesView("{}"), &result);
-    if (status != wire.HOST_OK) return status == wire.HOST_FAILED;
+    if (status == wire.HOST_FAILED) {
+        // Only the end of its Run fails this call, and the wait is woken
+        // before the abort reaches Core.
+        session.lock();
+        defer session.unlock();
+        while (!session.allow_finish and !session.abort_requested) session.wait();
+        return true;
+    }
+    if (status != wire.HOST_OK) return false;
     const text = sdk.borrowedBytes(.{ .ptr = result.ptr, .len = result.len }) catch return false;
     var buffer: [8 * 1024]u8 = undefined;
     const event = std.fmt.bufPrint(&buffer, "{{\"text_chunk\":{f}}}", .{std.json.fmt(text, .{})}) catch return false;
