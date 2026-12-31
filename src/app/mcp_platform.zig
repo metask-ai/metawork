@@ -1108,7 +1108,9 @@ pub fn buildRuntime(
         var authorization: ?*HttpAuthSlot = null;
         var observation: ?*process_observation.Slot = null;
         if (std.mem.eql(u8, server.transport.kind, "stdio")) if (host_environment.process_notifier) |notifier| {
-            const slot = process_observation.Slot.init(allocator, server, host_environment.process_attempt, notifier) catch |err| {
+            // Not the caller's allocator: a monitor let go at close can hold
+            // the slot past this Runtime.
+            const slot = process_observation.Slot.init(std.heap.c_allocator, server, host_environment.process_attempt, notifier) catch |err| {
                 allocator.destroy(owner);
                 return err;
             };
@@ -4858,6 +4860,34 @@ test "MCP platform builds lazy stdio and HTTP transport owners without opening t
         environment,
     )).?;
     defer input.deinit();
+}
+
+test "MCP process observation outlives the build it came from" {
+    const Host = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var servers = [_]mcp_configuration.ServerWire{.{ .id = "local", .namespace = "local", .display_name = "Local", .enabled = true, .negotiation = "modern_only", .timeout_ms = 1000, .transport = .{ .kind = "stdio", .command = "/bin/echo" }, .auth = .{ .kind = "none", .oauth = null }, .connection_approval = null, .tools = &.{} }};
+    var states = [_]mcp_configuration.ServerPreparationState{.eligible};
+    // Borrowed throughout, so never released.
+    const preparation: mcp_configuration.Preparation = .{
+        .allocator = std.testing.allocator,
+        .state = .available,
+        .registry = .{ .arena = undefined, .value = .{ .schema_version = mcp_configuration.schema_version, .generation = 1, .oauth_operation = null, .servers = &servers } },
+        .server_states = &states,
+    };
+    var build_memory: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
+    defer _ = build_memory.deinit();
+    var marker: u8 = 0;
+    var environment = testHostEnvironment();
+    environment.process_notifier = .{ .context = &marker, .notify_fn = Host.notify };
+    var build = try buildRuntime(std.testing.io, build_memory.allocator(), &preparation, environment);
+    // A monitor let go at the close deadline keeps the slot like this.
+    const slot = build.processes.?.slots[0];
+    slot.retain();
+    defer slot.release();
+    build.deinit();
+    try std.testing.expectEqual(@as(usize, 0), build_memory.total_requested_bytes);
+    try std.testing.expectEqualStrings("local", slot.server_id);
 }
 
 test "MCP platform creates no owner and reads no credential before approval" {

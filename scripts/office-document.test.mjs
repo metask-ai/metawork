@@ -91,7 +91,19 @@ const { FileMenuScope, FileMenuProvider } = await vite.ssrLoadModule(
 // Loaded ahead, so that what a test waits for is the document alone.
 for (const kind of ["docx", "xlsx", "pptx", "chart-ex", "tiff"])
   await vite.ssrLoadModule(component + kind);
-const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+/**
+ * Waits until the component was given the document and no sheet is on its way,
+ * however long that takes here. What follows from either runs before the next
+ * turn of the event loop. The limit only ends a wait for what never comes.
+ */
+async function settle() {
+  const limit = performance.now() + 30_000;
+  do {
+    assert.ok(performance.now() < limit, "the document or a sheet never came");
+    await nextTurn();
+  } while (!office.given || office.coming > 0);
+}
 const failure = (code) => Object.assign(Error(code), { code });
 
 /** What stands for the component, and what it was asked. */
@@ -105,6 +117,10 @@ class Office {
   scale = 1;
   layout = Promise.resolve();
   loading = null;
+  /** Whether it was given the document opened last, shown or not. */
+  given = false;
+  /** How many sheets asked for are neither there nor given up. */
+  coming = 0;
   /** Whether its place can be read only while it is in the page. */
   inPage = false;
   refusal = null;
@@ -112,6 +128,7 @@ class Office {
     this.kind = kind;
     this.loadOptions = options;
     this.bytes = data.byteLength;
+    this.given = true;
     if (this.loading) await this.loading;
     if (this.refusal) throw this.refusal;
     const office = this;
@@ -133,17 +150,21 @@ class Office {
     // goes by its name before it is told.
     let asked = 0;
     let arrived = false;
-    const showSheet = async (index) => {
+    const bringSheet = async (index) => {
       const request = ++asked;
-      await new Promise((resolve) => setImmediate(resolve));
+      await nextTurn();
       if (request !== asked) return;
       if (office.sheets[index].error) throw office.sheets[index].error;
       arrived = true;
       office.sheet = index;
       office.offset = { x: 0, y: 0 };
-      await new Promise((resolve) => setImmediate(resolve));
+      await nextTurn();
       if (request !== asked) return;
       options.onSheetChange(index, office.sheets.length);
+    };
+    const showSheet = (index) => {
+      office.coming++;
+      return bringSheet(index).finally(() => office.coming--);
     };
     const viewer = {
       destroy: () => office.log.push("viewer destroyed"),
@@ -200,6 +221,7 @@ afterEach(() => cleanup());
 
 function open(format, position = null) {
   const events = [];
+  office.given = false;
   const opened = openOfficeDocument(
     document.createElement("div"),
     { format, bytes: new Blob(["PK"]) },
@@ -341,7 +363,7 @@ test("every sheet comes back to its own place", async () => {
   // left while it is there, it keeps the place it had.
   for (const name of ["Two", "One"]) {
     press("Two");
-    await new Promise(setImmediate);
+    await nextTurn();
     assert.equal(office.offset.y, 0);
     press(name);
     await settle();
@@ -658,6 +680,7 @@ test("the preview keeps the reader's place from one content to the next", async 
   assert.equal(office.page, 5);
   office.page = 6;
   office.log.length = 0;
+  office.given = false;
   rerender(viewOf(ready(held("2")), { documentPosition: position }));
   // The last is let go before the next has the same room.
   await act(settle);
@@ -791,7 +814,7 @@ test("reading a file again keeps a document that is the same, and shows one that
     answers.push(version);
     await act(async () => {
       tabs.open(tab);
-      await settle();
+      await nextTurn();
     });
     return tabs.resources.tab.preview.document;
   };
