@@ -1648,27 +1648,33 @@ pub fn writeRun(
     try writeFileChanges(writer, text_projection, task, run, output_path_validator);
     writer.writeAll(",\"outputs\":") catch return error.SnapshotTooLarge;
     try writeRunOutputs(writer, text_projection, task, run, file_open);
-    writeMediaJobs(writer, run.leftMediaJobs()) catch return error.SnapshotTooLarge;
+    writeMediaJobs(writer, run) catch return error.SnapshotTooLarge;
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
-/// How many videos and audio files an ended Run was not given: still being
-/// made, and those nothing will come of. Absent when there is none.
-fn writeMediaJobs(writer: *std.Io.Writer, jobs: []const task_state.MediaJob) std.Io.Writer.Error!void {
-    if (jobs.len == 0) return;
+/// How many videos and audio files the Run's calls ended without: being made,
+/// those whose last look learned nothing, and those nothing will come of.
+/// Absent when there is none.
+fn writeMediaJobs(writer: *std.Io.Writer, run: *const task_state.RunRecord) std.Io.Writer.Error!void {
+    for (run.media_jobs.items) |*job| {
+        if (run.leftMediaJob(job)) break;
+    } else return;
     for (std.enums.values(agent.MediaJobKind), 0..) |kind, index| {
         var making: usize = 0;
+        var unanswered: usize = 0;
         var lost: usize = 0;
         var waiting_for_workspace: usize = 0;
         var saved_waiting_for_workspace: usize = 0;
-        for (jobs) |*job| if (job.kind == kind) {
+        for (run.media_jobs.items) |*job| if (job.kind == kind and run.leftMediaJob(job)) {
             if (job.lost) {
                 lost += 1;
             } else if (job.workspace_missing) {
                 if (job.saved == null) waiting_for_workspace += 1 else saved_waiting_for_workspace += 1;
+            } else if (job.unanswered) {
+                unanswered += 1;
             } else making += 1;
         };
-        try writer.print("{s}\"{t}\":{{\"making\":{d},\"lost\":{d},\"waitingForWorkspace\":{d},\"savedWaitingForWorkspace\":{d}}}", .{ if (index == 0) ",\"mediaJobs\":{" else ",", kind, making, lost, waiting_for_workspace, saved_waiting_for_workspace });
+        try writer.print("{s}\"{t}\":{{\"making\":{d},\"unanswered\":{d},\"lost\":{d},\"waitingForWorkspace\":{d},\"savedWaitingForWorkspace\":{d}}}", .{ if (index == 0) ",\"mediaJobs\":{" else ",", kind, making, unanswered, lost, waiting_for_workspace, saved_waiting_for_workspace });
     }
     try writer.writeByte('}');
 }

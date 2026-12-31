@@ -1999,6 +1999,8 @@ export const enUS = {
   "media.stopped": "Stopped",
   "media.making":
     "Still generating. Once submitted it can't be stopped; it will appear here when done, charged as usual",
+  "media.unanswered":
+    "Submitted, but the result can't be fetched right now. It will be fetched automatically; please don't generate it again.",
   "media.lost": "Couldn't be retrieved",
   "media.waitingForWorkspace":
     "The workspace folder can't be found, so this can't be saved yet. Put it back and it will be fetched automatically. After 24 hours from submission it can no longer be fetched.",
@@ -2010,9 +2012,7 @@ export const enUS = {
     "Content doesn't meet the provider's requirements",
   "media.reason.timeout": "Generation timed out",
   "media.reason.previous_outcome_unknown":
-    "Not sent: the previous video's outcome is unknown",
-  "media.reason.previous_audio_unknown":
-    "Not sent: the previous audio's outcome is unknown",
+    "Not sent: an earlier one hasn't arrived yet",
   "media.reason.shared_sessions_unlocated":
     "Not sent: couldn't find out where the shared folder is",
   "process.deliver_file.step": "Hand over",

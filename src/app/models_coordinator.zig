@@ -535,9 +535,16 @@ pub const Coordinator = struct {
 
             fn perform(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
                 const self: *Owner = @ptrCast(@alignCast(context.?));
+                const submits = request.method == .post and self.jobs != null;
+                // A job whose number could not be kept is never submitted.
+                if (submits) self.jobs.?.reserve() catch {
+                    if (request.evidence) |evidence| evidence.* = .{ .send = .not_sent };
+                    return error.ResourceLimit;
+                };
+                var submitted: ?agent.MediaJobId = null;
+                defer if (submits) self.jobs.?.noteSubmitted(submitted);
                 const response = try self.inner.perform(request, cancellation, buffer);
-                if (request.method == .post) if (self.jobs) |*jobs| if (agent.submittedMediaJob(jobs.kind, std.heap.c_allocator, response)) |id|
-                    jobs.note(.{ .submitted = .{ .kind = jobs.kind, .id = id, .submitted_at_unix_ms = jobs.nowUnixMs() } });
+                if (submits) submitted = agent.submittedMediaJob(self.jobs.?.kind, std.heap.c_allocator, response);
                 if (response.status == 401 and carriesCredential(request)) if (self.unauthorized) |report| if (self.generation) |generation|
                     report.report(generation.current(), .other, .media);
                 return response;
@@ -565,7 +572,12 @@ pub const Coordinator = struct {
             }
 
             fn jobOutput(self: *Owner) agent.MediaJobOutput {
-                return .{ .context = self, .commit_fn = commitJob };
+                return .{ .context = self, .commit_fn = commitJob, .leave_fn = leaveJob };
+            }
+
+            fn leaveJob(context: *anyopaque, id: *const agent.MediaJobId) void {
+                const self: *Owner = @ptrCast(@alignCast(context));
+                if (self.jobs) |*jobs| jobs.note(.{ .left = id.* });
             }
 
             /// Notes whatever decides about the job's file for good: where it
@@ -599,12 +611,34 @@ pub const Coordinator = struct {
         notifier: ?ProbeNotifier,
         mutex: std.Io.Mutex = .init,
         notes: std.ArrayList(product_task.MediaJobNote) = .empty,
+        /// Room `notes` keeps for the jobs being submitted.
+        reserved: usize = 0,
+
+        /// Takes the room for one job's number before it is submitted.
+        fn reserve(self: *JobNotes) std.mem.Allocator.Error!void {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            try self.notes.ensureUnusedCapacity(std.heap.c_allocator, self.reserved + 1);
+            self.reserved += 1;
+        }
+
+        /// Null when the gateway took no job: its room is free again.
+        fn noteSubmitted(self: *JobNotes, id: ?agent.MediaJobId) void {
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                self.reserved -= 1;
+                self.notes.appendAssumeCapacity(.{ .submitted = .{ .kind = self.kind, .id = id orelse return, .submitted_at_unix_ms = self.nowUnixMs() } });
+            }
+            if (self.notifier) |notifier| notifier.notify();
+        }
 
         fn note(self: *JobNotes, value: product_task.MediaJobNote) void {
             {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
-                self.notes.append(std.heap.c_allocator, value) catch return;
+                self.notes.ensureUnusedCapacity(std.heap.c_allocator, self.reserved + 1) catch return;
+                self.notes.appendAssumeCapacity(value);
             }
             if (self.notifier) |notifier| notifier.notify();
         }
@@ -1711,6 +1745,9 @@ test "a video Run's jobs are noted as the gateway takes and ends them, and one i
     try std.testing.expectEqualStrings("vid_1", run.takeNote().?.ended.view());
     _ = run.output.commit_fn(run.output.context, &submitted.id, null, null, &going);
     try std.testing.expectEqualStrings("vid_1", run.takeNote().?.ended.view());
+    run.output.leave_fn.?(run.output.context, &submitted.id);
+    try std.testing.expectEqualStrings("vid_1", run.takeNote().?.left.view());
+    try std.testing.expectEqual(@as(usize, 0), owner.jobs.?.reserved);
 
     // A fetch goes to the tool's own address with the credential of now.
     const preparation = coordinator.mediaFetchPreparation();

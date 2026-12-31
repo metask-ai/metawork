@@ -139,6 +139,9 @@ pub const Output = struct {
     /// Saves the file of the job. Null instead of a file says the job ended
     /// with none to save; nothing is saved, and the answer means nothing.
     commit_fn: *const fn (*anyopaque, *const Id, ?*std.Io.Reader, ?u64, *const http.Cancellation) Outcome,
+    /// Leaves the job to the Host: its call ended without the file and makes
+    /// no more requests about it.
+    leave_fn: ?*const fn (*anyopaque, *const Id) void = null,
 };
 
 pub const Receipt = struct {
@@ -498,6 +501,7 @@ fn submit(comptime tool: Tool, allocator: std.mem.Allocator, input: Input, asked
     // need not. What the output refused it knows already.
     if (outcome == .failed) switch (outcome.failed) {
         .provider_rejected, .invalid_response => _ = input.output.commit_fn(input.output.context, &job.id, null, null, &call.cancellation),
+        .submitted => if (input.output.leave_fn) |leave| leave(input.output.context, &job.id),
         else => {},
     };
     return outcome;

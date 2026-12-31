@@ -282,9 +282,9 @@ function inMediaComponent(output: OutputView) {
 
 /**
  * A turn shows a component of a kind once it has an output of that kind,
- * or, while it works, once it started a generation of that kind. A turn
- * that ended has one too for a file it ended without, and none with nothing
- * to show.
+ * or, while it works, once it started a generation of that kind. It has one
+ * too for a file its call ended without, and none with nothing to show once
+ * it ended.
  */
 function runMedia(run: RunView, active: boolean) {
   return mediaKinds.flatMap((media): RunReadingEntry[] => {
@@ -301,12 +301,7 @@ function runMedia(run: RunView, active: boolean) {
     const left = media === "image" ? undefined : run.mediaJobs?.[media];
     return outputs.length > 0 ||
       generating ||
-      (left &&
-        left.making +
-          left.lost +
-          left.waitingForWorkspace +
-          left.savedWaitingForWorkspace >
-          0)
+      (left && Object.values(left).some((count) => count > 0))
       ? [
           {
             kind: "media",

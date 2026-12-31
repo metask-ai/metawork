@@ -2,8 +2,8 @@
 //! finishes and charges a video or an audio file it took whatever becomes of
 //! the Run, so each job is kept with its Run until its file is one of the
 //! Run's outputs or nothing will come of it (docs/product-architecture.md,
-//! "已提交的生成"). While the Run goes on its own call follows the job; from
-//! its end on Product Control fetches it.
+//! "已提交的生成"). Its own call follows the job first; once the call left it,
+//! or the Run ended, Product Control fetches it.
 
 const std = @import("std");
 const agent = @import("metawork_agent_contract");
@@ -39,6 +39,11 @@ pub const Found = union(enum) {
     lost,
     /// Under the credential of this generation.
     unknown_job: u64,
+    /// The gateway is still making the file.
+    making,
+    /// The look learned nothing.
+    unanswered,
+    /// Nothing new.
     later,
 };
 
@@ -60,12 +65,14 @@ fn indexOf(run: *const task_state.RunRecord, id: *const agent.MediaJobId) ?usize
 /// once its event stream is finalized.
 pub fn takeNotes(self: *Runtime, run: *task_state.RunRecord) void {
     for ([_]*?task_state.OwnedMediaJobExecution{ &run.video_execution, &run.audio_execution }) |slot| if (slot.*) |*execution| {
-        while (execution.takeNote()) |note| {
-            switch (note) {
+        while (true) {
+            // A note waits for the room its job may need.
+            run.media_jobs.ensureUnusedCapacity(self.allocator, 1) catch break;
+            switch (execution.takeNote() orelse break) {
                 .submitted => |*job| {
                     // What history would refuse is not kept.
                     if (run.media_jobs.items.len >= agent.max_outputs_per_run or indexOf(run, &job.id) != null) continue;
-                    run.media_jobs.append(self.allocator, job.*) catch continue;
+                    run.media_jobs.appendAssumeCapacity(job.*);
                 },
                 .saved => |*saved| {
                     run.media_jobs.items[indexOf(run, &saved.id) orelse continue].saved = saved.file;
@@ -73,6 +80,7 @@ pub fn takeNotes(self: *Runtime, run: *task_state.RunRecord) void {
                     continue;
                 },
                 .ended => |*id| _ = run.media_jobs.orderedRemove(indexOf(run, id) orelse continue),
+                .left => |*id| run.media_jobs.items[indexOf(run, id) orelse continue].left = true,
             }
             changed(self, run);
         }
@@ -96,9 +104,10 @@ fn changed(self: *Runtime, run: *task_state.RunRecord) void {
     run.noteProjectionChange();
 }
 
-/// The Run is over and still shown, and its Task stays.
-fn fetchable(task: *const task_state.Task, run: *const task_state.RunRecord) bool {
-    return run.leftMediaJobs().len != 0 and task.deletion == .idle and task_policy.runProjected(task, run);
+/// No call follows the job any more, its Run is still shown, and its Task
+/// stays.
+fn fetchable(task: *const task_state.Task, run: *const task_state.RunRecord, job: *const task_state.MediaJob) bool {
+    return run.leftMediaJob(job) and task.deletion == .idle and task_policy.runProjected(task, run);
 }
 
 /// Settles what is kept of every job as of now.
@@ -107,8 +116,7 @@ pub fn sync(self: *Runtime, now_unix_ms: ?u64) Sync {
     var long_wait_only = true;
     for (self.tasks) |entry| if (entry) |task| for (task.durable.runs) |*slot| if (slot.*) |*run| {
         takeNotes(self, run);
-        if (!fetchable(task, run)) continue;
-        for (run.media_jobs.items) |*job| if (!job.lost) {
+        for (run.media_jobs.items) |*job| if (!job.lost and fetchable(task, run, job)) {
             const expired = (now_unix_ms orelse 0) -| job.submitted_at_unix_ms >= asked_about_ms;
             if (expired and job.saved == null and !job.fetching) {
                 job.lost = true;
@@ -138,11 +146,10 @@ pub fn next(self: *Runtime, cursor: *Cursor, now_ms: u64, now_unix_ms: ?u64, int
         const run_start = if (task_index == cursor.task_index) cursor.run_index else 0;
         for (task.durable.runs[run_start..], run_start..) |*slot, run_index| {
             const run = if (slot.*) |*value| value else continue;
-            if (!fetchable(task, run)) continue;
             const job_start = if (task_index == cursor.task_index and run_index == cursor.run_index) cursor.job_index else 0;
             for (run.media_jobs.items[job_start..], job_start..) |*job, job_index| {
                 cursor.* = .{ .task_index = task_index, .run_index = run_index, .job_index = job_index + 1 };
-                if (job.lost or job.fetching) continue;
+                if (job.lost or job.fetching or !fetchable(task, run, job)) continue;
                 if (!dueNow(job, now_ms, now_unix_ms, interval_ms, saved_missing_interval_ms)) continue;
                 return .{
                     .task_id = task.durable.id,
@@ -241,8 +248,7 @@ pub fn taskWaitsForWorkspace(self: *const Runtime, task_id: u64, workspace_id: u
     const task = runtime_module.findTaskConst(self, task_id) orelse return false;
     if (task.durable.workspace_id != workspace_id or task.durable.workspace_epoch != workspace_epoch) return false;
     for (task.durable.runs) |*slot| if (slot.*) |*run| {
-        if (!fetchable(task, run)) continue;
-        for (run.media_jobs.items) |job| if (!job.lost and job.workspace_missing) return true;
+        for (run.media_jobs.items) |*job| if (!job.lost and job.workspace_missing and fetchable(task, run, job)) return true;
     };
     return false;
 }
@@ -251,9 +257,8 @@ pub fn retryMissingWorkspace(self: *Runtime, workspace_id: u64, workspace_epoch:
     for (self.tasks) |entry| if (entry) |task| {
         if (task.durable.workspace_id != workspace_id or task.durable.workspace_epoch != workspace_epoch) continue;
         for (task.durable.runs) |*slot| if (slot.*) |*run| {
-            if (!fetchable(task, run)) continue;
             for (run.media_jobs.items) |*job| {
-                if (!job.lost and job.workspace_missing and !job.fetching) job.looked_at_ms = null;
+                if (!job.lost and job.workspace_missing and !job.fetching and fetchable(task, run, job)) job.looked_at_ms = null;
             }
         };
     };
@@ -263,21 +268,24 @@ pub fn retryMissingWorkspace(self: *Runtime, workspace_id: u64, workspace_epoch:
 pub fn wanted(self: *const Runtime, due: *const Due) bool {
     const task = runtime_module.findTaskConst(self, due.task_id) orelse return false;
     const run = task_state.findRunConst(task.durable.runs, due.run_id) orelse return false;
-    const index = indexOf(run, &due.id) orelse return false;
-    return fetchable(task, run) and !run.media_jobs.items[index].lost;
+    const job = &run.media_jobs.items[indexOf(run, &due.id) orelse return false];
+    return fetchable(task, run, job) and !job.lost;
 }
 
-/// A file joins the end of its Run's reply as its job leaves the record.
+/// A file joins the end of its Run's reply as its job leaves the record. The
+/// Run may still go on.
 pub fn settle(self: *Runtime, due: *const Due, found: Found, effects: runtime_module.EventEffects) void {
     const task = runtime_module.findTask(self, due.task_id) orelse return;
     const run = task_state.findRun(task.durable.runs, due.run_id) orelse return;
     const job = &run.media_jobs.items[indexOf(run, &due.id) orelse return];
     job.fetching = false;
+    if (found == .unknown_job) job.refused_generation = found.unknown_job;
     switch (found) {
         .later => return,
-        .unknown_job => |generation| {
-            job.refused_generation = generation;
-            return;
+        .making, .unanswered, .unknown_job => {
+            const unanswered = found != .making;
+            if (job.unanswered == unanswered) return;
+            job.unanswered = unanswered;
         },
         .lost => job.lost = true,
         .saved => |receipt| {

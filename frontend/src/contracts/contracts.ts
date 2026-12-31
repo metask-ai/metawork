@@ -1477,13 +1477,15 @@ export type RunView = {
   fileReferences?: RunFileReferences;
   fileChanges: RunFileChanges | null;
   outputs: OutputView[];
-  /** Only of a turn that ended without some of the files it had made. */
+  /** Only of a turn whose calls ended without some of the files they had
+   * made. */
   mediaJobs?: Record<"video" | "audio", LeftMediaCounts>;
 };
-/** How many files the gateway still makes for an ended turn, and how many
- * will not come. */
+/** How many files the gateway still makes for a turn whose calls ended first,
+ * how many could not be asked about last, and how many will not come. */
 export type LeftMediaCounts = {
   making: number;
+  unanswered: number;
   lost: number;
   waitingForWorkspace: number;
   savedWaitingForWorkspace: number;

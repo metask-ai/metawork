@@ -2906,6 +2906,7 @@ const RecordingEffects = struct {
     image_len: usize = 0,
     video_bytes: [32]u8 = undefined,
     video_len: usize = 0,
+    video_left: bool = false,
     report: [1024]u8 = undefined,
     report_len: usize = 0,
 
@@ -2975,6 +2976,11 @@ const RecordingEffects = struct {
         self.video_len = reader.readSliceShort(&self.video_bytes) catch 0;
         return .{ .saved = agent.MediaJobReceipt.init("videos/a.mp4", 1024) catch unreachable };
     }
+
+    fn leaveVideo(context: *anyopaque, id: *const agent.MediaJobId) void {
+        std.debug.assert(std.mem.eql(u8, id.view(), "vid_1"));
+        of(context).video_left = true;
+    }
 };
 
 test "a Run's file delivery, image and video effects stay with the Host and are reached by calling back" {
@@ -3027,7 +3033,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
         .model = "fixture-video",
         .credential = reader,
         .transport = transport,
-        .output = .{ .context = &effects, .commit_fn = RecordingEffects.commitVideo },
+        .output = .{ .context = &effects, .commit_fn = RecordingEffects.commitVideo, .leave_fn = RecordingEffects.leaveVideo },
     }, .{
         .context = &effects,
         .read_fn = RecordingEffects.readVision,
@@ -3054,6 +3060,7 @@ test "a Run's file delivery, image and video effects stay with the Host and are 
     try std.testing.expectEqualStrings("out/report.txt", effects.inspected[0..effects.inspected_len]);
     try std.testing.expectEqualStrings("PNGBYTES", effects.image_bytes[0..effects.image_len]);
     try std.testing.expectEqualStrings("MP4BYTES", effects.video_bytes[0..effects.video_len]);
+    try std.testing.expect(effects.video_left);
     try std.testing.expectEqual(@as(u32, 1), effects.sensitive_headers);
     try std.testing.expectEqual(@as(?u32, 30_000), effects.request_bound);
 

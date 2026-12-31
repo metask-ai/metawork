@@ -554,6 +554,7 @@ const FakeRuntime = struct {
                 .saved => |receipt| try summary.print("video_saved={s}:{d};", .{ receipt.path[0..receipt.path_len], receipt.size_bytes }),
                 .failed => |failure| try summary.print("video_failed={s};", .{@tagName(failure)}),
             };
+            value.output.leave_fn.?(value.output.context, &id);
         }
     }
 

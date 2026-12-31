@@ -114,6 +114,10 @@ const Fixture = struct {
     commits: usize = 0,
     /// Whether the output was told that the job ended without a file.
     ended: bool = false,
+    /// What had been asked and downloaded as the job was left to the Host.
+    left: ?[2]usize = null,
+    /// The call runs out of time as its file is saved.
+    expires_as_it_is_saved: bool = false,
 
     const completed =
         \\{"id":"aud_1","status":"completed","duration_ms":1500,"files":[{"type":"text","role":"transcript","url":"https://files.example.test/t"},{"type":"audio","role":"audio","url":"https:\/\/files.example.test\/out\/a.mp3?signature=s%2Bg\u0026expires=1","duration_ms":1500}]}
@@ -209,7 +213,17 @@ const Fixture = struct {
         self.commits += 1;
         self.saved.clearRetainingCapacity();
         reader.appendRemaining(std.testing.allocator, &self.saved, .limited(1024)) catch return .{ .failed = .download_failed };
+        if (self.expires_as_it_is_saved) {
+            self.call.?.expired.store(true, .release);
+            self.call.?.cancellation.request();
+        }
         return .{ .saved = media_job.Receipt.init("generated-audio/a.mp3", self.saved.items.len) catch unreachable };
+    }
+
+    fn leave(context: *anyopaque, id: *const media_job.Id) void {
+        const self: *Fixture = @ptrCast(@alignCast(context));
+        std.debug.assert(self.left == null and std.mem.eql(u8, id.view(), "aud_1"));
+        self.left = .{ self.queried, self.downloaded };
     }
 
     /// One look from outside the call.
@@ -233,7 +247,7 @@ const Fixture = struct {
             .model = "fixture-audio",
             .credential = .{ .context = self, .read_fn = read },
             .transport = transport,
-            .output = .{ .context = self, .commit_fn = commit },
+            .output = .{ .context = self, .commit_fn = commit, .leave_fn = leave },
         };
         try input.validate(tool);
         // The waits alone move the time.
@@ -345,7 +359,20 @@ test "every way GenerateAudio fails has one result, and none names the file's ad
         // Only a job that can bring no file any more is given up.
         const taken = case.created == null;
         try std.testing.expectEqual(taken and (done.outcome.failed == .provider_rejected or done.outcome.failed == .invalid_response), fixture.ended);
+        // One left to the Host is left once, after the call's last request.
+        try std.testing.expectEqual(if (done.outcome.failed == .submitted) [2]usize{ fixture.queried, fixture.downloaded } else null, fixture.left);
     }
+}
+
+test "a file saved as the call runs out of time is the call's, and the Host is left nothing to fetch" {
+    var fixture: Fixture = .{ .expires_as_it_is_saved = true };
+    defer fixture.saved.deinit(std.testing.allocator);
+    var evidence: media_job.Evidence = .{};
+    var buffer: [media_job.result_bytes]u8 = undefined;
+    const done = try fixture.run(media_job.timeout_ns / std.time.ns_per_ms, &evidence, &buffer);
+    try std.testing.expect(done.outcome == .saved);
+    try std.testing.expectEqual(@as(usize, 1), fixture.commits);
+    try std.testing.expect(fixture.left == null and !fixture.ended);
 }
 
 test "a look from outside the call asks once, only reads, and says what came of the job" {

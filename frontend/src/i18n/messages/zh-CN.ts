@@ -1785,6 +1785,7 @@ export const zhCN: Record<MessageId, string> = {
   "media.failed": "生成失败",
   "media.stopped": "已停止",
   "media.making": "还在生成。提交后停不了，做完会放在这里，照常扣费",
+  "media.unanswered": "已提交，暂时取不到结果。会自动接着取，请不要重新生成",
   "media.waitingForWorkspace":
     "找不到工作文件夹，暂时存不下来。放回原处后会自动取回；提交满 24 小时后就取不到了。",
   "media.savedWaitingForWorkspace":
@@ -1794,8 +1795,7 @@ export const zhCN: Record<MessageId, string> = {
   "media.reason.quota_exhausted": "授权额度已用完",
   "media.reason.content_rejected": "内容不符合服务商要求",
   "media.reason.timeout": "生成超时",
-  "media.reason.previous_outcome_unknown": "上一个视频结果未知，未重复提交",
-  "media.reason.previous_audio_unknown": "上一段音频结果未知，未重复提交",
+  "media.reason.previous_outcome_unknown": "前面有一个还没拿到，这个没有提交",
   "media.reason.shared_sessions_unlocated": "未发送：查不清共享文件夹在哪里",
   "process.deliver_file.step": "交付文件",
   "process.deliver_file.count": "交付 {n} 个文件",

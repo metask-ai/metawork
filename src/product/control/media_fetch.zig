@@ -1,4 +1,4 @@
-//! Fetching the video and audio files ended Runs were not given
+//! Fetching the video and audio files Runs' calls ended without
 //! (docs/product-architecture.md, "已提交的生成"). Task keeps the jobs and says
 //! which is due; each look at one is an auxiliary job here that only reads:
 //! it asks the gateway once and downloads a finished file once, or checks the
@@ -202,7 +202,7 @@ fn resolveInspectionFailures(self: *Runtime, root_due: *const task.MediaJobDue, 
     var cursor: task.MediaJobCursor = .{};
     while (self.task_runtime.nextMediaJob(&cursor, now_ms, self.run_clock.nowUnixMs(), interval_ms, saved_missing_interval_ms)) |due| {
         if (due.workspace_id != root_due.workspace_id or due.workspace_epoch != root_due.workspace_epoch) continue;
-        if (self.task_runtime.resolveMediaInspectionFailure(&due, serial, root_present)) logLost(self, &due, .{ .output_failed = .filesystem });
+        if (self.task_runtime.resolveMediaInspectionFailure(&due, serial, root_present)) logLost(self, &due, .{ .output_failed = .filesystem }, .{});
     }
 }
 
@@ -328,7 +328,7 @@ pub fn sync(self: *Runtime) Sync {
         }
         if (rootReady(lane, &due)) {
             start(self, due) catch {
-                self.task_runtime.settleMediaJob(&due, .later, self.taskEventEffects());
+                self.task_runtime.settleMediaJob(&due, .unanswered, self.taskEventEffects());
                 self.task_runtime.markMediaJobLooked(&due, now_ms);
             };
         } else if (freeProbeSlot(lane) != null) {
@@ -430,16 +430,18 @@ fn settle(self: *Runtime, job: *Jobs.Job) void {
         },
         .lost => .lost,
         .unknown_job => .{ .unknown_job = work.fetch.?.credential_generation },
-        .unanswered, .pending => .later,
+        .pending => .making,
+        // Asked too often, and nothing else: how the job is stays as it was.
+        .unanswered => if (work.evidence.http_status == 429) .later else .unanswered,
     }, self.taskEventEffects());
     switch (found) {
-        .lost => |failure| logLost(self, due, failure),
-        .unanswered, .pending => {
+        .lost => |failure| logLost(self, due, failure, work.evidence),
+        .unknown_job, .unanswered, .pending => {
             // A look slower than the interval is due again as it ends. Four
             // such ones would never leave a place to the others.
             const now_ms = self.run_clock.now() orelse 0;
             if (now_ms -| work.started_ms >= interval_ms) self.task_runtime.markMediaJobLooked(due, now_ms);
-            if (found == .unanswered and self.task_runtime.noteMediaJobTrouble(due, work.evidence)) logTrouble(self, due, work.evidence);
+            if (found != .pending and self.task_runtime.noteMediaJobTrouble(due, work.evidence)) logTrouble(self, due, work.evidence);
         },
         else => {},
     }
@@ -462,7 +464,7 @@ fn logTrouble(self: *Runtime, due: *const task.MediaJobDue, evidence: agent.Medi
     };
 }
 
-fn logLost(self: *Runtime, due: *const task.MediaJobDue, failure: agent.MediaJobFailure) void {
+fn logLost(self: *Runtime, due: *const task.MediaJobDue, failure: agent.MediaJobFailure, evidence: agent.MediaJobEvidence) void {
     if (self.log_sink) |sink| switch (due.kind) {
         inline else => |kind| sink.record(.@"error", .@"host_tool.failed", .{
             .task_id = due.task_id,
@@ -470,6 +472,8 @@ fn logLost(self: *Runtime, due: *const task.MediaJobDue, failure: agent.MediaJob
             .tool = log.literal(kind.tool().name),
             .reason = std.meta.activeTag(failure),
             .origin = failure.origin(),
+            .stage = evidence.stage,
+            .http_status = evidence.http_status,
         }),
     };
 }
