@@ -3437,7 +3437,7 @@ pub const Session = struct {
             .ptr = diagnostic.ptr,
             .len = diagnostic.len,
         }) catch return false;
-        const kept = copyDiagnosticText(self.compact_terminal_diagnostic orelse unreachable, bytes);
+        const kept = session_wire.copyAsUtf8(self.compact_terminal_diagnostic orelse unreachable, bytes);
         self.compact_terminal_diagnostic_len = kept.len;
         self.compact_terminal_diagnostic_truncated = kept.truncated;
         return true;
@@ -3481,7 +3481,7 @@ pub const Session = struct {
     fn copyTerminalDiagnostic(self: *Session, diagnostic: wire.OwnedBytesV1) bool {
         const bytes = sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len }) catch
             return false;
-        const kept = copyDiagnosticText(self.terminal_diagnostic orelse unreachable, bytes);
+        const kept = session_wire.copyAsUtf8(self.terminal_diagnostic orelse unreachable, bytes);
         self.terminal_diagnostic_len = kept.len;
         self.terminal_diagnostic_truncated = kept.truncated;
         return true;
@@ -6308,25 +6308,6 @@ fn secureZero(bytes: []u8) void {
     std.crypto.secureZero(u8, bytes);
 }
 
-/// Keeps as much of a Core diagnostic as fits and reads as UTF-8: the end never
-/// splits a character and each byte that is not UTF-8 becomes U+FFFD. A
-/// diagnostic explains an outcome and never decides one, so what Core did not
-/// encode is replaced here rather than refused by whoever stores it.
-fn copyDiagnosticText(storage: []u8, bytes: []const u8) struct { len: usize, truncated: bool } {
-    var read: usize = 0;
-    var written: usize = 0;
-    while (read < bytes.len) {
-        const len = std.unicode.utf8ByteSequenceLength(bytes[read]) catch 1;
-        const valid = len <= bytes.len - read and std.unicode.utf8ValidateSlice(bytes[read..][0..len]);
-        const text: []const u8 = if (valid) bytes[read..][0..len] else "\u{FFFD}";
-        if (text.len > storage.len - written) return .{ .len = written, .truncated = true };
-        @memcpy(storage[written..][0..text.len], text);
-        written += text.len;
-        read += if (valid) len else 1;
-    }
-    return .{ .len = written, .truncated = false };
-}
-
 fn emptyOwnedBytes() wire.OwnedBytesV1 {
     return .{ .ptr = null, .len = 0 };
 }
@@ -6374,7 +6355,7 @@ test "a Core diagnostic is kept as whole characters within the Host capacity" {
         .{ .capacity = 4, .text = "ab\xA5", .kept = "ab", .truncated = true },
     }) |case| {
         var storage: [16]u8 = undefined;
-        const kept = copyDiagnosticText(storage[0..case.capacity], case.text);
+        const kept = session_wire.copyAsUtf8(storage[0..case.capacity], case.text);
         try std.testing.expectEqualStrings(case.kept, storage[0..kept.len]);
         try std.testing.expectEqual(case.truncated, kept.truncated);
     }
