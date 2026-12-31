@@ -147,25 +147,18 @@ test("a generation says the reason its result names, a plain failure without one
     ),
     "授权额度已用完",
   );
-  // A video the Host would not submit after one whose outcome is unknown.
-  const unsent = answered(
-    "GenerateVideo",
-    '{"status":"not_sent","reason":"previous_outcome_unknown"}',
-  );
-  assert.equal(row(unsent), "上一个视频结果未知，未重复提交");
-  assert.equal(
-    row(unsent, "en-US"),
-    "Not sent: the previous video's outcome is unknown",
-  );
-  const unspoken = answered(
-    "GenerateAudio",
-    '{"status":"not_sent","reason":"previous_outcome_unknown"}',
-  );
-  assert.equal(row(unspoken), "上一段音频结果未知，未重复提交");
-  assert.equal(
-    row(unspoken, "en-US"),
-    "Not sent: the previous audio's outcome is unknown",
-  );
+  // One the Host would not submit after another ended without its file.
+  for (const name of ["GenerateVideo", "GenerateAudio"]) {
+    const unsent = answered(
+      name,
+      '{"status":"not_sent","reason":"previous_outcome_unknown"}',
+    );
+    assert.equal(row(unsent), "前面有一个还没拿到，这个没有提交");
+    assert.equal(
+      row(unsent, "en-US"),
+      "Not sent: an earlier one hasn't arrived yet",
+    );
+  }
   assert.equal(
     row(answered("GenerateAudio", '{"status":"download_failed"}')),
     "生成失败",

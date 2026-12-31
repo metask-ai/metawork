@@ -562,10 +562,6 @@ pub const Call = struct {
 
     /// Leaves the call at least `window_ms` from now. False, and nothing
     /// changes, when it already ran out of time or was stopped.
-    pub fn extend(self: *Call, window_ms: u32) bool {
-        return self.extendAt(self.now(), window_ms);
-    }
-
     fn extendAt(self: *Call, now_ns: i96, window_ms: u32) bool {
         self.deadline_mutex.lockUncancelable(self.io);
         defer self.deadline_mutex.unlock(self.io);

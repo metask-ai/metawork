@@ -35,6 +35,7 @@ export function ReplyMarkdown({
   }
   return (
     <Markdown
+      typedLines
       {...props}
       references={
         references &&

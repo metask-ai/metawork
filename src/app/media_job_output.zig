@@ -45,8 +45,8 @@ pub const Place = struct {
         try writer.writeAll(self.extension);
     }
 };
-pub const videos: Place = .{ .directory = "generated-videos", .prefix = "video", .extension = ".mp4", .name = .random };
-pub const audio: Place = .{ .directory = "generated-audio", .prefix = "audio", .extension = ".mp3", .name = .saved_at };
+pub const videos: Place = .{ .directory = agent.MediaJobKind.video.tool().directory, .prefix = "video", .extension = ".mp4", .name = .random };
+pub const audio: Place = .{ .directory = agent.MediaJobKind.audio.tool().directory, .prefix = "audio", .extension = ".mp3", .name = .saved_at };
 
 /// Far more files than one second saves. Past it something else is wrong with
 /// the directory, and the save fails rather than try for ever.

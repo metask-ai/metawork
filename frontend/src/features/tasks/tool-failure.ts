@@ -86,7 +86,7 @@ export function toolFailure(
 ): ToolFailure {
   if (tool.state !== "failed") return null;
   const media = mediaKinds.find((entry) => mediaToolKinds[entry] === kind);
-  if (media) return { message: mediaCallFailure(mediaCall(tool), media) };
+  if (media) return { message: mediaCallFailure(mediaCall(tool)) };
   if (summarized(tool)) return null;
   const result = tool.bash?.result;
   const source =

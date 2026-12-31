@@ -308,11 +308,9 @@ function element(client, inbox, { open = true, onOpenConnectors } = {}) {
 test("the navigation badge shows the unread total only from a usable connection", async () => {
   const client = fakeClient();
   const { rerender } = render(element(client, view()));
-  assert.ok(screen.getByRole("button", { name: "Messages, 3 unread" }));
-  assert.equal(
-    document.querySelector(".primary-navigation-label").textContent,
-    "Messages",
-  );
+  const messages = screen.getByRole("button", { name: "Messages, 3 unread" });
+  assert.ok(messages.querySelector("svg"));
+  assert.equal(messages.textContent, "3");
   const rows = view().conversations;
   const oneLeft = rows.map((row) => ({
     ...row,

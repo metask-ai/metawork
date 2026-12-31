@@ -267,6 +267,7 @@ pub const MediaJobOutcome = session_impl.MediaJobOutcome;
 pub const MediaJobReceipt = session_impl.MediaJobReceipt;
 pub const MediaJobOutput = session_impl.MediaJobOutput;
 pub const MediaJobKind = session_impl.MediaJobKind;
+pub const MediaJobLeft = session_impl.MediaJobLeft;
 pub const MediaJobId = session_impl.MediaJobId;
 pub const submittedMediaJob = session_impl.submittedMediaJob;
 pub const max_media_job_file_bytes = session_impl.max_media_job_file_bytes;

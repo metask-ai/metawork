@@ -1,10 +1,31 @@
 # Changelog
 
-本文记录 MetaWork 各版本的发布说明，读者是使用 MetaWork 的人和团队成员；GitHub Release 的正文取自对应版本的那一节。
+本文记录 MetaWork 各版本的发布说明，读者是开发者和团队成员；GitHub Release 的正文取自对应版本的那一节。
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)，真源是 `app.zon`。当前能力边界与验证状态以 [docs/validation.md](docs/validation.md) 为准。
 
 ## [Unreleased]
+
+## [0.3.13] - 2026-12-31
+
+### Added
+
+- `/goal`：目标未完成时自动续轮，最多 10 轮。
+- `GenerateVideo` 增加时长和比例参数。
+
+### Changed
+
+- agent-sdk 升级到 0.24.0-fork.1。对话请求开始读取 `HTTP_PROXY` 等环境变量，仅支持 `http://` 代理。
+- `LoadPythonRuntime` 改为在当前轮内等待用户下载，移除「继续」。
+- 审核、标题、看图和自定义模型测试改用流式请求。
+- 自动上报在登录后附带 Metask 账号。
+- 启动时不再校验全部会话文件和项目文件夹；每轮开始前的读取移到后台。
+
+### Fixed
+
+- 工具输出含非 UTF-8 字节时，会话不再报废。
+- 定时任务的触发不再被其他事件推后。
+- 补齐 Markdown 公共样式。
 
 ## [0.3.12] - 2026-12-28
 
@@ -969,7 +990,8 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.12...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.13...HEAD
+[0.3.13]: https://github.com/metask-ai/metawork/compare/v0.3.12...v0.3.13
 [0.3.12]: https://github.com/metask-ai/metawork/compare/v0.3.11...v0.3.12
 [0.3.11]: https://github.com/metask-ai/metawork/compare/v0.3.10...v0.3.11
 [0.3.10]: https://github.com/metask-ai/metawork/compare/v0.3.9...v0.3.10

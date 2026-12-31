@@ -534,7 +534,7 @@ test("a turn's calls hold rows until their files take them, and say why they fai
       "正在生成音频",
       "已停止",
       "生成失败/余额不足",
-      "生成失败/上一段音频结果未知，未重复提交",
+      "生成失败/前面有一个还没拿到，这个没有提交",
     ],
   );
   cleanup();

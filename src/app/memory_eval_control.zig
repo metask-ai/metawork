@@ -321,7 +321,7 @@ pub const Side = struct {
             active.office_answered = true;
             if (!card.can_decline) {
                 self.stopRun(active, .unanswerable);
-            } else if (control.answerOfficeRequest(active.task, active.run_id.?, officeRevision(view.root), .decline, null)) |declined| {
+            } else if (control.answerOfficeRequest(active.task, active.run_id.?, card.request_id, officeRevision(view.root), .decline)) |declined| {
                 if (declined) active.office_declined += 1 else self.stopRun(active, .unanswerable);
             } else |failure| self.report.say("memory_office_decline_failed", @errorName(failure));
         };
@@ -448,11 +448,12 @@ fn pendingApproval(task_view: std.json.Value, run_id: u64) ?struct { request_id:
 
 /// The Office component card the Run's Tool call waits on
 /// (`OfficeRequestView`), if any.
-fn officeCard(page: std.json.Value, run_id: u64) ?struct { can_decline: bool } {
+fn officeCard(page: std.json.Value, run_id: u64) ?struct { request_id: u64, can_decline: bool } {
     const card = field(page, "officeRequest") orelse return null;
     if (number(field(card, "runId")) != run_id) return null;
+    const request_id = number(field(card, "requestId")) orelse return null;
     const decline = field(card, "canDecline");
-    return .{ .can_decline = if (decline) |value| value == .bool and value.bool else false };
+    return .{ .request_id = request_id, .can_decline = if (decline) |value| value == .bool and value.bool else false };
 }
 
 /// The component revision a card answer carries; a decline does not
@@ -553,11 +554,12 @@ test "a permission card is refused only when it offers to, and an Office card is
     , .{});
     try std.testing.expect(!pendingApproval(allow_only, 7).?.can_refuse);
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena,
-        \\{"officeComponent":{"phase":"not_installed","revision":5},"taskPage":{"officeRequest":{"runId":"7","canDecline":true,"canContinue":false,"continueBlocker":null},"task":{}}}
+        \\{"officeComponent":{"phase":"not_installed","revision":5},"taskPage":{"officeRequest":{"runId":"7","requestId":"2","canDecline":true},"task":{}}}
     , .{});
     const page = field(root, "taskPage").?;
     try std.testing.expect(officeCard(page, 6) == null);
     try std.testing.expect(officeCard(page, 7).?.can_decline);
+    try std.testing.expectEqual(@as(u64, 2), officeCard(page, 7).?.request_id);
     try std.testing.expectEqual(@as(u32, 5), officeRevision(root));
 }
 test "a process page's thinking blocks are passed over and only its Tool records are kept" {

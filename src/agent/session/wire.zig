@@ -56,8 +56,44 @@ pub fn decodeCoreEvent(
     if (!std.unicode.utf8ValidateSlice(encoded)) return error.MalformedJson;
     var parsed = try sdk.decodeCoreEvent(allocator, encoded);
     errdefer parsed.deinit();
+    if (parsed.value == .known) try repairToolText(parsed.arena.allocator(), &parsed.value.known);
     if (!coreEventTextValid(parsed.value)) return error.InvalidPayload;
     return parsed;
+}
+
+/// What a tool put out may hold any bytes, such as a line Grep found in a GBK
+/// file: Core sends the event before it repairs its own copy. One such file
+/// must not end the Run. Ids, names, states and paths are not replaced: one
+/// that is not UTF-8 is still refused.
+fn repairToolText(arena: std.mem.Allocator, event: *sdk.CoreEvent) std.mem.Allocator.Error!void {
+    const text = switch (event.*) {
+        .tool_result => |*result| &result.content,
+        .tool_progress => |*progress| &progress.text,
+        .environment_fault => |*fault| &fault.detail,
+        else => return,
+    };
+    if (std.unicode.utf8ValidateSlice(text.*)) return;
+    const storage = try arena.alloc(u8, text.len * "\u{FFFD}".len);
+    text.* = storage[0..copyAsUtf8(storage, text.*).len];
+}
+
+/// Keeps as much of `bytes` as fits and reads as UTF-8: the end never splits a
+/// character and each byte that is not UTF-8 becomes U+FFFD, as in the copy
+/// Core gives the model. Only for text to be read, never for what names or
+/// decides something.
+pub fn copyAsUtf8(storage: []u8, bytes: []const u8) struct { len: usize, truncated: bool } {
+    var read: usize = 0;
+    var written: usize = 0;
+    while (read < bytes.len) {
+        const len = std.unicode.utf8ByteSequenceLength(bytes[read]) catch 1;
+        const valid = len <= bytes.len - read and std.unicode.utf8ValidateSlice(bytes[read..][0..len]);
+        const text: []const u8 = if (valid) bytes[read..][0..len] else "\u{FFFD}";
+        if (text.len > storage.len - written) return .{ .len = written, .truncated = true };
+        @memcpy(storage[written..][0..text.len], text);
+        written += text.len;
+        read += if (valid) len else 1;
+    }
+    return .{ .len = written, .truncated = false };
 }
 
 /// Session callbacks open AgentCore's extended observations for
@@ -363,7 +399,7 @@ pub fn skillPolicy(
 
 test "AgentCore JSON callbacks reject invalid UTF-8 at the ownership boundary" {
     const invalid_event =
-        "{\"tool_result\":{\"id\":\"tool-1\",\"name\":\"Bash\",\"input\":\"{}\",\"content\":[203],\"is_error\":false,\"elapsed_ms\":1}}";
+        "{\"tool_result\":{\"id\":[203],\"name\":\"Bash\",\"input\":\"{}\",\"content\":\"\",\"is_error\":false,\"elapsed_ms\":1}}";
     try std.testing.expectError(
         error.InvalidPayload,
         decodeCoreEvent(std.testing.allocator, invalid_event),
@@ -379,6 +415,29 @@ test "AgentCore JSON callbacks reject invalid UTF-8 at the ownership boundary" {
         error.InvalidPayload,
         decodeUiRequest(std.testing.allocator, invalid_ui),
     );
+}
+
+test "bytes that are not UTF-8 are replaced in what a tool put out and refused in what names it" {
+    const allocator = std.testing.allocator;
+    // "a", GBK for two characters, a character cut short, "b".
+    const bytes = "[97,214,208,206,196,228,184,98]";
+    const kept = "a" ++ "\u{FFFD}" ** 6 ++ "b";
+    var result = try decodeCoreEvent(allocator, "{\"tool_result\":{\"id\":\"tool-1\",\"name\":\"Grep\",\"input\":\"{}\",\"content\":" ++ bytes ++ ",\"is_error\":false}}");
+    defer result.deinit();
+    try std.testing.expectEqualStrings(kept, result.value.known.tool_result.content);
+    var progress = try decodeCoreEvent(allocator, "{\"tool_progress\":{\"id\":\"tool-1\",\"text\":" ++ bytes ++ "}}");
+    defer progress.deinit();
+    try std.testing.expectEqualStrings(kept, progress.value.known.tool_progress.text);
+    var fault = try decodeCoreEvent(allocator, "{\"environment_fault\":{\"tool\":\"Bash\",\"code\":\"gone\",\"detail\":" ++ bytes ++ ",\"count\":1,\"limit\":3}}");
+    defer fault.deinit();
+    try std.testing.expectEqualStrings(kept, fault.value.known.environment_fault.detail);
+
+    for ([_][]const u8{
+        "{\"tool_result\":{\"id\":[203],\"name\":\"Grep\",\"input\":\"{}\",\"content\":[203],\"is_error\":false}}",
+        "{\"tool_result\":{\"id\":\"tool-1\",\"name\":[203],\"input\":\"{}\",\"content\":[203],\"is_error\":false}}",
+        "{\"tool_result\":{\"id\":\"tool-1\",\"name\":\"Read\",\"input\":\"{}\",\"content\":[203],\"is_error\":false,\"file_refs\":[{\"locator\":{\"workspace_path\":[203]},\"title\":\"a\",\"kind\":\"file\"}]}}",
+        "{\"tool_progress\":{\"id\":[203],\"text\":[203]}}",
+    }) |encoded| try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(allocator, encoded));
 }
 
 test "a permission request carries the MCP server and the reason AgentCore names" {

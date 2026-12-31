@@ -3529,8 +3529,17 @@ test("a model above the account's VIP level can be read about but not chosen", a
     ],
   );
   assert.ok(details.querySelector(".model-picker-lock") === null);
-  // The keyboard reaches it, and Enter leaves the choice as it was.
+  // The keyboard reaches it, and Enter leaves the choice as it was. The menu
+  // takes the focus a moment after it opens.
+  const focused = (name) =>
+    waitFor(() =>
+      assert.ok(
+        document.activeElement === screen.getByRole("option", { name }),
+      ),
+    );
+  await focused("Alpha");
   await user.keyboard("{ArrowDown}");
+  await focused(/Beta/);
   assert.equal(heading(), "Beta");
   await user.keyboard("{Enter}");
   const beta = screen.getByRole("option", { name: /Beta/ });

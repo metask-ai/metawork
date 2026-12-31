@@ -328,7 +328,7 @@ function Select-RetireLog($Pattern) {
 # A released package, downloaded on this disposable VM and pinned.
 function Get-Released($Package) {
     $path = Join-Path $work "metawork-$($Package.Version)-released.exe"
-    curl.exe --fail --silent --show-error --location --retry 3 --output $path $Package.Url
+    curl.exe --fail --silent --show-error --location --retry 5 --retry-all-errors --output $path $Package.Url
     Check ($LASTEXITCODE -eq 0 -and (Get-Item -LiteralPath $path).Length -eq $Package.Bytes -and
         (Get-FileHash -LiteralPath $path).Hash -eq $Package.Hash) "Released $($Package.Version) installer failed verification"
     return $path

@@ -71,7 +71,9 @@ pub const Method = enum(u16) {
     request_compact_cancellation = 22,
     respond_permission = 23,
     fail_ui_request_identity_contract = 24,
-    pending_ui_observation = 25,
+    /// What the Session waits on the Host for: named pending_ui_observation,
+    /// and told only of a UI request, until revision 36.
+    pending_observation = 25,
     // 26 named permission_stop_request until revision 13; never reuse.
     copy_pending_ui_request = 27,
     export_checkpoint = 28,
@@ -110,6 +112,9 @@ pub const Method = enum(u16) {
     /// on: AgentCore then reports the step as not run and not declined.
     /// Since revision 25.
     cancel_ui_request = 50,
+    /// The Host's answer to a Run's LoadPythonRuntime call, which waits in
+    /// the execution half until it comes. Since revision 36.
+    answer_python_runtime = 51,
     /// Opens a saved Session for changes once what is on disk was shown.
     confirm_synced = 85,
     /// Where the turns of a saved Session's Conversation begin.
@@ -188,8 +193,8 @@ pub const Callback = enum(u16) {
     media_perform = 10,
     image_commit = 11,
     /// The file a gateway job made, or no file once the job ended without
-    /// one. Named video_commit, and carried only a video, until revision 24;
-    /// names the job since revision 31.
+    /// one or its call left it to the Host. Named video_commit, and carried
+    /// only a video, until revision 24; names the job since revision 31.
     media_job_commit = 12,
     vision_read = 13,
     office_read = 14,
@@ -197,9 +202,7 @@ pub const Callback = enum(u16) {
     /// exchange; only a catalog refresh opens a replacement. Names the
     /// transport.
     mcp_connection_lost = 15,
-    /// A Run's LoadPythonRuntime: the managed Python's state the Run
-    /// started with. Names the Session and carries the Run.
-    python_runtime = 16,
+    // 16 named python_runtime until revision 36; never reuse.
     /// A Run's ManageScheduledTasks call, for the Host's main thread to
     /// answer with `answer_scheduled_tasks`. Names the Session and carries
     /// the Run. Since revision 19.
@@ -572,12 +575,11 @@ fn CallbackRequest(comptime callback: Callback) type {
         .scheduled_tasks => ScheduledTasksCall,
         .memory => MemoryCall,
         .office_read => struct { run_id: u64, args: contract.read_office.Arguments },
-        .python_runtime => struct { run_id: u64 },
         .vision_read, .image_read, .delivery_inspect => struct { run_id: u64, path: []const u8 },
         .media_credential_read => struct { run_id: u64, tool: MediaTool, capacity: u32 },
         .media_perform => struct { run_id: u64, tool: MediaTool, request: HttpRequest, response_capacity: u64 },
         .image_commit => struct { run_id: u64, bytes: []const u8, format: contract.image_generation.Format },
-        .media_job_commit => struct { run_id: u64, tool: MediaJobTool, job_id: []const u8, bytes: ?[]const u8, length: ?u64 },
+        .media_job_commit => struct { run_id: u64, tool: MediaJobTool, job_id: []const u8, bytes: ?[]const u8, length: ?u64, left: ?contract.MediaJobLeft = null },
     };
 }
 
@@ -591,7 +593,6 @@ fn CallbackResponse(comptime callback: Callback) type {
         .scheduled_tasks => contract.scheduled_tasks.Submitted,
         .memory => contract.manage_memory.Submitted,
         .office_read => contract.read_office.Outcome,
-        .python_runtime => ?contract.load_python_runtime.Outcome,
         .vision_read, .image_read => contract.view_image.Read,
         .delivery_inspect => contract.FileDeliveryInspection,
         .media_credential_read => ?[]const u8,
@@ -611,7 +612,7 @@ fn MethodRequest(comptime method: Method) type {
         .snapshot,
         .conversation_bounds,
         .prepare_compact,
-        .pending_ui_observation,
+        .pending_observation,
         .copy_pending_ui_request,
         => Empty,
         .request_run_termination => struct { session_id: u64, run_id: u64, signal: control.TerminationSignal },
@@ -648,6 +649,7 @@ fn MethodRequest(comptime method: Method) type {
         .respond_permission => struct { run_id: u64, request_id: u64, choice: contract.PermissionChoice },
         .release_ui_unanswered, .cancel_ui_request => struct { run_id: u64, request_id: u64 },
         .answer_scheduled_tasks, .answer_memory => struct { run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8 },
+        .answer_python_runtime => struct { run_id: u64, request_id: u64, outcome: contract.load_python_runtime.Outcome },
         .export_checkpoint => ExportRequest,
         .run_execute, .run_input_observation => struct { run_id: u64, generation: u64 },
         .run_update_permission_mode => struct { run_id: u64, generation: u64, target: control.PermissionMode },
@@ -692,6 +694,7 @@ fn MethodResponse(comptime method: Method) type {
         .cancel_ui_request,
         .answer_scheduled_tasks,
         .answer_memory,
+        .answer_python_runtime,
         .fail_ui_request_identity_contract,
         => void,
         .restore_admission => port.RuntimePort.RestoreAdmission,
@@ -708,7 +711,7 @@ fn MethodResponse(comptime method: Method) type {
         .prepare_run, .prepare_compact => u64,
         .begin_run => BeginRun,
         .execute_prepared_compact => shapes.CompactTerminalResult,
-        .pending_ui_observation => ?port.SessionPort.PendingUiObservation,
+        .pending_observation => port.SessionPort.PendingObservation,
         .copy_pending_ui_request => shapes.PendingUiRequest,
         .export_checkpoint => ExportResponse,
         .run_execute => shapes.TerminalResult,
@@ -1425,20 +1428,18 @@ test "a callback is read with the callback set, and a control frame says which i
     defer testing.allocator.free(lost_answer);
     try testing.expect((try decodeResponse(Callback.mcp_connection_lost, arena.allocator(), lost_answer)) == .ok);
 
-    // A Run asks for the Office Python's state it started with.
-    const office = try encodeRequest(Callback.python_runtime, testing.allocator, 5, .{ .run_id = 31 });
-    defer testing.allocator.free(office);
-    const office_header = try decodeHeader(Callback, office);
-    try testing.expectEqual(Callback.python_runtime, office_header.method);
-    try testing.expectEqual(@as(u64, 31), (try decodeRequest(Callback.python_runtime, arena.allocator(), office_header.body)).run_id);
-    const ready = try encodeOk(Callback.python_runtime, testing.allocator, .{ .status = .ready, .python = "/data/components/python/bin/python3.14", .version = "2026.12.12" });
-    defer testing.allocator.free(ready);
-    const decoded = (try decodeResponse(Callback.python_runtime, arena.allocator(), ready)).ok.?;
-    try testing.expectEqual(contract.load_python_runtime.Status.ready, decoded.status);
-    try testing.expectEqualStrings("/data/components/python/bin/python3.14", decoded.python.?);
-    const none = try encodeOk(Callback.python_runtime, testing.allocator, null);
-    defer testing.allocator.free(none);
-    try testing.expect((try decodeResponse(Callback.python_runtime, arena.allocator(), none)).ok == null);
+    // A LoadPythonRuntime call shows as waiting without a UI request, and its
+    // answer carries the interpreter.
+    const waiting = try encodeOk(Method.pending_observation, testing.allocator, .{ .python = .{ .run_id = 31, .request_id = 2, .input_adopted_count = 1 } });
+    defer testing.allocator.free(waiting);
+    const observed = (try decodeResponse(Method.pending_observation, arena.allocator(), waiting)).ok;
+    try testing.expect(observed.ui == null);
+    try testing.expectEqual(contract.load_python_runtime.Waiting{ .run_id = 31, .request_id = 2, .input_adopted_count = 1 }, observed.python.?);
+    const python_answer = try encodeRequest(Method.answer_python_runtime, testing.allocator, 5, .{ .run_id = 31, .request_id = 2, .outcome = .{ .status = .ready, .python = "/data/components/python/bin/python3.14", .version = "2026.12.12" } });
+    defer testing.allocator.free(python_answer);
+    const answered = try decodeRequest(Method.answer_python_runtime, arena.allocator(), (try decodeHeader(Method, python_answer)).body);
+    try testing.expectEqual(contract.load_python_runtime.Status.ready, answered.outcome.status);
+    try testing.expectEqualStrings("/data/components/python/bin/python3.14", answered.outcome.python.?);
 
     for ([_]Control{
         .{ .ping = 3 },

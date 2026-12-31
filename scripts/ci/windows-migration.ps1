@@ -191,10 +191,10 @@ function Stop-StandIn($Process) {
     if (-not $Process.HasExited) { taskkill.exe /T /F /PID $Process.Id | Out-Null }
     $Process.WaitForExit()
 }
-curl.exe --fail --silent --show-error --location --retry 3 --output $old https://downloads.metask-ai.com/metawork/v0.3.4/metawork-0.3.4-windows-x64.exe
+curl.exe --fail --silent --show-error --location --retry 5 --retry-all-errors --output $old https://downloads.metask-ai.com/metawork/v0.3.4/metawork-0.3.4-windows-x64.exe
 Check ($LASTEXITCODE -eq 0 -and (Get-Item $old).Length -eq 12363840 -and
     (Get-FileHash $old).Hash -eq '3309f31613a53947abd970a955b1e5c257a534e831940cca8badb9ccd41a761d') 'Legacy installer failed verification'
-curl.exe --fail --silent --show-error --location --retry 3 --output $released "https://downloads.metask-ai.com/metawork/v$releasedVersion/metawork-$releasedVersion-windows-x64.exe"
+curl.exe --fail --silent --show-error --location --retry 5 --retry-all-errors --output $released "https://downloads.metask-ai.com/metawork/v$releasedVersion/metawork-$releasedVersion-windows-x64.exe"
 Check ($LASTEXITCODE -eq 0 -and (Get-Item $released).Length -eq 11351816 -and
     (Get-FileHash $released).Hash -eq '78f6c70f22520fb7e7b3ceb119fd7f871ce9cfe48236e68c9f14ceb2ffb22509') "Released $releasedVersion installer failed verification"
 

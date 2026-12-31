@@ -12,7 +12,6 @@ const agent = @import("metawork_agent_contract");
 const task_state = @import("product_task_state");
 const task_policy = @import("product_task_policy");
 const input_queue = @import("input_queue.zig");
-const office_request = @import("office_request.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Task = task_state.Task;
@@ -98,8 +97,8 @@ fn stopAfter(task: *const Task, run: *const task_state.RunRecord) ?Goal.Stop {
     };
     // Nobody can tell whether the model has what the user added.
     for (run.additional_inputs) |*entry| if (entry.*) |*record| if (record.state == .unknown) return .unfinished;
-    for (run.leftMediaJobs()) |*job| if (!job.lost) return .pending;
-    if (run.background_commands == .own or office_request.standsFor(task, run.id)) return .pending;
+    for (run.media_jobs.items) |*job| if (!job.lost) return .pending;
+    if (run.background_commands == .own) return .pending;
     // Core saves nothing while a command runs, so a server an earlier Run
     // started keeps the turn in the live Session only, where it is safe to go
     // on from. Any other turn that was not saved may be lost to the next.
@@ -184,7 +183,6 @@ pub fn command(self: *Runtime, task_id: u64, action: Action, now_unix_ms: ?u64) 
             const last = task_state.findRun(task.durable.runs, task_policy.runHistoryHighWater(task)).?;
             const goal = &task.goal.?;
             goal.* = .{ .run_id = goal.run_id, .objective = goal.objective, .judged_run_id = last.id };
-            office_request.withdraw(task);
             queueRound(self, task, last, now_unix_ms) catch return stop(self, task, .unfinished);
         },
     }

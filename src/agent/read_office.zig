@@ -96,13 +96,9 @@ test "Arguments accept earlier calls and bound every new field" {
     try std.testing.expectError(error.UnknownField, parse("{\"path\":\"a.xlsx\",\"file_path\":\"a.xlsx\"}"));
 }
 pub const Outcome = union(enum) { page: []const u8, failed: Failure };
-/// A Run's Office effects: reading documents, and the managed Python's
-/// state the Run started with.
+/// A Run's Office effects. A Run that has them has a Host to answer its
+/// LoadPythonRuntime too.
 pub const Input = struct {
     context: *anyopaque,
     read_fn: *const fn (*anyopaque, std.mem.Allocator, Arguments, *const std.atomic.Value(bool)) Outcome,
-    /// LoadPythonRuntime for the Run the Session names: its slices are
-    /// allocated with the allocator given. Null where the Run has no answer.
-    python_runtime_fn: ?*const fn (*anyopaque, std.mem.Allocator, u64) ?python_runtime.Outcome = null,
 };
-const python_runtime = @import("load_python_runtime.zig");

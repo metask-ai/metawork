@@ -199,6 +199,8 @@ pub const Plan = enum {
     ui_then_complete,
     ui_wait_twice,
     ui_wait_repeated,
+    /// Calls LoadPythonRuntime, says what it returned and completes.
+    python_then_complete,
     ask_question,
     callback_failed,
     controlled_callback_failed,
@@ -651,6 +653,7 @@ pub const FakeCore = struct {
     video_tool: ?wire.HostToolV1 = null,
     audio_tool: ?wire.HostToolV1 = null,
     vision_tool: ?wire.HostToolV1 = null,
+    python_tool: ?wire.HostToolV1 = null,
     product_allowlist_seen: bool = false,
     last_allowed_tool_count: usize = 0,
     last_allowed_tool_names: [max_recorded_allowed_tools][32]u8 = [_][32]u8{.{0} ** 32} ** max_recorded_allowed_tools,
@@ -1451,6 +1454,7 @@ pub fn runtimeCreate(
     fake_core.video_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[3] else null;
     fake_core.audio_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[9] else null;
     fake_core.vision_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[4] else null;
+    fake_core.python_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[6] else null;
     fake_core.image_tool_seen = if (config.?.host_tools) |tools|
         config.?.host_tool_count == 10 and
             config.?.builtin_tools != null and config.?.builtin_tool_count == 10 and
@@ -1482,7 +1486,7 @@ fn validHostBudget(optional: ?*const wire.DurableBudgetProfileV1) bool {
 }
 
 /// Every Session routes every read, fetch and Host read to the callback,
-/// and allows LoadPythonRuntime, which only reports a state.
+/// and allows LoadPythonRuntime, which asks on a card of its own.
 fn validHostRules(optional: ?*const wire.PermissionRuleSetV1) bool {
     const rules = optional orelse return false;
     // The shared sessions directory is closed to tools where there is one.
@@ -2789,6 +2793,35 @@ pub fn sessionAbortCompact(
     return wire.STATUS_INVALID_ARGUMENT;
 }
 
+/// One LoadPythonRuntime call, as Core makes it. A call that ends with the
+/// Run says nothing.
+fn callPythonRuntime(session: *FakeSession, handle: ?*wire.SessionHandle, run_id: u64) bool {
+    const tool = fake_core.python_tool.?;
+    var result: wire.OwnedBytesV1 = .{ .ptr = null, .len = 0 };
+    defer tool.release_result.?(tool.ctx, &result);
+    const status = tool.execute.?(tool.ctx, &.{
+        .struct_size = @sizeOf(wire.RunContextV1),
+        .reserved0 = 0,
+        .session = handle,
+        .run_id = run_id,
+        .session_id = sdk.bytesView(session.session_id[0..session.session_id_len]),
+        .job_id = sdk.bytesView(""),
+    }, sdk.bytesView("{}"), &result);
+    if (status == wire.HOST_FAILED) {
+        // Only the end of its Run fails this call, and the wait is woken
+        // before the abort reaches Core.
+        session.lock();
+        defer session.unlock();
+        while (!session.allow_finish and !session.abort_requested) session.wait();
+        return true;
+    }
+    if (status != wire.HOST_OK) return false;
+    const text = sdk.borrowedBytes(.{ .ptr = result.ptr, .len = result.len }) catch return false;
+    var buffer: [8 * 1024]u8 = undefined;
+    const event = std.fmt.bufPrint(&buffer, "{{\"text_chunk\":{f}}}", .{std.json.fmt(text, .{})}) catch return false;
+    return emitInputEvent(session, handle, run_id, event);
+}
+
 pub fn sessionRunInput(
     handle: ?*wire.SessionHandle,
     run_id: u64,
@@ -3074,7 +3107,7 @@ pub fn sessionRunInput(
         // its text, so a test across the execution link can read what Core got.
         var selected_skill_event: [1024]u8 = undefined;
         const invalid_utf8_event =
-            "{\"tool_result\":{\"id\":\"tool-1\",\"name\":\"Bash\",\"input\":\"{}\",\"content\":[203],\"is_error\":false,\"elapsed_ms\":1}}";
+            "{\"tool_result\":{\"id\":[203],\"name\":\"Bash\",\"input\":\"{}\",\"content\":\"\",\"is_error\":false,\"elapsed_ms\":1}}";
         const file_changes_event =
             "{\"file_changes\":{\"id\":\"tool-1\",\"name\":\"Edit\",\"changes\":[{\"locator\":{\"workspace_path\":\"src/main.zig\"},\"kind\":\"modified\",\"status\":\"applied\",\"tool\":\"Edit\",\"tool_use_id\":\"tool-1\",\"agent_depth\":0,\"before_bytes\":1,\"after_bytes\":2,\"unified_diff\":\"-a\\n+b\\n\",\"diff_complete\":true}],\"overflow\":false,\"lost\":false}}";
         const event_json: []const u8 = switch (plan) {
@@ -3285,6 +3318,7 @@ pub fn sessionRunInput(
             }
         }
     }
+    if (plan == .python_then_complete and !callPythonRuntime(session, handle, run_id)) return wire.STATUS_CALLBACK_FAILED;
     if (plan == .controlled_executing_tools) {
         var tool_buffer: [256]u8 = undefined;
         const tool_json = std.fmt.bufPrint(

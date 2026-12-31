@@ -147,8 +147,6 @@ const Unused = struct {
     }
 };
 
-const continue_text = "I approved the Office component download. Continue the Office task.";
-
 /// A component generation already on disk, the way an installation leaves
 /// one, and the installer narrowed to it: a Download then verifies it in
 /// full and makes it current without fetching anything (the installer's
@@ -257,7 +255,8 @@ const Rig = struct {
             .open_file = Unused.open,
         };
         self.control = try control_api.Runtime.init(allocator, io, self.runtime.runtimePort(), .{
-            .worker_count = 1,
+            // Two Runs wait at once.
+            .worker_count = 2,
             .queue_capacity = 2,
             .max_tasks = 2,
             .max_scheduled_tasks = 1,
@@ -337,9 +336,27 @@ const Rig = struct {
         }
     }
 
+    /// Waits until the Run waits with this request, whose card offers to do
+    /// without the component or not. The Run is under way.
+    fn waitCard(self: *Rig, task_id: u64, run_id: u64, request_id: u64, can_decline: bool) !void {
+        var buffer: [96]u8 = undefined;
+        const card = try std.fmt.bufPrint(&buffer, "\"officeRequest\":{{\"runId\":\"{d}\",\"requestId\":\"{d}\",\"canDecline\":{}}}", .{ run_id, request_id, can_decline });
+        var wait = self.wakes.begin();
+        while (true) : (try wait.next()) {
+            try self.turn();
+            if (std.mem.indexOf(u8, try self.view(task_id), card) != null) break;
+        }
+        // Everywhere the Task shows, it waits on the user exactly while the
+        // card has something for them to decide.
+        const shown = try self.view(task_id);
+        for ([_][]const u8{ "\"signal\":\"attention\"", "\"activity\":{\"kind\":\"waiting_user\"}" }) |sign|
+            try std.testing.expectEqual(can_decline, std.mem.indexOf(u8, shown, sign) != null);
+        try std.testing.expect(self.task(task_id).runtime.active_operation == .run);
+    }
+
     /// Waits until the Run has ended and its Task is idle, and until the
-    /// projection shows `expected` in the Task page. A Run that asks the
-    /// user anything fails the test: LoadPythonRuntime never asks.
+    /// projection shows `expected` in the Task page. A permission request
+    /// fails the test: LoadPythonRuntime asks on its own card.
     fn waitRun(self: *Rig, task_id: u64, run_id: u64, expected: []const u8) !task_api.RunOutcome {
         var wait = self.wakes.begin();
         while (true) : (try wait.next()) {
@@ -387,73 +404,67 @@ const Rig = struct {
     }
 };
 
-fn card(buffer: []u8, run_id: u64, decline: bool, @"continue": bool) ![]const u8 {
-    return std.fmt.bufPrint(buffer, "\"officeRequest\":{{\"runId\":\"{d}\",\"canDecline\":{},\"canContinue\":{},\"continueBlocker\":null}}", .{ run_id, decline, @"continue" });
+/// A Task in `mode` whose Run found the component not installed and waits.
+fn asks(rig: *Rig, mode: control_api.ApprovalMode, text: []const u8) !struct { task: u64, run: u64 } {
+    const task_id = try rig.control.createTask(.{ .workspace_root = rig.workspace, .trust = .explicitly_trusted, .approval_mode = mode }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    try std.testing.expectEqual(.accepted, (try rig.control.sendInput("ask", task_id, .{ .text = text })).outcome);
+    const run_id = try rig.waitRunAfter(task_id, 0);
+    try rig.waitCard(task_id, run_id, 1, true);
+    return .{ .task = task_id, .run = run_id };
 }
 
-/// The flow from the first Run to the continuation, once the component
-/// has become ready on the card's Download.
-fn continueOnce(rig: *Rig, task_id: u64, first: u64) !void {
-    var expected: [160]u8 = undefined;
-    var wait = rig.wakes.begin();
-    while (true) : (try wait.next()) {
-        try rig.turn();
-        if (std.mem.indexOf(u8, try rig.view(task_id), try card(&expected, first, false, true)) != null) break;
-    }
-    // Continue twice: the Task takes one input.
-    try std.testing.expect(try rig.control.answerOfficeRequest(task_id, first, rig.control.office_python.snapshot().revision, .@"continue", continue_text));
-    try std.testing.expect(!try rig.control.answerOfficeRequest(task_id, first, rig.control.office_python.snapshot().revision, .@"continue", continue_text));
-    const second = try rig.waitRunAfter(task_id, first);
-    try std.testing.expectEqual(task_api.RunOutcome.completed, try rig.waitRun(task_id, second, "\"officeRequest\":null"));
-    try std.testing.expectEqualStrings(continue_text, state.findRun(rig.task(task_id).durable.runs, second).?.input.text.value);
-    try std.testing.expectEqual(@as(usize, 2), rig.runs(task_id));
-    const ready = try rig.traced("dependencies", 1);
-    defer allocator.free(ready);
-    try std.testing.expect(std.mem.indexOf(u8, ready, "\\\"status\\\":\\\"ready\\\"") != null);
-    const turn = try rig.traced("turn", 1);
-    defer allocator.free(turn);
-    try std.testing.expect(std.mem.indexOf(u8, turn, continue_text) != null);
-    // The interpreter the Run was given exists.
-    const parsed = try std.json.parseFromSlice(struct { kind: []const u8, @"error": bool, content: []const u8 }, allocator, ready, .{});
+/// On the card of the first request of `run_id`.
+fn answer(rig: *Rig, task_id: u64, run_id: u64, action: control_api.Runtime.OfficeAction) !bool {
+    return rig.control.answerOfficeRequest(task_id, run_id, 1, rig.control.office_python.snapshot().revision, action);
+}
+
+/// The Run that waited went on to its end by itself, with `status`.
+fn expectTold(rig: *Rig, task_id: u64, run_id: u64, index: usize, status: []const u8) !void {
+    try std.testing.expectEqual(task_api.RunOutcome.completed, try rig.waitRun(task_id, run_id, "\"officeRequest\":null"));
+    try std.testing.expectEqual(@as(usize, 1), rig.runs(task_id));
+    const line = try rig.traced("dependencies", index);
+    defer allocator.free(line);
+    const parsed = try std.json.parseFromSlice(struct { kind: []const u8, @"error": bool, content: []const u8 }, allocator, line, .{});
     defer parsed.deinit();
-    const answer = try std.json.parseFromSlice(struct { status: []const u8, python: []const u8, version: []const u8 }, allocator, parsed.value.content, .{});
-    defer answer.deinit();
-    try std.testing.expect(std.fs.path.isAbsolute(answer.value.python));
-    try std.Io.Dir.cwd().access(io, answer.value.python, .{});
-    try std.testing.expectEqualStrings(rig.control.office_python.snapshot().version, answer.value.version);
+    try std.testing.expect(!parsed.value.@"error");
+    const told = try std.json.parseFromSlice(struct { status: []const u8, python: ?[]const u8 = null, version: ?[]const u8 = null }, allocator, parsed.value.content, .{});
+    defer told.deinit();
+    try std.testing.expectEqualStrings(status, told.value.status);
+    if (!std.mem.eql(u8, status, "ready")) return std.testing.expect(told.value.python == null);
+    // The interpreter the Run was given exists.
+    try std.testing.expect(std.fs.path.isAbsolute(told.value.python.?));
+    try std.Io.Dir.cwd().access(io, told.value.python.?, .{});
+    try std.testing.expectEqualStrings(rig.control.office_python.snapshot().version, told.value.version.?);
 }
 
-/// The first Run finds the component not installed and raises the card;
-/// nothing is fetched before the user answers it.
-fn askFirst(rig: *Rig, task_id: u64) !u64 {
-    const first = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Write the quarterly report as a Word document." });
-    var expected: [160]u8 = undefined;
-    try std.testing.expectEqual(task_api.RunOutcome.completed, try rig.waitRun(task_id, first, try card(&expected, first, true, false)));
-    const asked = try rig.traced("dependencies", 0);
-    defer allocator.free(asked);
-    try std.testing.expect(std.mem.indexOf(u8, asked, "\\\"status\\\":\\\"awaiting_confirmation\\\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, try rig.view(task_id), "\"officeComponent\":{\"phase\":\"not_installed\"") != null);
-    try std.testing.expectEqual(@as(usize, 0), rig.fetcher.mirror_calls + rig.fetcher.upstream_calls);
-    return first;
-}
-
-test "an Office request asks first, becomes ready on its Download and continues once, without a download site" {
+test "Runs wait for the Office component, through a download that failed, and go on by themselves once it is there" {
     var rig: Rig = undefined;
     try rig.init(null);
     defer rig.deinit();
-    // The default approval mode: automatic review.
-    const task_id = try rig.control.createTask(.{ .workspace_root = rig.workspace, .trust = .explicitly_trusted }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
-    const first = try askFirst(&rig, task_id);
-    // The component's files are already on disk: the Download verifies
-    // them in full instead of fetching.
-    try SmallGeneration.publish(&rig);
-    try std.testing.expect(try rig.control.answerOfficeRequest(task_id, first, rig.control.office_python.snapshot().revision, .install, null));
-    try rig.waitComponent(.ready);
+    // Two Tasks want it, one of them in the default mode: automatic review.
+    const first = try asks(&rig, .auto_review, "Write the quarterly report as a Word document.");
+    const second = try asks(&rig, .manual, "Write the budget as an Excel workbook.");
+    // Nothing is fetched before the user says so, and no answer was given.
     try std.testing.expectEqual(@as(usize, 0), rig.fetcher.mirror_calls + rig.fetcher.upstream_calls);
-    try continueOnce(&rig, task_id, first);
+    try std.testing.expectError(error.MissingTrace, rig.traced("dependencies", 0));
+    // The download fails: both go on waiting, and either card offers again.
+    try std.testing.expect(try answer(&rig, first.task, first.run, .install));
+    try rig.waitComponent(.failed);
+    try rig.waitCard(first.task, first.run, 1, true);
+    try rig.waitCard(second.task, second.run, 1, true);
+    try std.testing.expectError(error.MissingTrace, rig.traced("dependencies", 0));
+    // The component's files are on disk by now: this Download verifies them
+    // in full instead of fetching.
+    try SmallGeneration.publish(&rig);
+    try std.testing.expect(try answer(&rig, second.task, second.run, .install));
+    try rig.waitComponent(.ready);
+    try expectTold(&rig, first.task, first.run, 0, "ready");
+    try expectTold(&rig, second.task, second.run, 1, "ready");
+    // The request is over: its card answers nothing any more.
+    try std.testing.expect(!try answer(&rig, first.task, first.run, .install));
 }
 
-test "an Office request asks before any download, installs on consent and continues once" {
+test "a Run that waits goes on with the component installed from its inputs" {
     const input_dir = std.process.Environ.getAlloc(std.testing.environ, allocator, "METAWORK_OFFICE_INPUT_DIR") catch |err| switch (err) {
         error.EnvironmentVariableMissing => return error.SkipZigTest,
         else => return err,
@@ -462,24 +473,22 @@ test "an Office request asks before any download, installs on consent and contin
     var rig: Rig = undefined;
     try rig.init(input_dir);
     defer rig.deinit();
-    const task_id = try rig.control.createTask(.{ .workspace_root = rig.workspace, .trust = .explicitly_trusted }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
-    const first = try askFirst(&rig, task_id);
-    const revision = rig.control.office_python.snapshot().revision;
-    try std.testing.expect(try rig.control.answerOfficeRequest(task_id, first, revision, .install, null));
-    // While it downloads the card offers no second installation.
-    try std.testing.expect(!try rig.control.answerOfficeRequest(task_id, first, revision, .install, null));
-    try std.testing.expect(!try rig.control.answerOfficeRequest(task_id, first, rig.control.office_python.snapshot().revision, .install, null));
+    const asked = try asks(&rig, .auto_review, "Write the quarterly report as a Word document.");
+    try std.testing.expect(try answer(&rig, asked.task, asked.run, .install));
+    // While it downloads the card offers no second installation, nor to do
+    // without it.
+    try rig.waitCard(asked.task, asked.run, 1, false);
+    try std.testing.expect(!try answer(&rig, asked.task, asked.run, .install));
+    try std.testing.expect(!try answer(&rig, asked.task, asked.run, .decline));
     try rig.waitComponent(.ready);
     try std.testing.expect(rig.fetcher.mirror_calls != 0);
-    try continueOnce(&rig, task_id, first);
+    try expectTold(&rig, asked.task, asked.run, 0, "ready");
 }
 
-test "an Office request is never raised for an unattended Run, and a declined one starts nothing" {
+test "a Run told no goes on without the component, and an unattended one never waits" {
     var rig: Rig = undefined;
     try rig.init(null);
     defer rig.deinit();
-    var expected: [160]u8 = undefined;
-
     // A scheduled occurrence's Run: nobody to answer, so no card.
     const scheduled = try rig.control.createScheduledTask(.{
         .title = "Scheduled Office report",
@@ -488,27 +497,58 @@ test "an Office request is never raised for an unattended Run, and a declined on
         .input = "Write the weekly report as a Word document.",
         .recurrence = .{ .once = .{ .at_unix_seconds = 4_000_000_000 } },
     });
-    const unattended_task = try rig.control.runScheduledTaskNow(scheduled, 1);
-    const unattended_run = try rig.waitRunAfter(unattended_task, 0);
-    try std.testing.expectEqual(task_api.RunOutcome.completed, try rig.waitRun(unattended_task, unattended_run, "\"officeRequest\":null"));
-    const unattended = try rig.traced("dependencies", 0);
-    defer allocator.free(unattended);
-    try std.testing.expect(std.mem.indexOf(u8, unattended, "\\\"status\\\":\\\"unattended\\\"") != null);
+    const unattended = try rig.control.runScheduledTaskNow(scheduled, 1);
+    try expectTold(&rig, unattended, try rig.waitRunAfter(unattended, 0), 0, "unattended");
 
-    // A Task in manual mode: the tool still asks nothing, and the card shows.
-    const task_id = try rig.control.createTask(.{ .workspace_root = rig.workspace, .trust = .explicitly_trusted, .approval_mode = .manual }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
-    const run_id = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Write the report as a Word document." });
-    try std.testing.expectEqual(task_api.RunOutcome.completed, try rig.waitRun(task_id, run_id, try card(&expected, run_id, true, false)));
-    // The unattended Task still shows none, now that one is shown elsewhere.
-    try std.testing.expect(std.mem.indexOf(u8, try rig.view(unattended_task), "\"officeRequest\":null") != null);
-    const revision = rig.control.office_python.snapshot().revision;
-    try std.testing.expect(try rig.control.answerOfficeRequest(task_id, run_id, revision, .decline, null));
-    try std.testing.expect(std.mem.indexOf(u8, try rig.view(task_id), "\"officeRequest\":null") != null);
-    // Declined, the card neither downloads nor continues.
-    try std.testing.expect(!try rig.control.answerOfficeRequest(task_id, run_id, revision, .install, null));
-    try std.testing.expect(!try rig.control.answerOfficeRequest(task_id, run_id, revision, .@"continue", continue_text));
-    try rig.turn();
+    const asked = try asks(&rig, .manual, "Write the report as a Word document.");
+    try std.testing.expect(try answer(&rig, asked.task, asked.run, .decline));
+    try expectTold(&rig, asked.task, asked.run, 1, "declined");
+    try std.testing.expect(!try answer(&rig, asked.task, asked.run, .install));
     try std.testing.expectEqual(office_model.Phase.not_installed, rig.control.office_python.snapshot().phase);
     try std.testing.expectEqual(@as(usize, 0), rig.fetcher.mirror_calls + rig.fetcher.upstream_calls);
-    try std.testing.expectEqual(@as(usize, 1), rig.runs(task_id));
+}
+
+test "an inserted message ends the wait and its card, a queued one does not, and the Run may ask anew" {
+    var rig: Rig = undefined;
+    try rig.init(null);
+    defer rig.deinit();
+    const asked = try asks(&rig, .manual, "Write the report as a Word document.");
+    try std.testing.expectEqual(.accepted, (try rig.control.sendInput("csv", asked.task, .{ .text = "A CSV file will do." })).outcome);
+    for (0..3) |_| try rig.turn();
+    try rig.waitCard(asked.task, asked.run, 1, true);
+    try std.testing.expectError(error.MissingTrace, rig.traced("dependencies", 0));
+    try std.testing.expect(rig.control.insertTaskInput(asked.task, "csv") == .accepted);
+    // The fixture's model reads the message and calls again.
+    try rig.waitCard(asked.task, asked.run, 2, true);
+    const read = try rig.traced("turn", 1);
+    defer allocator.free(read);
+    for ([_][]const u8{ "A CSV file will do.", "user_message" }) |seen| try std.testing.expect(std.mem.indexOf(u8, read, seen) != null);
+    // A late click on the first card decides nothing for the second.
+    try std.testing.expect(!try answer(&rig, asked.task, asked.run, .decline));
+    try std.testing.expect(!try answer(&rig, asked.task, asked.run, .install));
+    try rig.waitCard(asked.task, asked.run, 2, true);
+    try std.testing.expect(try rig.control.answerOfficeRequest(asked.task, asked.run, 2, rig.control.office_python.snapshot().revision, .decline));
+    try expectTold(&rig, asked.task, asked.run, 0, "declined");
+}
+
+test "a Stop and a deletion end the wait at once, and a goal does not go on meanwhile" {
+    var rig: Rig = undefined;
+    try rig.init(null);
+    defer rig.deinit();
+    const stopped = try asks(&rig, .manual, "/goal Write the report as a Word document.");
+    for (0..3) |_| try rig.turn();
+    try std.testing.expectEqual(@as(usize, 1), rig.runs(stopped.task));
+    try std.testing.expectEqual(null, rig.task(stopped.task).goal.?.stopped);
+    try rig.control.cancel(stopped.task, stopped.run);
+    // The card goes with the Stop, not with the Run's end.
+    try std.testing.expect(std.mem.indexOf(u8, try rig.view(stopped.task), "\"officeRequest\":null") != null);
+    try std.testing.expectEqual(task_api.RunOutcome.cancelled, try rig.waitRun(stopped.task, stopped.run, "\"officeRequest\":null"));
+    const deleted = try asks(&rig, .manual, "Write the budget as an Excel workbook.");
+    try rig.control.deleteTask(deleted.task);
+    var wait = rig.wakes.begin();
+    while (true) : (try wait.next()) {
+        try rig.turn();
+        if (rig.control.testTask(deleted.task) == null) break;
+    }
+    try std.testing.expectError(error.MissingTrace, rig.traced("dependencies", 0));
 }

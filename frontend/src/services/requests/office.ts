@@ -18,23 +18,23 @@ export class OfficeRequests {
     this.#invoke = invoke;
   }
   /**
-   * The user's answer on a Task's Office card, for the component revision
-   * the card showed. `text` comes with `continue` only.
+   * The user's answer on a Task's Office card, for the request and the
+   * component revision it showed.
    */
   async answerRequest(
     taskId: string,
     runId: string,
+    requestId: string,
     revision: number,
     action: OfficeAnswerAction,
-    text: string | null,
   ) {
     return decodeOfficeAnswerResult(
       await this.#invoke(commands.officeAnswerRequest, {
         taskId,
         runId,
+        requestId,
         revision,
         action,
-        text,
       }),
     );
   }

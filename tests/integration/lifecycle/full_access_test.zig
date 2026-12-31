@@ -1344,6 +1344,29 @@ test "a call that names an argument twice runs nothing and asks nobody, in eithe
     }
 }
 
+test "a search that matches a GBK file ends well, is kept as text, and the next message is taken" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.tmp.dir.writeFile(io, .{ .sub_path = "workspace/gbk.txt", .data = "needle \xD6\xD0\xCE\xC4\n" });
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .full_access,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const found = try rig.play(task_id, &.{.{ .tool = "Grep", .raw = "{\"pattern\":\"needle\",\"output_mode\":\"content\"}" }}, &.{});
+    const run_id = found.id;
+    _ = try rig.play(task_id, &.{}, &.{});
+    // As the Task shows it, and as its history has it after a restart.
+    for (0..2) |round| {
+        if (round == 1) try rig.restart();
+        const run = state.findRun(rig.control.testTask(task_id).?.durable.runs, run_id).?;
+        const content = run.tools[0].?.content;
+        errdefer std.debug.print("{s}\n", .{content});
+        try std.testing.expect(std.mem.indexOf(u8, content, "needle \u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\n") != null);
+    }
+}
+
 /// A command that goes on until it is stopped: a process it starts writes one
 /// more byte to a file every 100 ms. A test that dies leaves it two minutes.
 const beat_script =

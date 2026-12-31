@@ -275,12 +275,9 @@ const TASK_EXPORTS = [
   "CheckpointCommit",
   "CheckpointEffects",
   "OperationEffects",
-  // The Office request (task/office_request.zig): the user's answer on
-  // its card, what the Task made of it, and the component's facts Control
-  // gives by value.
-  "OfficeAnswer",
-  "OfficeAnswerResult",
-  "OfficeFacts",
+  // The Office request (task/office_request.zig): the component's facts
+  // Control gives by value.
+  "OfficeComponent",
   "WorkspaceOrderEffect",
   "RunClock",
   "RunTrace",
