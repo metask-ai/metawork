@@ -379,8 +379,9 @@ pub const Access = struct {
         office: ?agent.read_office.Input,
         scheduled: ?agent.ScheduledTasksInput,
         memory: ?agent.ManageMemoryInput,
+        knowledge: ?agent.search_knowledge.Input,
     ) !u64 {
-        return self.get().prepareRunWithSchedule(input, image, delivery, mcp, video, audio, vision, office, scheduled, memory);
+        return self.get().prepareRunWithSchedule(input, image, delivery, mcp, video, audio, vision, office, scheduled, memory, knowledge);
     }
 
     pub fn answerScheduledTasks(self: *Access, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) !void {

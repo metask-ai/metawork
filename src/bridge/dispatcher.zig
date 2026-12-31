@@ -1732,6 +1732,8 @@ pub const Dispatcher = struct {
                     .measures => handlers.KnowledgeMeasuresRead,
                     .files => handlers.KnowledgeFilesList,
                     .file => handlers.KnowledgeFileRead,
+                    // Only a Run searches.
+                    .search => unreachable,
                 }, invocation.request.payload);
                 defer parsed.deinit();
                 try self.delivery.validateConnection(parsed.value.generation.value, invocation.source.window_id);
@@ -1739,6 +1741,7 @@ pub const Dispatcher = struct {
                 const account = parsed.value.accountId.value;
                 if (request_id == 0 or account.len == 0) return error.InvalidBridgePayload;
                 const request: knowledge.Request = switch (kind) {
+                    .search => unreachable,
                     .spaces => .{ .spaces = .{ .fresh = parsed.value.fresh } },
                     .measures => .measures,
                     .files => .{ .files = knowledge.service.parseId(parsed.value.spaceId.value) orelse return error.InvalidBridgePayload },

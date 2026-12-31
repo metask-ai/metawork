@@ -532,6 +532,9 @@ pub const OperationEffects = struct {
     memory: ?*const MemoryPreparation = null,
     /// ManageMemory: given only to Runs that carry memory.
     memory_tool: ?agent.ManageMemoryInput = null,
+    /// What this turn may search. Caller owns until a Run that carries it is
+    /// recorded.
+    knowledge: ?*?task_state.OwnedKnowledge = null,
     text: TextProjection,
     release: ReleaseEffects,
     executor: ExecutorPort,
@@ -1853,11 +1856,12 @@ pub const Runtime = struct {
         };
     }
 
-    /// The memory section a Task's Session carries now, by its key.
-    pub fn installedMemoryKey(self: *const Runtime, task_id: u64) ?[32]u8 {
+    /// What a Task's Session carries now besides the user's files, by its key
+    /// (`sectionsKey`).
+    pub fn installedSectionsKey(self: *const Runtime, task_id: u64) ?[32]u8 {
         const task = self.findConst(task_id) orelse return null;
         const attached = task.runtime.attachedConst() orelse return null;
-        return attached.memory_key;
+        return attached.sections_key;
     }
 
     /// Hands the Host's result for a Run's ManageMemory call to the Session,
@@ -8056,6 +8060,10 @@ fn releaseRunEffects(self: *Runtime, run: *task_state.RunRecord, effects: Releas
     if (run.file_delivery) |*delivery| {
         delivery.deinit();
         run.file_delivery = null;
+    }
+    if (run.knowledge) |*knowledge| {
+        knowledge.deinit();
+        run.knowledge = null;
     }
     run.pending_mcp_tool_names.deinit(self.allocator);
     run.pending_mcp_tool_names = .empty;

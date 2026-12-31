@@ -12,6 +12,7 @@
 //! here holds Product state.
 
 const std = @import("std");
+const search = @import("search.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -33,7 +34,7 @@ pub const Limits = struct {
 
 /// What the service names a space by.
 pub const Id = [id_prefix.len + 32]u8;
-const id_prefix = "resource_package:";
+pub const id_prefix = "resource_package:";
 
 pub fn parseId(text: []const u8) ?Id {
     if (text.len != @sizeOf(Id) or !std.mem.startsWith(u8, text, id_prefix)) return null;
@@ -61,6 +62,10 @@ pub const Space = struct {
     state: State,
     /// Made by the service, not by the user.
     automatic: bool,
+    /// What it is about, as the service sums it up.
+    subject: []const u8,
+    /// It holds something that may be searched now.
+    searchable: bool,
 };
 
 pub const FileState = enum { ready, pending, working, @"error" };
@@ -107,6 +112,7 @@ pub const Work = union(enum) {
     measures: Wanted,
     files: Id,
     file: FileRef,
+    search: search.Query,
 };
 
 pub const Result = union(enum) {
@@ -114,6 +120,7 @@ pub const Result = union(enum) {
     measures: []Measure,
     files: []File,
     file: Content,
+    found: search.Found,
     failed: Error,
 };
 
@@ -128,10 +135,16 @@ pub const Credential = union(enum) {
     ticket: []const u8,
 };
 
+pub const Body = union(enum) {
+    none,
+    json: []const u8,
+};
+
 pub const Request = struct {
     method: enum { get, post } = .get,
     url: []const u8,
     credential: Credential,
+    body: Body = .none,
     /// Whose request it is, so that accounts never share a connection.
     account: []const u8,
     /// Names the service's own page as where it comes from: the address in
@@ -163,7 +176,7 @@ pub const Control = struct {
 /// The request a failure came from; `start` when there was none, because the
 /// work itself could not begin, and `answer` when what was read is more than
 /// one answer holds.
-pub const Step = enum { start, answer, spaces, files, session, own_measures, shared_measures, ticket, file_view, file_content };
+pub const Step = enum { start, answer, spaces, files, session, own_measures, shared_measures, ticket, file_view, file_content, search, table_rows };
 
 /// One request that failed, for the log.
 pub const Fault = struct {
@@ -194,13 +207,14 @@ pub const Worker = struct {
             .measures => |wanted| .{ .measures = self.measures(wanted) catch |err| return .{ .failed = err } },
             .files => |id| .{ .files = self.files(id) catch |err| return .{ .failed = err } },
             .file => |ref| .{ .file = self.readFile(ref) catch |err| return .{ .failed = err } },
+            .search => |query| .{ .found = search.perform(self, query) catch |err| return .{ .failed = err } },
         };
     }
 
     /// Whether the service refused the Metask token, not the session.
     pub fn tokenRefused(self: *const Worker) bool {
         for (self.faults[0..self.fault_count]) |value| switch (value.step) {
-            .spaces, .files, .session => if (value.err == error.Unauthorized) return true,
+            .spaces, .files, .session, .search, .table_rows => if (value.err == error.Unauthorized) return true,
             else => {},
         };
         return false;
@@ -217,6 +231,8 @@ pub const Worker = struct {
             state: ?[]const u8 = null,
             kind: ?[]const u8 = null,
             file_count: ?Count = null,
+            goal: ?[]const u8 = null,
+            enabled: ?bool = null,
         } }, .spaces, .{
             .url = if (fresh) origin ++ "/api/v2/me/knowledge-bases?fresh=1" else origin ++ "/api/v2/me/knowledge-bases",
         });
@@ -236,6 +252,8 @@ pub const Worker = struct {
             else
                 std.meta.stringToEnum(State, entry.state orelse "") orelse .pending,
             .automatic = eql(entry.kind orelse "", "worklog"),
+            .subject = entry.goal orelse "",
+            .searchable = (entry.enabled orelse true) and eql(entry.status orelse "", "ok") and entry.file_count != 0,
         };
         return result;
     }
@@ -403,16 +421,17 @@ pub const Worker = struct {
         url: []const u8,
         /// Without one, the Metask token.
         credential: ?Credential = null,
+        body: Body = .none,
         as_page: bool = false,
         prefix: bool = false,
         max_bytes: usize = Limits.spaces_answer_bytes,
     };
 
-    fn print(self: *Worker, comptime format: []const u8, args: anytype) Allocator.Error![]const u8 {
+    pub fn print(self: *Worker, comptime format: []const u8, args: anytype) Allocator.Error![]const u8 {
         return std.fmt.allocPrint(self.arena, format, args);
     }
 
-    fn ask(self: *Worker, comptime Data: type, step: Step, request: Ask) Error!Data {
+    pub fn ask(self: *Worker, comptime Data: type, step: Step, request: Ask) Error!Data {
         return self.askInto(self.arena, Data, step, request);
     }
 
@@ -437,6 +456,7 @@ pub const Worker = struct {
             .method = request.method,
             .url = request.url,
             .credential = request.credential orelse .{ .bearer = self.token },
+            .body = request.body,
             .account = self.account,
             .as_page = request.as_page,
             .prefix = request.prefix,
@@ -460,7 +480,7 @@ pub const Worker = struct {
         return response;
     }
 
-    fn fault(self: *Worker, step: Step, err: Error) Error {
+    pub fn fault(self: *Worker, step: Step, err: Error) Error {
         return self.note(.{ .step = step, .err = err }, err);
     }
 
@@ -483,7 +503,7 @@ fn webAddress(text: []const u8) ?[]const u8 {
 }
 
 /// `text` in a query, percent-encoded.
-const Escaped = struct {
+pub const Escaped = struct {
     text: []const u8,
 
     pub fn format(self: Escaped, writer: *std.Io.Writer) std.Io.Writer.Error!void {

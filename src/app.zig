@@ -968,7 +968,9 @@ const App = struct {
             .unauthorized = account.unauthorizedReport(),
             .consent = .{ .context = self, .started_fn = knowledgeStarted, .start_fn = recordKnowledgeStart },
             .host = .{ .context = host.context, .wake_fn = host.wake_fn, .on_main_thread_fn = host.on_main_thread_fn },
+            .searches = .{ .io = self.io, .wake_context = host.context, .wake_fn = host.wake_fn },
         };
+        control_storage.setKnowledgeSearch(self.knowledge.?.searches.port());
         self.dispatcher.?.setKnowledgeHost(.{ .context = self, .start_fn = beginKnowledge, .read_fn = readKnowledge, .cancel_fn = cancelKnowledgeReads });
     }
     fn knowledgeStarted(context: *anyopaque, account: []const u8) bool {

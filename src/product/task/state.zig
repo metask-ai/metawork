@@ -329,6 +329,29 @@ pub const MemoryPreparation = union(enum) {
     },
 };
 
+/// What a Run may search, as Control prepared it at the turn's start: the
+/// whole `host:knowledge` section, and the search for what it lists. The Run
+/// that carries the section owns this to its end.
+pub const OwnedKnowledge = struct {
+    section: []const u8,
+    input: agent.search_knowledge.Input,
+    release_fn: *const fn (*anyopaque) void,
+
+    pub fn deinit(self: *OwnedKnowledge) void {
+        self.release_fn(self.input.context);
+    }
+};
+
+/// What a Session's profile carries besides the user's files, to compare:
+/// `memory` is the memory section's key, `knowledge` that section's text.
+pub fn sectionsKey(memory: ?[32]u8, knowledge: ?[]const u8) ?[32]u8 {
+    const text = knowledge orelse return memory;
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    hash.update(&(memory orelse @as([32]u8, @splat(0))));
+    hash.update(text);
+    return hash.finalResult();
+}
+
 /// A Run's project scope: the Workspace it was filed under and the key of
 /// that Workspace's canonical identity when the Run was prepared.
 pub const MemoryProject = struct {
@@ -1897,6 +1920,7 @@ pub const RunRecord = struct {
     audio_execution: ?OwnedMediaJobExecution = null,
     file_readers: ?OwnedFileReaders = null,
     file_delivery: ?OwnedFileDelivery = null,
+    knowledge: ?OwnedKnowledge = null,
     updated_outputs: []const UpdatedOutput = &.{},
     media_jobs: std.ArrayList(MediaJob) = .empty,
 

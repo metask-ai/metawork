@@ -1,4 +1,4 @@
-//! Knowledge requests of the Renderer. Product decides what may be asked and
+//! Knowledge requests of the Renderer and of Runs. Product decides what may be asked and
 //! what an answer says; this runs each request on a thread of its own with one
 //! Account lease, and answers on the main thread. A request that came while
 //! Account was still confirming or renewing the login waits for that here.
@@ -8,12 +8,15 @@ const log = @import("metawork_log_contract");
 const native_sdk = @import("native_sdk");
 const account_contract = @import("metawork_account_contract");
 const knowledge = @import("metawork_product_knowledge");
+const Calls = @import("knowledge_search.zig").Calls;
 
 const service = knowledge.service;
 
-/// One of each kind the Renderer waits for, and as many cancelled ones whose
-/// thread has not ended yet.
-const max_jobs = 8;
+/// Searches of all Runs at once; the others wait for their turn.
+const max_searches = 4;
+/// One of each kind the Renderer waits for and as many cancelled ones whose
+/// thread has not ended yet, the Runs' searches and their list.
+const max_jobs = 8 + max_searches + 1;
 const max_bridge_id_bytes = 128;
 /// What the SDK's one answer holds, less its envelope.
 const max_result_bytes = native_sdk.bridge.max_response_bytes - 1024;
@@ -61,15 +64,25 @@ const Reply = struct {
     }
 };
 
+/// Who a job is for.
+const Asker = union(enum) {
+    page: Reply,
+    /// A Run's search, by its call.
+    run: u64,
+    /// The list the next Runs may search.
+    list,
+    /// It was answered; the thread may still be ending.
+    nobody,
+};
+
 const Job = struct {
     allocator: std.mem.Allocator,
     request: knowledge.Request,
-    /// Whose page asked.
+    /// Whose page or Run asked.
     account: []const u8,
     /// When it is over, the wait for Account included.
     deadline: std.Io.Clock.Timestamp,
-    /// Null once answered; the thread may still be ending.
-    reply: ?Reply,
+    asker: Asker,
     host: Host,
     unauthorized: account_contract.UnauthorizedReport,
     cancellation: std.Io.Event = .unset,
@@ -92,14 +105,8 @@ const Job = struct {
         if (self.worker.tokenRefused()) self.unauthorized.report(self.lease.?.authorization_generation, .other, .knowledge);
     }
 
-    fn refuse(self: *Job, refusal: knowledge.Refusal) void {
-        const reply = self.reply orelse return;
-        self.reply = null;
-        reply.refuse(refusal);
-    }
-
     fn destroy(self: *Job) void {
-        std.debug.assert(self.thread == null and self.reply == null);
+        std.debug.assert(self.thread == null and self.asker == .nobody);
         if (self.lease) |*lease| lease.deinit();
         self.arena.deinit();
         self.allocator.destroy(self);
@@ -116,6 +123,7 @@ pub const Coordinator = struct {
     unauthorized: account_contract.UnauthorizedReport,
     consent: Consent,
     host: Host,
+    searches: Calls,
     jobs: [max_jobs]?*Job = @splat(null),
     stopped: bool = false,
 
@@ -146,21 +154,27 @@ pub const Coordinator = struct {
         for (&self.jobs) |*slot| if (slot.*) |job| if (std.meta.activeTag(job.request) == std.meta.activeTag(request)) self.abandon(slot, .superseded);
         var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request_id };
         @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
-        const slot = for (&self.jobs) |*slot| {
-            if (slot.* == null) break slot;
-        } else {
-            reply.refuse(.unavailable);
-            return true;
-        };
-        slot.* = self.prepare(reply, account, request) catch {
-            reply.refuse(.unavailable);
-            return true;
-        };
-        self.advance(slot);
+        self.begin(.{ .page = reply }, account, request, .fromNow(self.io, .{ .raw = work_time, .clock = .boot }));
         return true;
     }
 
-    fn prepare(self: *Coordinator, reply: Reply, account: []const u8, request: knowledge.Request) std.mem.Allocator.Error!*Job {
+    fn begin(self: *Coordinator, asker: Asker, account: []const u8, request: knowledge.Request, deadline: std.Io.Clock.Timestamp) void {
+        const slot = for (&self.jobs) |*slot| {
+            if (slot.* == null) break slot;
+        } else return self.refuse(asker, .unavailable);
+        slot.* = self.prepare(asker, account, request, deadline) catch return self.refuse(asker, .unavailable);
+        self.advance(slot);
+    }
+
+    fn refuse(self: *Coordinator, asker: Asker, refusal: knowledge.Refusal) void {
+        switch (asker) {
+            .page => |reply| reply.refuse(refusal),
+            .run => |id| self.searches.answer(id, null),
+            .list, .nobody => {},
+        }
+    }
+
+    fn prepare(self: *Coordinator, asker: Asker, account: []const u8, request: knowledge.Request, deadline: std.Io.Clock.Timestamp) std.mem.Allocator.Error!*Job {
         const job = try self.allocator.create(Job);
         errdefer self.allocator.destroy(job);
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
@@ -171,8 +185,8 @@ pub const Coordinator = struct {
             .allocator = self.allocator,
             .request = owned,
             .account = whose,
-            .deadline = .fromNow(self.io, .{ .raw = work_time, .clock = .boot }),
-            .reply = reply,
+            .deadline = deadline,
+            .asker = asker,
             .host = self.host,
             .unauthorized = self.unauthorized,
             .arena = arena,
@@ -204,6 +218,10 @@ pub const Coordinator = struct {
         self.follow(self.authorization.status());
         for (&self.jobs) |*slot| {
             const job = slot.* orelse continue;
+            if (job.asker == .run and !self.searches.stands(job.asker.run)) {
+                self.abandon(slot, .superseded);
+                continue;
+            }
             if (job.thread == null) {
                 self.advance(slot);
                 continue;
@@ -214,18 +232,46 @@ pub const Coordinator = struct {
             slot.* = null;
             self.answer(job, job.result, job.worker.faults[0..job.worker.fault_count]);
         }
+        self.beginSearches();
+        self.refreshList();
+    }
+
+    fn beginSearches(self: *Coordinator) void {
+        var under_way: usize = 0;
+        for (self.jobs) |entry| if (entry) |job| {
+            if (job.asker == .run) under_way += 1;
+        };
+        while (under_way < max_searches) : (under_way += 1) {
+            var scratch: std.heap.ArenaAllocator = .init(self.allocator);
+            defer scratch.deinit();
+            const call = self.searches.take(scratch.allocator()) catch return orelse return;
+            self.begin(.{ .run = call.id }, call.account, .{ .search = call.query }, call.deadline);
+        }
+    }
+
+    /// Reads the list for the next Runs, when Product wants it. A Run never
+    /// waits for it.
+    fn refreshList(self: *Coordinator) void {
+        const account = switch (self.authorization.status()) {
+            .available => |value| value.account_id,
+            else => return,
+        };
+        if (!self.consent.started_fn(self.consent.context, account)) return;
+        if (!self.management.wantsList(account, std.Io.Clock.boot.now(self.io).toMilliseconds())) return;
+        self.begin(.list, account, .{ .spaces = .{ .fresh = false } }, .fromNow(self.io, .{ .raw = work_time, .clock = .boot }));
     }
 
     /// The Renderer that asked is gone.
     pub fn cancelReads(self: *Coordinator) void {
         self.assertMain();
-        for (&self.jobs) |*slot| self.abandon(slot, .superseded);
+        for (&self.jobs) |*slot| if (slot.*) |job| if (job.asker == .page) self.abandon(slot, .superseded);
     }
 
     pub fn shutdown(self: *Coordinator) void {
         self.assertMain();
         self.stopped = true;
-        self.cancelReads();
+        self.searches.close();
+        for (&self.jobs) |*slot| self.abandon(slot, .superseded);
         for (&self.jobs) |*slot| if (slot.*) |job| {
             job.thread.?.join();
             job.thread = null;
@@ -272,7 +318,8 @@ pub const Coordinator = struct {
     /// Answers now. A job with a thread keeps its place until the thread ends.
     fn abandon(self: *Coordinator, slot: *?*Job, refusal: knowledge.Refusal) void {
         const job = slot.* orelse return;
-        job.refuse(refusal);
+        self.refuse(job.asker, refusal);
+        job.asker = .nobody;
         job.cancellation.set(self.io);
         if (job.thread != null) return;
         slot.* = null;
@@ -281,12 +328,18 @@ pub const Coordinator = struct {
 
     fn answer(self: *Coordinator, job: *Job, result: service.Result, faults: []const service.Fault) void {
         defer job.destroy();
-        const reply = job.reply orelse return;
-        job.reply = null;
+        const asker = job.asker;
+        job.asker = .nobody;
+        if (asker == .nobody) return;
         var output: std.Io.Writer.Allocating = .init(self.allocator);
         defer output.deinit();
-        self.management.answer(&output.writer, reply.request_id, job.account, result, faults) catch
-            return reply.refuse(.unavailable);
+        self.management.answer(&output.writer, if (asker == .page) asker.page.request_id else 0, job.account, result, faults) catch
+            return self.refuse(asker, .unavailable);
+        const reply = switch (asker) {
+            .page => |reply| reply,
+            .run => |id| return self.searches.answer(id, if (result == .found) output.written() else null),
+            .list, .nobody => return,
+        };
         if (output.written().len > max_result_bytes) {
             // The SDK would send nothing at all.
             output.clearRetainingCapacity();
@@ -315,20 +368,25 @@ const Harness = struct {
     /// Whether the request let go was told to stop.
     stopped_request: bool = false,
     ended: std.Io.Semaphore = .{},
+    /// Whether the list for the next Runs is read by itself.
+    reads_list: bool = false,
     answers: std.ArrayList(u8) = .empty,
     coordinator: Coordinator = undefined,
 
     fn init(self: *Harness) void {
+        var management = self.aggregate.management(knowledge.testing.credentials);
+        if (!self.reads_list) management.wants_list_fn = wantsNoList;
         self.coordinator = .{
             .allocator = testing.allocator,
             .io = testing.io,
-            .management = self.aggregate.management(knowledge.testing.credentials),
+            .management = management,
             .transport = .{ .context = self, .perform_fn = perform },
             .credentials = .{ .context = self, .take_fn = take },
             .authorization = .{ .context = self, .status_fn = authorizationStatus },
             .unauthorized = .{ .context = self, .report_fn = report },
             .consent = .{ .context = self, .started_fn = hasStarted, .start_fn = recordStart },
             .host = .{ .context = self, .wake_fn = wake, .on_main_thread_fn = onMain },
+            .searches = .{ .io = testing.io, .wake_context = self, .wake_fn = wake },
         };
     }
 
@@ -338,6 +396,9 @@ const Harness = struct {
         self.answers.deinit(testing.allocator);
     }
 
+    fn wantsNoList(_: *anyopaque, _: []const u8, _: i64) bool {
+        return false;
+    }
     fn from(context: ?*anyopaque) *Harness {
         return @ptrCast(@alignCast(context.?));
     }
@@ -465,4 +526,148 @@ test "knowledge requests: what one account asked is never answered for the next"
     harness.coordinator.drain();
     try harness.expectAnswer("superseded");
     try testing.expectEqual(0, harness.script.count);
+}
+
+const agent = @import("metawork_agent");
+
+/// A Run's call, on a thread of its own as a callback is.
+const Search = struct {
+    calls: *Calls,
+    cancellation: agent.CompletionCancellation = .{},
+    outcome: agent.search_knowledge.Outcome = undefined,
+    thread: std.Thread = undefined,
+
+    fn begin(self: *Search) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+    fn run(self: *Search) void {
+        const port = self.calls.port();
+        self.outcome = port.search_fn(port.context, testing.allocator, "7", .{
+            .space = service.parseId(service.testing.own_id).?,
+            .name = "Research",
+            .text = "when",
+            .item = null,
+        }, &self.cancellation);
+    }
+    /// How the call ended. Nothing here serves it any more.
+    fn end(self: *Search) agent.search_knowledge.Outcome {
+        self.thread.join();
+        return self.outcome;
+    }
+};
+
+const found_two = "{\"success\":true,\"data\":{\"results\":[{\"text\":\"In May\",\"source_file\":\"plan.md\"}]}}";
+
+test "knowledge requests: a Run's search is answered from the service, and a refused token goes to Account" {
+    var harness: Harness = .{ .script = .{ .answers = &.{.{ .path = "/search", .body = found_two }} } };
+    harness.init();
+    defer harness.deinit();
+    var search: Search = .{ .calls = &harness.coordinator.searches };
+    try search.begin();
+    harness.finishOne(); // the call came
+    harness.finishOne(); // its request ended
+    const found = search.end().found;
+    defer testing.allocator.free(found);
+    try testing.expectEqualStrings("{\"knowledge_base\":\"Research\",\"passages\":[{\"file\":\"plan.md\",\"text\":\"In May\"}]}", found);
+
+    harness.script.answers = &.{.{ .path = "/search", .status = 401 }};
+    var refused: Search = .{ .calls = &harness.coordinator.searches };
+    try refused.begin();
+    harness.finishOne();
+    harness.finishOne();
+    try testing.expectEqual(.unavailable, refused.end().failed);
+    try testing.expectEqual(3, harness.refused_generation.?);
+}
+
+test "knowledge requests: a search ends by itself while the main thread does nothing, before its turn and after" {
+    for ([_]bool{ false, true }) |served| {
+        var gate: std.Io.Event = .unset;
+        var harness: Harness = .{ .gate = &gate };
+        harness.init();
+        defer harness.deinit();
+        defer gate.set(testing.io);
+        // Stopped, its Session closed or its process gone: its callback is
+        // cancelled.
+        var stopped: Search = .{ .calls = &harness.coordinator.searches };
+        try stopped.begin();
+        harness.ended.waitUncancelable(testing.io);
+        if (served) {
+            harness.coordinator.drain();
+            harness.entered.waitUncancelable(testing.io);
+        }
+        stopped.cancellation.request();
+        try testing.expectEqual(.cancelled, stopped.end().failed);
+        // Nobody answers in time.
+        harness.coordinator.searches.limit = .fromMilliseconds(1);
+        var late: Search = .{ .calls = &harness.coordinator.searches };
+        try late.begin();
+        try testing.expectEqual(.unavailable, late.end().failed);
+        // The request nobody waits for is told to stop, and then is gone.
+        if (served) {
+            harness.coordinator.drain();
+            gate.set(testing.io);
+            for (&harness.coordinator.jobs) |*slot| while (slot.* != null) harness.finishOne();
+            try testing.expect(harness.stopped_request);
+        }
+    }
+}
+
+test "knowledge requests: another account and quitting end every search, and at most four are asked at once" {
+    var gate: std.Io.Event = .unset;
+    var harness: Harness = .{ .gate = &gate };
+    harness.init();
+    defer harness.deinit();
+    defer gate.set(testing.io);
+    var searches: [max_searches + 1]Search = @splat(.{ .calls = &harness.coordinator.searches });
+    for (&searches) |*search| {
+        try search.begin();
+        harness.finishOne();
+    }
+    var under_way: usize = 0;
+    for (harness.coordinator.jobs) |job| under_way += @intFromBool(job != null);
+    try testing.expectEqual(max_searches, under_way);
+    // Those under way end with the account; the one that waits is not begun
+    // for the next one.
+    harness.status = .{ .available = .{ .account_id = "8", .generation = 1 } };
+    harness.coordinator.follow(harness.status);
+    gate.set(testing.io);
+    for (&harness.coordinator.jobs) |*slot| while (slot.* != null) harness.finishOne();
+    for (&searches) |*search| try testing.expectEqual(.unavailable, search.end().failed);
+    try testing.expectEqual(0, harness.script.count);
+
+    harness.status = .{ .available = .{ .account_id = "7", .generation = 2 } };
+    gate.reset();
+    var open: Search = .{ .calls = &harness.coordinator.searches };
+    try open.begin();
+    harness.finishOne();
+    gate.set(testing.io);
+    harness.coordinator.shutdown();
+    try testing.expectEqual(.unavailable, open.end().failed);
+    var after: Search = .{ .calls = &harness.coordinator.searches };
+    try after.begin();
+    try testing.expectEqual(.unavailable, after.end().failed);
+}
+
+test "knowledge requests: the list for the next Runs is read once after signing in, and goes with the account" {
+    var harness: Harness = .{ .reads_list = true, .started = false };
+    harness.init();
+    defer harness.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    harness.coordinator.drain();
+    try testing.expectEqual(null, harness.coordinator.jobs[0]);
+    harness.started = true;
+    harness.coordinator.drain();
+    // A Run that begins meanwhile waits for nothing.
+    try testing.expectEqual(null, try harness.aggregate.forRun(arena.allocator()));
+    harness.finishOne();
+    const ready = (try harness.aggregate.forRun(arena.allocator())).?;
+    try testing.expectEqualStrings("7", ready.account);
+    try testing.expectEqual(1, ready.spaces.len);
+    try testing.expectEqualStrings("Research", ready.spaces[0].name);
+    harness.coordinator.drain();
+    try testing.expectEqual(1, harness.script.count);
+    harness.status = .signed_out;
+    harness.coordinator.follow(harness.status);
+    try testing.expectEqual(null, try harness.aggregate.forRun(arena.allocator()));
 }

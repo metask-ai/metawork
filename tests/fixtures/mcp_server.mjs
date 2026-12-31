@@ -250,20 +250,21 @@ function startHttp() {
           // lists the Host tool calls a Run makes, `{tool, input}` each, and
           // each result is traced as `manage-result`. Every request is also
           // traced as `memory-request`: the tools it offered and the system
-          // prompt's memory section, from its heading to the next top-level
-          // heading, or null without one.
+          // prompt's memory and knowledge sections, each from its heading to
+          // the next top-level heading, or null without one.
           if (payload.model === "memory-model") {
             const system =
               typeof payload.system === "string"
                 ? payload.system
                 : (payload.system ?? []).map((part) => part.text ?? "").join("\n");
-            const start = system.indexOf("# Memory\n");
-            let memory = null;
-            if (start >= 0) {
-              const rest = system.slice(start + 1);
-              const next = rest.search(/\n# /);
-              memory = next < 0 ? system.slice(start) : system.slice(start, start + 1 + next);
-            }
+            const section = (heading) => {
+              const start = system.indexOf(heading);
+              if (start < 0) return null;
+              const next = system.slice(start + 1).search(/\n# /);
+              return next < 0
+                ? system.slice(start)
+                : system.slice(start, start + 1 + next);
+            };
             const messages = payload.messages ?? [];
             let userIndex = -1;
             for (let index = messages.length - 1; index >= 0; index -= 1)
@@ -287,7 +288,8 @@ function startHttp() {
                   ? user
                   : (user ?? []).map((part) => part.text ?? "").join("\n"),
               tools: (payload.tools ?? []).map((tool) => tool.name),
-              memory,
+              memory: section("# Memory\n"),
+              knowledge: section("# Knowledge bases\n"),
             });
             let calls = 0;
             for (const message of messages.slice(userIndex + 1))
