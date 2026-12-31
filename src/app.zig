@@ -46,6 +46,8 @@ const preview_resource = @import("app/preview_resource.zig");
 const attachment_images = @import("app/attachment_images.zig");
 const instance = @import("metawork_app_instance");
 const instance_lease = @import("app/instance_lease.zig");
+const exit_report = @import("app/exit_report.zig");
+const login_session = @import("app/login_session.zig");
 const startup_migration = @import("app/startup_migration.zig");
 
 /// One-time startup migrations, in the order they run at each point of
@@ -423,10 +425,14 @@ const App = struct {
     new_task_sharing: ?shared_sessions.ForNewTasks = null,
     unmade_check: ?unmade_sessions.Check = null,
     late_sharing: ?late_sharing.LateSharing = null,
-    /// The previous launch's crash summary, handed to feedback at start.
-    crash_summary: []const u8 = "",
-    /// Whether the previous launch ended in a recorded fault.
-    crash_fault: bool = false,
+    /// Reports the previous launch when it did not exit cleanly; set by run().
+    exit_reporter: ?exit_report.Reporter = null,
+    /// stop() has begun, and the exit marker is its to write.
+    stopping: bool = false,
+    /// Transition T6: whether no earlier release used this data root, and
+    /// what came of the old settings the Renderer may have kept.
+    new_data_root: bool = false,
+    legacy_offer: legacy_preferences_import.Offer = .awaited,
     /// This launch's log directory and session, when it keeps logs.
     log_launch: ?logging.Launch = null,
     log_session_hex: [2 * @sizeOf(@import("metawork_log_contract").Session)]u8 = undefined,
@@ -773,15 +779,7 @@ const App = struct {
                 .allocator = std.heap.c_allocator,
                 .io = self.io,
                 .transport = self.feedback_transport.?.transport(),
-                .environment = .{
-                    .version = app_identity.version,
-                    .build = @tagName(app_identity.artifact_kind),
-                    .os = @tagName(@import("builtin").os.tag),
-                    .os_version = logging.osVersionText(&self.os_version) orelse "",
-                    .arch = @tagName(@import("builtin").cpu.arch),
-                    .agentcore_version = logging.agentcore_version,
-                    .abi_revision = logging.agentcore_abi_revision,
-                },
+                .environment = self.feedbackEnvironment(),
                 .credentials = if (self.account_coordinator) |coordinator| coordinator.credentialSource() else null,
                 .host = .{ .context = host.context, .wake_fn = host.wake_fn, .start_timer_fn = host.start_timer_fn, .cancel_timer_fn = host.cancel_timer_fn, .request_dialog_fn = host.request_dialog_fn, .cancel_dialog_fn = host.cancel_dialog_fn, .on_main_thread_fn = host.on_main_thread_fn },
                 .consent = .{ .context = self, .allowed_fn = automaticReportsAllowed },
@@ -796,13 +794,46 @@ const App = struct {
                 };
             }
             self.feedback.?.automatic_reports = app_identity.build_kind == .distribution;
-            self.feedback.?.setCrash(self.crash_summary, self.crash_fault);
+            if (self.exit_reporter) |*reporter| {
+                reporter.begin(.{ .context = account, .read_fn = accountLogin }, account.credentialSource());
+                host.start_timer_fn(host.context, exit_report.timer_id, fault.starting_ms * std.time.ns_per_ms, false) catch {};
+            }
             self.dispatcher.?.setFeedbackHost(.{ .context = self, .submit_fn = submitFeedback, .stage_fn = stageFeedback, .describe_fn = describeFeedback });
         } else if (self.automation.storage_fixture and self.automation.active()) {
             // The vertical supplies a fresh profile with no MCP connections.
             self.startInbox(control_storage, native_runtime.app_active);
         }
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).startIngress();
+    }
+
+    fn feedbackEnvironment(self: *App) product_feedback.Environment {
+        return .{
+            .version = app_identity.version,
+            .build = @tagName(app_identity.artifact_kind),
+            .os = @tagName(builtin.os.tag),
+            .os_version = logging.osVersionText(&self.os_version) orelse "",
+            .arch = @tagName(builtin.cpu.arch),
+            .agentcore_version = logging.agentcore_version,
+            .abi_revision = logging.agentcore_abi_revision,
+        };
+    }
+
+    fn accountLogin(context: *anyopaque) exit_report.Login.Status {
+        const coordinator: *account_coordinator.Coordinator = @ptrCast(@alignCast(context));
+        return .{ .signing_in = coordinator.runtime.view().state == .authorizing, .use = coordinator.runtime.authorization().use() };
+    }
+
+    fn exitReportPermission(context: *const anyopaque) exit_report.Permission.Answer {
+        const self: *const App = @ptrCast(@alignCast(context));
+        if (!automaticReportsAllowed(self)) return .refused;
+        return if (legacy_preferences_import.settled(self.settings.?, self.new_data_root, self.legacy_offer)) .allowed else .unknown;
+    }
+
+    /// The launch has lasted `fault.starting_ms`.
+    fn startingEnded(self: *App) void {
+        if (self.stopping) return;
+        if (self.instance_lease) |lease| fault.markRunning(lease.file);
+        if (self.exit_reporter) |*reporter| reporter.deadline();
     }
 
     /// Deletes what nothing uses any more. It lists first and no Session
@@ -990,6 +1021,11 @@ const App = struct {
     }
     fn describeSettings(context: *anyopaque) bridge_api.SettingsView {
         const self: *App = @ptrCast(@alignCast(context));
+        // The Renderer offers what an earlier release kept before it asks.
+        if (self.legacy_offer == .awaited) {
+            self.legacy_offer = .made;
+            if (self.exit_reporter) |*reporter| reporter.progress();
+        }
         const store = self.settings orelse return .{ .display_language = null, .automatic_error_reports = false, .model_setup_introduced = false, .available = false };
         const view = store.view();
         return .{
@@ -1050,9 +1086,12 @@ const App = struct {
             .automatic_error_reports = change.automatic_error_reports,
             .model_setup_introduced = change.model_setup_introduced,
         }) catch |err| {
+            self.legacy_offer = .not_recorded;
             store.recordCommitFailure(.import_legacy, err);
             return false;
         };
+        self.legacy_offer = .made;
+        if (self.exit_reporter) |*reporter| reporter.progress();
         return true;
     }
     const BridgeLanguage = @typeInfo(@FieldType(bridge_api.SettingsView, "display_language")).optional.child;
@@ -1070,7 +1109,7 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(context));
         const coordinator = if (self.feedback) |*value| value else return .{ .crash_bytes = null, .detail_logs = false, .automatic_reports = false };
         const description = coordinator.describe();
-        return .{ .crash_bytes = description.crash_bytes, .detail_logs = description.detail_logs, .automatic_reports = description.automatic_reports };
+        return .{ .crash_bytes = null, .detail_logs = description.detail_logs, .automatic_reports = description.automatic_reports };
     }
     /// This process writes out its log before a report packs it, until
     /// `until`. A process that keeps no log has nothing to miss. A report's
@@ -1086,6 +1125,7 @@ const App = struct {
 
     fn stop(context: *anyopaque, native_runtime: *native_sdk.Runtime) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context));
+        self.stopping = true;
         mcp_platform.beginShutdownClose(self.io);
         defer mcp_platform.endShutdownClose();
         if (builtin.is_test) if (self.test_stop_mcp_closes) |close_members| try close_members(self.io);
@@ -1166,6 +1206,7 @@ const App = struct {
         if (self.drafts) |*coordinator| coordinator.deinit();
         self.drafts = null;
         if (self.feedback) |*coordinator| coordinator.shutdown();
+        if (self.exit_reporter) |*reporter| reporter.shutdown();
         if (self.mcp_management) |*coordinator| coordinator.shutdown();
         if (self.mcp_oauth_refresh) |*coordinator| coordinator.shutdown();
         if (self.models_started) if (self.models_coordinator) |coordinator| {
@@ -1491,6 +1532,7 @@ const App = struct {
                         dispatcher.emitProductChanged() catch |err| native_runtime.recordDispatchError(@tagName(value), err);
                     if (coordinator.ownsTimer(timer.id)) return;
                 }
+                if (timer.id == exit_report.timer_id) return self.startingEnded();
                 if (timer.id == feedback_coordinator.timer_id) {
                     if (self.feedback) |*coordinator| coordinator.onTimer();
                     return;
@@ -1663,14 +1705,19 @@ const App = struct {
             if (owner.takeLoss()) |range| {
                 if (self.faults_directory) |faults| {
                     var summary_storage: [8 * 1024]u8 = undefined;
-                    const summary = fault.reportExecutionLoss(
+                    if (fault.reportExecutionLoss(
                         self.io,
                         faults,
                         range.process_id,
                         range.spawned_unix_ms,
                         &summary_storage,
-                    );
-                    if (summary.len != 0) logging.record(.@"execution.fault_reported", .{ .pid = range.process_id, .report_bytes = summary.len });
+                    )) |loss| logging.record(.@"execution.fault_reported", .{
+                        .pid = range.process_id,
+                        .report_bytes = loss.summary.len,
+                        .fault_kind = loss.fault.kind,
+                        .fault_code = loss.fault.code,
+                        .fault_offset = loss.fault.offset,
+                    });
                 }
                 // Which Sessions, and so which interrupted Runs, the loss
                 // took, and why. The Runs keep the cause themselves.
@@ -1916,14 +1963,30 @@ const max_link_request_bytes: usize = 16 * 1024 * 1024;
 const max_link_response_bytes: usize = 8 * 1024 * 1024;
 const max_link_ui_response_bytes: usize = 64 * 1024;
 
-fn reportPreviousExit(io: std.Io, faults: []const u8, previous: fault.PreviousRun, buffer: []u8, sink: ?log.Sink) []const u8 {
-    const summary = fault.reportPreviousRun(io, faults, previous, buffer);
-    if (summary.len != 0) if (sink) |observer| observer.record(.warn, .@"app.previous_exit_unclean", .{
-        .fault = previous.faultOfLastExit() != null,
+/// Writes the local report of a previous launch that did not exit cleanly,
+/// and records it. Null when it did.
+fn reportPreviousExit(io: std.Io, faults: []const u8, previous: fault.PreviousRun, sink: ?log.Sink) ?product_feedback.ExitCause {
+    if (!previous.isUnclean()) return null;
+    var buffer: [8 * 1024]u8 = undefined;
+    const summary = fault.reportPreviousRun(io, faults, previous, &buffer);
+    const record = previous.faultOfLastExit();
+    const cause = exit_report.cause(&previous, if (record == null) login_session.startedUnixMs() else null);
+    const marker = previous.marker.?;
+    const version = log.Version.init(marker.version());
+    const detail = if (record) |*value| value.faultSummary() else null;
+    if (sink) |observer| observer.record(.warn, .@"app.previous_exit_unclean", .{
+        .fault = record != null,
         .report_bytes = summary.len,
         .origin = .unknown,
+        .version = version,
+        .build_type = marker.artifact_kind,
+        .cause = cause,
+        .starting = previous.endedStarting(),
+        .fault_kind = if (detail) |value| value.kind else null,
+        .fault_code = if (detail) |value| value.code else null,
+        .fault_offset = if (detail) |value| value.offset else null,
     });
-    return summary;
+    return cause;
 }
 
 /// One record per launch: the engine behind the WebViews and its dotted
@@ -2129,6 +2192,7 @@ pub fn run(init: std.process.Init) !void {
         .role = .ui,
         .directory = paths_state.directory(.faults),
         .identity = fault_identity,
+        .new_data_root = lease.created,
     };
     var previous_record_storage: [fault.record_bytes]u8 = undefined;
     const previous_record = fault.readRecord(
@@ -2145,9 +2209,8 @@ pub fn run(init: std.process.Init) !void {
     // Registered after the marker is published and before the lease's release,
     // so a clean exit always clears it with the lease still open.
     defer fault.clearInstanceMarker(lease.file);
-    var summary_storage: [8 * 1024]u8 = undefined;
-    app.crash_summary = reportPreviousExit(init.io, fault_options.directory, previous_run, &summary_storage, logging.sink());
-    app.crash_fault = previous_run.faultOfLastExit() != null;
+    const exit_cause = reportPreviousExit(init.io, fault_options.directory, previous_run, logging.sink());
+    app.new_data_root = lease.created or (if (previous_run.marker) |marker| marker.new_data_root else false);
     app.faults_directory = fault_options.directory;
 
     const sharing = shared_sessions.Decision.begin(std.heap.c_allocator, init.io, .{
@@ -2218,6 +2281,29 @@ pub fn run(init: std.process.Init) !void {
             relocating = migration;
         }
     };
+    // After every migration that may fill in settings.
+    var settings_state = app_settings.Store.open(std.heap.c_allocator, configs.file(.settings), log_sink);
+    app.settings = &settings_state;
+    // Before Task history opens, which is where a launch is most likely to
+    // end the way the previous one did.
+    var exit_transport: feedback_http.Adapter = .{ .http = http_engine };
+    app.exit_reporter = .{
+        .allocator = std.heap.c_allocator,
+        .io = init.io,
+        .transport = exit_transport.transport(),
+        .log_sink = log_sink,
+        .environment = app.feedbackEnvironment(),
+        .previous = previous_run,
+        .source = if (exit_cause) |cause| product_feedback.exitSource(
+            app_identity.artifact_kind == .release,
+            previous_run.marker.?.artifact_kind == .release,
+            cause,
+        ) else null,
+        .permission = .{ .context = &app, .ask_fn = App.exitReportPermission },
+    };
+    // Covers every way out of here, and precedes the HTTP engine's end.
+    defer app.exit_reporter.?.shutdown();
+    app.exit_reporter.?.sendEarly();
     stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, &configs, history_relocation);
     defer stores_state.deinit();
     if (relocating) |migration| if (migration.after_history) |step| step(.{
@@ -2230,8 +2316,6 @@ pub fn run(init: std.process.Init) !void {
     });
     app.migration_engine = &fs_engine_state;
     app.migration_data_dir = paths_state.dataDir();
-    var settings_state = app_settings.Store.open(std.heap.c_allocator, configs.file(.settings), log_sink);
-    app.settings = &settings_state;
     // HTML files open as local web sites. Nothing is read or bound until the
     // first one opens.
     var web_sites_state: web_site.Sites = undefined;
@@ -2501,7 +2585,7 @@ pub fn run(init: std.process.Init) !void {
         app.completion_transport.transport(),
     );
     account_coordinator_state.setFollower(.{
-        .context = &models_coordinator_state,
+        .context = &app,
         .follow_fn = followAuthorization,
     });
     app.account_coordinator = &account_coordinator_state;
@@ -2575,8 +2659,9 @@ fn localClock(context: ?*anyopaque, io: std.Io) models_coordinator.Clock.Reading
 }
 
 fn followAuthorization(context: *anyopaque, authorization: account_contract.Authorization) void {
-    const coordinator: *models_coordinator.Coordinator = @ptrCast(@alignCast(context));
-    coordinator.follow(authorization);
+    const app: *App = @ptrCast(@alignCast(context));
+    if (app.models_coordinator) |coordinator| coordinator.follow(authorization);
+    if (app.exit_reporter) |*reporter| reporter.progress();
 }
 
 fn refreshModelsCatalog(context: *anyopaque) models_contract.CommandResult {
@@ -3927,6 +4012,8 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     try harness.runtime.dispatchCommand(callbacks, .{ .source = .tray, .name = "metawork.tray.quit", .tray_item_id = app_window.tray_quit_id });
     try App.event(&composition, &harness.runtime, .{ .window_closed = .{ .window_id = 1, .label = "main" } });
     try harness.runtime.dispatchPlatformEvent(callbacks, .app_shutdown);
+    // A launch that is stopping no longer says it has lasted.
+    try App.event(&composition, &harness.runtime, .{ .timer = .{ .id = exit_report.timer_id, .timestamp_ns = 1 } });
     var buf: [32 * 1024]u8 = undefined;
     const bytes = tmp.dir.readFile(io, "ui.log", &buf) catch |err| switch (err) {
         error.FileNotFound => return error.ExitRecordMissingAfterStop,
@@ -3944,11 +4031,9 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     lease.deinit();
     lease = (try instance_lease.tryAcquire(io, path)) orelse return error.UnexpectedOccupiedLease;
     const marker = fault.adoptInstanceMarker(lease.file, options) orelse return error.MissingMarkerAfterStop;
-    var summary_storage: [4096]u8 = undefined;
     var records: log.testing.Records = .{};
-    const summary = reportPreviousExit(io, faults, .{ .marker = marker, .record = null }, &summary_storage, records.sink());
+    try std.testing.expect(reportPreviousExit(io, faults, .{ .marker = marker, .record = null }, records.sink()) == null);
     try std.testing.expectEqual(0, records.count);
-    try std.testing.expectEqualStrings("", summary);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, comptime data_directories.Directory.faults.name() ++ "/" ++ fault.report_file_name, .{}));
 }
 
@@ -3970,11 +4055,117 @@ test "startup reports an unclean previous exit without disclosing the report" {
     var root: [std.fs.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(std.testing.io, &root);
     var records: log.testing.Records = .{};
-    const marker: fault.Marker = .{ .pid = 12, .started_at_unix_ms = 1, .role = .ui, .artifact_kind = .development, .version_storage = @splat(0) };
-    var buffer: [4096]u8 = undefined;
-    const summary = reportPreviousExit(std.testing.io, root[0..n], .{ .marker = marker, .record = null }, &buffer, records.sink());
-    try std.testing.expect(summary.len > 0);
-    try records.expect(0, .@"app.previous_exit_unclean", .warn, .{ .fault = false, .report_bytes = summary.len, .origin = "unknown" });
+    // Later than any login of this machine, whose own must not decide.
+    var marker: fault.Marker = .{ .pid = 12, .started_at_unix_ms = std.math.maxInt(i64), .role = .ui, .artifact_kind = .development, .phase = .starting, .version_storage = @splat(0) };
+    @memcpy(marker.version_storage[0..6], "0.3.12");
+    try std.testing.expectEqual(product_feedback.ExitCause.unknown, reportPreviousExit(std.testing.io, root[0..n], .{ .marker = marker, .record = null }, records.sink()).?);
+    const written = (try tmp.dir.statFile(std.testing.io, fault.report_file_name, .{})).size;
+    try records.expect(0, .@"app.previous_exit_unclean", .warn, .{ .fault = false, .report_bytes = written, .origin = "unknown", .version = "0.3.12", .build_type = "development", .cause = "unknown", .starting = true, .fault_kind = null, .fault_code = null, .fault_offset = null });
+}
+
+test "exit report of a user whose old choice may still be with the Renderer waits for it at either moment" {
+    const Service = struct {
+        uploads: std.atomic.Value(usize) = .init(0),
+
+        fn perform(context: *anyopaque, _: feedback_http.Upload, _: []u8, _: *const std.Io.Event, _: *?u64) feedback_http.Error!feedback_http.Response {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            _ = self.uploads.fetchAdd(1, .release);
+            return .{ .status = 503 };
+        }
+
+        fn signedOut(_: *anyopaque) exit_report.Login.Status {
+            return .{ .signing_in = false, .use = .stop };
+        }
+
+        fn take(_: *anyopaque) std.mem.Allocator.Error!?account_contract.OwnedAuthorizationLease {
+            return null;
+        }
+
+        fn settled(self: *@This(), app: *App) usize {
+            if (app.exit_reporter.?.sending) |sending| sending.done.waitUncancelable(std.testing.io);
+            return self.uploads.load(.acquire);
+        }
+    };
+    const Case = struct {
+        /// No earlier release used the data root.
+        new: bool = false,
+        /// The user decided something in an earlier launch of this kind.
+        decided: bool = false,
+        /// What the Renderer hands over, if it kept anything.
+        kept: ?bool = null,
+        early: usize = 0,
+        begun: usize = 0,
+        connected: usize,
+    };
+    const io = std.testing.io;
+    const lasted_event: native_sdk.Event = .{ .timer = .{ .id = exit_report.timer_id, .timestamp_ns = 1 } };
+    for ([_]Case{
+        // From a release that kept the choice in the Renderer: off, on, and
+        // a user who never chose.
+        .{ .kept = false, .connected = 0 },
+        .{ .kept = true, .connected = 1 },
+        .{ .connected = 1 },
+        // Nothing can be waiting there for these two.
+        .{ .new = true, .early = 1, .begun = 1, .connected = 1 },
+        .{ .decided = true, .early = 1, .begun = 1, .connected = 1 },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const directory: @import("config_file").testing.Directory = try .of(tmp.dir);
+        var engine: fs_engine.Engine = undefined;
+        engine.init(io);
+        defer engine.deinit();
+        var store = app_settings.openForTest(engine.files(0), directory.path(), null);
+        if (case.decided) try store.commit(.{ .model_setup_introduced = true });
+        const lease = try tmp.dir.createFile(io, "lease", .{ .read = true });
+        var held: instance_lease.Lease = .{ .io = io, .dir = tmp.dir, .file = lease, .created = case.new };
+        defer lease.close(io);
+        const options: fault.Options = .{ .role = .ui, .directory = "", .identity = fault_identity };
+        try std.testing.expect(fault.adoptInstanceMarker(lease, options) == null);
+        var service: Service = .{};
+        var composition: App = .{
+            .env_map = undefined,
+            .io = io,
+            .frontend_asset_root = "",
+            .main_thread_id = std.Thread.getCurrentId(),
+            .automation = undefined,
+            .platform = .{ .io = io, .main_thread_id = std.Thread.getCurrentId() },
+            .completion_transport = undefined,
+            .instance_lease = &held,
+            .settings = &store,
+            .new_data_root = case.new,
+        };
+        composition.exit_reporter = .{
+            .allocator = std.testing.allocator,
+            .io = io,
+            .transport = .{ .context = &service, .perform_fn = Service.perform },
+            .log_sink = null,
+            .environment = composition.feedbackEnvironment(),
+            // It ended while starting, so its report would go early.
+            .previous = .{ .marker = fault.adoptInstanceMarker(lease, options), .record = null },
+            .source = .abnormal_exit,
+            .permission = .{ .context = &composition, .ask_fn = App.exitReportPermission },
+        };
+        const reporter = &composition.exit_reporter.?;
+        defer reporter.shutdown();
+        reporter.sendEarly();
+        try std.testing.expectEqual(case.early, service.settled(&composition));
+        reporter.begin(.{ .context = &service, .read_fn = Service.signedOut }, .{ .context = &service, .take_fn = Service.take });
+        try std.testing.expectEqual(case.begun, service.settled(&composition));
+        // The Renderer connects: it offers what it kept, then asks.
+        if (case.kept) |value| try std.testing.expect(App.importLegacySettings(&composition, .{ .automatic_error_reports = value }));
+        _ = App.describeSettings(&composition);
+        try App.event(&composition, undefined, lasted_event);
+        try std.testing.expectEqual(case.connected, service.settled(&composition));
+        // The launch has lasted, and once it is stopping it says so no more.
+        const lasted: fault.PreviousRun = .{ .marker = fault.adoptInstanceMarker(lease, options), .record = null };
+        try std.testing.expect(!lasted.endedStarting());
+        composition.stopping = true;
+        fault.markShutdownComplete(lease);
+        try App.event(&composition, undefined, lasted_event);
+        const stopped: fault.PreviousRun = .{ .marker = fault.adoptInstanceMarker(lease, options), .record = null };
+        try std.testing.expect(!stopped.isUnclean());
+    }
 }
 
 test "Renderer error reports before connect reach ui.log with bounded repeats and private fields" {

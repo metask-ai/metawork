@@ -32,6 +32,31 @@ pub const Kind = enum { suggestion, @"error", bug };
 /// a process the system killed.
 pub const Source = enum { run, connection, crash, abnormal_exit };
 
+/// How a previous launch that did not exit cleanly ended.
+pub const ExitCause = enum {
+    /// It left a fault record.
+    crash,
+    /// It left none, and the user has signed in to the system anew since:
+    /// signed out, shut down or restarted, which ends a launch as well.
+    session_ended,
+    /// It left none, and the user is still signed in as they were: ended
+    /// from outside, or gone before it could write one.
+    unknown,
+};
+
+/// What MetaWork reports a previous exit as on its own, or null when it does
+/// not. Only a release reports, and only a release's exit: which build runs
+/// now says nothing about the one that ended. Whether the user allows it is
+/// asked apart, when the report goes.
+pub fn exitSource(running_release: bool, ended_release: bool, cause: ExitCause) ?Source {
+    if (!running_release or !ended_release) return null;
+    return switch (cause) {
+        .crash => .crash,
+        .unknown => .abnormal_exit,
+        .session_ended => null,
+    };
+}
+
 pub const Diagnostics = struct {
     source: Source,
     category: ?[]const u8 = null,
@@ -41,14 +66,17 @@ pub const Diagnostics = struct {
     attempts: ?u32 = null,
 };
 
+/// The build a report is about: the running one, or the one that ended.
 pub const Environment = struct {
     version: []const u8,
     build: []const u8,
     os: []const u8,
     os_version: []const u8,
     arch: []const u8,
-    agentcore_version: []const u8,
-    abi_revision: u32,
+    /// Null when the build that ended is another version, whose AgentCore
+    /// nothing left behind names.
+    agentcore_version: ?[]const u8,
+    abi_revision: ?u32,
 };
 
 /// What a report the user sends is about, as identifiers only.
@@ -194,12 +222,14 @@ fn writeReport(writer: *std.Io.Writer, report: Report) std.Io.Writer.Error!void 
     try json.beginObject();
     try json.objectField("product");
     try json.write(product);
-    inline for (.{ "version", "build", "os", "os_version", "arch", "agentcore_version" }) |field| {
+    inline for (.{ "version", "build", "os", "os_version", "arch" }) |field| {
         try json.objectField(field);
         try json.write(@field(report.environment, field));
     }
-    try json.objectField("abi_revision");
-    try json.write(report.environment.abi_revision);
+    inline for (.{ "agentcore_version", "abi_revision" }) |field| if (@field(report.environment, field)) |value| {
+        try json.objectField(field);
+        try json.write(value);
+    };
     if (report.model) |model| {
         try json.objectField("model");
         try json.write(model);
@@ -489,6 +519,28 @@ test "feedback report carries environment and closed diagnostics only" {
     defer testing.allocator.free(json);
     try testing.expectEqualStrings(
         \\{"kind":"error","description":"","client":{"product":"metawork","version":"0.3.2","build":"development","os":"macos","os_version":"26.1","arch":"aarch64","agentcore_version":"0.20.0","abi_revision":31,"model":"glm-5.3"},"diagnostics":{"source":"run","category":"rate_limited","code":"rate_limit","http_status":429,"request_id":"req-1","attempts":3}}
+    , json);
+}
+
+test "a previous exit is reported for a release alone, as a crash or as an exit nobody can explain" {
+    for (std.enums.values(ExitCause)) |cause| for ([_]bool{ false, true }) |running| for ([_]bool{ false, true }) |ended| {
+        const expected: ?Source = if (!running or !ended) null else switch (cause) {
+            .crash => .crash,
+            .unknown => .abnormal_exit,
+            .session_ended => null,
+        };
+        try testing.expectEqual(expected, exitSource(running, ended, cause));
+    };
+}
+
+test "a report on another version leaves out the AgentCore nobody can name" {
+    var environment = test_environment;
+    environment.agentcore_version = null;
+    environment.abi_revision = null;
+    const json = try encodeReport(testing.allocator, .{ .kind = .@"error", .description = "", .environment = environment, .diagnostics = .{ .source = .crash } });
+    defer testing.allocator.free(json);
+    try testing.expectEqualStrings(
+        \\{"kind":"error","description":"","client":{"product":"metawork","version":"0.3.2","build":"development","os":"macos","os_version":"26.1","arch":"aarch64"},"diagnostics":{"source":"crash"}}
     , json);
 }
 

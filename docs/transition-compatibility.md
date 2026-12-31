@@ -136,12 +136,12 @@
 
 ### 用户设置的一次性导入
 
-- **做什么**：显示语言、自动上报开关和「模型设置引导已处理」由 Host 保存以前，这三项存在 WebView 的 localStorage 里。Renderer 每次连上 Host 时先看这三个旧键：有能用的值，就交给 Host 一次，Host 只填补用户还没决定的项，记录成功后 Renderer 删除旧键；旧键里没有能用的值，直接删除。导入在读取 Host 的设置之前完成，所以用户在旧版本关掉的自动上报不会先被当作开启。行为见 [Renderer Bridge 合同](renderer-bridge-contract.md#用户设置)和[产品需求](requirements.md#58-桌面能力)。
+- **做什么**：显示语言、自动上报开关和「模型设置引导已处理」由 Host 保存以前，这三项存在 WebView 的 localStorage 里。Renderer 每次连上 Host 时先看这三个旧键：有能用的值，就交给 Host 一次，Host 只填补用户还没决定的项，记录成功后 Renderer 删除旧键；旧键里没有能用的值，直接删除。导入在读取 Host 的设置之前完成，所以用户在旧版本关掉的自动上报不会先被当作开启。Host 自己发的上次异常退出报告可能早于导入，所以「没决定过」不一定能当作默认开启：Host 里已经有任何一项决定，说明导入过（macOS 由身份迁移补上的也算：那里的旧开关已经读不到，按默认开启）；数据目录是新建的，说明没有旧版本用过；建目录的那次启动没有正常退出时，锁上的标记把这一点带给下一次。两样都不是，就等 Renderer 连上再说，这次启动等不到就不发。行为见 [Renderer Bridge 合同](renderer-bridge-contract.md#用户设置)和[产品需求](requirements.md#58-桌面能力)。
 - **代码**：
   - Renderer：`frontend/src/app/legacy-preferences-import.ts` 的 `importLegacyPreferences`，入口是 `frontend/src/app/host-settings.ts` 的 `useHostSettings`。三个旧键名只出现在这个模块里。
-  - Host：`src/app/legacy_preferences_import.zig` 的 `import`，入口是 `src/app.zig` 的 `App.importLegacySettings`，经 `SettingsHost.import_legacy_fn` 接到 `metawork.settings.importLegacy`。这条命令登记在 `src/bridge/commands.zig`、`app.zon` 和 `frontend/src/contracts/commands.ts`，由 `src/bridge/dispatcher.zig` 的 `importLegacySettings` 处理，Renderer 经 `frontend/src/services/client.ts` 的 `importLegacySettings` 调用。
+  - Host：`src/app/legacy_preferences_import.zig` 的 `import` 和 `settled`，入口是 `src/app.zig` 的 `App.importLegacySettings` 和 `App.exitReportPermission`；`settled` 用到的「数据目录是新建的」来自 `src/app/instance_lease.zig` 的 `Lease.created` 和 `src/app/fault.zig` 标记里的 `new_data_root`，随这一项一起删；经 `SettingsHost.import_legacy_fn` 接到 `metawork.settings.importLegacy`。这条命令登记在 `src/bridge/commands.zig`、`app.zon` 和 `frontend/src/contracts/commands.ts`，由 `src/bridge/dispatcher.zig` 的 `importLegacySettings` 处理，Renderer 经 `frontend/src/services/client.ts` 的 `importLegacySettings` 调用。
   - guard：`scripts/frontend-boundaries.test.mjs` 的 `transition T6 keeps the old preference keys and their import in one module`，以及 `scripts/architecture-boundaries.test.mjs` 的 `transition T6 is imported only by the Application composition`，都用违规样本证明生效。
-  - 测试：`scripts/host-settings.test.mjs`；`scripts/run-error-report.test.mjs` 里旧版本关掉自动上报的用例；`src/app/legacy_preferences_import.zig` 的单元测试；`src/bridge/dispatcher.zig` 里 `metawork.settings.importLegacy` 的断言。
+  - 测试：`scripts/host-settings.test.mjs`；`scripts/run-error-report.test.mjs` 里旧版本关掉自动上报的用例；`src/app/legacy_preferences_import.zig` 的单元测试；`src/app.zig` 里异常退出报告等旧开关导入的用例（`test-feedback`）；`src/bridge/dispatcher.zig` 里 `metawork.settings.importLegacy` 的断言。
 - **owner**：Application（用户设置，`src/app/settings.zig`）。
 - **为什么需要**：
   - 显示语言 `metawork.locale` 从 0.1.0 起写在 localStorage，模型设置引导 `metawork.model-setup-handled` 从 0.2.7 起，自动上报开关 `metawork.feedback.automatic-error-reports` 从 0.3.3 起。从 0.3.8 起，这三项由 Host 保存。

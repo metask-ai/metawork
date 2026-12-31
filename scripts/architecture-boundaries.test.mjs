@@ -5595,7 +5595,8 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
     "feedback.upload_finished":
       "http_status http_request body_bytes outcome origin reason",
     "feedback.archive_finished": "outcome origin reason",
-    "app.previous_exit_unclean": "fault report_bytes origin",
+    "app.previous_exit_unclean":
+      "fault report_bytes origin version build_type cause starting fault_kind fault_code fault_offset",
     "app.fault_capture_unavailable": "origin reason",
     "app.office_skill_unavailable": "error origin",
     "app.shared_sessions_resolved": "source reason origin",
@@ -5697,7 +5698,13 @@ test("execution logging owners only emit classified failures, identifiers and me
     "execution.serving": [],
     "execution.mcp_replay_failed": ["origin", "process_number", "reason"],
     "execution.catalog_release_failed": ["origin", "process_number", "reason"],
-    "execution.fault_reported": ["pid", "report_bytes"],
+    "execution.fault_reported": [
+      "pid",
+      "report_bytes",
+      "fault_kind",
+      "fault_code",
+      "fault_offset",
+    ],
     "execution.fault_capture_unavailable": ["origin", "reason"],
     "agent.runtime_create_failed": [
       "origin",

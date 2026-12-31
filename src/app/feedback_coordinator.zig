@@ -3,7 +3,8 @@
 //! in, moves one Account lease into the request; a worker packs the log
 //! directory into a report the user sends, frames the report, and uploads it
 //! or writes the archive, and the main thread answers the Renderer. Jobs
-//! never hold Product state.
+//! never hold Product state. A previous launch that did not exit cleanly is
+//! reported by exit_report.zig, which sends through `send` here.
 const std = @import("std");
 const log = @import("metawork_log_contract");
 const native_sdk = @import("native_sdk");
@@ -50,8 +51,6 @@ pub const Logs = struct {
 
 /// What `metawork.feedback.describe` tells the Renderer.
 pub const Description = struct {
-    /// The previous run's crash summary, until a report has taken it.
-    crash_bytes: ?usize,
     /// Whether the logs a report carries include detailed diagnostics.
     detail_logs: bool,
     /// Whether this build sends automatic reports at all.
@@ -69,11 +68,11 @@ const Staged = struct {
     }
 };
 
-const State = enum { sent, too_large, rate_limited, rejected, unavailable, saved, cancelled, failed };
+pub const State = enum { sent, too_large, rate_limited, rejected, unavailable, saved, cancelled, failed };
 
-const Reason = enum { invalid_request, busy, stopped, encoding, preparation, worker_start, dialog, invalid_path, attachments, archive, write_file, transport };
+pub const Reason = enum { invalid_request, busy, stopped, encoding, preparation, worker_start, dialog, invalid_path, attachments, archive, write_file, transport };
 
-const Result = struct {
+pub const Result = struct {
     state: State,
     reason: ?Reason = null,
     origin: ?log.Origin = null,
@@ -81,11 +80,11 @@ const Result = struct {
     http_status: ?u16 = null,
     body_bytes: usize = 0,
 
-    fn failure(delivery: feedback.Delivery, reason: Reason, origin: log.Origin) Result {
+    pub fn failure(delivery: feedback.Delivery, reason: Reason, origin: log.Origin) Result {
         return .{ .state = if (delivery == .upload) .unavailable else .failed, .reason = reason, .origin = origin };
     }
 
-    fn record(self: Result, port: ?log.Sink, delivery: feedback.Delivery) void {
+    pub fn record(self: Result, port: ?log.Sink, delivery: feedback.Delivery) void {
         const sink = port orelse return;
         const level: log.Level = switch (self.state) {
             .sent, .saved, .cancelled => .info,
@@ -268,56 +267,18 @@ const Job = struct {
     fn upload(self: *Job) Result {
         const list = self.attachments() catch return .failure(.upload, .attachments, .internal);
         defer self.allocator.free(list);
-        var boundary_bytes: [16]u8 = undefined;
-        self.io.random(&boundary_bytes);
-        var boundary: [48]u8 = undefined;
-        const boundary_text = std.fmt.bufPrint(&boundary, "metawork-{x}", .{&boundary_bytes}) catch unreachable;
-        var content_type: [80]u8 = undefined;
-        const report_json = self.report_json.?;
-        const multipart = list.len != 0;
-        const body = if (multipart) feedback.multipart(self.allocator, boundary_text, report_json, list) catch return .failure(.upload, .encoding, .internal) else report_json;
-        defer if (multipart) self.allocator.free(body);
-        var output: [feedback.Limits.response_bytes]u8 = undefined;
-        var http_request: ?u64 = null;
-        var request: http.Upload = .{
-            .body = body,
-            .content_type = if (multipart) std.fmt.bufPrint(&content_type, "multipart/form-data; boundary={s}", .{boundary_text}) catch unreachable else "application/json",
+        return send(.{
+            .allocator = self.allocator,
+            .io = self.io,
+            .transport = self.transport,
             .key = self.key,
+            .report_json = self.report_json.?,
+            .attachments = list,
             .authorization = self.authorization,
             .principal = self.principal,
-        };
-        var attempt = self.transport.perform_fn(self.transport.context, request, &output, &self.cancellation, &http_request);
-        // Nobody retries a report MetaWork sends on its own, so a login the
-        // service refuses must not cost it: it goes once more without one.
-        const refused = if (attempt) |response| response.status == 401 else |_| false;
-        if (refused and self.automatic and request.authorization != null and !self.cancellation.isSet()) {
-            request.authorization = null;
-            request.principal = null;
-            attempt = self.transport.perform_fn(self.transport.context, request, &output, &self.cancellation, &http_request);
-        }
-        const response = attempt catch |err| {
-            if (err == error.Cancelled) {
-                const stopping = self.cancellation.isSet();
-                return .{ .state = .cancelled, .origin = if (stopping) .internal else .user, .reason = if (stopping) .stopped else .transport, .http_request = http_request };
-            }
-            return .{ .state = .unavailable, .origin = .unknown, .reason = .transport, .http_request = http_request };
-        };
-        const answer = feedback.classify(self.allocator, response.status, output[0..@min(response.body_len, output.len)]);
-        const state: State = switch (answer.outcome) {
-            .sent => .sent,
-            .too_large => .too_large,
-            .rate_limited => .rate_limited,
-            .rejected => .rejected,
-            .unavailable => .unavailable,
-        };
-        if (answer.id) |id| self.report_id = id;
-        return .{
-            .state = state,
-            .origin = if (state == .sent) null else .external_service,
-            .http_request = http_request,
-            .http_status = response.status,
-            .body_bytes = response.body_len,
-        };
+            .automatic = self.automatic,
+            .cancellation = &self.cancellation,
+        }, &self.report_id);
     }
 
     fn save(self: *Job) Result {
@@ -349,6 +310,76 @@ const Job = struct {
     }
 };
 
+/// One report ready to go to the service.
+pub const Sending = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    transport: http.Transport,
+    key: []const u8,
+    report_json: []const u8,
+    attachments: []const feedback.Attachment = &.{},
+    authorization: ?[]const u8 = null,
+    principal: ?[]const u8 = null,
+    /// Sent by MetaWork on its own.
+    automatic: bool,
+    cancellation: *const std.Io.Event,
+};
+
+/// Frames and uploads one report, on a worker thread. `report_id` is set
+/// when the service took it.
+pub fn send(sending: Sending, report_id: *feedback.ReportId) Result {
+    var boundary_bytes: [16]u8 = undefined;
+    sending.io.random(&boundary_bytes);
+    var boundary: [48]u8 = undefined;
+    const boundary_text = std.fmt.bufPrint(&boundary, "metawork-{x}", .{&boundary_bytes}) catch unreachable;
+    var content_type: [80]u8 = undefined;
+    const multipart = sending.attachments.len != 0;
+    const body = if (multipart) feedback.multipart(sending.allocator, boundary_text, sending.report_json, sending.attachments) catch return .failure(.upload, .encoding, .internal) else sending.report_json;
+    defer if (multipart) sending.allocator.free(body);
+    var output: [feedback.Limits.response_bytes]u8 = undefined;
+    var http_request: ?u64 = null;
+    var request: http.Upload = .{
+        .body = body,
+        .content_type = if (multipart) std.fmt.bufPrint(&content_type, "multipart/form-data; boundary={s}", .{boundary_text}) catch unreachable else "application/json",
+        .key = sending.key,
+        .authorization = sending.authorization,
+        .principal = sending.principal,
+    };
+    const cancellation = sending.cancellation;
+    var attempt = sending.transport.perform_fn(sending.transport.context, request, &output, cancellation, &http_request);
+    // Nobody retries a report MetaWork sends on its own, so a login the
+    // service refuses must not cost it: it goes once more without one.
+    const refused = if (attempt) |response| response.status == 401 else |_| false;
+    if (refused and sending.automatic and request.authorization != null and !cancellation.isSet()) {
+        request.authorization = null;
+        request.principal = null;
+        attempt = sending.transport.perform_fn(sending.transport.context, request, &output, cancellation, &http_request);
+    }
+    const response = attempt catch |err| {
+        if (err == error.Cancelled) {
+            const stopping = cancellation.isSet();
+            return .{ .state = .cancelled, .origin = if (stopping) .internal else .user, .reason = if (stopping) .stopped else .transport, .http_request = http_request };
+        }
+        return .{ .state = .unavailable, .origin = .unknown, .reason = .transport, .http_request = http_request };
+    };
+    const answer = feedback.classify(sending.allocator, response.status, output[0..@min(response.body_len, output.len)]);
+    const state: State = switch (answer.outcome) {
+        .sent => .sent,
+        .too_large => .too_large,
+        .rate_limited => .rate_limited,
+        .rejected => .rejected,
+        .unavailable => .unavailable,
+    };
+    if (answer.id) |id| report_id.* = id;
+    return .{
+        .state = state,
+        .origin = if (state == .sent) null else .external_service,
+        .http_request = http_request,
+        .http_status = response.status,
+        .body_bytes = response.body_len,
+    };
+}
+
 fn hasDetailLogs(io: std.Io, directory: []const u8) bool {
     var dir = std.Io.Dir.openDirAbsolute(io, directory, .{ .iterate = true }) catch return false;
     defer dir.close(io);
@@ -375,7 +406,7 @@ fn readPrefix(io: std.Io, dir: std.Io.Dir, name: []const u8, len: u64, allocator
 }
 
 /// Whether the user allows automatic reports now (src/app/settings.zig).
-/// Asked for every automatic submission, the launch's crash report too.
+/// Asked for every automatic submission.
 pub const Consent = struct {
     context: *const anyopaque,
     allowed_fn: *const fn (*const anyopaque) bool,
@@ -401,11 +432,6 @@ pub const Coordinator = struct {
     automatic_reports: bool = true,
     /// The largest request the service takes; smaller in tests.
     upload_limit: u64 = feedback.Limits.upload_bytes,
-    /// The previous launch's crash summary, until one report takes it.
-    crash: ?[]u8 = null,
-    /// Whether that launch ended in a recorded fault rather than ending
-    /// without a clean exit and no record.
-    crash_fault: bool = false,
     jobs: [max_jobs]?*Job = @splat(null),
     staged: [max_staged]?Staged = @splat(null),
     next_staged: usize = 0,
@@ -418,17 +444,10 @@ pub const Coordinator = struct {
         std.debug.assert(self.host.on_main_thread_fn(self.host.context));
     }
 
-    pub fn setCrash(self: *Coordinator, summary: []const u8, fault: bool) void {
-        if (summary.len == 0) return;
-        self.crash = self.allocator.dupe(u8, summary[0..@min(summary.len, feedback.Limits.crash_bytes)]) catch null;
-        self.crash_fault = fault;
-    }
-
     /// Main thread. It lists the log directory for detailed logs, which
     /// retention bounds to 50 MiB of files, and reads nothing else.
     pub fn describe(self: *const Coordinator) Description {
         return .{
-            .crash_bytes = if (self.crash) |summary| summary.len else null,
             .detail_logs = if (self.logs) |logs| hasDetailLogs(self.io, logs.directory) else false,
             .automatic_reports = self.automatic_reports,
         };
@@ -478,16 +497,16 @@ pub const Coordinator = struct {
         if (bridge_id.len > max_bridge_id_bytes or !feedback.validKey(request.key)) return self.reject(responder, bridge_id, request.delivery);
         var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request.request_id };
         @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
-        if (!request.coherent() or (request.automatic and !(self.automatic_reports and self.consent.allowed())))
+        // The Host reports the previous exit itself (exit_report.zig).
+        if (!request.coherent() or request.crash or (request.automatic and !(self.automatic_reports and self.consent.allowed())))
             return self.reject(responder, bridge_id, request.delivery);
         const transcript = if (request.transcript_bytes) |len| self.stagedTranscript(request.key, len) orelse return self.reject(responder, bridge_id, request.delivery) else null;
-        const crash = if (request.crash) self.crash orelse return self.reject(responder, bridge_id, request.delivery) else null;
         const report: feedback.Report = .{
             .kind = request.kind,
             .description = request.description,
             .environment = self.environment,
             .model = request.model,
-            .diagnostics = if (crash != null) .{ .source = if (self.crash_fault) .crash else .abnormal_exit } else request.diagnostics,
+            .diagnostics = request.diagnostics,
             .subject = if (request.automatic) .{} else .{
                 .log_session = if (self.logs) |logs| logs.session else null,
                 .task_id = request.task_id,
@@ -499,13 +518,8 @@ pub const Coordinator = struct {
             if (slot.* == null) break slot;
         } else return self.failNow(reply, request.delivery, .busy);
         if (self.stopped) return self.failNow(reply, request.delivery, .stopped);
-        const job = self.prepare(reply, request, report, transcript, crash) catch
+        const job = self.prepare(reply, request, report, transcript) catch
             return self.failNow(reply, request.delivery, .preparation);
-        // One report carries the summary; it is not offered again.
-        if (crash) |summary| {
-            self.allocator.free(summary);
-            self.crash = null;
-        }
         slot.* = job;
         switch (request.delivery) {
             .upload => self.start(slot),
@@ -539,7 +553,7 @@ pub const Coordinator = struct {
         return true;
     }
 
-    fn prepare(self: *Coordinator, reply: Reply, request: feedback.Submission, report: feedback.Report, transcript: ?[]const u8, crash: ?[]const u8) !*Job {
+    fn prepare(self: *Coordinator, reply: Reply, request: feedback.Submission, report: feedback.Report, transcript: ?[]const u8) !*Job {
         const key = try self.allocator.dupe(u8, request.key);
         const job = self.allocator.create(Job) catch |err| {
             self.allocator.free(key);
@@ -563,7 +577,6 @@ pub const Coordinator = struct {
         errdefer job.destroy();
         try job.ownReport();
         if (transcript) |text| try self.attach(job, feedback.transcript_name, text);
-        if (crash) |text| try self.attach(job, feedback.crash_name, text);
         // Nobody retries a report MetaWork sends on its own, so it goes
         // without the account when the account cannot be had.
         if (request.delivery == .upload) self.nameAccount(job) catch |err| if (!request.automatic) return err;
@@ -671,8 +684,6 @@ pub const Coordinator = struct {
             job.thread = null;
             self.finish(slot, if (job.dialog != null) .{ .state = .cancelled, .reason = .stopped, .origin = .internal } else job.result, false);
         };
-        if (self.crash) |summary| self.allocator.free(summary);
-        self.crash = null;
         for (&self.staged) |*slot| if (slot.*) |*staged| {
             staged.bytes.deinit(self.allocator);
             slot.* = null;
@@ -872,24 +883,6 @@ test "feedback uploads a staged transcript as the only session file" {
     try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
 }
 
-test "feedback refuses a crash report when this launch holds no crash record" {
-    var harness: TestHarness = .{};
-    var records: log.testing.Records = .{};
-    var coordinator = harness.coordinator();
-    coordinator.log_sink = records.sink();
-    defer coordinator.shutdown();
-    try std.testing.expect(coordinator.submit(harness.responder(), "bridge-3", .{
-        .delivery = .upload,
-        .request_id = 9,
-        .kind = .@"error",
-        .description = "",
-        .key = "2f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607",
-        .crash = true,
-    }));
-    try std.testing.expectEqual(1, records.count);
-    try records.expect(0, .@"feedback.upload_finished", .@"error", .{ .outcome = "rejected", .reason = "invalid_request", .origin = "internal" });
-}
-
 fn submission(delivery: feedback.Delivery) feedback.Submission {
     return .{ .delivery = delivery, .request_id = 7, .kind = .bug, .description = "private-log-sentinel", .key = "0f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607" };
 }
@@ -910,7 +903,7 @@ test "feedback submit records each direct refusal once for either delivery" {
                     try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.archive)));
                 },
                 .invalid_report => request.description = "",
-                // A crash summary goes only in an automatic report.
+                // The previous exit is not the Renderer's to report.
                 .incoherent => request.crash = true,
                 .preparation => {
                     failing.fail_index = 0;
@@ -1318,7 +1311,7 @@ test "feedback logs that cannot be read are left out, and the report still goes 
 test "feedback a report MetaWork sends on its own names the signed-in account and goes without one, and never carries logs or the launch session" {
     const client = "\"client\":{\"product\":\"metawork\",\"version\":\"0.3.2\",\"build\":\"development\",\"os\":\"macos\",\"os_version\":\"26.1\",\"arch\":\"aarch64\",\"agentcore_version\":\"0.20.0\",\"abi_revision\":31}";
     const Login = enum { signed_in, signed_out, failing, no_account };
-    for (std.enums.values(Login)) |login| for ([_]bool{ false, true }) |crash| {
+    for (std.enums.values(Login)) |login| {
         var fixture = try LogsFixture.init();
         defer fixture.deinit();
         var harness: TestHarness = .{};
@@ -1331,7 +1324,6 @@ test "feedback a report MetaWork sends on its own names the signed-in account an
             .no_account => null,
         };
         defer coordinator.shutdown();
-        coordinator.setCrash("The previous run did not exit cleanly.\n", false);
         try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{
             .delivery = .upload,
             .request_id = 2,
@@ -1339,25 +1331,16 @@ test "feedback a report MetaWork sends on its own names the signed-in account an
             .description = "",
             .key = "0f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607",
             .automatic = true,
-            .crash = crash,
-            .diagnostics = if (crash) null else .{ .source = .run, .category = "server_error" },
+            .diagnostics = .{ .source = .run, .category = "server_error" },
         }));
         settle(&coordinator);
         try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
         try std.testing.expectEqual(login == .signed_in, harness.authorized);
         // The account is in the request alone: the report has no field for it.
         try std.testing.expectEqual(0, fixture.calls);
-        const body = sentBody(&harness);
-        if (crash) {
-            try std.testing.expect(std.mem.indexOf(u8, body, "{\"kind\":\"error\",\"description\":\"\"," ++ client ++ ",\"diagnostics\":{\"source\":\"abnormal_exit\"}}\r\n") != null);
-            // The report and the crash summary, and no other file.
-            try std.testing.expectEqual(2, std.mem.count(u8, body, "Content-Disposition: form-data;"));
-            try std.testing.expect(std.mem.indexOf(u8, body, "filename=\"crash.txt\"") != null);
-        } else {
-            try std.testing.expectEqualStrings("application/json", harness.content_type[0..harness.content_type_len]);
-            try std.testing.expectEqualStrings("{\"kind\":\"error\",\"description\":\"\"," ++ client ++ ",\"diagnostics\":{\"source\":\"run\",\"category\":\"server_error\"}}", body);
-        }
-    };
+        try std.testing.expectEqualStrings("application/json", harness.content_type[0..harness.content_type_len]);
+        try std.testing.expectEqualStrings("{\"kind\":\"error\",\"description\":\"\"," ++ client ++ ",\"diagnostics\":{\"source\":\"run\",\"category\":\"server_error\"}}", sentBody(&harness));
+    }
     // The same account goes with a report the user sends.
     var harness: TestHarness = .{};
     var coordinator = harness.coordinator();
@@ -1431,28 +1414,6 @@ test "feedback a refused login sends nothing more once MetaWork is closing" {
     try std.testing.expectEqual(1, harness.uploads);
 }
 
-test "feedback the crash summary goes once, as a crash with a fault record and as an abnormal exit without one" {
-    for ([_]bool{ true, false }) |fault| {
-        var records: log.testing.Records = .{};
-        var harness: TestHarness = .{};
-        var coordinator = harness.coordinator();
-        coordinator.log_sink = records.sink();
-        defer coordinator.shutdown();
-        coordinator.setCrash("The previous run did not exit cleanly.\n", fault);
-        try std.testing.expectEqual(@as(?usize, 39), coordinator.describe().crash_bytes);
-        const crash: feedback.Submission = .{ .delivery = .upload, .request_id = 3, .kind = .@"error", .description = "", .key = "2f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .crash = true };
-        try std.testing.expect(coordinator.submit(harness.responder(), "bridge", crash));
-        settle(&coordinator);
-        try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), if (fault) "\"diagnostics\":{\"source\":\"crash\"}" else "\"diagnostics\":{\"source\":\"abnormal_exit\"}") != null);
-        try std.testing.expect(std.mem.indexOf(u8, sentBody(&harness), "filename=\"crash.txt\"") != null);
-        // Taken: not offered again, and a second report is refused.
-        try std.testing.expectEqual(@as(?usize, null), coordinator.describe().crash_bytes);
-        try std.testing.expect(coordinator.submit(harness.responder(), "bridge", crash));
-        try std.testing.expectEqual(2, records.count);
-        try records.expect(1, .@"feedback.upload_finished", .@"error", .{ .outcome = "rejected", .reason = "invalid_request", .origin = "internal" });
-    }
-}
-
 test "feedback describes whether the logs a report carries include detailed diagnostics" {
     var fixture = try LogsFixture.init();
     defer fixture.deinit();
@@ -1482,20 +1443,16 @@ test "feedback logs that would make the request too large are left out, and the 
     try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
 }
 
-test "feedback sends no automatic report the user's settings do not allow, crash or run, and every report the user sends" {
+test "feedback sends no automatic report the user's settings do not allow, and every report the user sends" {
     var records: log.testing.Records = .{};
     var harness: TestHarness = .{ .automatic_consent = false };
     var coordinator = harness.coordinator();
     coordinator.log_sink = records.sink();
     defer coordinator.shutdown();
-    coordinator.setCrash("The previous run did not exit cleanly.\n", false);
     try std.testing.expect(coordinator.describe().automatic_reports);
-    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{ .delivery = .upload, .request_id = 3, .kind = .@"error", .description = "", .key = "2f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .crash = true }));
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{ .delivery = .upload, .request_id = 4, .kind = .@"error", .description = "", .key = "3f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .diagnostics = .{ .source = .run } }));
-    try std.testing.expectEqual(2, records.count);
+    try std.testing.expectEqual(1, records.count);
     try std.testing.expectEqual(0, harness.body_len);
-    // The crash summary stays for a report the user sends.
-    try std.testing.expect(coordinator.describe().crash_bytes != null);
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
     settle(&coordinator);
     try std.testing.expect(std.mem.indexOf(u8, harness.response[0..harness.response_len], "\"state\":\"sent\"") != null);
@@ -1527,8 +1484,6 @@ test "feedback refuses automatic reports once an undecodable settings file was s
         coordinator.consent = .{ .context = &store, .allowed_fn = Allows.allowed };
         coordinator.log_sink = records.sink();
         defer coordinator.shutdown();
-        coordinator.setCrash("The previous run did not exit cleanly.\n", false);
-        try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{ .delivery = .upload, .request_id = 3, .kind = .@"error", .description = "", .key = "2f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .crash = true }));
         try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{ .delivery = .upload, .request_id = 4, .kind = .@"error", .description = "", .key = "3f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .diagnostics = .{ .source = .run } }));
         try std.testing.expectEqual(0, harness.body_len);
     }
@@ -1541,11 +1496,9 @@ test "feedback a development build sends no automatic reports, and every report 
     coordinator.log_sink = records.sink();
     coordinator.automatic_reports = false;
     defer coordinator.shutdown();
-    coordinator.setCrash("The previous run did not exit cleanly.\n", false);
     try std.testing.expect(!coordinator.describe().automatic_reports);
-    try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{ .delivery = .upload, .request_id = 3, .kind = .@"error", .description = "", .key = "2f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .crash = true }));
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge", .{ .delivery = .upload, .request_id = 4, .kind = .@"error", .description = "", .key = "3f3a5c1e-7b2d-4e8f-9a10-b2c3d4e5f607", .automatic = true, .diagnostics = .{ .source = .run } }));
-    try std.testing.expectEqual(2, records.count);
+    try std.testing.expectEqual(1, records.count);
     try std.testing.expectEqual(0, harness.body_len);
     try std.testing.expect(coordinator.submit(harness.responder(), "bridge", submission(.upload)));
     settle(&coordinator);

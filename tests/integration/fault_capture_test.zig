@@ -273,6 +273,8 @@ test "the instance marker reports one unclean exit and then stops" {
     );
     defer std.testing.allocator.free(report);
     try std.testing.expect(std.mem.indexOf(u8, report, "did not exit cleanly") != null);
+    // It died long before a launch counts as started.
+    try std.testing.expect(std.mem.indexOf(u8, report, "it ended within 10 seconds of starting") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "(the faulting thread)") != null);
     var expected_run: [64]u8 = undefined;
     try std.testing.expect(std.mem.indexOf(u8, report, try std.fmt.bufPrint(

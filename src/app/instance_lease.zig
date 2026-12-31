@@ -20,6 +20,9 @@ pub const Lease = struct {
     io: std.Io,
     dir: std.Io.Dir,
     file: std.Io.File,
+    /// This call made the file. Every release makes it at its first launch
+    /// and none removes it, so before this one no MetaWork used the data root.
+    created: bool,
 
     pub fn deinit(self: *Lease) void {
         self.file.close(self.io);
@@ -35,14 +38,15 @@ pub fn tryAcquire(io: std.Io, canonical_root: []const u8) !?Lease {
         .follow_symlinks = false,
     }) catch return error.DataRootUnavailable;
     errdefer dir.close(io);
-    const file = openOrCreateLock(io, dir) catch |err| switch (err) {
+    var created = false;
+    const file = openOrCreateLock(io, dir, &created) catch |err| switch (err) {
         error.WouldBlock => {
             dir.close(io);
             return null;
         },
         else => return error.LeaseUnavailable,
     };
-    return .{ .io = io, .dir = dir, .file = file };
+    return .{ .io = io, .dir = dir, .file = file, .created = created };
 }
 
 /// How long a new primary waits for the lease. A previous primary may still
@@ -60,7 +64,7 @@ pub fn acquireWithin(io: std.Io, canonical_root: []const u8, timeout_ms: u32) !?
     }
 }
 
-fn openOrCreateLock(io: std.Io, dir: std.Io.Dir) !std.Io.File {
+fn openOrCreateLock(io: std.Io, dir: std.Io.Dir, created: *bool) !std.Io.File {
     const existing = dir.openFile(io, lock_file_name, .{
         .mode = .read_write,
         .lock = .exclusive,
@@ -72,7 +76,7 @@ fn openOrCreateLock(io: std.Io, dir: std.Io.Dir) !std.Io.File {
         else => return err,
     };
     if (existing) |file| return file;
-    return dir.createFile(io, lock_file_name, .{
+    const file = dir.createFile(io, lock_file_name, .{
         .read = true,
         .truncate = false,
         .exclusive = true,
@@ -90,6 +94,8 @@ fn openOrCreateLock(io: std.Io, dir: std.Io.Dir) !std.Io.File {
         }),
         else => return err,
     };
+    created.* = true;
+    return file;
 }
 
 fn privateFilePermissions() std.Io.File.Permissions {
@@ -104,8 +110,11 @@ test "instance lease rejects a second writer and recovers after close" {
 
     var first = (try tryAcquire(std.testing.io, root)) orelse return error.UnexpectedOccupiedLease;
     try std.testing.expect((try tryAcquire(std.testing.io, root)) == null);
+    // The first launch on a data root makes the file; no later one does.
+    try std.testing.expect(first.created);
     first.deinit();
     var second = (try tryAcquire(std.testing.io, root)) orelse return error.UnexpectedOccupiedLease;
+    try std.testing.expect(!second.created);
     second.deinit();
 }
 

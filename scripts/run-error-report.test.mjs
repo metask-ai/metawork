@@ -4,7 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { JSDOM } from "jsdom";
-import { createElement, StrictMode } from "react";
+import { createElement } from "react";
 import { createServer } from "vite";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import { runToolsLoaderFor } from "./test-support/run-tools-fixture.mjs";
@@ -120,17 +120,15 @@ test.after(async () => {
 
 /**
  * The whole app with "Failed task", whose Run ended with a refused request,
- * and "Other task". `describe` is what the Host says about a crash summary
- * and detailed logs; `account` is what it says about the login.
+ * and "Other task". `describe` is what the Host says about detailed logs and
+ * automatic reports.
  */
 async function renderApp(
   ctx,
   describe = { crashBytes: null, detailLogs: false, automaticReports: true },
   runCount = 1,
-  account = {},
 ) {
   const snapshot = structuredClone(fixture);
-  Object.assign(snapshot.account, account);
   const run = structuredClone(fixture.tasks[0].runs[0]);
   Object.assign(run, {
     phase: "failed",
@@ -273,200 +271,11 @@ test("a model error is reported once without asking to attach the session", asyn
   assert.equal(document.querySelectorAll(".feedback-notice").length, 0);
 });
 
-test("a previous run that did not exit cleanly is reported once, silently, while automatic reports are on", async (ctx) => {
-  const app = await renderApp(ctx, {
-    crashBytes: "39",
-    detailLogs: false,
-    automaticReports: true,
-  });
-  await waitFor(() => assert.equal(app.sent.length, 1));
-  assert.deepEqual(
-    { ...app.sent[0], key: undefined },
-    {
-      kind: "error",
-      description: "",
-      key: undefined,
-      crash: true,
-      automatic: true,
-    },
-  );
-  // Nothing asks the user about it.
-  assert.equal(screen.queryByRole("dialog") !== null, false);
-  cleanup();
-
+test("a model error is not reported while automatic reports are off", async (ctx) => {
   hostSettings.automaticErrorReports = false;
-  const quiet = await renderApp(ctx, {
-    crashBytes: "39",
-    detailLogs: false,
-    automaticReports: true,
-  });
-  await quiet.open("Other task");
-  assert.equal(quiet.sent.length, 0);
-});
-
-const crashFound = {
-  crashBytes: "39",
-  detailLogs: false,
-  automaticReports: true,
-};
-/** The Host has a login to restore and does not know yet whose it is. */
-const restoring = {
-  state: "checking",
-  accountId: "",
-  displayName: "",
-  emailHint: "",
-  phoneHint: "",
-};
-
-/** Keeps the wait for the login, so that a test decides when it ends. */
-function holdLoginWait(ctx) {
-  const held = new Map();
-  const { setTimeout: start, clearTimeout: stop } = window;
-  let last = 0;
-  ctx.mock.method(window, "setTimeout", (run, delay, ...values) => {
-    if (!(delay > 5_000 && delay <= 10_000))
-      return start.call(window, run, delay, ...values);
-    last -= 1;
-    held.set(last, { run, delay });
-    return last;
-  });
-  ctx.mock.method(window, "clearTimeout", (timer) => {
-    if (!held.delete(timer)) stop.call(window, timer);
-  });
-  return {
-    waiting: () => held.size,
-    left: () => [...held.values()][0].delay,
-    end: () =>
-      act(async () => {
-        for (const [timer, { run }] of [...held]) {
-          held.delete(timer);
-          run();
-        }
-      }),
-  };
-}
-
-for (const [name, outcome] of [
-  ["restored", { ...fixture.account }],
-  ["not there", { ...restoring, state: "signed_out" }],
-  [
-    "not restored for a failure",
-    { ...restoring, errorCode: "metask_service_unavailable" },
-  ],
-])
-  test(`the report of an unclean exit waits for the login, and goes once when it is ${name}`, async (ctx) => {
-    const wait = holdLoginWait(ctx);
-    const app = await renderApp(ctx, crashFound, 1, restoring);
-    await waitFor(() => assert.equal(wait.waiting(), 1));
-    await app.open("Other task");
-    assert.equal(app.sent.length, 0);
-
-    Object.assign(app.snapshot.account, outcome);
-    await app.publish();
-    await waitFor(() => assert.equal(app.sent.length, 1));
-    assert.equal(app.sent[0].crash, true);
-    assert.equal(app.sent[0].automatic, true);
-    // Nothing is left waiting, and a later change of login sends no other.
-    assert.equal(wait.waiting(), 0);
-    Object.assign(app.snapshot.account, restoring, { errorCode: "none" });
-    await app.publish();
-    Object.assign(app.snapshot.account, fixture.account);
-    await app.publish();
-    await app.open("Failed task");
-    await waitFor(() => assert.equal(app.sent.length, 2));
-    assert.equal(app.sent[1].crash, undefined);
-  });
-
-test("the report of an unclean exit goes after ten seconds when the login has no outcome, and only once", async (ctx) => {
-  const wait = holdLoginWait(ctx);
-  const app = await renderApp(ctx, crashFound, 1, restoring);
-  await waitFor(() => assert.equal(wait.waiting(), 1));
-  // A sign-in begun over the login being restored is no outcome.
-  app.snapshot.account.state = "authorizing";
-  await app.publish();
-  await app.open("Other task");
-  assert.equal(wait.waiting(), 1);
-  assert.equal(app.sent.length, 0);
-  await wait.end();
-  assert.equal(app.sent.length, 1);
-  assert.equal(app.sent[0].crash, true);
-  Object.assign(app.snapshot.account, fixture.account);
-  await app.publish();
-  await app.open("Other task");
-  assert.equal(app.sent.length, 1);
-  assert.equal(wait.waiting(), 0);
-});
-
-test("the report of an unclean exit goes once under StrictMode, and a lost connection neither drops it nor starts its wait over", async (ctx) => {
-  const { useFeedbackReports } = await vite.ssrLoadModule(
-    "/src/features/feedback/FeedbackReports.tsx",
-  );
-  const wait = holdLoginWait(ctx);
-  const sent = [];
-  const client = {
-    describeFeedback: async () => crashFound,
-    submitFeedback: async (report) => sent.push(report),
-  };
-  const setting = { enabled: true, record: async () => true };
-  const names = new Map();
-  const tasks = [];
-  function Reports({ connected, account }) {
-    useFeedbackReports(client, connected, tasks, account, setting, names);
-    return null;
-  }
-  const language = {
-    locale: "en-US",
-    t: (id, values) => translate("en-US", id, values),
-  };
-  const view = (connected, account) =>
-    createElement(
-      StrictMode,
-      null,
-      createElement(
-        I18nContext.Provider,
-        { value: language },
-        createElement(Reports, { connected, account }),
-      ),
-    );
-  const pending = { ...fixture.account, ...restoring };
-  const { rerender } = render(view(true, pending));
-  await waitFor(() => assert.equal(wait.waiting(), 1));
-  const whole = wait.left();
-  rerender(view(false, pending));
-  assert.equal(wait.waiting(), 0);
-  await new Promise((resolve) => setTimeout(resolve, 60));
-  rerender(view(true, pending));
-  assert.equal(wait.waiting(), 1);
-  assert.ok(wait.left() <= whole - 40, `${wait.left()} of ${whole} ms left`);
-  assert.equal(sent.length, 0);
-
-  rerender(view(true, fixture.account));
-  await waitFor(() => assert.equal(sent.length, 1));
-  rerender(view(false, fixture.account));
-  rerender(view(true, pending));
-  rerender(view(true, fixture.account));
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(sent.length, 1);
-});
-
-test("automatic reports turned off while the login is restored send nothing", async (ctx) => {
-  const wait = holdLoginWait(ctx);
-  const app = await renderApp(ctx, crashFound, 1, restoring);
-  await waitFor(() => assert.equal(wait.waiting(), 1));
-  await app.user.click(
-    screen.getByRole("button", { name: /Account and application menu/ }),
-  );
-  await app.user.click(
-    await screen.findByRole("menuitem", { name: "Settings" }),
-  );
-  await app.user.click(
-    await screen.findByRole("switch", {
-      name: translate("en-US", "report.automatic_errors"),
-    }),
-  );
-  await waitFor(() => assert.equal(wait.waiting(), 0));
-  assert.equal(hostSettings.automaticErrorReports, false);
-  Object.assign(app.snapshot.account, fixture.account);
+  const app = await renderApp(ctx);
+  await waitFor(() => assert.ok(app.described() >= 1));
+  await app.open("Failed task");
   await app.publish();
   assert.equal(app.sent.length, 0);
 });
@@ -476,18 +285,14 @@ test("automatic reports turned off in an older release stay off: the choice reac
     "metawork.feedback.automatic-error-reports",
     "false",
   );
-  const app = await renderApp(ctx, {
-    crashBytes: "39",
-    detailLogs: false,
-    automaticReports: true,
-  });
+  const app = await renderApp(ctx);
   await waitFor(() =>
     assert.deepEqual(legacyImports, [{ automaticErrorReports: false }]),
   );
   await waitFor(() => assert.ok(app.described() >= 1));
   await app.open("Failed task");
   await app.publish();
-  // Neither the crash summary nor the Run's model error went out.
+  // The Run's model error did not go out.
   assert.equal(app.sent.length, 0);
   assert.equal(
     window.localStorage.getItem("metawork.feedback.automatic-error-reports"),
@@ -1031,7 +836,7 @@ test("the report dialog says when the logs hold detailed diagnostics", async (ct
 
 test("a development build sends no automatic reports", async (ctx) => {
   const app = await renderApp(ctx, {
-    crashBytes: "39",
+    crashBytes: null,
     detailLogs: false,
     automaticReports: false,
   });
@@ -1039,6 +844,6 @@ test("a development build sends no automatic reports", async (ctx) => {
   await app.open("Failed task");
   await screen.findAllByRole("button", { name: /Failed task/ });
   await app.publish();
-  // Neither the crash summary nor the Run's model error went out.
+  // The Run's model error did not go out.
   assert.equal(app.sent.length, 0);
 });

@@ -3055,9 +3055,11 @@ test "an execution process that faults in a Run leaves a record of its own, whic
         // Reported for the process lost, and only for it: another id, or a
         // process spawned after this record was written, finds nothing.
         var summary_storage: [8 * 1024]u8 = undefined;
-        try std.testing.expectEqualStrings("", fault.reportExecutionLoss(io, faults, range.process_id +% 1, range.spawned_unix_ms, &summary_storage));
-        try std.testing.expectEqualStrings("", fault.reportExecutionLoss(io, faults, range.process_id, record.process_started_at_unix_ms + 1, &summary_storage));
-        const summary = fault.reportExecutionLoss(io, faults, range.process_id, range.spawned_unix_ms, &summary_storage);
+        try std.testing.expect(fault.reportExecutionLoss(io, faults, range.process_id +% 1, range.spawned_unix_ms, &summary_storage) == null);
+        try std.testing.expect(fault.reportExecutionLoss(io, faults, range.process_id, record.process_started_at_unix_ms + 1, &summary_storage) == null);
+        const loss = fault.reportExecutionLoss(io, faults, range.process_id, range.spawned_unix_ms, &summary_storage) orelse return error.LossNotReported;
+        try std.testing.expectEqual(record.fault.?.kind, loss.fault.kind);
+        const summary = loss.summary;
         try std.testing.expect(std.mem.startsWith(u8, summary, "The execution process ended with a fault."));
         var task_text: [32]u8 = undefined;
         try std.testing.expect(std.mem.indexOf(u8, summary, try std.fmt.bufPrint(&task_text, "Task {d} Run", .{task_id})) != null);
