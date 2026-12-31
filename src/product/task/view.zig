@@ -1896,9 +1896,9 @@ const RefusedCalls = struct {
     }
 };
 
-const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, generate_audio, deliver_file, skill, manage_mcp, scheduled_tasks, memory, mcp, other };
+const ToolKind = task_state.ToolKind;
 
-fn toolKind(name: []const u8) ToolKind {
+pub fn toolKind(name: []const u8) ToolKind {
     const builtins = std.StaticStringMap(ToolKind).initComptime(.{
         .{ "Read", .read },
         .{ "Write", .write },

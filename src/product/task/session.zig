@@ -122,7 +122,7 @@ pub fn beginDetach(
         task.durable.runs,
         task.runtime.active_run_id,
     )) |run_record| {
-        const dispatch = requestRunTermination(self.log_sink, task.durable.id, run_record, .session_close);
+        const dispatch = requestRunTermination(self.log_sink, task.durable.id, run_record, .session_close, task.run_phases.current(run_record.id, self.log_clock.now()));
         if (effects.executor.cancel(run_record)) {
             run_record.terminal_observed = true;
         } else if (task_policy.dispatchedControlStale(dispatch)) {

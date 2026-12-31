@@ -18,6 +18,7 @@ const execution_credentials = @import("product_task_execution_binding").credenti
 const permission_decision = @import("product_permission_decision");
 pub const product_instructions = @import("metawork_product_instructions").source;
 pub const quote = @import("product_task_quote");
+pub const run_phases = @import("run_phases.zig");
 
 pub const automatic_title_result_capacity: usize = 512;
 pub const ui_record_detail_capacity: usize = 512;
@@ -81,6 +82,9 @@ pub const PermissionInteraction = enum {
 };
 
 pub const ToolState = enum { running, completed, failed };
+
+/// The kinds of tool a step is shown and counted as.
+pub const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, generate_audio, deliver_file, skill, manage_mcp, scheduled_tasks, memory, mcp, other };
 
 pub const RunPhase = enum {
     queued,
@@ -2662,6 +2666,8 @@ pub const Task = struct {
     office_request: ?OfficeRequest = null,
     /// Runtime-only: after a restart the user sets it again.
     goal: ?Goal = null,
+    /// Runtime-only, for the log: where the active Run's time goes.
+    run_phases: run_phases.Meter = .{},
     /// The ManageScheduledTasks request waiting on a card or the reviewer,
     /// and what Control worked out for it. Runtime-only.
     scheduled_tasks_call: ?ScheduledTasksCall = null,

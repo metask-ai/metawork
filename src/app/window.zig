@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const native_sdk = @import("native_sdk");
 const bridge_api = @import("metawork_bridge");
 const control_ports = @import("metawork_product_control_ports");
+const log = @import("metawork_log_contract");
 const notification_text = bridge_api.notification_text;
 
 pub const main_window_id: native_sdk.platform.WindowId = 1;
@@ -56,6 +57,7 @@ const TaskNotification = struct {
 };
 
 pub const State = struct {
+    log_sink: ?log.Sink = null,
     tray_installed: bool = false,
     /// The Renderer's localized notification strings, absent until it
     /// registers them. `showTaskNotification` states what absence means.
@@ -197,14 +199,14 @@ pub const State = struct {
         // fact to drift. It is APPLICATION activation, not window focus:
         // close enough for a single-window application, and it is what the
         // Windows and macOS hosts actually report.
-        if (runtime.app_active) return false;
-        if (!std.unicode.utf8ValidateSlice(notification.title)) return false;
+        if (runtime.app_active) return self.notified(notification, .in_front);
+        if (!std.unicode.utf8ValidateSlice(notification.title)) return self.notified(notification, .untitled);
         // The headline is the one slot nothing below will do without: the
         // SDK's own validation refuses a notification with an empty title,
         // macOS drops one, and Windows would print a blank first line. A
         // Task with no title yet gets no banner rather than an
         // unidentifiable one.
-        if (notification.title.len == 0) return false;
+        if (notification.title.len == 0) return self.notified(notification, .untitled);
         var end = @min(notification.title.len, native_sdk.platform.max_notification_title_bytes);
         while (!std.unicode.utf8ValidateSlice(notification.title[0..end])) end -= 1;
         const status = if (self.notification_text) |*table| table.get(notification.slot) else "";
@@ -221,8 +223,20 @@ pub const State = struct {
             // way in, so it hangs on the Task identity alone, not on the
             // catalog the status line comes from.
             .activation_command = command,
-        }) catch return false;
-        return true;
+        }) catch return self.notified(notification, .refused);
+        return self.notified(notification, .shown);
+    }
+
+    /// Records what became of a notification, without a word of what it says.
+    /// `refused` came back from the SDK or the system.
+    fn notified(self: *const State, notification: TaskNotification, result: enum { shown, in_front, untitled, refused }) bool {
+        if (self.log_sink) |sink| sink.record(if (result == .refused) .warn else .info, .@"app.notification", .{
+            .kind = notification.slot,
+            .task_id = notification.task_id,
+            .result = result,
+            .origin = if (result == .refused) @as(?log.Origin, .unknown) else null,
+        });
+        return result == .shown;
     }
 
     pub fn connectWindows(
@@ -580,7 +594,10 @@ test "SDK consumption notification bounds presentation without changing Product 
     try std.testing.expect(window.notifyScheduledTask(&harness.runtime, .{ .scheduled_task_id = 1, .task_id = std.math.maxInt(u64), .title = "Task result", .kind = .completed }));
     try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), Spy.task_id);
     Spy.fail = true;
+    var records: log.testing.Records = .{};
+    window.log_sink = records.sink();
     try std.testing.expect(!window.notifyScheduledTask(&harness.runtime, notification));
+    try records.expect(0, .@"app.notification", .warn, .{ .kind = "schedule_completed", .result = "refused", .origin = "unknown" });
     try std.testing.expectEqual(@as(usize, 4), Spy.calls);
 }
 
@@ -828,7 +845,8 @@ test "a notification waits for the application to lose the foreground, a Run's a
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
     NotificationSpy.install(harness);
-    var window: State = .{};
+    var records: log.testing.Records = .{};
+    var window: State = .{ .log_sink = records.sink() };
     window.setNotificationText(testNotificationText());
     var context: u8 = 0;
     const app: native_sdk.App = .{ .context = &context, .name = "notification-test" };
@@ -854,6 +872,7 @@ test "a notification waits for the application to lose the foreground, a Run's a
     // the user is already reading says nothing the application does not.
     try std.testing.expect(harness.runtime.app_active);
     try std.testing.expect(!window.notifyRunAttention(&harness.runtime, completed));
+    try records.expect(0, .@"app.notification", .info, .{ .kind = "run_completed", .task_id = 42, .result = "in_front", .origin = null });
     try std.testing.expectEqual(@as(usize, 0), Schedule.shown(&window, &harness.runtime));
     try std.testing.expectEqual(@as(usize, 0), NotificationSpy.calls);
 
@@ -863,7 +882,10 @@ test "a notification waits for the application to lose the foreground, a Run's a
     try std.testing.expectEqual(schedule_kinds, Schedule.shown(&window, &harness.runtime));
     try std.testing.expectEqual(schedule_kinds, NotificationSpy.calls);
     NotificationSpy.reset();
+    records.count = 0;
     try std.testing.expect(window.notifyRunAttention(&harness.runtime, completed));
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"app.notification", .info, .{ .kind = "run_completed", .task_id = 42, .result = "shown", .origin = null });
     try std.testing.expectEqual(@as(usize, 1), NotificationSpy.calls);
     try std.testing.expectEqualStrings("整理周报", NotificationSpy.seenTitle());
     try std.testing.expectEqualStrings("任务已完成", NotificationSpy.seenBody());

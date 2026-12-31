@@ -242,6 +242,31 @@ test("a wall clock that steps back does not invent a gap", () => {
   );
 });
 
+// The header takes seq 1, and is stamped after the records that waited for
+// the file to open.
+test("a header stamped after the first records does not invent a gap", () => {
+  const launch = (offset, last) =>
+    [
+      header(a, "execution", 400, 1, offset + 10),
+      line(a, "execution", 400, 2, offset, "app.started"),
+      line(a, "execution", 400, 3, offset + 5, "execution.serving"),
+      line(a, "execution", 400, last, offset + 20, "app.exited"),
+    ].join("\n");
+  const gaps = (files) =>
+    findGaps(parseFiles(files).records).map(({ first, last }) => [first, last]);
+  // The same pid twice: each launch counts from 1 on its own.
+  assert.deepEqual(
+    gaps([
+      { name: "execution.400.log", text: launch(100, 4) },
+      { name: "execution.1765328400004.400.0.log", text: launch(0, 4) },
+    ]),
+    [],
+  );
+  assert.deepEqual(gaps([{ name: "execution.400.log", text: launch(0, 6) }]), [
+    [4, 5],
+  ]);
+});
+
 test("filters by session, process, event, task, run and level", (t) => {
   const directory = fixture(t);
   const events = (args) =>
