@@ -35,6 +35,8 @@ pub const Request = struct {
     /// Null when the call names no length.
     seconds: ?u32 = null,
     ratio: Ratio = .@"16:9",
+    /// False only when the call asks for a video without sound.
+    audio: bool = true,
 };
 
 /// One tool whose generation is a job, fixed at compile time.
@@ -49,7 +51,7 @@ pub const Tool = struct {
     /// In characters, where the gateway counts them.
     max_prompt_characters: ?usize = null,
     /// Whether a call may name a length and a shape, which the finished job
-    /// then tells.
+    /// then tells, and ask for no sound.
     shaped: bool = false,
     /// What each status the gateway reports means. Any other is not an answer.
     states: std.StaticStringMap(State),
@@ -206,7 +208,7 @@ const JsonText = Json([]const u8, .string);
 pub fn parse(comptime tool: Tool, allocator: std.mem.Allocator, arguments: []const u8) !Request {
     if (arguments.len > tool.maxArgumentsBytes()) return error.InvalidArguments;
     const Arguments = if (tool.shaped)
-        struct { prompt: JsonText, duration_seconds: ?Json(u32, .number) = null, aspect_ratio: ?JsonText = null }
+        struct { prompt: JsonText, duration_seconds: ?Json(u32, .number) = null, aspect_ratio: ?JsonText = null, audio: ?bool = null }
     else
         struct { prompt: JsonText };
     const parsed = std.json.parseFromSlice(Arguments, allocator, arguments, .{
@@ -223,6 +225,7 @@ pub fn parse(comptime tool: Tool, allocator: std.mem.Allocator, arguments: []con
         if (parsed.value.duration_seconds) |seconds| asked.seconds = seconds.value;
         if (parsed.value.aspect_ratio) |ratio|
             asked.ratio = std.meta.stringToEnum(Ratio, ratio.value) orelse return error.InvalidArguments;
+        if (parsed.value.audio) |audio| asked.audio = audio;
     }
     asked.prompt = try allocator.dupe(u8, value);
     return asked;

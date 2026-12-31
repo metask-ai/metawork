@@ -8,7 +8,7 @@ const media_job = @import("media_job.zig");
 pub const name = "GenerateVideo";
 pub const description = "Generate one new MP4 video from a prompt and save it in the current workspace. The video appears in the conversation after a successful save. The saved video becomes a result of this turn automatically. If it is material for another file, present that other file instead. After submission, the remote job may complete and be charged even if the local call fails or stops. Do not automatically submit another generation after a failure.";
 pub const schema =
-    \\{"type":"object","properties":{"prompt":{"type":"string","description":"Describe the requested video."},"duration_seconds":{"type":"integer","description":"Length in whole seconds; 5 when omitted. Set it only when the user asks for a length. A longer video costs more. If the model cannot make that length, nothing is generated or charged and the result says which lengths it can: ask the user which to use."},"aspect_ratio":{"type":"string","enum":["16:9","9:16","1:1","4:3","3:4"],"description":"Width to height; 16:9 when omitted. Set it only when the user asks for a shape. If the result names another one, tell the user."}},"required":["prompt"],"additionalProperties":false}
+    \\{"type":"object","properties":{"prompt":{"type":"string","description":"Describe the requested video."},"duration_seconds":{"type":"integer","description":"Length in whole seconds; 5 when omitted. Set it only when the user asks for a length. A longer video costs more. If the model cannot make that length, nothing is generated or charged and the result says which lengths it can: ask the user which to use."},"aspect_ratio":{"type":"string","enum":["16:9","9:16","1:1","4:3","3:4"],"description":"Width to height; 16:9 when omitted. Set it only when the user asks for a shape. If the result names another one, tell the user."},"audio":{"type":"boolean","description":"Whether the video has sound; true when omitted. Set it to false only when the user wants no sound at all; saying so in the prompt does not remove it. To leave out only music or speech, say that in the prompt instead."}},"required":["prompt"],"additionalProperties":false}
 ;
 
 pub const tool: media_job.Tool = .{
@@ -32,10 +32,15 @@ fn jobBody(allocator: std.mem.Allocator, model: []const u8, asked: media_job.Req
     return std.json.Stringify.valueAlloc(allocator, .{
         .model = model,
         .input = .{ .prompt = asked.prompt },
-        // Written for seedance-2.0-fast, the default Metask video model:
-        // 480p or 720p as its catalog spells them, no audio output.
-        .parameters = .{ .duration = asked.seconds orelse media_job.default_seconds, .resolution = "720p", .ratio = asked.ratio },
-    }, .{});
+        // 720p: every model but the 1080p-only ones makes it. Sound is on by
+        // default everywhere, so audio is sent only to turn it off.
+        .parameters = .{
+            .duration = asked.seconds orelse media_job.default_seconds,
+            .resolution = "720p",
+            .ratio = asked.ratio,
+            .audio = if (asked.audio) null else @as(?bool, false),
+        },
+    }, .{ .emit_null_optional_fields = false });
 }
 
 fn acceptMp4(content_type: ?[]const u8, length: ?u64, reader: *std.Io.Reader) media_job.Tool.Acceptance {
@@ -57,40 +62,42 @@ test "GenerateVideo says the saved video is already a result and its material's 
     try std.testing.expect(std.mem.indexOf(u8, description, "only if the user explicitly requests") == null);
 }
 
-test "GenerateVideo takes a length and one of five shapes, and nothing else besides the prompt" {
+test "GenerateVideo takes a length, one of five shapes and whether it has sound, and nothing else besides the prompt" {
     const allocator = std.testing.allocator;
     const parsed = try std.json.parseFromSlice(struct { properties: struct { aspect_ratio: struct { @"enum": []const media_job.Ratio } } }, allocator, schema, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     try std.testing.expectEqualSlices(media_job.Ratio, std.enums.values(media_job.Ratio), parsed.value.properties.aspect_ratio.@"enum");
-    for ([_]struct { []const u8, ?u32, media_job.Ratio }{
-        .{ "{\"prompt\":\"a\"}", null, .@"16:9" },
-        .{ "{\"prompt\":\"a\",\"duration_seconds\":null,\"aspect_ratio\":null}", null, .@"16:9" },
-        .{ "{\"aspect_ratio\":\"9:16\",\"duration_seconds\":10,\"prompt\":\"a\"}", 10, .@"9:16" },
-        .{ "{\"prompt\":\"a\",\"duration_seconds\":10.0,\"aspect_ratio\":\"3:4\"}", 10, .@"3:4" },
+    for ([_]struct { []const u8, ?u32, media_job.Ratio, bool }{
+        .{ "{\"prompt\":\"a\"}", null, .@"16:9", true },
+        .{ "{\"prompt\":\"a\",\"duration_seconds\":null,\"aspect_ratio\":null,\"audio\":null}", null, .@"16:9", true },
+        .{ "{\"aspect_ratio\":\"9:16\",\"duration_seconds\":10,\"prompt\":\"a\",\"audio\":true}", 10, .@"9:16", true },
+        .{ "{\"prompt\":\"a\",\"duration_seconds\":10.0,\"aspect_ratio\":\"3:4\",\"audio\":false}", 10, .@"3:4", false },
     }) |case| {
         const asked = try media_job.parse(tool, allocator, case[0]);
         defer allocator.free(asked.prompt);
         try std.testing.expectEqualStrings("a", asked.prompt);
         try std.testing.expectEqual(case[1], asked.seconds);
         try std.testing.expectEqual(case[2], asked.ratio);
+        try std.testing.expectEqual(case[3], asked.audio);
     }
     for ([_][]const u8{
         "\"duration_seconds\":\"10\"", "\"duration_seconds\":10.5",        "\"duration_seconds\":-5",
         "\"duration_seconds\":true",   "\"duration_seconds\":99999999999", "\"duration_seconds\":5,\"duration_seconds\":5",
         "\"aspect_ratio\":\"21:9\"",   "\"aspect_ratio\":\"\"",            "\"aspect_ratio\":0",
         "\"aspect_ratio\":\"0\"",      "\"aspect_ratio\":[\"16:9\"]",      "\"aspect_ratio\":\"1:1\",\"aspect_ratio\":\"1:1\"",
-        "\"duration\":5",              "\"resolution\":\"1080p\"",
+        "\"duration\":5",              "\"resolution\":\"1080p\"",         "\"audio\":\"false\"",
+        "\"audio\":0",
     }) |fields| {
         errdefer std.debug.print("{s}\n", .{fields});
         const arguments = try std.fmt.allocPrint(allocator, "{{\"prompt\":\"a\",{s}}}", .{fields});
         defer allocator.free(arguments);
         try std.testing.expectError(error.InvalidArguments, media_job.parse(tool, allocator, arguments));
     }
-    // The longest prompt leaves room for both.
+    // The longest prompt leaves room for the rest.
     const prompt = try allocator.alloc(u8, tool.max_prompt_bytes);
     defer allocator.free(prompt);
     @memset(prompt, 1);
-    const longest = try std.json.Stringify.valueAlloc(allocator, .{ .prompt = prompt, .duration_seconds = 600, .aspect_ratio = "16:9" }, .{ .whitespace = .indent_4 });
+    const longest = try std.json.Stringify.valueAlloc(allocator, .{ .prompt = prompt, .duration_seconds = 600, .aspect_ratio = "16:9", .audio = false }, .{ .whitespace = .indent_4 });
     defer allocator.free(longest);
     const asked = try media_job.parse(tool, allocator, longest);
     defer allocator.free(asked.prompt);
@@ -128,7 +135,7 @@ test "a length is sent as it was asked for or not at all, and one nobody asked f
     }
 }
 
-test "GenerateVideo asks for the length and shape of the call, and tells of the video only what the gateway said" {
+test "GenerateVideo asks for the length, shape and sound of the call, and tells of the video only what the gateway said" {
     const Gateway = struct {
         /// Added to the answer, which says at once that the job is done.
         said: []const u8,
@@ -155,8 +162,14 @@ test "GenerateVideo asks for the length and shape of the call, and tells of the 
         }
     };
     const plain = "{\"model\":\"fixture-video\",\"input\":{\"prompt\":\"a black screen\"},\"parameters\":{\"duration\":5,\"resolution\":\"720p\",\"ratio\":\"16:9\"}}";
-    for ([_]struct { said: []const u8, told: []const u8, seconds: ?u32 = null, ratio: media_job.Ratio = .@"16:9", body: []const u8 = plain }{
+    for ([_]struct { said: []const u8, told: []const u8, seconds: ?u32 = null, ratio: media_job.Ratio = .@"16:9", audio: bool = true, body: []const u8 = plain }{
         .{ .said = "", .told = "" },
+        .{
+            .said = "",
+            .told = "",
+            .audio = false,
+            .body = "{\"model\":\"fixture-video\",\"input\":{\"prompt\":\"a black screen\"},\"parameters\":{\"duration\":5,\"resolution\":\"720p\",\"ratio\":\"16:9\",\"audio\":false}}",
+        },
         .{
             .said = ",\"seconds\":10,\"ratio\":\"9:16\"",
             .told = "\"duration_seconds\":10,\"aspect_ratio\":\"9:16\",",
@@ -193,7 +206,7 @@ test "GenerateVideo asks for the length and shape of the call, and tells of the 
             .credential = .{ .context = &gateway, .read_fn = Gateway.read },
             .transport = transport,
             .output = .{ .context = &gateway, .commit_fn = Gateway.commit },
-        }, .{ .prompt = "a black screen", .seconds = case.seconds, .ratio = case.ratio }, &call, &evidence);
+        }, .{ .prompt = "a black screen", .seconds = case.seconds, .ratio = case.ratio, .audio = case.audio }, &call, &evidence);
         try std.testing.expectEqualStrings(case.body, gateway.body[0..gateway.body_len]);
         var buffer: [media_job.result_bytes]u8 = undefined;
         var wanted: [256]u8 = undefined;

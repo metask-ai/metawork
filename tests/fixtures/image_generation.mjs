@@ -109,15 +109,21 @@ function withParallelCalls(body, calls) {
   return events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
 }
 // The whole create request, byte for byte: seedance-2.0-fast's parameters,
-// lowercase resolution, no audio field. "video-lengths" asks for a length and
-// a shape: first a length the model list rules out, then one it allows.
+// lowercase resolution, an audio field only to turn the sound off.
+// "video-lengths" asks for a length, a shape and no sound: first a length the
+// model list rules out, then one it allows.
 const askedLengths = [30, 10];
 const videoCreateBody = JSON.stringify({
   model: "seedance-2.0-fast",
   input: { prompt: "A black screen" },
   parameters:
     mode === "video-lengths"
-      ? { duration: askedLengths[1], resolution: "720p", ratio: "9:16" }
+      ? {
+          duration: askedLengths[1],
+          resolution: "720p",
+          ratio: "9:16",
+          audio: false,
+        }
       : { duration: 5, resolution: "720p", ratio: "16:9" },
 });
 // The whole audio request: the gateway refuses any field besides these.
@@ -1203,7 +1209,7 @@ const server = createServer(async (request, response) => {
       if (
         !video ||
         JSON.stringify(Object.keys(video.input_schema.properties)) !==
-          '["prompt","duration_seconds","aspect_ratio"]' ||
+          '["prompt","duration_seconds","aspect_ratio","audio"]' ||
         video.input_schema.properties.prompt.type !== "string" ||
         video.input_schema.additionalProperties !== false ||
         JSON.stringify(video.input_schema.required) !== '["prompt"]'
@@ -1277,6 +1283,7 @@ const server = createServer(async (request, response) => {
                   ...(mode === "video-lengths" && {
                     duration_seconds: askedLengths[videoCalls.length],
                     aspect_ratio: "9:16",
+                    audio: false,
                   }),
                 },
               ),
