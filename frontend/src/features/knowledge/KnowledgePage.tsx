@@ -2,7 +2,7 @@ import {
   KnowledgeGraphPanel,
   KnowledgeSharingPanel,
 } from "./KnowledgeDetailPanels.tsx";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { useI18n } from "../../i18n/context.ts";
@@ -10,12 +10,10 @@ import { useI18n } from "../../i18n/context.ts";
 import "./knowledge.css";
 import {
   knowledgeCounts,
-  knowledgeDroppedFiles,
   knowledgeState,
   knowledgeStateLabel,
   knowledgeTotal,
   type KnowledgeActions,
-  type KnowledgeMaterial,
   type KnowledgeSpace,
 } from "./knowledge-types.ts";
 import {
@@ -36,6 +34,10 @@ export function KnowledgePage({
   onOpen,
   reading,
   onInspect,
+  removal,
+  onRemoving,
+  status,
+  dropped,
 }: {
   spaces?: readonly KnowledgeSpace[];
   actions?: KnowledgeActions;
@@ -49,6 +51,14 @@ export function KnowledgePage({
   reading?: ReactNode;
   /** The user looks at a file, or no longer does; a stable function. */
   onInspect?: (name: string | null) => void;
+  /** What deleting the opened space takes; only a `ready` one is confirmed. */
+  removal?: { text: string; ready: boolean };
+  /** The user is asked whether to delete a space, or no longer is. */
+  onRemoving?: (id: string | null) => void;
+  /** What came of the last changes, above the page's own contents. */
+  status?: ReactNode;
+  /** The paths dropped last; undefined where a drop cannot be taken. */
+  dropped?: string[];
 }) {
   const { t } = useI18n();
   const available = spaces !== undefined;
@@ -63,14 +73,15 @@ export function KnowledgePage({
   const [description, setDescription] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [editing, setEditing] = useState(false);
-  const [dragging, setDragging] = useState(false);
   const [materialsSpaceId, setMaterialsSpaceId] = useState<string | null>(null);
   const [organizeOnly, setOrganizeOnly] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   const [receiving, setReceiving] = useState(false);
   const [shareInput, setShareInput] = useState("");
-  const [dropped, setDropped] = useState<KnowledgeMaterial[]>([]);
-  const [dropError, setDropError] = useState(false);
+  const [drop, setDrop] = useState<string[]>([]);
+  const [dropRefused, setDropRefused] = useState(false);
   const [fileJump, setFileJump] = useState<string | null>(null);
   const [jumpRevision, setJumpRevision] = useState(0);
   function readFile(name: string) {
@@ -89,6 +100,13 @@ export function KnowledgePage({
   }
 
   const current = spaces?.find((space) => space.id === currentId);
+  const canAdd = !!current && !current.shared && !!actions.addMaterials;
+  useEffect(() => {
+    if (!dropped?.length || !canAdd || creating || deleting) return;
+    setDrop(dropped);
+    setOrganizeOnly(false);
+    setMaterialsSpaceId(current.id);
+  }, [dropped]);
   const openTabs = tabs.filter(
     (id) => !current?.unsupplied?.some((closed) => closed === id),
   );
@@ -102,6 +120,7 @@ export function KnowledgePage({
   function openCreate() {
     setGuideOpen(false);
     setEditing(false);
+    setFormError(null);
     setName("");
     setDescription("");
     setCreating(true);
@@ -112,10 +131,25 @@ export function KnowledgePage({
     setCurrentId(id);
     onOpen?.(id);
   }
+  function askRemoval(asked: boolean) {
+    setDeleting(asked);
+    onRemoving?.(asked && current && !current.shared ? current.id : null);
+  }
+  async function save() {
+    setSaving(true);
+    setFormError(null);
+    const refused =
+      editing && current
+        ? await actions.edit?.(current.id, name.trim(), description.trim())
+        : await actions.create?.(name.trim(), description.trim());
+    setSaving(false);
+    if (refused) setFormError(refused);
+    else setCreating(false);
+  }
   function selectCategory(next: Category) {
     setCategory(next);
     open(null);
-    setDropError(false);
+    setDropRefused(false);
     setPageTitle(null);
   }
   return (
@@ -124,36 +158,13 @@ export function KnowledgePage({
       data-sidebar-collapsed={!sidebarOpen}
       data-guide={guideOpen}
       onDragOver={(event) => {
-        if (
-          current &&
-          !current.shared &&
-          actions.addMaterials &&
-          Array.from(event.dataTransfer.types).includes("Files")
-        ) {
-          event.preventDefault();
-          setDragging(true);
-        }
+        if (canAdd) event.preventDefault();
       }}
-      onDragLeave={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null))
-          setDragging(false);
-      }}
-      onDrop={async (event) => {
-        if (!event.dataTransfer.types.includes("Files")) return;
+      onDrop={(event) => {
+        // Where a drop can be taken, it does not come as an event.
+        if (!canAdd) return;
         event.preventDefault();
-        setDragging(false);
-        if (!current || current.shared || !actions.addMaterials) return;
-        setDropError(false);
-        try {
-          const items = await knowledgeDroppedFiles(event.dataTransfer);
-          if (items.length) {
-            setDropped(items);
-            setOrganizeOnly(false);
-            setMaterialsSpaceId(current.id);
-          }
-        } catch {
-          setDropError(true);
-        }
+        setDropRefused(true);
       }}
       className="knowledge-page"
       aria-label={t("knowledge.title")}
@@ -224,7 +235,7 @@ export function KnowledgePage({
                     type="button"
                     className="knowledge-back focus-ring"
                     onClick={() => {
-                      setDropError(false);
+                      setDropRefused(false);
                       open(null);
                       setPageTitle(null);
                     }}
@@ -286,9 +297,10 @@ export function KnowledgePage({
                           <button
                             type="button"
                             className="knowledge-secondary"
-                            disabled={!actions.addMaterials}
+                            disabled={
+                              !actions.addMaterials || !actions.organize
+                            }
                             onClick={() => {
-                              setDropped([]);
                               setOrganizeOnly(true);
                               setMaterialsSpaceId(current.id);
                             }}
@@ -301,7 +313,6 @@ export function KnowledgePage({
                           className="knowledge-primary"
                           disabled={!actions.addMaterials}
                           onClick={() => {
-                            setDropped([]);
                             setOrganizeOnly(false);
                             setMaterialsSpaceId(current.id);
                           }}
@@ -324,6 +335,7 @@ export function KnowledgePage({
                                   disabled={!actions.edit}
                                   onClick={() => {
                                     setEditing(true);
+                                    setFormError(null);
                                     setName(current.name);
                                     setDescription(current.description);
                                     setCreating(true);
@@ -335,7 +347,7 @@ export function KnowledgePage({
                                 <Menu.Item
                                   variant="danger"
                                   disabled={!actions.remove}
-                                  onClick={() => setDeleting(true)}
+                                  onClick={() => askRemoval(true)}
                                 >
                                   <Icon name="trash" />
                                   {t("knowledge.delete_space")}
@@ -350,7 +362,7 @@ export function KnowledgePage({
                       <button
                         className="knowledge-secondary"
                         disabled={!actions.remove}
-                        onClick={() => setDeleting(true)}
+                        onClick={() => askRemoval(true)}
                       >
                         {t("knowledge.remove_shared")}
                       </button>
@@ -359,8 +371,9 @@ export function KnowledgePage({
                 )}
               </div>
             </header>
-            {dropError && current && (
-              <p role="alert">{t("knowledge.drop_error")}</p>
+            {status}
+            {dropRefused && current && (
+              <p role="alert">{t("knowledge.drop_unsupported")}</p>
             )}
             {current && contents ? (
               contents
@@ -370,13 +383,18 @@ export function KnowledgePage({
                   className="knowledge-empty-dropzone"
                   disabled={!actions.addMaterials || current.shared}
                   onClick={() => {
-                    setDropped([]);
                     setOrganizeOnly(false);
                     setMaterialsSpaceId(current.id);
                   }}
                 >
                   <Icon name="upload" />
-                  <strong>{t("knowledge.drop_materials")}</strong>
+                  <strong>
+                    {t(
+                      dropped
+                        ? "knowledge.drop_materials"
+                        : "knowledge.add_materials",
+                    )}
+                  </strong>
                   <span>{t("knowledge.supported_materials")}</span>
                 </button>
               ) : (
@@ -455,7 +473,7 @@ export function KnowledgePage({
                         space={current}
                         actions={actions}
                         onRemove={
-                          actions.remove ? () => setDeleting(true) : undefined
+                          actions.remove ? () => askRemoval(true) : undefined
                         }
                       />
                     ) : tab === "files" ? (
@@ -588,7 +606,6 @@ export function KnowledgePage({
                           setPageTitle(null);
                           setFileJump(null);
                           setMaterialsSpaceId(null);
-                          setDropped([]);
                           setTab("files");
                         }}
                       />
@@ -684,15 +701,11 @@ export function KnowledgePage({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                if (!name.trim()) return;
+                if (!name.trim() || saving) return;
                 if (editing) {
                   if (!current || current.shared || !actions.edit) return;
-                  actions.edit(current.id, name.trim(), description.trim());
-                } else {
-                  if (!canCreate) return;
-                  actions.create?.(name.trim(), description.trim());
-                }
-                setCreating(false);
+                } else if (!canCreate) return;
+                void save();
               }}
             >
               <label>
@@ -717,12 +730,13 @@ export function KnowledgePage({
                   placeholder={t("knowledge.description_hint")}
                 />
               </label>
+              {formError && <p role="alert">{formError}</p>}
               <footer>
                 <Dialog.Close type="button">{t("common.cancel")}</Dialog.Close>
                 <button
                   className="knowledge-primary focus-ring"
                   type="submit"
-                  disabled={!name.trim()}
+                  disabled={!name.trim() || saving}
                 >
                   {t(editing ? "knowledge.save" : "knowledge.create")}
                 </button>
@@ -739,16 +753,16 @@ export function KnowledgePage({
           <KnowledgeMaterialsDialog
             key={current.id}
             space={current}
-            initialItems={dropped}
-            onSubmit={actions.addMaterials}
+            actions={actions}
+            dropped={dropped && drop}
             organizeOnly={organizeOnly}
             onClose={() => {
+              setDrop([]);
               setMaterialsSpaceId(null);
-              setDropped([]);
             }}
           />
         )}
-      <Dialog.Root open={deleting} onOpenChange={setDeleting}>
+      <Dialog.Root open={deleting} onOpenChange={askRemoval}>
         <Dialog.Portal>
           <Dialog.Backdrop />
           <Dialog.Popup className="knowledge-create-dialog">
@@ -760,18 +774,20 @@ export function KnowledgePage({
               )}
             </Dialog.Title>
             <Dialog.Description>
-              {t("knowledge.delete_space_confirm", {
-                name: current?.name ?? "",
-              })}
+              {(!current?.shared && removal?.text) ||
+                t("knowledge.delete_space_confirm", {
+                  name: current?.name ?? "",
+                })}
             </Dialog.Description>
             <footer>
               <Dialog.Close>{t("common.cancel")}</Dialog.Close>
               <button
                 className="knowledge-primary"
+                disabled={!current?.shared && removal?.ready === false}
                 onClick={() => {
                   if (!current || !actions.remove) return;
                   actions.remove(current.id);
-                  setDeleting(false);
+                  askRemoval(false);
                 }}
               >
                 {t("knowledge.confirm_delete")}
@@ -823,14 +839,6 @@ export function KnowledgePage({
           </Dialog.Popup>
         </Dialog.Portal>
       </Dialog.Root>
-      {dragging && (
-        <div className="knowledge-drop-overlay">
-          <Icon name="upload" />
-          <strong>
-            {t("knowledge.add_destination", { name: current?.name ?? "" })}
-          </strong>
-        </div>
-      )}
     </section>
   );
 }

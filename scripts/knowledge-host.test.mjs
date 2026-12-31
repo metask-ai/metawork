@@ -41,7 +41,7 @@ if (!HTMLElement.prototype.setPointerCapture)
 if (!HTMLElement.prototype.releasePointerCapture)
   HTMLElement.prototype.releasePointerCapture = () => undefined;
 
-const { act, cleanup, render, screen, fireEvent, within } =
+const { act, cleanup, render, screen, fireEvent, waitFor, within } =
   await import("./renderer-testing-library.mjs");
 globalThis.ResizeObserver = class {
   observe() {}
@@ -90,7 +90,18 @@ mock.method(AppConnection.prototype, "start", function () {
 mock.method(AppConnection.prototype, "stop", async () => {});
 
 // What src/product/knowledge.zig writes, by its own test.
-const [spaces, measures, files, text, picture] = readFileSync(
+const [
+  spaces,
+  measures,
+  files,
+  text,
+  picture,
+  ,
+  refusedChange,
+  removal,
+  picked,
+  upload,
+] = readFileSync(
   new URL("../src/product/knowledge/answers.fixture", import.meta.url),
   "utf8",
 )
@@ -103,6 +114,11 @@ const whole = {
   "metawork.knowledge.listFiles": files,
   "metawork.knowledge.readFile": text,
   "metawork.knowledge.start": { outcome: "started" },
+  "metawork.knowledge.readUpload": {
+    requestId: "1",
+    state: "ready",
+    upload: null,
+  },
 };
 
 /** The page of account 7 over a Host that answers `answers` by command. */
@@ -143,12 +159,24 @@ function page(answers, account = { state: "authenticated", accountId: "7" }) {
     callbacks.onSecurityInvalidated("1", "1");
     callbacks.onReady(true);
   });
-  return { asked, onLogin, names: () => asked.map(([name]) => name) };
+  return {
+    asked,
+    onLogin,
+    names: () =>
+      asked.map(([name]) => name).filter((name) => name !== "readUpload"),
+    /** What the command `name` was last sent, without what every one has. */
+    last: (name) => {
+      const { generation, requestId, accountId, ...rest } =
+        asked.findLast(([sent]) => sent === name)?.[1] ?? {};
+      assert.equal(accountId, "7");
+      return rest;
+    },
+  };
 }
 const refused = (state) => ({ requestId: "1", state });
 
 test("The page shows the Host's spaces, their figures and the opened space's files", async () => {
-  const { asked } = page(whole);
+  const { last } = page(whole);
   const card = await screen.findByRole("article", { name: "Research" });
   assert.ok(within(card).getByText("Organizing"));
   assert.ok(within(card).getByText("3 materials"));
@@ -160,23 +188,12 @@ test("The page shows the Host's spaces, their figures and the opened space's fil
   );
   assert.ok(screen.getByText("First"));
   assert.equal(screen.getAllByText("2.0 KB").length, 1);
-  assert.deepEqual(
-    asked.find(([name]) => name === "listFiles"),
-    [
-      "listFiles",
-      {
-        generation: "1",
-        requestId: "3",
-        accountId: "7",
-        spaceId: spaces.spaces[0].id,
-      },
-    ],
-  );
+  assert.deepEqual(last("listFiles"), { spaceId: spaces.spaces[0].id });
 });
 
 test("The file looked at shows what the Host read of it, and nothing another person put in it is loaded", async () => {
   const answers = { ...whole };
-  const { asked } = page(answers);
+  const { last } = page(answers);
   fireEvent.click(await screen.findByRole("button", { name: "Open Research" }));
   const look = async (name) =>
     fireEvent.click(
@@ -184,10 +201,7 @@ test("The file looked at shows what the Host read of it, and nothing another per
     );
   await look("a/one.pdf");
   assert.ok(await screen.findByRole("heading", { name: "One" }));
-  assert.deepEqual(asked.at(-1)[1], {
-    generation: "1",
-    requestId: "4",
-    accountId: "7",
+  assert.deepEqual(last("readFile"), {
     spaceId: spaces.spaces[0].id,
     name: "a/one.pdf",
   });
@@ -308,4 +322,105 @@ test("A service out of reach is said once, and trying again asks past its memory
       .map(([, payload]) => payload.fresh),
     [false, true],
   );
+});
+
+const done = {
+  requestId: "1",
+  state: "ready",
+  change: { outcome: "done", message: null },
+};
+const uncertain = {
+  ...done,
+  change: { outcome: "uncertain", message: null },
+};
+
+test("A name the service refuses keeps the form and says why; an unanswered one is read again, not sent again", async () => {
+  const answers = { ...whole, "metawork.knowledge.create": refusedChange };
+  const { names, last } = page(answers);
+  await screen.findByRole("article", { name: "Research" });
+  fireEvent.click(
+    screen.getAllByRole("button", { name: "New knowledge space" })[0],
+  );
+  const form = within(await screen.findByRole("dialog"));
+  fireEvent.change(form.getByLabelText(/^Space name/), {
+    target: { value: "Research" },
+  });
+  const submit = form.getByRole("button", { name: "New knowledge space" });
+  fireEvent.click(submit);
+  await form.findByText("Name taken");
+  assert.deepEqual(last("create"), { name: "Research", description: "" });
+
+  answers["metawork.knowledge.create"] = uncertain;
+  fireEvent.click(submit);
+  await screen.findByText(/it may or may not have worked/);
+  assert.equal(names().filter((name) => name === "create").length, 2);
+  assert.equal(names().filter((name) => name === "listSpaces").length, 3);
+});
+
+test("Deleting a space says what goes with it, and only then sends the number confirmed", async () => {
+  const answers = { ...whole, "metawork.knowledge.remove": removal };
+  const { asked, last } = page(answers);
+  fireEvent.click(await screen.findByRole("button", { name: "Open Research" }));
+  fireEvent.click(await screen.findByRole("button", { name: "More actions" }));
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "Delete knowledge space" }),
+  );
+  await screen.findByText(/Its 3 materials.*2 people who added it/);
+  assert.equal(last("remove").confirmation, null);
+  answers["metawork.knowledge.remove"] = done;
+  fireEvent.click(screen.getByRole("button", { name: "Confirm deletion" }));
+  await waitFor(() => assert.equal(last("remove").confirmation, "1"));
+  assert.equal(asked.filter(([name]) => name === "remove").length, 2);
+});
+
+test("A folder goes as one, after the user confirmed it", async () => {
+  const answers = { ...whole, "metawork.knowledge.removeMaterial": done };
+  const { names, last } = page(answers);
+  fireEvent.click(await screen.findByRole("button", { name: "Open Research" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Delete folder a" }),
+  );
+  await screen.findByText(/The 1 materials in it go with it/);
+  assert.ok(!names().includes("removeMaterial"));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm deletion" }));
+  await waitFor(() =>
+    assert.deepEqual(last("removeMaterial"), {
+      spaceId: spaces.spaces[0].id,
+      path: "a",
+      folder: true,
+    }),
+  );
+});
+
+test("Chosen files go by the Host's numbers, and each says what came of it", async () => {
+  const answers = {
+    ...whole,
+    "metawork.knowledge.pickMaterials": picked,
+    "metawork.knowledge.beginUpload": upload,
+  };
+  const { last } = page(answers);
+  fireEvent.click(await screen.findByRole("button", { name: "Open Research" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Add materials" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Choose folder" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  await dialog.findByText("docs/a.pdf");
+  assert.deepEqual(last("pickMaterials"), {
+    folder: true,
+    dropped: [],
+    more: false,
+  });
+  // Organizing comes later.
+  assert.ok(
+    dialog.getByRole("button", { name: "Organize materials" }).disabled,
+  );
+  answers["metawork.knowledge.readUpload"] = upload;
+  fireEvent.click(dialog.getByRole("button", { name: "Add materials" }));
+  await screen.findByText("No such page");
+  assert.ok(screen.getByText(/No reply came/));
+  assert.ok(screen.getByText("Added"));
+  assert.deepEqual(last("beginUpload"), {
+    spaceId: spaces.spaces[0].id,
+    picks: ["4"],
+    links: [],
+  });
 });

@@ -1,13 +1,19 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Markdown } from "../../components/ai/Markdown.tsx";
 import type { AccountView } from "../../contracts/contracts.ts";
 import type { FileContent } from "../../contracts/knowledge.ts";
 import { useI18n } from "../../i18n/context.ts";
 import { formatFileSize } from "../../i18n/formatters.ts";
-import { useKnowledge, type KnowledgeStatus } from "./hooks.ts";
-import type { KnowledgeSpace } from "./knowledge-types.ts";
+import {
+  useKnowledge,
+  useKnowledgeChanges,
+  type ChangeOutcome,
+  type KnowledgeStatus,
+} from "./hooks.ts";
+import type { KnowledgeActions, KnowledgeSpace } from "./knowledge-types.ts";
 import { KnowledgePage } from "./KnowledgePage.tsx";
+import { KnowledgeUpload } from "./KnowledgeUpload.tsx";
 
 /** What stands where spaces or files would, and the one thing to do about it. */
 function KnowledgeNotice({
@@ -89,7 +95,101 @@ export function Knowledge({
 }) {
   const { t, locale } = useI18n();
   const knowledge = useKnowledge(account);
-  const { opened, inspected, measures } = knowledge;
+  const { opened, inspected, measures, reload } = knowledge;
+  const changes = useKnowledgeChanges(
+    account.accountId,
+    knowledge.status === "ready",
+  );
+  const { upload } = changes;
+  const [notice, setNotice] = useState<string | null>(null);
+  const [closedUpload, setClosedUpload] = useState<string | null>(null);
+  /** The own space whose deletion is asked about, and what it would take. */
+  const [removing, setRemoving] = useState<{
+    id: string;
+    outcome?: ChangeOutcome;
+  } | null>(null);
+  const running = upload?.running ?? false;
+  const wasRunning = useRef(running);
+  useEffect(() => {
+    if (wasRunning.current && !running) reload();
+    wasRunning.current = running;
+  }, [running, reload]);
+  const nameOf = (id: string | undefined) =>
+    knowledge.spaces.find((space) => space.id === id)?.name ?? "";
+  /**
+   * Makes a change and reads again. Answers the words of a plain no, for the
+   * form that asked; the page itself says the rest.
+   */
+  async function apply(change: Promise<ChangeOutcome>, name = "") {
+    setNotice(null);
+    const { kind, message } = await change;
+    if (kind === "stale") return null;
+    if (kind === "unavailable") return t("knowledge.change_unavailable");
+    reload();
+    if (kind === "refused") return message ?? t("knowledge.change_refused");
+    if (kind !== "done") setNotice(t(`knowledge.change_${kind}`, { name }));
+    return null;
+  }
+  const settle = (change: Promise<ChangeOutcome>, name?: string) =>
+    void apply(change, name).then((no) => no && setNotice(no));
+  async function askRemoval(id: string | null) {
+    setRemoving(id === null ? null : { id });
+    if (id === null) return;
+    const outcome = await changes.remove(id, null);
+    setRemoving((asked) => (asked?.id === id ? { id, outcome } : asked));
+  }
+  function removalText({ id, outcome }: NonNullable<typeof removing>) {
+    if (!outcome) return t("knowledge.removal_loading");
+    if (!outcome.removal) return t("knowledge.removal_unknown");
+    const { files, subscribers } = outcome.removal;
+    const what = t("knowledge.removal_files", {
+      name: nameOf(id),
+      count: String(files ?? "—"),
+    });
+    return subscribers
+      ? what +
+          t("knowledge.removal_subscribers", { count: String(subscribers) })
+      : what;
+  }
+  const actions: KnowledgeActions = {
+    refreshShared: reload,
+    create: (name, description) => apply(changes.create({ name, description })),
+    edit: (id, name, description) =>
+      apply(changes.edit(id, { name, description })),
+    // A shared space is only left, which takes no confirmation.
+    remove: (id) =>
+      settle(
+        changes.remove(id, removing?.outcome?.removal?.confirmation ?? null),
+        nameOf(id),
+      ),
+    removeMaterials: (id, names, folder) =>
+      settle(
+        changes.removeMaterial(id, folder ?? names[0]!, folder !== undefined),
+      ),
+    pickMaterials: async (folder, dropped, more) => {
+      const answer = await changes.pick(folder, dropped, more);
+      if (answer?.state === "ready")
+        return {
+          items: answer.picked.map(({ id, name }) => ({ name, pick: id })),
+        };
+      const tooMany = answer?.state === "too_many";
+      return {
+        error: t(
+          tooMany ? "knowledge.upload_too_many" : "knowledge.drop_error",
+        ),
+      };
+    },
+    addMaterials: (id, { items }) => {
+      const picks = items.flatMap((item) =>
+        "pick" in item ? [item.pick] : [],
+      );
+      const links = items.flatMap((item) => ("url" in item ? [item.url] : []));
+      setNotice(null);
+      void changes.beginUpload(id, picks, links).then((begun) => {
+        if (!begun) setNotice(t("knowledge.upload_not_begun"));
+      });
+    },
+  };
   const spaces = knowledge.spaces.map((space): KnowledgeSpace => {
     const measure = measures.get(space.id);
     return {
@@ -177,7 +277,29 @@ export function Knowledge({
         ) : undefined
       }
       onInspect={knowledge.inspect}
-      actions={{ refreshShared: knowledge.reload }}
+      actions={actions}
+      removal={
+        removing
+          ? { text: removalText(removing), ready: !!removing.outcome?.removal }
+          : undefined
+      }
+      onRemoving={(id) => void askRemoval(id)}
+      dropped={changes.dropped}
+      status={
+        knowledge.status === "ready" && (
+          <>
+            {notice && <KnowledgeNotice text={notice} />}
+            {upload && upload.id !== closedUpload && (
+              <KnowledgeUpload
+                upload={upload}
+                space={nameOf(upload.spaceId)}
+                onStop={changes.stopUpload}
+                onClose={() => setClosedUpload(upload.id)}
+              />
+            )}
+          </>
+        )
+      }
     />
   );
 }

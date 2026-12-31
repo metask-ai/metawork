@@ -129,6 +129,21 @@
 .knowledge-notice button {
   flex: none;
 }
+.knowledge-upload {
+  margin: 0 0 18px;
+  padding: 14px 18px;
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+}
+.knowledge-upload .knowledge-notice {
+  justify-content: space-between;
+  margin: 0 0 6px;
+}
+.knowledge-upload .knowledge-upload-rows {
+  max-height: 208px;
+  margin: 0;
+  overflow: auto;
+}
 .knowledge-overview {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1435,9 +1450,6 @@
   border-radius: 10px;
   text-align: center;
 }
-.knowledge-import-area[data-dragging="true"] {
-  background: var(--ui-action-selected-surface);
-}
 .knowledge-import-area > svg {
   width: 30px;
   height: 30px;
@@ -1797,26 +1809,6 @@
 .knowledge-empty-dropzone > span {
   font-size: 12px;
   line-height: 1.8;
-}
-.knowledge-drop-overlay {
-  position: absolute;
-  inset: 12px;
-  z-index: 40;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-direction: column;
-  gap: 16px;
-  border: 2px dashed var(--metask-primary);
-  border-radius: 12px;
-  background: var(--ui-surface-panel);
-  opacity: 0.95;
-  pointer-events: none;
-  color: var(--metask-primary);
-}
-.knowledge-drop-overlay svg {
-  width: 40px;
-  height: 40px;
 }
 .knowledge-content {
   position: relative;
