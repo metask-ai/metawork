@@ -6931,6 +6931,11 @@ pub const Runtime = struct {
         return self.revision;
     }
 
+    /// For a report the user is about to send.
+    pub fn recordRunsInProgress(self: *const Runtime) void {
+        self.task_runtime.recordRunsInProgress();
+    }
+
     pub fn taskHistoryRecoveryAvailable(self: *const Runtime) bool {
         return self.history_writer.recoveryAvailable();
     }
@@ -13009,6 +13014,127 @@ test "run.finished records the final provider failure after drain exactly once" 
         .model_error_attempts = 3,
         .model_error_source = "metask",
         .model_error_retry = "not_retryable",
+    });
+}
+
+/// Feeds one Core `run_state` to Run 7, which reached the main thread
+/// `late_ms` ago.
+fn enterTestPhase(control: *Runtime, clock: *const TestMillisecondClock, seq: u32, phase: []const u8, tools: []const []const u8, late_ms: u64) !void {
+    var json: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&json);
+    try writer.print("{{\"run_state\":{{\"run_id\":7,\"transition_seq\":{d},\"phase\":\"{s}\",\"turn\":1,\"tool_calls\":0,\"in_flight_tools\":[", .{ seq, phase });
+    for (tools, 0..) |name, index| try writer.print("{s}{{\"tool_call_id\":\"call-{s}\",\"name\":\"{s}\"}}", .{ if (index == 0) "" else ",", name, name });
+    try writer.writeAll("]}}");
+    var event = try testEnvelope(control.testTask(3).?.runtime.routeId(), 7, writer.buffered());
+    defer event.deinit();
+    event.queued_boot_ms = clock.now_ms - late_ms;
+    try control.applyEvent(&event);
+}
+
+test "a Run's record says what its time went on, each moment once, and a report what it is doing" {
+    var records: TestRunLog = .{};
+    var clock: TestMillisecondClock = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink(), .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now } });
+    defer control.deinit();
+    const task = control.testTask(3).?;
+    const run = &task.durable.runs[0].?;
+    run.admitted_at_ms = clock.now_ms;
+    task.run_phases = .begin(run.id, clock.now_ms);
+    const delegated = task.durable.permission_review_delegated;
+    task.durable.permission_review_delegated = true;
+    defer task.durable.permission_review_delegated = delegated;
+
+    clock.now_ms += 5;
+    try enterTestPhase(&control, &clock, 1, "generating", &.{}, 0);
+    clock.now_ms += 1_000;
+    try enterTestPhase(&control, &clock, 2, "retrying", &.{}, 0);
+    clock.now_ms += 2_000;
+    try enterTestPhase(&control, &clock, 3, "generating", &.{}, 0);
+    clock.now_ms += 500;
+    // Core reports one wait. The reviewer takes the request up a little
+    // later, then hands it to a person.
+    try enterTestPhase(&control, &clock, 4, "waiting_ui", &.{}, 0);
+    task.runtime.pending_ui_request_id = 4;
+    _ = control.task_runtime.noteReviewedUserWaits();
+    clock.now_ms += 7;
+    task.runtime.permission_review.phase = .reviewing;
+    task.runtime.permission_review.identity = .{ .task_id = 3, .run_id = 7, .run_generation = 1, .execution_generation = 1, .binding_epoch = 1, .workspace_epoch = 1, .route_id = 1, .request_id = 4, .policy_generation = 1, .delegation_generation = task.runtime.permission_review.generation };
+    _ = control.task_runtime.noteReviewedUserWaits();
+    clock.now_ms += 3_000;
+    task.runtime.permission_review.settle(4, .{ .cause = .timeout });
+    _ = control.task_runtime.noteReviewedUserWaits();
+    clock.now_ms += 61_000;
+    task.runtime.permission_review.invalidate();
+    task.runtime.pending_ui_request_id = 0;
+    try std.testing.expectEqual(0, records.count);
+    // Two tools side by side take the time of the longer one.
+    try enterTestPhase(&control, &clock, 5, "executing_tools", &.{ "Read", "Bash" }, 0);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.phase_slow", .info, .{ .task_id = 3, .run_id = 7, .phase = "user", .phase_ms = 61_000, .tool = null });
+    clock.now_ms += 40;
+    try enterTestPhase(&control, &clock, 6, "executing_tools", &.{"Bash"}, 0);
+    clock.now_ms += 60;
+    control.recordRunsInProgress();
+    try std.testing.expectEqual(2, records.count);
+    try records.expect(1, .@"run.in_progress", .info, .{ .task_id = 3, .run_id = 7, .phase = "tools", .phase_ms = 100, .tool = "bash" });
+    try enterTestPhase(&control, &clock, 7, "compacting", &.{}, 0);
+    clock.now_ms += 700;
+    try enterTestPhase(&control, &clock, 8, "generating", &.{}, 0);
+    clock.now_ms += 10;
+    // A connector's tool is named only by its kind. What a stop waits for
+    // counts as the phase it found.
+    try enterTestPhase(&control, &clock, 9, "executing_tools", &.{"mcp__private-log-sentinel__search"}, 0);
+    clock.now_ms += 80_000;
+    run.pending_termination.store(.user_cancel, .release);
+    clock.now_ms += 1_000;
+    try enterTestPhase(&control, &clock, 10, "aborted", &.{}, 0);
+    try std.testing.expectEqual(3, records.count);
+    try records.expect(2, .@"run.phase_slow", .info, .{ .phase = "tools", .phase_ms = 81_000, .tool = "mcp" });
+    clock.now_ms += 30;
+    try std.testing.expect(commitTerminal(run, .cancelled, .cancelled, .user_cancel, .reusable, "", false));
+    finalizeTestTerminalEvents(&control);
+    try std.testing.expectEqual(4, records.count);
+    try records.expect(3, .@"run.finished", .info, .{
+        .outcome = "cancelled",
+        .cause = "user_cancel",
+        .origin = "user",
+        .interruption = "none",
+        .duration_ms = 5 + 1_510 + 2_000 + 7 + 3_000 + 61_000 + 81_100 + 700 + 30,
+        .phases = .{ .model_ms = 1_510, .tools_ms = 81_100, .review_ms = 3_000, .user_ms = 61_000, .retry_ms = 2_000, .compact_ms = 700, .other_ms = 42 },
+    });
+    // A Run that ended is not in progress.
+    control.recordRunsInProgress();
+    try std.testing.expectEqual(4, records.count);
+}
+
+test "a phase counts from when its event came, and the last one until the Run ended" {
+    var records: TestRunLog = .{};
+    var clock: TestMillisecondClock = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink(), .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now } });
+    defer control.deinit();
+    const task = control.testTask(3).?;
+    const run = &task.durable.runs[0].?;
+    run.admitted_at_ms = clock.now_ms;
+    task.run_phases = .begin(run.id, clock.now_ms);
+    try enterTestPhase(&control, &clock, 1, "generating", &.{}, 0);
+    // A tool ran for 65 s, and only then were its start and end taken.
+    clock.now_ms += 66_000;
+    try enterTestPhase(&control, &clock, 2, "executing_tools", &.{"Bash"}, 65_500);
+    try enterTestPhase(&control, &clock, 3, "generating", &.{}, 500);
+    try std.testing.expectEqual(1, records.count);
+    try records.expect(0, .@"run.phase_slow", .info, .{ .phase = "tools", .phase_ms = 65_000, .tool = "bash" });
+    // Core says no more.
+    clock.now_ms += 70_000;
+    try std.testing.expect(commitTerminal(run, .interrupted, .interrupted, .session_close, .reusable, "", false));
+    finalizeTestTerminalEvents(&control);
+    try records.expect(1, .@"run.phase_slow", .info, .{ .phase = "model", .phase_ms = 70_500, .tool = null });
+    try records.expect(2, .@"run.finished", .info, .{
+        .outcome = "interrupted",
+        .cause = "session_close",
+        .origin = "user",
+        .interruption = "task_close",
+        .duration_ms = 136_000,
+        .phases = .{ .model_ms = 71_000, .tools_ms = 65_000, .review_ms = 0, .user_ms = 0, .retry_ms = 0, .compact_ms = 0, .other_ms = 0 },
     });
 }
 

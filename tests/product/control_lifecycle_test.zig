@@ -12958,18 +12958,23 @@ test "run.stop_requested is absent when deleting a Task whose last Run completed
 
 test "run.stop_requested records the first reason once for a running Run" {
     var records: product_control.TestSupport.RunLog = .{ .only = .@"run.stop_requested" };
+    var ms: u64 = 1000;
     var configuration = productControlConfiguration();
     configuration.log_sink = records.sink();
+    configuration.run_clock = .{ .context = &ms, .now_ms_fn = readOperationClock };
     const scenario = try ReviewScenario.initApproval(configuration, 1, .controlled, true, .manual, "\"currentRunPhase\":\"running\"");
     defer scenario.deinit();
     defer fake_core.releaseControlled();
     const task = scenario.control.testTask(scenario.task_id).?;
     const run_id = task.runtime.active_run_id;
     try std.testing.expectEqual(.running, task_state.runPhase(&task.durable.runs[0].?));
+    _ = task.run_phases.enter(run_id, .tools, ms);
+    task.run_phases.tool = .bash;
+    ms += 80_000;
     try scenario.control.cancel(scenario.task_id, run_id);
     try scenario.control.cancel(scenario.task_id, run_id);
     try std.testing.expectEqual(1, records.count);
-    try records.expect(0, .@"run.stop_requested", .info, .{ .task_id = scenario.task_id, .run_id = run_id, .reason = "user_cancel" });
+    try records.expect(0, .@"run.stop_requested", .info, .{ .task_id = scenario.task_id, .run_id = run_id, .reason = "user_cancel", .phase = "tools", .phase_ms = 80_000, .tool = "bash" });
     try std.testing.expect(std.mem.indexOf(u8, records.entries[0].fields.json(), "\"origin\"") == null);
 }
 

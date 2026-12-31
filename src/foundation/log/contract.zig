@@ -95,6 +95,8 @@ pub const Event = enum {
     @"run.started",
     @"run.context_compacted",
     @"run.stop_requested",
+    @"run.phase_slow",
+    @"run.in_progress",
     @"run.output_rename_capacity_timeout",
     @"run.background_commands_stopped",
     @"task.runs_interrupted_on_load",
@@ -138,6 +140,7 @@ pub const Event = enum {
     @"app.instance_handoff",
     @"app.launch_result",
     @"app.tray_command",
+    @"app.notification",
     @"app.webview_process_gone",
     @"app.web_page_process_gone",
     @"app.webview_recovery_dialog",
@@ -459,6 +462,17 @@ pub const ModelErrorTag = struct {
     }
 };
 
+/// What a Run spent its time on. Together, how long it took.
+pub const RunPhaseTimes = struct {
+    model_ms: u64,
+    tools_ms: u64,
+    review_ms: u64,
+    user_ms: u64,
+    retry_ms: u64,
+    compact_ms: u64,
+    other_ms: u64,
+};
+
 /// The name of a kind of observation AgentCore sends, never anything it says.
 pub const ObservationKind = struct {
     value: CheckedText,
@@ -614,7 +628,7 @@ pub const Fields = struct {
                 if (T == RequestId) return writeText(stream, value.bytes(), cap);
                 if (T == Version or T == LanguageTag or T == OpaqueId or T == BuildCommit or T == ModelErrorTag or T == ObservationKind) return writeText(stream, value.value.bytes(), cap);
                 if (T == CheckedText) return writeText(stream, value.bytes(), cap);
-                if (T == RendererLocation or T == PathFeatures or T == HttpSummary or T == HttpLatency or T == HttpProbeCounts or T == Model) {
+                if (T == RendererLocation or T == PathFeatures or T == HttpSummary or T == HttpLatency or T == HttpProbeCounts or T == Model or T == RunPhaseTimes) {
                     try stream.beginObject();
                     inline for (@typeInfo(T).@"struct".fields) |field| {
                         try stream.objectField(field.name);
