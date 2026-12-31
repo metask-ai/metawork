@@ -3074,7 +3074,7 @@ pub fn sessionRunInput(
         // its text, so a test across the execution link can read what Core got.
         var selected_skill_event: [1024]u8 = undefined;
         const invalid_utf8_event =
-            "{\"tool_result\":{\"id\":\"tool-1\",\"name\":\"Bash\",\"input\":\"{}\",\"content\":[203],\"is_error\":false,\"elapsed_ms\":1}}";
+            "{\"tool_result\":{\"id\":[203],\"name\":\"Bash\",\"input\":\"{}\",\"content\":\"\",\"is_error\":false,\"elapsed_ms\":1}}";
         const file_changes_event =
             "{\"file_changes\":{\"id\":\"tool-1\",\"name\":\"Edit\",\"changes\":[{\"locator\":{\"workspace_path\":\"src/main.zig\"},\"kind\":\"modified\",\"status\":\"applied\",\"tool\":\"Edit\",\"tool_use_id\":\"tool-1\",\"agent_depth\":0,\"before_bytes\":1,\"after_bytes\":2,\"unified_diff\":\"-a\\n+b\\n\",\"diff_complete\":true}],\"overflow\":false,\"lost\":false}}";
         const event_json: []const u8 = switch (plan) {

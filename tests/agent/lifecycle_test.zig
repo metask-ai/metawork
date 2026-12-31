@@ -5244,7 +5244,7 @@ test "oversized non-file event remains fatal" {
     try closeSession(session, .session_close);
 }
 
-test "non-UTF-8 Core events fail the Run before entering the bounded sink" {
+test "a Core event with an id that is not UTF-8 fails the Run before entering the bounded sink" {
     fake_core.reset();
     fake_core.setNextPlan(.invalid_utf8_event_callback);
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
