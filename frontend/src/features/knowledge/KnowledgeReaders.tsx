@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useLayoutEffect, useState, type ReactNode } from "react";
 import { Markdown } from "../../components/ai/Markdown.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
@@ -71,11 +71,17 @@ export function KnowledgeFilesPanel({
   onRemove,
   jump,
   onReadWiki,
+  reading,
+  onInspect,
 }: {
   space: KnowledgeSpace;
   onRemove?: (id: string, names: string[]) => void;
   jump?: string | null;
   onReadWiki: (title: string) => void;
+  /** Stands in for the contents of the file looked at. */
+  reading?: ReactNode;
+  /** The user looks at a file, or no longer does; a stable function. */
+  onInspect?: (name: string | null) => void;
 }) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
@@ -87,6 +93,12 @@ export function KnowledgeFilesPanel({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const records = space.files;
   const current = records.find((file) => file.name === selected);
+  const inspected = current?.name;
+  useLayoutEffect(() => {
+    if (inspected === undefined) return;
+    onInspect?.(inspected);
+    return () => onInspect?.(null);
+  }, [inspected, onInspect]);
   const related = space.pages.filter((doc) =>
     doc.references?.includes(selected ?? ""),
   );
@@ -329,7 +341,9 @@ export function KnowledgeFilesPanel({
               <p>{current.summary}</p>
             </>
           )}
-          {current.body ? (
+          {reading ? (
+            reading
+          ) : current.body ? (
             <Markdown interactive={false}>{current.body}</Markdown>
           ) : (
             <p>{t("knowledge.no_readable_content")}</p>

@@ -43,6 +43,21 @@ export type ListedFile = {
   summary: string;
 };
 
+const imageTypes = [
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+] as const;
+/** What can be read of one file; text that is no Markdown is shown as it is. */
+export type FileContent =
+  | { kind: "text"; text: string; markdown: boolean; truncated: boolean }
+  | {
+      kind: "image";
+      mediaType: (typeof imageTypes)[number];
+      dataBase64: string;
+    };
+
 /** Why the Host answered without what was asked for. */
 export type KnowledgeRefusal = {
   requestId: string;
@@ -56,6 +71,10 @@ export type KnowledgeMeasures =
 /** `omitted` counts the files that did not fit one answer. */
 export type KnowledgeFiles =
   KnowledgeRefusal | Ready<{ files: ListedFile[]; omitted: number }>;
+
+/** Null when nothing of the file can be shown. */
+export type KnowledgeFileContent =
+  KnowledgeRefusal | Ready<{ content: FileContent | null }>;
 
 function decodeAnswer<T>(
   value: unknown,
@@ -130,6 +149,36 @@ export function decodeKnowledgeFiles(value: unknown): KnowledgeFiles {
       };
     }),
     omitted: nonNegativeNumber(answer.omitted, "$.omitted"),
+  }));
+}
+
+function decodeContent(value: unknown, path: string): FileContent {
+  const kind = enumValue(record(value, path).kind, `${path}.kind`, [
+    "text",
+    "image",
+  ] as const);
+  if (kind === "image") {
+    const item = object(value, path, ["kind", "mediaType", "dataBase64"]);
+    return {
+      kind,
+      mediaType: enumValue(item.mediaType, `${path}.mediaType`, imageTypes),
+      dataBase64: stringValue(item.dataBase64, `${path}.dataBase64`),
+    };
+  }
+  const item = object(value, path, ["kind", "text", "markdown", "truncated"]);
+  return {
+    kind,
+    text: stringValue(item.text, `${path}.text`),
+    markdown: booleanValue(item.markdown, `${path}.markdown`),
+    truncated: booleanValue(item.truncated, `${path}.truncated`),
+  };
+}
+
+export function decodeKnowledgeFileContent(
+  value: unknown,
+): KnowledgeFileContent {
+  return decodeAnswer(value, ["content"], ({ content }) => ({
+    content: content === null ? null : decodeContent(content, "$.content"),
   }));
 }
 

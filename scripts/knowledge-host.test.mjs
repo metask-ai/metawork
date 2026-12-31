@@ -90,7 +90,7 @@ mock.method(AppConnection.prototype, "start", function () {
 mock.method(AppConnection.prototype, "stop", async () => {});
 
 // What src/product/knowledge.zig writes, by its own test.
-const [spaces, measures, files] = readFileSync(
+const [spaces, measures, files, text, picture] = readFileSync(
   new URL("../src/product/knowledge/answers.fixture", import.meta.url),
   "utf8",
 )
@@ -101,6 +101,7 @@ const whole = {
   "metawork.knowledge.listSpaces": spaces,
   "metawork.knowledge.readMeasures": measures,
   "metawork.knowledge.listFiles": files,
+  "metawork.knowledge.readFile": text,
   "metawork.knowledge.start": { outcome: "started" },
 };
 
@@ -159,10 +160,67 @@ test("The page shows the Host's spaces, their figures and the opened space's fil
   );
   assert.ok(screen.getByText("First"));
   assert.equal(screen.getAllByText("2.0 KB").length, 1);
-  assert.deepEqual(asked.at(-1), [
-    "listFiles",
-    { generation: "1", requestId: "3", spaceId: spaces.spaces[0].id },
-  ]);
+  assert.deepEqual(
+    asked.find(([name]) => name === "listFiles"),
+    [
+      "listFiles",
+      { generation: "1", requestId: "3", spaceId: spaces.spaces[0].id },
+    ],
+  );
+});
+
+test("The file looked at shows what the Host read of it, and nothing another person put in it is loaded", async () => {
+  const answers = { ...whole };
+  const { asked } = page(answers);
+  fireEvent.click(await screen.findByRole("button", { name: "Open Research" }));
+  const look = async (name) =>
+    fireEvent.click(
+      await screen.findByRole("button", { name: `View file ${name}` }),
+    );
+  await look("a/one.pdf");
+  assert.ok(await screen.findByRole("heading", { name: "One" }));
+  assert.deepEqual(asked.at(-1)[1], {
+    generation: "1",
+    requestId: "4",
+    spaceId: spaces.spaces[0].id,
+    name: "a/one.pdf",
+  });
+
+  answers["metawork.knowledge.readFile"] = {
+    ...text,
+    content: {
+      ...text.content,
+      text: "![pixel](https://example.com/pixel.png) after",
+    },
+  };
+  await look("two.md");
+  await screen.findByText(/after/);
+  assert.equal(document.querySelector(".knowledge-reading-body img"), null);
+
+  answers["metawork.knowledge.readFile"] = picture;
+  await look("three.bin");
+  const image = await screen.findByRole("img", { name: "three.bin" });
+  assert.match(image.src, /^data:image\/gif;base64,R0lGODlh$/);
+
+  // What cannot be shown leaves the design's own words.
+  answers["metawork.knowledge.readFile"] = { ...picture, content: null };
+  await look("a/one.pdf");
+  assert.ok(await screen.findByText("No readable content available"));
+});
+
+test("Wiki and the graph stay closed while nothing supplies them, for the keyboard too", async () => {
+  page(whole);
+  fireEvent.click(await screen.findByRole("button", { name: "Open Research" }));
+  const tab = (name) => screen.getByRole("tab", { name });
+  await screen.findByRole("tab", { name: "Files" });
+  assert.ok(tab("Wiki").disabled && tab("Graph").disabled);
+  fireEvent.keyDown(tab("Files"), { key: "ArrowRight" });
+  const last = screen
+    .getAllByRole("tab")
+    .find((item) => item.getAttribute("aria-selected") === "true");
+  assert.equal(last.id, "knowledge-tab-sharing");
+  fireEvent.keyDown(last, { key: "ArrowLeft" });
+  assert.equal(tab("Files").getAttribute("aria-selected"), "true");
 });
 
 test("Figures the service does not give leave the list and the files alone", async () => {

@@ -44,6 +44,8 @@ export type KnowledgeSpace = {
    */
   counts?: { files: number; pages?: number; bytes?: number };
   state?: "empty" | "pending" | "organizing" | "ready" | "unavailable";
+  /** Tabs whose contents the caller cannot supply yet. */
+  unsupplied?: readonly ("wiki" | "graph")[];
   /** Files the space has beyond `files`. */
   omittedFiles?: number;
 };

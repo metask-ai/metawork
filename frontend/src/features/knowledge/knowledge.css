@@ -290,6 +290,10 @@
   font-size: 13px;
   cursor: pointer;
 }
+.knowledge-reader-tabs > button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
 .knowledge-reader-tabs > button[aria-selected="true"] {
   border-bottom-color: var(--metask-primary);
   color: var(--ui-content-primary);
@@ -1064,6 +1068,11 @@
   padding: 20px 22px;
   overflow: auto;
   min-height: 0;
+}
+.knowledge-reading-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
 }
 .knowledge-reading-body p {
   font-size: 13px;

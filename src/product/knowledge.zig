@@ -17,6 +17,16 @@ pub const Request = union(enum) {
     /// The figures of the spaces last listed.
     measures,
     files: service.Id,
+    /// What can be read of one file.
+    file: service.FileRef,
+
+    /// The same request with nothing borrowed.
+    pub fn clone(self: Request, arena: Allocator) Allocator.Error!Request {
+        return switch (self) {
+            .file => |ref| .{ .file = .{ .space = ref.space, .path = try arena.dupe(u8, ref.path) } },
+            .spaces, .measures, .files => self,
+        };
+    }
 };
 
 /// Who asks: what Account and the settings say at that moment.
@@ -125,6 +135,7 @@ pub const Runtime = struct {
         switch (request) {
             .spaces => |read| return .{ .work = .{ .spaces = .{ .fresh = read.fresh } } },
             .files => |id| return .{ .work = .{ .files = id } },
+            .file => |ref| return .{ .work = .{ .file = ref } },
             .measures => {
                 follow(context, account);
                 const listed = self.listed orelse return .{ .refused = .superseded };
@@ -151,6 +162,7 @@ pub const Runtime = struct {
             },
             .measures => |measures| self.writeMeasures(writer, request_id, account, measures) catch return error.OutOfMemory,
             .files => |files| writeFiles(writer, request_id, files) catch return error.OutOfMemory,
+            .file => |content| writeContent(writer, request_id, content) catch return error.OutOfMemory,
         }
     }
 
@@ -225,8 +237,8 @@ fn trimmed(name: []const u8) []const u8 {
     return std.mem.trim(u8, name, " \t\r\n");
 }
 
-/// `{"requestId":…,"state":"ready",<field>:[` of an answer.
-fn begin(writer: *std.Io.Writer, request_id: u64, field: []const u8) std.Io.Writer.Error!std.json.Stringify {
+/// `{"requestId":…,"state":"ready",<field>:` of an answer.
+fn open(writer: *std.Io.Writer, request_id: u64, field: []const u8) std.Io.Writer.Error!std.json.Stringify {
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     try json.objectField("requestId");
@@ -234,6 +246,11 @@ fn begin(writer: *std.Io.Writer, request_id: u64, field: []const u8) std.Io.Writ
     try json.objectField("state");
     try json.write("ready");
     try json.objectField(field);
+    return json;
+}
+
+fn begin(writer: *std.Io.Writer, request_id: u64, field: []const u8) std.Io.Writer.Error!std.json.Stringify {
+    var json = try open(writer, request_id, field);
     try json.beginArray();
     return json;
 }
@@ -272,6 +289,29 @@ fn writeFiles(writer: *std.Io.Writer, request_id: u64, files: []const service.Fi
     try json.endObject();
 }
 
+fn writeContent(writer: *std.Io.Writer, request_id: u64, content: service.Content) std.Io.Writer.Error!void {
+    var json = try open(writer, request_id, "content");
+    switch (content) {
+        .none => try json.write(null),
+        .text => |text| try json.write(.{ .kind = "text", .text = text.body, .markdown = text.markdown, .truncated = text.truncated }),
+        .image => |image| {
+            try json.beginObject();
+            try json.objectField("kind");
+            try json.write("image");
+            try json.objectField("mediaType");
+            try json.write(image.media_type);
+            try json.objectField("dataBase64");
+            try json.beginWriteRaw();
+            try writer.writeByte('"');
+            try std.base64.standard.Encoder.encodeWriter(writer, image.bytes);
+            try writer.writeByte('"');
+            json.endWriteRaw();
+            try json.endObject();
+        },
+    }
+    try json.endObject();
+}
+
 const Harness = struct {
     runtime: Runtime = .init(std.testing.allocator, null),
     records: log.testing.Records = .{},
@@ -306,6 +346,15 @@ const whole_service: []const service.testing.Answer = &.{
     .{ .path = "/kb-access/knowledge-bases", .body = service.testing.shared_body },
     .{ .path = "/me/knowledge-bases", .body = service.testing.spaces_body },
     .{ .path = service.testing.own_id, .body = service.testing.files_body },
+    .{ .path = "/read-session", .body = service.testing.ticket_body },
+    .{ .path = "file-view?path=a/one.pdf", .body =
+    \\{"success":true,"data":{"path":"a/one.pdf","kind":"pdf","exists":true,"md_path":"made.md"}}
+    },
+    .{ .path = "scope-file?path=made.md", .body = "# One\n\"quoted\"" },
+    .{ .path = "file-view?path=p.png", .body =
+    \\{"success":true,"data":{"path":"p.png","kind":"image","exists":true}}
+    },
+    .{ .path = "scope-file?w=1200&path=p.png", .body = "GIF89a" },
 };
 
 test "knowledge: the answers the Renderer decodes, from the service's own" {
@@ -317,8 +366,13 @@ test "knowledge: the answers the Renderer decodes, from the service's own" {
     try std.testing.expectEqualStrings(lines.next().?, try harness.ask(&script, 1, .{ .spaces = .{ .fresh = false } }));
     try std.testing.expectEqualStrings(lines.next().?, try harness.ask(&script, 2, .measures));
     try std.testing.expectEqualStrings(lines.next().?, try harness.ask(&script, 3, .{ .files = service.parseId(service.testing.own_id).? }));
+    const space = service.parseId(service.testing.own_id).?;
+    script.count = 0;
+    try std.testing.expectEqualStrings(lines.next().?, try harness.ask(&script, 4, .{ .file = .{ .space = space, .path = "a/one.pdf" } }));
+    script.count = 0;
+    try std.testing.expectEqualStrings(lines.next().?, try harness.ask(&script, 5, .{ .file = .{ .space = space, .path = "p.png" } }));
     var refusal: std.Io.Writer.Allocating = .init(harness.arena.allocator());
-    try writeRefusal(&refusal.writer, 4, .signed_out);
+    try writeRefusal(&refusal.writer, 6, .signed_out);
     try std.testing.expectEqualStrings(lines.next().?, refusal.written());
     try std.testing.expectEqual(null, lines.next());
     try std.testing.expectEqual(0, harness.records.count);

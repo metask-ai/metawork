@@ -2,6 +2,7 @@ import { useCallback, useRef, useState } from "react";
 
 import type { AccountView } from "../../contracts/contracts.ts";
 import type {
+  FileContent,
   KnowledgeRefusal,
   ListedFile,
   ListedSpace,
@@ -46,6 +47,14 @@ export type Knowledge = {
   /** Reads the list, and what follows from it, again from the service. */
   reload(): void;
   reloadFiles(): void;
+  /** The file looked at, once `inspect` named it. */
+  inspected: {
+    name: string;
+    status: KnowledgeStatus;
+    content: FileContent | null;
+  } | null;
+  inspect(name: string | null): void;
+  reloadFile(): void;
   start(): void;
   starting: boolean;
   startFailed: boolean;
@@ -53,8 +62,8 @@ export type Knowledge = {
 
 /**
  * One account's knowledge spaces while the page is open: the list, then its
- * figures and the opened space's files, each read apart so that one that
- * fails takes nothing else with it. The caller mounts it anew for another
+ * figures, the opened space's files and the file looked at, each read apart
+ * so that one that fails takes nothing else with it. The caller mounts it anew for another
  * account. Nothing is asked without an account; whether this one has started
  * is the Host's to say.
  */
@@ -91,6 +100,15 @@ export function useKnowledge(
     read: ({ generation }) =>
       client.knowledge.listFiles(generation, readable ?? ""),
   });
+  const [fileName, setFileName] = useState<string | null>(null);
+  const file = useHostRead({
+    key:
+      readable && fileName !== null
+        ? JSON.stringify([readable, fileName])
+        : null,
+    read: ({ generation }) =>
+      client.knowledge.readFile(generation, readable ?? "", fileName ?? ""),
+  });
   const command = useHostCommand<unknown>({
     exclusive: true,
     fence: "securityEpoch",
@@ -125,6 +143,16 @@ export function useKnowledge(
     open: setOpenId,
     reload,
     reloadFiles: files.retry,
+    inspected:
+      readable && fileName !== null
+        ? {
+            name: fileName,
+            status: readStatus(file),
+            content: file.data?.state === "ready" ? file.data.content : null,
+          }
+        : null,
+    inspect: setFileName,
+    reloadFile: file.retry,
     start: () => {
       setStartFailed(false);
       void command

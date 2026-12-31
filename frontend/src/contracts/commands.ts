@@ -28,6 +28,7 @@ export const commands = {
   knowledgeListSpaces: "metawork.knowledge.listSpaces",
   knowledgeReadMeasures: "metawork.knowledge.readMeasures",
   knowledgeListFiles: "metawork.knowledge.listFiles",
+  knowledgeReadFile: "metawork.knowledge.readFile",
   reportRendererError: "metawork.renderer.reportError",
   feedbackSubmit: "metawork.feedback.submit",
   feedbackDescribe: "metawork.feedback.describe",

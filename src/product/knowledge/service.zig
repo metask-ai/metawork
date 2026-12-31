@@ -21,6 +21,11 @@ pub const origin = "https://mind.metask-ai.com";
 pub const Limits = struct {
     pub const token_bytes = 16 * 1024;
     pub const address_bytes = 512;
+    pub const path_bytes = 3 * 1024;
+    /// The start of a file's text that is shown.
+    pub const text_bytes = 256 * 1024;
+    /// A picture, as the service reduces it, within one Bridge answer.
+    pub const image_bytes = 640 * 1024;
     pub const session_answer_bytes = 32 * 1024;
     pub const spaces_answer_bytes = 4 * 1024 * 1024;
     pub const files_answer_bytes = 8 * 1024 * 1024;
@@ -73,6 +78,22 @@ pub const Measure = struct {
     bytes: u64,
 };
 
+/// What can be read of one file here.
+pub const Content = union(enum) {
+    /// Nothing the service has made of it can be shown.
+    none,
+    text: struct {
+        body: []const u8,
+        /// The file's own Markdown or what the service converted it to; other
+        /// text is shown as it is.
+        markdown: bool,
+        truncated: bool,
+    },
+    image: struct { media_type: []const u8, bytes: []const u8 },
+};
+
+pub const FileRef = struct { space: Id, path: []const u8 };
+
 /// Which figures are worth asking for.
 pub const Wanted = struct { own: bool, shared: bool };
 
@@ -81,12 +102,13 @@ pub const Work = union(enum) {
     spaces: struct { fresh: bool },
     measures: Wanted,
     files: Id,
+    file: FileRef,
 
     /// The request it begins with.
     pub fn first(self: Work) Step {
         return switch (self) {
             .spaces => .spaces,
-            .measures => .session,
+            .measures, .file => .session,
             .files => .files,
         };
     }
@@ -96,22 +118,40 @@ pub const Result = union(enum) {
     spaces: []Space,
     measures: []Measure,
     files: []File,
+    file: Content,
     failed: Error,
 };
 
 pub const TransportError = error{ Network, Timeout, Cancelled, InvalidResponse };
 pub const Error = TransportError || Allocator.Error || error{ Unauthorized, Refused, NotFound, RateLimited, Unavailable };
 
+/// What a request is let in by.
+pub const Credential = union(enum) {
+    /// The token or the session, without the scheme's name.
+    bearer: []const u8,
+    /// A ticket that reads one space.
+    ticket: []const u8,
+};
+
 pub const Request = struct {
     method: enum { get, post } = .get,
     url: []const u8,
-    /// The token or the session, without the scheme's name.
-    bearer: []const u8,
+    credential: Credential,
     /// Whose request it is, so that accounts never share a connection.
     account: []const u8,
+    /// Names the service's own page as where it comes from: the address in
+    /// the answer is then one a page may use.
+    as_page: bool = false,
+    /// Ends the read where the output is full instead of failing.
+    prefix: bool = false,
 };
 
-pub const Response = struct { status: u16, body: []const u8 };
+pub const Response = struct {
+    status: u16,
+    body: []const u8,
+    /// False for a prefix.
+    whole: bool = true,
+};
 
 /// One HTTPS request, which follows no redirect. The body is in `output`.
 pub const Transport = struct {
@@ -126,7 +166,7 @@ pub const Control = struct {
 };
 
 /// The request a failure came from.
-pub const Step = enum { spaces, files, session, own_measures, shared_measures };
+pub const Step = enum { spaces, files, session, own_measures, shared_measures, ticket, file_view, file_content };
 
 /// One request that failed, for the log.
 pub const Fault = struct {
@@ -156,6 +196,7 @@ pub const Worker = struct {
             .spaces => |read| .{ .spaces = self.spaces(read.fresh) catch |err| return .{ .failed = err } },
             .measures => |wanted| .{ .measures = self.measures(wanted) catch |err| return .{ .failed = err } },
             .files => |id| .{ .files = self.files(id) catch |err| return .{ .failed = err } },
+            .file => |ref| .{ .file = self.readFile(ref) catch |err| return .{ .failed = err } },
         };
     }
 
@@ -163,7 +204,7 @@ pub const Worker = struct {
     pub fn tokenRefused(self: *const Worker) bool {
         for (self.faults[0..self.fault_count]) |value| switch (value.step) {
             .spaces, .files, .session => if (value.err == error.Unauthorized) return true,
-            .own_measures, .shared_measures => {},
+            else => {},
         };
         return false;
     }
@@ -180,8 +221,7 @@ pub const Worker = struct {
             kind: ?[]const u8 = null,
             file_count: ?u64 = null,
         } }, .spaces, .{
-            .url = origin ++ "/api/v2/me/knowledge-bases",
-            .query = if (fresh) "?fresh=1" else "",
+            .url = if (fresh) origin ++ "/api/v2/me/knowledge-bases?fresh=1" else origin ++ "/api/v2/me/knowledge-bases",
         });
         const result = try self.arena.alloc(Space, answer.knowledge_bases.len);
         for (answer.knowledge_bases, result) |entry, *space| space.* = .{
@@ -211,8 +251,7 @@ pub const Worker = struct {
             state: ?[]const u8 = null,
             summary: ?[]const u8 = null,
         } }, .files, .{
-            .url = origin ++ "/api/v2/me/knowledge-bases/",
-            .query = &id,
+            .url = try self.print(origin ++ "/api/v2/me/knowledge-bases/{s}", .{&id}),
             .max_bytes = Limits.files_answer_bytes,
         });
         const result = try self.arena.alloc(File, answer.files.len);
@@ -231,6 +270,40 @@ pub const Worker = struct {
         return result;
     }
 
+    /// The user's own spaces and shared ones alike are read with a ticket for
+    /// that one space.
+    fn readFile(self: *Worker, ref: FileRef) Error!Content {
+        var session = try self.openSession();
+        defer session.close();
+        var ticket = try self.openTicket(&session, ref.space);
+        defer ticket.close();
+        const read = try self.print("{s}/api/kb-read/{s}/", .{ ticket.web orelse return self.fault(.ticket, error.InvalidResponse), &ref.space });
+        const view = try self.ask(struct {
+            path: []const u8,
+            kind: []const u8,
+            exists: bool = false,
+            md_path: ?[]const u8 = null,
+        }, .file_view, .{ .url = try self.print("{s}file-view?path={f}", .{ read, Escaped{ .text = ref.path } }), .credential = .{ .ticket = ticket.token } });
+        if (view.exists and eql(view.kind, "image")) {
+            const picture = try self.fetch(.file_content, .{
+                .url = try self.print("{s}scope-file?w=1200&path={f}", .{ read, Escaped{ .text = view.path } }),
+                .credential = .{ .ticket = ticket.token },
+                .prefix = true,
+            }, try self.arena.alloc(u8, Limits.image_bytes));
+            if (!picture.whole) return .none;
+            return .{ .image = .{ .media_type = imageType(picture.body) orelse return .none, .bytes = picture.body } };
+        }
+        const own_text = view.exists and (eql(view.kind, "markdown") or eql(view.kind, "text"));
+        const source = if (own_text) view.path else view.md_path orelse return .none;
+        const text = try self.fetch(.file_content, .{
+            .url = try self.print("{s}scope-file?path={f}", .{ read, Escaped{ .text = source } }),
+            .credential = .{ .ticket = ticket.token },
+            .prefix = true,
+        }, try self.arena.alloc(u8, Limits.text_bytes));
+        const body = wholeCharacters(text) orelse return .none;
+        return .{ .text = .{ .body = body, .markdown = !own_text or eql(view.kind, "markdown"), .truncated = !text.whole } };
+    }
+
     /// Fails only when neither figure could be read.
     fn measures(self: *Worker, wanted: Wanted) Error![]Measure {
         var session = try self.openSession();
@@ -247,14 +320,14 @@ pub const Worker = struct {
         return result.items;
     }
 
-    fn ownMeasures(self: *Worker, session: *const Session, result: *std.ArrayList(Measure)) Error!void {
+    fn ownMeasures(self: *Worker, session: *const Access, result: *std.ArrayList(Measure)) Error!void {
         const base = session.web orelse return self.fault(.own_measures, error.InvalidResponse);
         const answer = try self.ask(struct { scopes: []const struct {
             name: ?[]const u8 = null,
             owner_user_uuid: ?[]const u8 = null,
             doc_count: ?u64 = null,
             content_bytes: ?u64 = null,
-        } }, .own_measures, .{ .url = base, .query = "/api/scopes", .bearer = session.token });
+        } }, .own_measures, .{ .url = try self.print("{s}/api/scopes", .{base}), .credential = .{ .bearer = session.token } });
         for (answer.scopes) |entry| {
             // Only what is the user's own; the answer may hold more.
             if (entry.owner_user_uuid) |owner| if (!eql(owner, session.user)) continue;
@@ -266,12 +339,12 @@ pub const Worker = struct {
         }
     }
 
-    fn sharedMeasures(self: *Worker, session: *const Session, result: *std.ArrayList(Measure)) Error!void {
+    fn sharedMeasures(self: *Worker, session: *const Access, result: *std.ArrayList(Measure)) Error!void {
         const answer = try self.ask(struct { knowledge_bases: []const struct {
             kb: ?[]const u8 = null,
             doc_count: ?u64 = null,
             content_bytes: ?u64 = null,
-        } }, .shared_measures, .{ .url = origin ++ "/api/kb-access/knowledge-bases", .bearer = session.token });
+        } }, .shared_measures, .{ .url = origin ++ "/api/kb-access/knowledge-bases", .credential = .{ .bearer = session.token } });
         for (answer.knowledge_bases) |entry| try result.append(self.arena, .{
             .of = .{ .shared = parseId(entry.kb orelse continue) orelse continue },
             .pages = entry.doc_count orelse continue,
@@ -279,63 +352,95 @@ pub const Worker = struct {
         });
     }
 
-    const Session = struct {
+    /// What the token is exchanged for: the session, or a ticket.
+    const Access = struct {
         allocator: Allocator,
         token: []u8,
-        user: []const u8,
-        /// Where the user's own spaces are; null when the service named no
-        /// HTTPS address for it.
+        user: []const u8 = "",
+        /// Where it is for; null when the service named no HTTPS address.
         web: ?[]const u8,
 
-        fn close(self: *Session) void {
+        fn close(self: *Access) void {
             std.crypto.secureZero(u8, self.token);
             self.allocator.free(self.token);
             self.* = undefined;
         }
     };
 
-    fn openSession(self: *Worker) Error!Session {
-        // Read outside the arena, which nobody zeroes.
-        var secret: std.heap.ArenaAllocator = .init(self.allocator);
-        defer secret.deinit();
-        const answer = try self.askInto(secret.allocator(), struct {
+    fn openSession(self: *Worker) Error!Access {
+        return self.exchange(struct {
             token: []const u8,
             user_uuid: []const u8,
             node_proxy_url: ?[]const u8 = null,
-        }, .session, .{ .method = .post, .url = origin ++ "/api/v2/me/session" });
+        }, "node_proxy_url", .session, .{ .method = .post, .url = origin ++ "/api/v2/me/session" });
+    }
+
+    fn openTicket(self: *Worker, session: *const Access, space: Id) Error!Access {
+        return self.exchange(struct {
+            token: []const u8,
+            node_base_url: ?[]const u8 = null,
+        }, "node_base_url", .ticket, .{
+            .method = .post,
+            .url = try self.print(origin ++ "/api/kb-access/knowledge-bases/{s}/read-session", .{&space}),
+            .credential = .{ .bearer = session.token },
+            .as_page = true,
+        });
+    }
+
+    fn exchange(self: *Worker, comptime Data: type, comptime address: []const u8, step: Step, request: Ask) Error!Access {
+        // Read outside the arena, which nobody zeroes.
+        var secret: std.heap.ArenaAllocator = .init(self.allocator);
+        defer secret.deinit();
+        const answer = try self.askInto(secret.allocator(), Data, step, request);
         defer std.crypto.secureZero(u8, @constCast(answer.token));
-        if (answer.token.len == 0 or answer.token.len > Limits.token_bytes) return self.fault(.session, error.InvalidResponse);
-        const user = try self.arena.dupe(u8, answer.user_uuid);
-        const web = if (webAddress(answer.node_proxy_url orelse "")) |address| try self.arena.dupe(u8, address) else null;
+        if (answer.token.len == 0 or answer.token.len > Limits.token_bytes) return self.fault(step, error.InvalidResponse);
+        const user = if (@hasField(Data, "user_uuid")) try self.arena.dupe(u8, answer.user_uuid) else "";
+        const web = if (webAddress(@field(answer, address) orelse "")) |text| try self.arena.dupe(u8, text) else null;
         return .{ .allocator = self.allocator, .token = try self.allocator.dupe(u8, answer.token), .user = user, .web = web };
     }
 
     const Ask = struct {
         method: @FieldType(Request, "method") = .get,
         url: []const u8,
-        /// What follows `url` in the address.
-        query: []const u8 = "",
-        /// The session; without one, the Metask token.
-        bearer: ?[]const u8 = null,
+        /// Without one, the Metask token.
+        credential: ?Credential = null,
+        as_page: bool = false,
+        prefix: bool = false,
         max_bytes: usize = Limits.spaces_answer_bytes,
     };
+
+    fn print(self: *Worker, comptime format: []const u8, args: anytype) Allocator.Error![]const u8 {
+        return std.fmt.allocPrint(self.arena, format, args);
+    }
 
     fn ask(self: *Worker, comptime Data: type, step: Step, request: Ask) Error!Data {
         return self.askInto(self.arena, Data, step, request);
     }
 
     fn askInto(self: *Worker, into: Allocator, comptime Data: type, step: Step, request: Ask) Error!Data {
-        var address: [2 * Limits.address_bytes]u8 = undefined;
-        const url = std.fmt.bufPrint(&address, "{s}{s}", .{ request.url, request.query }) catch unreachable;
-        const output = try self.allocator.alloc(u8, if (step == .session) Limits.session_answer_bytes else request.max_bytes);
+        const secret = step == .session or step == .ticket;
+        const output = try self.allocator.alloc(u8, if (secret) Limits.session_answer_bytes else request.max_bytes);
         defer self.allocator.free(output);
-        defer if (step == .session) std.crypto.secureZero(u8, output);
+        defer if (secret) std.crypto.secureZero(u8, output);
+        const response = try self.fetch(step, request, output);
+        const envelope = std.json.parseFromSliceLeaky(struct { success: bool, data: Data }, into, response.body, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        }) catch |err| return self.fault(step, if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidResponse);
+        if (!envelope.success) return self.fault(step, error.InvalidResponse);
+        return envelope.data;
+    }
+
+    /// One request, down to its status.
+    fn fetch(self: *Worker, step: Step, request: Ask, output: []u8) Error!Response {
         var http_request: ?u64 = null;
         const response = self.transport.perform_fn(self.transport.context, .{
             .method = request.method,
-            .url = url,
-            .bearer = request.bearer orelse self.token,
+            .url = request.url,
+            .credential = request.credential orelse .{ .bearer = self.token },
             .account = self.account,
+            .as_page = request.as_page,
+            .prefix = request.prefix,
         }, self.control, output, &http_request) catch |err|
             return self.note(.{ .step = step, .err = err, .http_request = http_request });
         const refusal: ?Error = switch (response.status) {
@@ -347,17 +452,7 @@ pub const Worker = struct {
             else => error.Unavailable,
         };
         if (refusal) |err| return self.note(.{ .step = step, .err = err, .http_status = response.status, .http_request = http_request });
-        const envelope = std.json.parseFromSliceLeaky(struct { success: bool, data: Data }, into, response.body, .{
-            .ignore_unknown_fields = true,
-            .allocate = .alloc_always,
-        }) catch |err| return self.note(.{
-            .step = step,
-            .err = if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidResponse,
-            .http_status = response.status,
-            .http_request = http_request,
-        });
-        if (!envelope.success) return self.note(.{ .step = step, .err = error.InvalidResponse, .http_status = response.status, .http_request = http_request });
-        return envelope.data;
+        return response;
     }
 
     fn fault(self: *Worker, step: Step, err: Error) Error {
@@ -382,6 +477,40 @@ fn webAddress(text: []const u8) ?[]const u8 {
     return address;
 }
 
+/// `text` in a query, percent-encoded.
+const Escaped = struct {
+    text: []const u8,
+
+    pub fn format(self: Escaped, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try std.Uri.Component.percentEncode(writer, self.text, struct {
+            fn plain(byte: u8) bool {
+                return std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "-._~/", byte) != null;
+            }
+        }.plain);
+    }
+};
+
+/// A picture the interface can draw, by its first bytes.
+fn imageType(bytes: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return "image/png";
+    if (std.mem.startsWith(u8, bytes, "\xff\xd8\xff")) return "image/jpeg";
+    if (std.mem.startsWith(u8, bytes, "GIF8")) return "image/gif";
+    if (bytes.len >= 12 and eql(bytes[0..4], "RIFF") and eql(bytes[8..12], "WEBP")) return "image/webp";
+    return null;
+}
+
+/// The text without the character a prefix ended in; null for anything but
+/// UTF-8.
+fn wholeCharacters(response: Response) ?[]const u8 {
+    var text = response.body;
+    for (0..4) |_| {
+        if (std.unicode.utf8ValidateSlice(text)) return text;
+        if (response.whole or text.len == 0) break;
+        text = text[0 .. text.len - 1];
+    }
+    return null;
+}
+
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -392,11 +521,12 @@ pub const testing = struct {
 
     pub const Service = struct {
         answers: []const Answer,
-        asked: [8]struct { url: [256]u8, len: usize, session: bool } = undefined,
+        asked: [8]struct { url: [256]u8, len: usize, by: enum { token, session, ticket } } = undefined,
         count: usize = 0,
 
         pub const token = "metask-token";
         pub const session = "web-session";
+        pub const ticket = "read-ticket";
 
         pub fn transport(self: *Service) Transport {
             return .{ .context = self, .perform_fn = perform };
@@ -413,12 +543,20 @@ pub const testing = struct {
             http_request.* = self.count;
             slot.len = request.url.len;
             @memcpy(slot.url[0..request.url.len], request.url);
-            slot.session = std.mem.eql(u8, request.bearer, session);
-            if (!slot.session) std.debug.assert(std.mem.eql(u8, request.bearer, token));
+            slot.by = switch (request.credential) {
+                .bearer => |value| if (std.mem.eql(u8, value, session)) .session else .token,
+                .ticket => .ticket,
+            };
+            switch (request.credential) {
+                .bearer => |value| std.debug.assert(slot.by == .session or std.mem.eql(u8, value, token)),
+                .ticket => |value| std.debug.assert(std.mem.eql(u8, value, ticket)),
+            }
             for (self.answers) |answer| if (std.mem.endsWith(u8, request.url, answer.path)) {
                 if (answer.err) |err| return err;
-                @memcpy(output[0..answer.body.len], answer.body);
-                return .{ .status = answer.status, .body = output[0..answer.body.len] };
+                const len = @min(output.len, answer.body.len);
+                if (len < answer.body.len and !request.prefix) return error.InvalidResponse;
+                @memcpy(output[0..len], answer.body[0..len]);
+                return .{ .status = answer.status, .body = output[0..len], .whole = len == answer.body.len };
             };
             return error.Network;
         }
@@ -454,6 +592,9 @@ pub const testing = struct {
     pub const files_body =
         \\{"success":true,"data":{"files":[{"path":"a/one.pdf","name":"one.pdf","size":2048,"state":"done","summary":"First"},
         \\{"path":null,"name":"two.md","size":null,"state":"pre"},{"path":"three.bin","name":"three.bin","size":1,"state":"no"}]}}
+    ;
+    pub const ticket_body =
+        \\{"success":true,"data":{"token":"read-ticket","node_base_url":"https://web.example/other","expires_in":60}}
     ;
 
     pub fn worker(service: *Service, arena: Allocator, cancellation: *const std.Io.Event) Worker {
@@ -511,7 +652,7 @@ test "knowledge service: the figures use the session, only over HTTPS, and one h
     try std.testing.expectEqual(2048, measures[0].bytes);
     try std.testing.expectEqual(4, measures[1].pages);
     try std.testing.expectEqualStrings("https://web.example/base/api/scopes", both.service.url(1));
-    try std.testing.expect(!both.service.asked[0].session and both.service.asked[1].session and both.service.asked[2].session);
+    try std.testing.expect(both.service.asked[0].by == .token and both.service.asked[1].by == .session and both.service.asked[2].by == .session);
 
     // An address without HTTPS is not asked, and costs only its own half.
     var plain: TestRun = .{ .service = .{ .answers = &.{
@@ -530,4 +671,49 @@ test "knowledge service: the figures use the session, only over HTTPS, and one h
     try std.testing.expectEqual(error.Unauthorized, refused.perform(wanted).failed);
     try std.testing.expectEqual(401, refused.worker.faults[0].http_status.?);
     try std.testing.expect(refused.worker.tokenRefused() and !plain.worker.tokenRefused());
+}
+
+test "knowledge service: a file is read with a ticket, as its own text, its converted text or a picture" {
+    const read = "https://web.example/other/api/kb-read/" ++ testing.shared_id ++ "/";
+    const path = "a/报告 1.pdf";
+    const escaped = "a/%E6%8A%A5%E5%91%8A%201.pdf";
+    const cases = [_]struct { view: []const u8, source: []const u8, body: []const u8, expected: Content }{
+        .{
+            .view = "{\"path\":\"a/报告 1.pdf\",\"kind\":\"pdf\",\"exists\":true,\"md_path\":\"made/x.md\"}",
+            .source = "scope-file?path=made/x.md",
+            .body = "# Title",
+            .expected = .{ .text = .{ .body = "# Title", .markdown = true, .truncated = false } },
+        },
+        .{
+            .view = "{\"path\":\"run.py\",\"kind\":\"text\",\"exists\":true,\"md_path\":\"made/x.md\"}",
+            .source = "scope-file?path=run.py",
+            // The last character is cut in two.
+            .body = "a" ** (Limits.text_bytes - 1) ++ "报",
+            .expected = .{ .text = .{ .body = "a" ** (Limits.text_bytes - 1), .markdown = false, .truncated = true } },
+        },
+        .{
+            .view = "{\"path\":\"p.png\",\"kind\":\"image\",\"exists\":true}",
+            .source = "scope-file?w=1200&path=p.png",
+            .body = "RIFF\x04\x00\x00\x00WEBP",
+            .expected = .{ .image = .{ .media_type = "image/webp", .bytes = "RIFF\x04\x00\x00\x00WEBP" } },
+        },
+        // Not converted yet, and a text of another encoding.
+        .{ .view = "{\"path\":\"a.docx\",\"kind\":\"office\",\"exists\":true,\"md_path\":null}", .source = "", .body = "", .expected = .none },
+        .{ .view = "{\"path\":\"a.txt\",\"kind\":\"text\",\"exists\":true}", .source = "scope-file?path=a.txt", .body = "\xc4\xe3\xba\xc3\xc4\xe3", .expected = .none },
+    };
+    for (cases) |case| {
+        const view = try std.fmt.allocPrint(std.testing.allocator, "{{\"success\":true,\"data\":{s}}}", .{case.view});
+        defer std.testing.allocator.free(view);
+        var run: TestRun = .{ .service = .{ .answers = &.{
+            .{ .path = "/me/session", .body = testing.session_body },
+            .{ .path = "/read-session", .body = testing.ticket_body },
+            .{ .path = "file-view?path=" ++ escaped, .body = view },
+            .{ .path = case.source, .body = case.body },
+        } } };
+        defer run.arena.deinit();
+        const content = run.perform(.{ .file = .{ .space = parseId(testing.shared_id).?, .path = path } }).file;
+        try std.testing.expectEqualDeep(case.expected, content);
+        try std.testing.expectEqualStrings(read ++ "file-view?path=" ++ escaped, run.service.url(2));
+        try std.testing.expect(run.service.asked[1].by == .session and run.service.asked[2].by == .ticket);
+    }
 }

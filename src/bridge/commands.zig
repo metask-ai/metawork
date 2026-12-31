@@ -32,6 +32,7 @@ pub const knowledge_start = "metawork.knowledge.start";
 pub const knowledge_list_spaces = "metawork.knowledge.listSpaces";
 pub const knowledge_read_measures = "metawork.knowledge.readMeasures";
 pub const knowledge_list_files = "metawork.knowledge.listFiles";
+pub const knowledge_read_file = "metawork.knowledge.readFile";
 pub const report_renderer_error = "metawork.renderer.reportError";
 pub const feedback_submit = "metawork.feedback.submit";
 pub const feedback_describe = "metawork.feedback.describe";
@@ -230,6 +231,7 @@ pub const product = [_][]const u8{
     knowledge_list_spaces,
     knowledge_read_measures,
     knowledge_list_files,
+    knowledge_read_file,
     choose_workspace,
     add_project,
     open_workspace,

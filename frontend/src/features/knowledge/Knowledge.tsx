@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
 
+import { Markdown } from "../../components/ai/Markdown.tsx";
 import type { AccountView } from "../../contracts/contracts.ts";
+import type { FileContent } from "../../contracts/knowledge.ts";
 import { useI18n } from "../../i18n/context.ts";
 import { formatFileSize } from "../../i18n/formatters.ts";
 import { useKnowledge, type KnowledgeStatus } from "./hooks.ts";
@@ -36,6 +38,47 @@ function KnowledgeNotice({
   );
 }
 
+/** Text the service did not write as Markdown, kept as it is. */
+function verbatim(text: string) {
+  const longest = Math.max(
+    2,
+    ...(text.match(/`+/gu) ?? []).map((run) => run.length),
+  );
+  const fence = "`".repeat(longest + 1);
+  return `${fence}\n${text}\n${fence}`;
+}
+
+function KnowledgeContent({
+  content,
+  name,
+}: {
+  content: FileContent;
+  name: string;
+}) {
+  const { t } = useI18n();
+  if (content.kind === "image")
+    return (
+      <img
+        className="knowledge-reading-image"
+        src={`data:${content.mediaType};base64,${content.dataBase64}`}
+        alt={name}
+      />
+    );
+  return (
+    <>
+      {content.truncated && (
+        <p className="knowledge-unavailable">
+          {t("file_preview.state.truncated")}
+        </p>
+      )}
+      {/* Nothing in it is loaded or opened: others wrote it. */}
+      <Markdown interactive={false} textResourcesOnly>
+        {content.markdown ? content.text : verbatim(content.text)}
+      </Markdown>
+    </>
+  );
+}
+
 /** The knowledge page of the signed-in account, over the Host's reads. */
 export function Knowledge({
   account,
@@ -46,7 +89,7 @@ export function Knowledge({
 }) {
   const { t, locale } = useI18n();
   const knowledge = useKnowledge(account);
-  const { opened, measures } = knowledge;
+  const { opened, inspected, measures } = knowledge;
   const spaces = knowledge.spaces.map((space): KnowledgeSpace => {
     const measure = measures.get(space.id);
     const unreadable = space.state === "unavailable";
@@ -66,6 +109,7 @@ export function Knowledge({
           : [],
       omittedFiles: opened?.id === space.id ? opened.omitted : 0,
       pages: [],
+      unsupplied: ["wiki", "graph"],
       counts: {
         files: space.files,
         pages: measure?.pages ?? (unreadable ? 0 : undefined),
@@ -124,6 +168,16 @@ export function Knowledge({
         )
       }
       onOpen={knowledge.open}
+      reading={
+        !inspected ? undefined : inspected.status === "loading" ? (
+          loading
+        ) : inspected.status !== "ready" ? (
+          retry(knowledge.reloadFile)
+        ) : inspected.content ? (
+          <KnowledgeContent content={inspected.content} name={inspected.name} />
+        ) : undefined
+      }
+      onInspect={knowledge.inspect}
       actions={{ refreshShared: knowledge.reload }}
     />
   );

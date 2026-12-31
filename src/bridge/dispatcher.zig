@@ -28,7 +28,7 @@ const notification_text = @import("notification_text.zig");
 const web_page = @import("web_page.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 42;
+const async_product_handler_count = 43;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -956,6 +956,7 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[39] = self.asyncHandler(commands.knowledge_list_spaces, KnowledgeReader(.spaces).begin, "Knowledge spaces are unavailable");
         self.registered_async_handlers[40] = self.asyncHandler(commands.knowledge_read_measures, KnowledgeReader(.measures).begin, "Knowledge spaces are unavailable");
         self.registered_async_handlers[41] = self.asyncHandler(commands.knowledge_list_files, KnowledgeReader(.files).begin, "Knowledge spaces are unavailable");
+        self.registered_async_handlers[42] = self.asyncHandler(commands.knowledge_read_file, KnowledgeReader(.file).begin, "Knowledge spaces are unavailable");
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -1735,6 +1736,7 @@ pub const Dispatcher = struct {
                     .spaces => handlers.KnowledgeSpacesList,
                     .measures => handlers.KnowledgeMeasuresRead,
                     .files => handlers.KnowledgeFilesList,
+                    .file => handlers.KnowledgeFileRead,
                 }, invocation.request.payload);
                 defer parsed.deinit();
                 try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
@@ -1744,6 +1746,11 @@ pub const Dispatcher = struct {
                     .spaces => .{ .spaces = .{ .fresh = parsed.value.fresh } },
                     .measures => .measures,
                     .files => .{ .files = knowledge.service.parseId(parsed.value.spaceId) orelse return error.InvalidBridgePayload },
+                    .file => file: {
+                        const name = parsed.value.name;
+                        if (name.len == 0 or name.len > knowledge.service.Limits.path_bytes) return error.InvalidBridgePayload;
+                        break :file .{ .file = .{ .space = knowledge.service.parseId(parsed.value.spaceId) orelse return error.InvalidBridgePayload, .path = name } };
+                    },
                 };
                 const host = self.knowledge_host orelse return error.InvalidBridgePayload;
                 if (!host.read_fn(host.context, responder, invocation.request.id, request_id, request)) return error.InvalidBridgePayload;
@@ -14018,10 +14025,13 @@ test "knowledge commands reach Application only from the connection that asks, i
     const id = "resource_package:0123456789abcdef0123456789abcdef";
     const files = (try harness.invoke(native, source, commands.knowledge_list_files, "{\"generation\":\"1\",\"requestId\":\"7\",\"spaceId\":\"" ++ id ++ "\"}")).?;
     try std.testing.expectEqualStrings(id, &files.files);
+    const file = (try harness.invoke(native, source, commands.knowledge_read_file, "{\"generation\":\"1\",\"requestId\":\"8\",\"spaceId\":\"" ++ id ++ "\",\"name\":\"a/one.pdf\"}")).?;
+    try std.testing.expectEqualStrings(id, &file.file.space);
     try std.testing.expectEqual(0, harness.refusals);
     // The id goes into an address: nothing else than one passes.
     for ([_]struct { []const u8, []const u8 }{
         .{ commands.knowledge_list_files, "{\"generation\":\"1\",\"requestId\":\"8\",\"spaceId\":\"../me/session\"}" },
+        .{ commands.knowledge_read_file, "{\"generation\":\"1\",\"requestId\":\"8\",\"spaceId\":\"" ++ id ++ "\",\"name\":\"\"}" },
         .{ commands.knowledge_list_spaces, "{\"generation\":\"2\",\"requestId\":\"8\",\"fresh\":false}" },
         .{ commands.knowledge_read_measures, "{\"generation\":\"1\",\"requestId\":\"0\"}" },
     }, 1..) |refused, count| {

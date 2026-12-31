@@ -2,6 +2,7 @@ import type { NativeSdkJson } from "@native-sdk/cli";
 
 import { commands } from "../../contracts/commands.ts";
 import {
+  decodeKnowledgeFileContent,
   decodeKnowledgeFiles,
   decodeKnowledgeMeasures,
   decodeKnowledgeSpaces,
@@ -57,6 +58,14 @@ export class KnowledgeRequests {
       commands.knowledgeListFiles,
       { generation, spaceId },
       decodeKnowledgeFiles,
+    );
+  }
+  /** What can be read of one file, by the name the list gave it. */
+  readFile(generation: string, spaceId: string, name: string) {
+    return this.#read(
+      commands.knowledgeReadFile,
+      { generation, spaceId, name },
+      decodeKnowledgeFileContent,
     );
   }
   async #read<T extends { requestId: string }>(

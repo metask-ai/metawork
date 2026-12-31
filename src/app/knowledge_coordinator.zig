@@ -133,7 +133,8 @@ pub const Coordinator = struct {
     pub fn read(self: *Coordinator, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, request: knowledge.Request) bool {
         self.assertMain();
         if (self.stopped or bridge_id.len > max_bridge_id_bytes) return false;
-        // The Renderer shows one list, one set of figures and one space.
+        // The Renderer shows one list, one set of figures, one space and one
+        // file of it.
         for (&self.jobs) |*slot| if (slot.*) |job| if (std.meta.activeTag(job.request) == std.meta.activeTag(request)) self.abandon(slot, .superseded);
         var reply: Reply = .{ .responder = responder, .bridge_id = undefined, .bridge_id_len = bridge_id.len, .request_id = request_id };
         @memcpy(reply.bridge_id[0..bridge_id.len], bridge_id);
@@ -143,21 +144,29 @@ pub const Coordinator = struct {
             reply.refuse(.unavailable);
             return true;
         };
-        const job = self.allocator.create(Job) catch {
+        slot.* = self.prepare(reply, request) catch {
             reply.refuse(.unavailable);
             return true;
         };
+        self.advance(slot);
+        return true;
+    }
+
+    fn prepare(self: *Coordinator, reply: Reply, request: knowledge.Request) std.mem.Allocator.Error!*Job {
+        const job = try self.allocator.create(Job);
+        errdefer self.allocator.destroy(job);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        errdefer arena.deinit();
+        const owned = try request.clone(arena.allocator());
         job.* = .{
             .allocator = self.allocator,
-            .request = request,
+            .request = owned,
             .reply = reply,
             .host = self.host,
             .unauthorized = self.unauthorized,
-            .arena = .init(self.allocator),
+            .arena = arena,
         };
-        slot.* = job;
-        self.advance(slot);
-        return true;
+        return job;
     }
 
     /// Every wake: what finished is answered, what waited for Account goes on,

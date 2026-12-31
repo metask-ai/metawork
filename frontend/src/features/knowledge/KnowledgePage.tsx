@@ -26,6 +26,7 @@ import { KnowledgeMaterialsDialog } from "./KnowledgeMaterialsDialog.tsx";
 import { KnowledgeGuide } from "./KnowledgeGuide.tsx";
 import { Menu } from "../../components/ui/menu.tsx";
 type Category = "mine" | "shared";
+const tabs = ["files", "wiki", "graph", "sharing"] as const;
 
 export function KnowledgePage({
   spaces,
@@ -33,6 +34,8 @@ export function KnowledgePage({
   notice,
   contents,
   onOpen,
+  reading,
+  onInspect,
 }: {
   spaces?: readonly KnowledgeSpace[];
   actions?: KnowledgeActions;
@@ -42,6 +45,10 @@ export function KnowledgePage({
   contents?: ReactNode;
   /** The user opened a space, or left it. */
   onOpen?: (id: string | null) => void;
+  /** Stands in for the contents of the file looked at. */
+  reading?: ReactNode;
+  /** The user looks at a file, or no longer does; a stable function. */
+  onInspect?: (name: string | null) => void;
 }) {
   const { t } = useI18n();
   const available = spaces !== undefined;
@@ -49,9 +56,7 @@ export function KnowledgePage({
   const canReceive = available && !!actions.receive;
   const [category, setCategory] = useState<Category>("mine");
   const [currentId, setCurrentId] = useState<string | null>(null);
-  const [tab, setTab] = useState<"files" | "wiki" | "graph" | "sharing">(
-    "files",
-  );
+  const [tab, setTab] = useState<(typeof tabs)[number]>("files");
   const [pageTitle, setPageTitle] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
@@ -84,6 +89,9 @@ export function KnowledgePage({
   }
 
   const current = spaces?.find((space) => space.id === currentId);
+  const openTabs = tabs.filter(
+    (id) => !current?.unsupplied?.some((closed) => closed === id),
+  );
   const filtered = (spaces ?? []).filter(
     (space) =>
       (category !== "mine" || !space.shared) &&
@@ -385,60 +393,54 @@ export function KnowledgePage({
                       )
                         return;
                       event.preventDefault();
-                      const tabs = [
-                        "files",
-                        "wiki",
-                        "graph",
-                        "sharing",
-                      ] as const;
+                      const count = openTabs.length;
                       const index =
                         event.key === "Home"
                           ? 0
                           : event.key === "End"
-                            ? 3
-                            : (tabs.indexOf(tab) +
-                                (event.key === "ArrowRight" ? 1 : 3)) %
-                              4;
-                      setTab(tabs[index]);
+                            ? count - 1
+                            : (openTabs.indexOf(tab) +
+                                (event.key === "ArrowRight" ? 1 : count - 1)) %
+                              count;
+                      setTab(openTabs[index]);
                       setPageTitle(null);
                       setFileJump(null);
                       document
-                        .getElementById(`knowledge-tab-${tabs[index]}`)
+                        .getElementById(`knowledge-tab-${openTabs[index]}`)
                         ?.focus();
                     }}
                   >
-                    {(["files", "wiki", "graph", "sharing"] as const).map(
-                      (id) => (
-                        <button
-                          type="button"
-                          key={id}
-                          role="tab"
-                          aria-selected={tab === id}
-                          tabIndex={tab === id ? 0 : -1}
-                          aria-controls="knowledge-reader-content"
-                          id={`knowledge-tab-${id}`}
-                          className="focus-ring"
-                          onClick={() => {
-                            setTab(id);
-                            setPageTitle(null);
-                            setFileJump(null);
-                          }}
-                        >
-                          <Icon
-                            name={
-                              id === "files"
-                                ? "skill-file"
-                                : id === "wiki"
-                                  ? "book"
-                                  : id === "graph"
-                                    ? "radar"
-                                    : "external-link"
-                            }
-                          />
-                          {t(`knowledge.${id}`)}
-                        </button>
-                      ),
-                    )}
+                    {tabs.map((id) => (
+                      <button
+                        type="button"
+                        key={id}
+                        role="tab"
+                        aria-selected={tab === id}
+                        disabled={!openTabs.includes(id)}
+                        tabIndex={tab === id ? 0 : -1}
+                        aria-controls="knowledge-reader-content"
+                        id={`knowledge-tab-${id}`}
+                        className="focus-ring"
+                        onClick={() => {
+                          setTab(id);
+                          setPageTitle(null);
+                          setFileJump(null);
+                        }}
+                      >
+                        <Icon
+                          name={
+                            id === "files"
+                              ? "skill-file"
+                              : id === "wiki"
+                                ? "book"
+                                : id === "graph"
+                                  ? "radar"
+                                  : "external-link"
+                          }
+                        />
+                        {t(`knowledge.${id}`)}
+                      </button>
+                    ))}
                   </div>
                   <div
                     role="tabpanel"
@@ -465,6 +467,8 @@ export function KnowledgePage({
                         }
                         jump={fileJump}
                         onReadWiki={readWiki}
+                        reading={reading}
+                        onInspect={onInspect}
                       />
                     ) : (
                       <KnowledgeWikiPanel

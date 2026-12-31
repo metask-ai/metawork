@@ -431,6 +431,14 @@ pub const KnowledgeFilesList = struct {
     spaceId: []const u8,
 };
 
+pub const KnowledgeFileRead = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    spaceId: []const u8,
+    /// As the list named the file.
+    name: []const u8,
+};
+
 /// Either read of the model menu.
 pub const ModelsMenuRead = struct {
     generation: []const u8,

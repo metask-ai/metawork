@@ -66,6 +66,7 @@
             .{ .name = "metawork.knowledge.listSpaces", .origins = .{"zero://app"} },
             .{ .name = "metawork.knowledge.readMeasures", .origins = .{"zero://app"} },
             .{ .name = "metawork.knowledge.listFiles", .origins = .{"zero://app"} },
+            .{ .name = "metawork.knowledge.readFile", .origins = .{"zero://app"} },
             .{ .name = "metawork.renderer.reportError", .origins = .{"zero://app"} },
             .{ .name = "metawork.feedback.submit", .origins = .{"zero://app"} },
             .{ .name = "metawork.feedback.describe", .origins = .{"zero://app"} },
