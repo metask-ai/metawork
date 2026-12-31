@@ -723,7 +723,9 @@ test "knowledge service: a file is read with a ticket, as its own text, its conv
     }
 }
 
-/// Fails the test that frees memory a credential is still in.
+/// Sees a credential in memory that is given back, as an arena gives it back.
+/// What `Allocator.free` takes is filled over before it gets here in Debug, so
+/// a missing `secureZero` right before one goes unseen.
 const WatchedAllocator = struct {
     inner: Allocator,
     left: bool = false,
