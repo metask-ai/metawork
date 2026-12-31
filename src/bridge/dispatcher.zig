@@ -256,7 +256,7 @@ pub const InboxHost = struct {
 pub const KnowledgeHost = struct {
     context: *anyopaque,
     start_fn: *const fn (*anyopaque, account: []const u8) KnowledgeStartOutcome,
-    read_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, u64, knowledge.Request) bool,
+    read_fn: *const fn (*anyopaque, native_sdk.bridge.AsyncResponder, []const u8, u64, account: []const u8, knowledge.Request) bool,
     /// The Renderer connection ended: answer every pending read now.
     cancel_fn: *const fn (*anyopaque) void,
 };
@@ -1722,8 +1722,9 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.KnowledgeStart, invocation.request.payload);
         defer parsed.deinit();
         const host = self.knowledge_host orelse return error.InvalidBridgePayload;
-        if (parsed.value.accountId.len == 0) return error.InvalidBridgePayload;
-        return std.fmt.bufPrint(output, "{{\"outcome\":\"{t}\"}}", .{host.start_fn(host.context, parsed.value.accountId)});
+        const account = parsed.value.accountId.value;
+        if (account.len == 0) return error.InvalidBridgePayload;
+        return std.fmt.bufPrint(output, "{{\"outcome\":\"{t}\"}}", .{host.start_fn(host.context, account)});
     }
 
     fn KnowledgeReader(comptime kind: std.meta.Tag(knowledge.Request)) type {
@@ -1739,21 +1740,22 @@ pub const Dispatcher = struct {
                     .file => handlers.KnowledgeFileRead,
                 }, invocation.request.payload);
                 defer parsed.deinit();
-                try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
-                const request_id = try handlers.parseWireId(parsed.value.requestId);
-                if (request_id == 0) return error.InvalidBridgePayload;
+                try self.delivery.validateConnection(parsed.value.generation.value, invocation.source.window_id);
+                const request_id = parsed.value.requestId.value;
+                const account = parsed.value.accountId.value;
+                if (request_id == 0 or account.len == 0) return error.InvalidBridgePayload;
                 const request: knowledge.Request = switch (kind) {
                     .spaces => .{ .spaces = .{ .fresh = parsed.value.fresh } },
                     .measures => .measures,
-                    .files => .{ .files = knowledge.service.parseId(parsed.value.spaceId) orelse return error.InvalidBridgePayload },
+                    .files => .{ .files = knowledge.service.parseId(parsed.value.spaceId.value) orelse return error.InvalidBridgePayload },
                     .file => file: {
-                        const name = parsed.value.name;
+                        const name = parsed.value.name.value;
                         if (name.len == 0 or name.len > knowledge.service.Limits.path_bytes) return error.InvalidBridgePayload;
-                        break :file .{ .file = .{ .space = knowledge.service.parseId(parsed.value.spaceId) orelse return error.InvalidBridgePayload, .path = name } };
+                        break :file .{ .file = .{ .space = knowledge.service.parseId(parsed.value.spaceId.value) orelse return error.InvalidBridgePayload, .path = name } };
                     },
                 };
                 const host = self.knowledge_host orelse return error.InvalidBridgePayload;
-                if (!host.read_fn(host.context, responder, invocation.request.id, request_id, request)) return error.InvalidBridgePayload;
+                if (!host.read_fn(host.context, responder, invocation.request.id, request_id, account, request)) return error.InvalidBridgePayload;
             }
         };
     }
@@ -13969,8 +13971,9 @@ test "knowledge commands reach Application only from the connection that asks, i
             self.account_len = account.len;
             return .started;
         }
-        fn read(context: *anyopaque, _: native_sdk.bridge.AsyncResponder, _: []const u8, request_id: u64, request: knowledge.Request) bool {
+        fn read(context: *anyopaque, _: native_sdk.bridge.AsyncResponder, _: []const u8, request_id: u64, account: []const u8, request: knowledge.Request) bool {
             const self: *@This() = @ptrCast(@alignCast(context));
+            std.debug.assert(std.mem.eql(u8, account, "7"));
             self.request = request;
             self.request_id = request_id;
             return true;
@@ -14018,22 +14021,24 @@ test "knowledge commands reach Application only from the connection that asks, i
     try std.testing.expect(std.mem.indexOf(u8, started, "{\"outcome\":\"started\"}") != null);
     try std.testing.expectEqualStrings("7", harness.account[0..harness.account_len]);
 
-    const spaces = (try harness.invoke(native, source, commands.knowledge_list_spaces, "{\"generation\":\"1\",\"requestId\":\"5\",\"fresh\":true}")).?;
+    const spaces = (try harness.invoke(native, source, commands.knowledge_list_spaces, "{\"generation\":\"1\",\"requestId\":\"5\",\"accountId\":\"7\",\"fresh\":true}")).?;
     try std.testing.expect(spaces.spaces.fresh);
     try std.testing.expectEqual(5, harness.request_id);
-    try std.testing.expect((try harness.invoke(native, source, commands.knowledge_read_measures, "{\"generation\":\"1\",\"requestId\":\"6\"}")).? == .measures);
+    try std.testing.expect((try harness.invoke(native, source, commands.knowledge_read_measures, "{\"generation\":\"1\",\"requestId\":\"6\",\"accountId\":\"7\"}")).? == .measures);
     const id = "resource_package:0123456789abcdef0123456789abcdef";
-    const files = (try harness.invoke(native, source, commands.knowledge_list_files, "{\"generation\":\"1\",\"requestId\":\"7\",\"spaceId\":\"" ++ id ++ "\"}")).?;
+    const files = (try harness.invoke(native, source, commands.knowledge_list_files, "{\"generation\":\"1\",\"requestId\":\"7\",\"accountId\":\"7\",\"spaceId\":\"" ++ id ++ "\"}")).?;
     try std.testing.expectEqualStrings(id, &files.files);
-    const file = (try harness.invoke(native, source, commands.knowledge_read_file, "{\"generation\":\"1\",\"requestId\":\"8\",\"spaceId\":\"" ++ id ++ "\",\"name\":\"a/one.pdf\"}")).?;
+    const file = (try harness.invoke(native, source, commands.knowledge_read_file, "{\"generation\":\"1\",\"requestId\":\"8\",\"accountId\":\"7\",\"spaceId\":\"" ++ id ++ "\",\"name\":\"a/one.pdf\"}")).?;
     try std.testing.expectEqualStrings(id, &file.file.space);
     try std.testing.expectEqual(0, harness.refusals);
     // The id goes into an address: nothing else than one passes.
     for ([_]struct { []const u8, []const u8 }{
-        .{ commands.knowledge_list_files, "{\"generation\":\"1\",\"requestId\":\"8\",\"spaceId\":\"../me/session\"}" },
-        .{ commands.knowledge_read_file, "{\"generation\":\"1\",\"requestId\":\"8\",\"spaceId\":\"" ++ id ++ "\",\"name\":\"\"}" },
-        .{ commands.knowledge_list_spaces, "{\"generation\":\"2\",\"requestId\":\"8\",\"fresh\":false}" },
-        .{ commands.knowledge_read_measures, "{\"generation\":\"1\",\"requestId\":\"0\"}" },
+        .{ commands.knowledge_list_files, "{\"generation\":\"1\",\"requestId\":\"8\",\"accountId\":\"7\",\"spaceId\":\"../me/session\"}" },
+        .{ commands.knowledge_read_file, "{\"generation\":\"1\",\"requestId\":\"8\",\"accountId\":\"7\",\"spaceId\":\"" ++ id ++ "\",\"name\":\"\"}" },
+        .{ commands.knowledge_list_spaces, "{\"generation\":\"2\",\"requestId\":\"8\",\"accountId\":\"7\",\"fresh\":false}" },
+        .{ commands.knowledge_read_measures, "{\"generation\":\"1\",\"requestId\":\"0\",\"accountId\":\"7\"}" },
+        .{ commands.knowledge_read_measures, "{\"generation\":\"1\",\"requestId\":\"8\",\"accountId\":\"\"}" },
+        .{ commands.knowledge_read_measures, "{\"generation\":\"1\",\"requestId\":\"8\",\"accountId\":[55]}" },
     }, 1..) |refused, count| {
         try std.testing.expectEqual(null, try harness.invoke(native, source, refused[0], refused[1]));
         try std.testing.expectEqual(count, harness.refusals);

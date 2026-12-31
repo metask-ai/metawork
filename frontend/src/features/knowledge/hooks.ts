@@ -81,7 +81,7 @@ export function useKnowledge(
     read: ({ generation }) => {
       const asked = fresh.current;
       fresh.current = false;
-      return client.knowledge.listSpaces(generation, asked);
+      return client.knowledge.listSpaces(generation, accountId, asked);
     },
   });
   const listed = list.data?.state === "ready" ? list.data : null;
@@ -90,7 +90,8 @@ export function useKnowledge(
   const measures = useHostRead({
     key: spaces.length ? accountId : null,
     version,
-    read: ({ generation }) => client.knowledge.readMeasures(generation),
+    read: ({ generation }) =>
+      client.knowledge.readMeasures(generation, accountId),
   });
   const opened = spaces.find((space) => space.id === openId);
   const readable = opened && opened.state !== "unavailable" ? opened.id : null;
@@ -98,7 +99,7 @@ export function useKnowledge(
     key: readable,
     version,
     read: ({ generation }) =>
-      client.knowledge.listFiles(generation, readable ?? ""),
+      client.knowledge.listFiles(generation, accountId, readable ?? ""),
   });
   const [fileName, setFileName] = useState<string | null>(null);
   const file = useHostRead({
@@ -107,7 +108,12 @@ export function useKnowledge(
         ? JSON.stringify([readable, fileName])
         : null,
     read: ({ generation }) =>
-      client.knowledge.readFile(generation, readable ?? "", fileName ?? ""),
+      client.knowledge.readFile(
+        generation,
+        accountId,
+        readable ?? "",
+        fileName ?? "",
+      ),
   });
   const command = useHostCommand<unknown>({
     exclusive: true,

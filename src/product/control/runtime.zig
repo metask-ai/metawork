@@ -11234,7 +11234,7 @@ pub const Runtime = struct {
     }
 
     pub fn knowledgeManagement(self: *Runtime) knowledge.Management {
-        return self.knowledge.management();
+        return self.knowledge.management(.{ .context = self, .contains_fn = containsKnownCredentialText });
     }
 
     pub fn inboxManagement(self: *Runtime) inbox.Management {

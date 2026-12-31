@@ -44,6 +44,9 @@ pub fn parseId(text: []const u8) ?Id {
     return text[0..@sizeOf(Id)].*;
 }
 
+/// A count or a size the interface holds exactly; a larger one is no answer.
+pub const Count = u53;
+
 pub const State = enum { empty, pending, organizing, ready, unavailable };
 
 pub const Space = struct {
@@ -53,7 +56,8 @@ pub const Space = struct {
     owner: []const u8,
     /// Someone else's: MetaWork only reads it.
     shared: bool,
-    files: u64,
+    /// Null when the service did not say.
+    files: ?Count,
     state: State,
     /// Made by the service, not by the user.
     automatic: bool,
@@ -64,7 +68,7 @@ pub const FileState = enum { ready, pending, working, @"error" };
 pub const File = struct {
     /// The path within the space, `/` between folders.
     name: []const u8,
-    size: ?u64,
+    size: ?Count,
     state: FileState,
     summary: []const u8,
 };
@@ -74,8 +78,8 @@ pub const Measure = struct {
     /// A shared space by its id. Only the name tells the user's own spaces
     /// apart in this answer; the service keeps those unique for one account.
     of: union(enum) { shared: Id, own: []const u8 },
-    pages: u64,
-    bytes: u64,
+    pages: Count,
+    bytes: Count,
 };
 
 /// What can be read of one file here.
@@ -103,15 +107,6 @@ pub const Work = union(enum) {
     measures: Wanted,
     files: Id,
     file: FileRef,
-
-    /// The request it begins with.
-    pub fn first(self: Work) Step {
-        return switch (self) {
-            .spaces => .spaces,
-            .measures, .file => .session,
-            .files => .files,
-        };
-    }
 };
 
 pub const Result = union(enum) {
@@ -165,13 +160,15 @@ pub const Control = struct {
     deadline: std.Io.Clock.Timestamp,
 };
 
-/// The request a failure came from.
-pub const Step = enum { spaces, files, session, own_measures, shared_measures, ticket, file_view, file_content };
+/// The request a failure came from; `start` when there was none, because the
+/// work itself could not begin, and `answer` when what was read is more than
+/// one answer holds.
+pub const Step = enum { start, answer, spaces, files, session, own_measures, shared_measures, ticket, file_view, file_content };
 
 /// One request that failed, for the log.
 pub const Fault = struct {
     step: Step,
-    err: Error,
+    err: anyerror,
     http_status: ?u16 = null,
     http_request: ?u64 = null,
 };
@@ -219,7 +216,7 @@ pub const Worker = struct {
             status: ?[]const u8 = null,
             state: ?[]const u8 = null,
             kind: ?[]const u8 = null,
-            file_count: ?u64 = null,
+            file_count: ?Count = null,
         } }, .spaces, .{
             .url = if (fresh) origin ++ "/api/v2/me/knowledge-bases?fresh=1" else origin ++ "/api/v2/me/knowledge-bases",
         });
@@ -231,7 +228,7 @@ pub const Worker = struct {
             .owner = entry.owner orelse "",
             // Anything but the user's own is read only.
             .shared = !eql(entry.source, "own"),
-            .files = entry.file_count orelse 0,
+            .files = entry.file_count,
             .state = if (!eql(entry.status orelse "", "ok"))
                 .unavailable
             else if (eql(entry.state orelse "", "generating"))
@@ -247,7 +244,7 @@ pub const Worker = struct {
         const answer = try self.ask(struct { files: []const struct {
             path: ?[]const u8 = null,
             name: []const u8,
-            size: ?u64 = null,
+            size: ?Count = null,
             state: ?[]const u8 = null,
             summary: ?[]const u8 = null,
         } }, .files, .{
@@ -325,8 +322,8 @@ pub const Worker = struct {
         const answer = try self.ask(struct { scopes: []const struct {
             name: ?[]const u8 = null,
             owner_user_uuid: ?[]const u8 = null,
-            doc_count: ?u64 = null,
-            content_bytes: ?u64 = null,
+            doc_count: ?Count = null,
+            content_bytes: ?Count = null,
         } }, .own_measures, .{ .url = try self.print("{s}/api/scopes", .{base}), .credential = .{ .bearer = session.token } });
         for (answer.scopes) |entry| {
             // Only what is the user's own; the answer may hold more.
@@ -342,8 +339,8 @@ pub const Worker = struct {
     fn sharedMeasures(self: *Worker, session: *const Access, result: *std.ArrayList(Measure)) Error!void {
         const answer = try self.ask(struct { knowledge_bases: []const struct {
             kb: ?[]const u8 = null,
-            doc_count: ?u64 = null,
-            content_bytes: ?u64 = null,
+            doc_count: ?Count = null,
+            content_bytes: ?Count = null,
         } }, .shared_measures, .{ .url = origin ++ "/api/kb-access/knowledge-bases", .credential = .{ .bearer = session.token } });
         for (answer.knowledge_bases) |entry| try result.append(self.arena, .{
             .of = .{ .shared = parseId(entry.kb orelse continue) orelse continue },
@@ -388,11 +385,13 @@ pub const Worker = struct {
     }
 
     fn exchange(self: *Worker, comptime Data: type, comptime address: []const u8, step: Step, request: Ask) Error!Access {
-        // Read outside the arena, which nobody zeroes.
-        var secret: std.heap.ArenaAllocator = .init(self.allocator);
-        defer secret.deinit();
+        // Decoded in one place, which is zeroed however this ends: an answer
+        // that is refused was decoded too.
+        const storage = try self.allocator.alloc(u8, 2 * Limits.session_answer_bytes);
+        defer self.allocator.free(storage);
+        defer std.crypto.secureZero(u8, storage);
+        var secret: std.heap.FixedBufferAllocator = .init(storage);
         const answer = try self.askInto(secret.allocator(), Data, step, request);
-        defer std.crypto.secureZero(u8, @constCast(answer.token));
         if (answer.token.len == 0 or answer.token.len > Limits.token_bytes) return self.fault(step, error.InvalidResponse);
         const user = if (@hasField(Data, "user_uuid")) try self.arena.dupe(u8, answer.user_uuid) else "";
         const web = if (webAddress(@field(answer, address) orelse "")) |text| try self.arena.dupe(u8, text) else null;
@@ -442,7 +441,7 @@ pub const Worker = struct {
             .as_page = request.as_page,
             .prefix = request.prefix,
         }, self.control, output, &http_request) catch |err|
-            return self.note(.{ .step = step, .err = err, .http_request = http_request });
+            return self.note(.{ .step = step, .err = err, .http_request = http_request }, err);
         const refusal: ?Error = switch (response.status) {
             200 => null,
             401 => error.Unauthorized,
@@ -451,18 +450,24 @@ pub const Worker = struct {
             429 => error.RateLimited,
             else => error.Unavailable,
         };
-        if (refusal) |err| return self.note(.{ .step = step, .err = err, .http_status = response.status, .http_request = http_request });
+        if (refusal) |err| return self.note(.{ .step = step, .err = err, .http_status = response.status, .http_request = http_request }, err);
+        // No answer may hand on what let the request in.
+        const used = switch (request.credential orelse Credential{ .bearer = self.token }) {
+            .bearer, .ticket => |value| value,
+        };
+        if (std.mem.indexOf(u8, response.body, used) != null)
+            return self.note(.{ .step = step, .err = error.InvalidResponse, .http_status = response.status, .http_request = http_request }, error.InvalidResponse);
         return response;
     }
 
     fn fault(self: *Worker, step: Step, err: Error) Error {
-        return self.note(.{ .step = step, .err = err });
+        return self.note(.{ .step = step, .err = err }, err);
     }
 
-    fn note(self: *Worker, value: Fault) Error {
+    fn note(self: *Worker, value: Fault, err: Error) Error {
         self.faults[self.fault_count] = value;
         self.fault_count += 1;
-        return value.err;
+        return err;
     }
 };
 
@@ -716,4 +721,67 @@ test "knowledge service: a file is read with a ticket, as its own text, its conv
         try std.testing.expectEqualStrings(read ++ "file-view?path=" ++ escaped, run.service.url(2));
         try std.testing.expect(run.service.asked[1].by == .session and run.service.asked[2].by == .ticket);
     }
+}
+
+/// Fails the test that frees memory a credential is still in.
+const WatchedAllocator = struct {
+    inner: Allocator,
+    left: bool = false,
+
+    fn allocator(self: *WatchedAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn look(self: *WatchedAllocator, memory: []const u8) void {
+        inline for (.{ testing.Service.session, testing.Service.ticket }) |secret|
+            if (std.mem.indexOf(u8, memory, secret) != null) {
+                self.left = true;
+            };
+    }
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, address: usize) ?[*]u8 {
+        const self: *WatchedAllocator = @ptrCast(@alignCast(context));
+        return self.inner.rawAlloc(len, alignment, address);
+    }
+    // Every growth is a new place, so that every old one is looked at.
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, address: usize) void {
+        const self: *WatchedAllocator = @ptrCast(@alignCast(context));
+        self.look(memory);
+        self.inner.rawFree(memory, alignment, address);
+    }
+};
+
+test "knowledge service: neither the session nor a ticket is left in memory, an answer that was refused included" {
+    const refused = "{\"success\":false,\"data\":{\"token\":\"web-session\",\"user_uuid\":\"u1\"}}";
+    const incomplete = "{\"success\":true,\"data\":{\"token\":\"read-ticket\",\"node_base_url\":7}}";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ testing.session_body, testing.ticket_body },
+        .{ refused, testing.ticket_body },
+        .{ testing.session_body, incomplete },
+    }) |bodies| {
+        var watched: WatchedAllocator = .{ .inner = std.testing.allocator };
+        var run: TestRun = .{ .arena = .init(watched.allocator()), .service = .{ .answers = &.{
+            .{ .path = "/me/session", .body = bodies[0] },
+            .{ .path = "/read-session", .body = bodies[1] },
+        } } };
+        run.worker = testing.worker(&run.service, run.arena.allocator(), &run.cancellation);
+        run.worker.allocator = watched.allocator();
+        try std.testing.expect(run.worker.perform(.{ .file = .{ .space = parseId(testing.own_id).?, .path = "a" } }) == .failed);
+        run.arena.deinit();
+        try std.testing.expect(!watched.left);
+    }
+}
+
+test "knowledge service: an answer that repeats the credential it was asked with is refused" {
+    var run: TestRun = .{ .service = .{ .answers = &.{.{ .path = "/me/knowledge-bases", .body =
+        \\{"success":true,"data":{"knowledge_bases":[{"kb":"
+    ++ testing.own_id ++
+        \\","name":"metask-token","source":"own"}]}}
+    }} } };
+    defer run.arena.deinit();
+    try std.testing.expectEqual(error.InvalidResponse, run.perform(.{ .spaces = .{ .fresh = false } }).failed);
 }

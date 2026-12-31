@@ -721,7 +721,7 @@ export const zhCN: Record<MessageId, string> = {
   "knowledge.signed_out": "登录 Metask 后可以使用知识空间。",
   "knowledge.start": "开始使用",
   "knowledge.start_hint":
-    "在这里查看和管理你存在 Metask 上的资料。第一次使用会为你的账号开通知识空间，不收费。",
+    "在这里查看和管理你存在 Metask 上的资料。第一次使用会为你的账号开通知识空间。",
   "knowledge.start_failed": "没有保存成功，请再试一次。",
   "knowledge.unreachable": "暂时连不上知识空间。",
   "knowledge.retry": "重试",

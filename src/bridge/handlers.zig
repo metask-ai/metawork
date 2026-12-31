@@ -410,33 +410,38 @@ pub const InboxPeopleRead = struct {
 
 /// The account the user saw when they chose to start.
 pub const KnowledgeStart = struct {
-    accountId: []const u8,
+    accountId: WireText,
 };
 
+/// Every read names the account whose page asks.
 pub const KnowledgeSpacesList = struct {
-    generation: []const u8,
-    requestId: []const u8,
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
     /// Asks the service past its own short memory of the last answer.
     fresh: bool,
 };
 
 pub const KnowledgeMeasuresRead = struct {
-    generation: []const u8,
-    requestId: []const u8,
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
 };
 
 pub const KnowledgeFilesList = struct {
-    generation: []const u8,
-    requestId: []const u8,
-    spaceId: []const u8,
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
+    spaceId: WireText,
 };
 
 pub const KnowledgeFileRead = struct {
-    generation: []const u8,
-    requestId: []const u8,
-    spaceId: []const u8,
+    generation: WireId,
+    requestId: WireId,
+    accountId: WireText,
+    spaceId: WireText,
     /// As the list named the file.
-    name: []const u8,
+    name: WireText,
 };
 
 /// Either read of the model menu.

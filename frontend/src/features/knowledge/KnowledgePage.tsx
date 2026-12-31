@@ -508,8 +508,10 @@ export function KnowledgePage({
                       {t("knowledge.material_count")}
                     </dt>
                     <dd>
-                      {available ? fileCount : "—"}
-                      {available && <span>{t("knowledge.material_unit")}</span>}
+                      {(available ? fileCount : undefined) ?? "—"}
+                      {available && fileCount !== undefined && (
+                        <span>{t("knowledge.material_unit")}</span>
+                      )}
                     </dd>
                     <p>
                       {available &&
@@ -612,7 +614,7 @@ export function KnowledgePage({
                       <div className="knowledge-card-footer">
                         <span>
                           {t("knowledge.file_number", {
-                            count: String(knowledgeCounts(space).files),
+                            count: String(knowledgeCounts(space).files ?? "—"),
                           })}
                         </span>
                         <span>

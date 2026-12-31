@@ -37,34 +37,42 @@ export class KnowledgeRequests {
       await this.#invoke(commands.knowledgeStart, { accountId }),
     );
   }
-  /** `fresh` asks past what the service remembers of its last answer. */
-  listSpaces(generation: string, fresh: boolean) {
+  /**
+   * Every read names the account whose page asks: the Host answers no other.
+   * `fresh` asks past what the service remembers of its last answer.
+   */
+  listSpaces(generation: string, accountId: string, fresh: boolean) {
     return this.#read(
       commands.knowledgeListSpaces,
-      { generation, fresh },
+      { generation, accountId, fresh },
       decodeKnowledgeSpaces,
     );
   }
   /** The figures of the spaces last listed. */
-  readMeasures(generation: string) {
+  readMeasures(generation: string, accountId: string) {
     return this.#read(
       commands.knowledgeReadMeasures,
-      { generation },
+      { generation, accountId },
       decodeKnowledgeMeasures,
     );
   }
-  listFiles(generation: string, spaceId: string) {
+  listFiles(generation: string, accountId: string, spaceId: string) {
     return this.#read(
       commands.knowledgeListFiles,
-      { generation, spaceId },
+      { generation, accountId, spaceId },
       decodeKnowledgeFiles,
     );
   }
   /** What can be read of one file, by the name the list gave it. */
-  readFile(generation: string, spaceId: string, name: string) {
+  readFile(
+    generation: string,
+    accountId: string,
+    spaceId: string,
+    name: string,
+  ) {
     return this.#read(
       commands.knowledgeReadFile,
-      { generation, spaceId, name },
+      { generation, accountId, spaceId, name },
       decodeKnowledgeFileContent,
     );
   }

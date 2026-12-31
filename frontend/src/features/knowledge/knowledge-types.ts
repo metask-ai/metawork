@@ -42,7 +42,7 @@ export type KnowledgeSpace = {
    * figure it did not give is undefined. Without `counts` and `state`, the
    * contents above are all there is.
    */
-  counts?: { files: number; pages?: number; bytes?: number };
+  counts?: { files?: number; pages?: number; bytes?: number };
   state?: "empty" | "pending" | "organizing" | "ready" | "unavailable";
   /** Tabs whose contents the caller cannot supply yet. */
   unsupplied?: readonly ("wiki" | "graph")[];
@@ -90,18 +90,23 @@ export function knowledgeCounts(
   );
 }
 
-/** The figure over all `spaces`, or undefined when one of them has none. */
+/**
+ * The figure over all `spaces`, or undefined when one of them has none. A
+ * space that cannot be read is passed over, unless none is left.
+ */
 export function knowledgeTotal(
   spaces: readonly KnowledgeSpace[],
   figure: "files" | "pages" | "bytes",
 ) {
   let total = 0;
+  let passed = 0;
   for (const space of spaces) {
     const value = knowledgeCounts(space)[figure];
-    if (value === undefined) return undefined;
-    total += value;
+    if (value !== undefined) total += value;
+    else if (space.state === "unavailable") passed += 1;
+    else return undefined;
   }
-  return total;
+  return passed > 0 && passed === spaces.length ? undefined : total;
 }
 
 export function knowledgeState(

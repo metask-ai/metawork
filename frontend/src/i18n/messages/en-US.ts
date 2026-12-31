@@ -806,7 +806,7 @@ export const enUS = {
   "knowledge.signed_out": "Sign in to Metask to use knowledge spaces.",
   "knowledge.start": "Get started",
   "knowledge.start_hint":
-    "See and manage the materials you keep on Metask here. Starting sets up knowledge spaces for your account at no charge.",
+    "See and manage the materials you keep on Metask here. Starting sets up knowledge spaces for your account.",
   "knowledge.start_failed": "That wasn't saved. Try again.",
   "knowledge.unreachable": "Can't reach your knowledge spaces right now.",
   "knowledge.retry": "Try again",

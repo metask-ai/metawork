@@ -92,7 +92,6 @@ export function Knowledge({
   const { opened, inspected, measures } = knowledge;
   const spaces = knowledge.spaces.map((space): KnowledgeSpace => {
     const measure = measures.get(space.id);
-    const unreadable = space.state === "unavailable";
     return {
       ...space,
       files:
@@ -111,9 +110,9 @@ export function Knowledge({
       pages: [],
       unsupplied: ["wiki", "graph"],
       counts: {
-        files: space.files,
-        pages: measure?.pages ?? (unreadable ? 0 : undefined),
-        bytes: measure?.bytes ?? (unreadable ? 0 : undefined),
+        files: space.files ?? undefined,
+        pages: measure?.pages,
+        bytes: measure?.bytes,
       },
     };
   });

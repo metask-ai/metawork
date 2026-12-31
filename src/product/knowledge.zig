@@ -83,9 +83,20 @@ pub const Management = struct {
     }
 };
 
+/// The one known-credential match of the Host, which Control lends.
+pub const CredentialCheck = struct {
+    context: *anyopaque,
+    contains_fn: *const fn (*anyopaque, []const u8) bool,
+
+    fn contains(self: CredentialCheck, text: []const u8) bool {
+        return self.contains_fn(self.context, text);
+    }
+};
+
 pub const Runtime = struct {
     allocator: Allocator,
     log_sink: ?log.Sink,
+    credentials: ?CredentialCheck = null,
     listed: ?Listed = null,
 
     /// The last list of one account, for what names a space differently.
@@ -105,7 +116,9 @@ pub const Runtime = struct {
         self.* = undefined;
     }
 
-    pub fn management(self: *Runtime) Management {
+    /// `credentials` decides what of a file's text the interface may show.
+    pub fn management(self: *Runtime, credentials: CredentialCheck) Management {
+        self.credentials = credentials;
         return .{ .context = self, .admit_fn = admit, .answer_fn = answer, .follow_fn = follow };
     }
 
@@ -161,8 +174,16 @@ pub const Runtime = struct {
                 writeSpaces(writer, request_id, shown) catch return error.OutOfMemory;
             },
             .measures => |measures| self.writeMeasures(writer, request_id, account, measures) catch return error.OutOfMemory,
-            .files => |files| writeFiles(writer, request_id, files) catch return error.OutOfMemory,
-            .file => |content| writeContent(writer, request_id, content) catch return error.OutOfMemory,
+            .files => |files| {
+                for (files) |*file| if (self.credentials.?.contains(file.summary)) {
+                    file.summary = "";
+                };
+                writeFiles(writer, request_id, files) catch return error.OutOfMemory;
+            },
+            .file => |content| {
+                const hidden = content == .text and self.credentials.?.contains(content.text.body);
+                writeContent(writer, request_id, if (hidden) .none else content) catch return error.OutOfMemory;
+            },
         }
     }
 
@@ -224,7 +245,7 @@ pub const Runtime = struct {
             .@"error" = fault.err,
             .http_status = fault.http_status,
             .http_request = fault.http_request,
-            .origin = @as(log.Origin, switch (fault.err) {
+            .origin = @as(log.Origin, if (fault.step == .start) .internal else switch (fault.err) {
                 error.OutOfMemory => .internal,
                 error.Network, error.Timeout => .unknown,
                 else => .external_service,
@@ -312,6 +333,16 @@ fn writeContent(writer: *std.Io.Writer, request_id: u64, content: service.Conten
     try json.endObject();
 }
 
+pub const testing = struct {
+    /// A check that knows one key.
+    pub const credentials: CredentialCheck = .{ .context = undefined, .contains_fn = contains };
+    const key = "sk-known-key";
+
+    fn contains(_: *anyopaque, text: []const u8) bool {
+        return std.mem.indexOf(u8, text, key) != null;
+    }
+};
+
 const Harness = struct {
     runtime: Runtime = .init(std.testing.allocator, null),
     records: log.testing.Records = .{},
@@ -327,7 +358,7 @@ const Harness = struct {
     fn ask(self: *Harness, script: *service.testing.Service, request_id: u64, request: Request) ![]const u8 {
         self.runtime.log_sink = self.records.sink();
         var output: std.Io.Writer.Allocating = .init(self.arena.allocator());
-        const port = self.runtime.management();
+        const port = self.runtime.management(testing.credentials);
         switch (port.admit(.{ .account = "7" }, request)) {
             .refused => |refusal| try writeRefusal(&output.writer, request_id, refusal),
             .work => |work| {
@@ -381,7 +412,7 @@ test "knowledge: the answers the Renderer decodes, from the service's own" {
 test "knowledge: nothing is asked before the account is there and has started, and its list ends with it" {
     var harness: Harness = .{};
     defer harness.deinit();
-    const port = harness.runtime.management();
+    const port = harness.runtime.management(testing.credentials);
     try std.testing.expectEqual(Refusal.signed_out, port.admit(.signed_out, .{ .spaces = .{ .fresh = true } }).refused);
     try std.testing.expectEqual(Refusal.not_started, port.admit(.not_started, .{ .spaces = .{ .fresh = true } }).refused);
     var script: service.testing.Service = .{ .answers = whole_service };
@@ -410,7 +441,23 @@ test "knowledge: figures that cannot be read leave the list alone, and the log s
     try std.testing.expectEqualStrings("{\"requestId\":\"3\",\"state\":\"unavailable\"}", try harness.ask(&script, 3, .{ .spaces = .{ .fresh = false } }));
     try harness.records.expect(1, .@"knowledge.request_failed", .@"error", .{ .step = "spaces", .@"error" = "Timeout", .http_request = 5, .origin = "unknown" });
     // The list it already had still names the spaces.
-    try std.testing.expect(harness.runtime.management().admit(.{ .account = "7" }, .measures) == .work);
+    try std.testing.expect(harness.runtime.management(testing.credentials).admit(.{ .account = "7" }, .measures) == .work);
+}
+
+test "knowledge: text with a key the Host knows is not shown" {
+    var harness: Harness = .{};
+    defer harness.deinit();
+    var script: service.testing.Service = .{ .answers = &.{
+        .{ .path = service.testing.own_id, .body = "{\"success\":true,\"data\":{\"files\":[{\"name\":\"a.md\",\"state\":\"done\",\"summary\":\"use " ++ testing.key ++ "\"}]}}" },
+        .{ .path = "/me/session", .body = service.testing.session_body },
+        .{ .path = "/read-session", .body = service.testing.ticket_body },
+        .{ .path = "file-view?path=a.md", .body = "{\"success\":true,\"data\":{\"path\":\"a.md\",\"kind\":\"markdown\",\"exists\":true}}" },
+        .{ .path = "scope-file?path=a.md", .body = "key: " ++ testing.key },
+    } };
+    const space = service.parseId(service.testing.own_id).?;
+    const listed = try harness.ask(&script, 1, .{ .files = space });
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"a.md\"") != null and std.mem.indexOf(u8, listed, testing.key) == null);
+    try std.testing.expectEqualStrings("{\"requestId\":\"2\",\"state\":\"ready\",\"content\":null}", try harness.ask(&script, 2, .{ .file = .{ .space = space, .path = "a.md" } }));
 }
 
 test "knowledge: a space with more files than one answer holds says how many are left out" {

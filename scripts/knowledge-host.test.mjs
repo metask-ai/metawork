@@ -164,7 +164,12 @@ test("The page shows the Host's spaces, their figures and the opened space's fil
     asked.find(([name]) => name === "listFiles"),
     [
       "listFiles",
-      { generation: "1", requestId: "3", spaceId: spaces.spaces[0].id },
+      {
+        generation: "1",
+        requestId: "3",
+        accountId: "7",
+        spaceId: spaces.spaces[0].id,
+      },
     ],
   );
 });
@@ -182,6 +187,7 @@ test("The file looked at shows what the Host read of it, and nothing another per
   assert.deepEqual(asked.at(-1)[1], {
     generation: "1",
     requestId: "4",
+    accountId: "7",
     spaceId: spaces.spaces[0].id,
     name: "a/one.pdf",
   });
@@ -232,6 +238,37 @@ test("Figures the service does not give leave the list and the files alone", asy
   assert.equal(screen.getAllByText("—").length, 2);
   fireEvent.click(screen.getByRole("button", { name: "Open Research" }));
   assert.ok(await screen.findByRole("button", { name: "View file two.md" }));
+});
+
+test("A space that cannot be read shows no figure, and is no part of a sum", async () => {
+  const answers = { ...whole };
+  answers["metawork.knowledge.readMeasures"] = { ...measures, measures: [] };
+  page(answers);
+  await screen.findByRole("article", { name: "Research" });
+  fireEvent.click(screen.getByRole("button", { name: /Shared with me/ }));
+  const card = await screen.findByRole("article", { name: "Handbook" });
+  assert.ok(within(card).getByText("— materials"));
+  assert.ok(within(card).getByText("Unavailable"));
+  // Nothing is left to add up.
+  assert.equal(screen.getAllByText("—").length, 3);
+  cleanup();
+
+  const [own, shared] = spaces.spaces;
+  page({
+    ...whole,
+    "metawork.knowledge.listSpaces": {
+      ...spaces,
+      spaces: [{ ...own, shared: true }, shared],
+    },
+  });
+  fireEvent.click(
+    await screen.findByRole("button", { name: /Shared with me/ }),
+  );
+  await screen.findByRole("article", { name: "Handbook" });
+  assert.ok(
+    document.querySelector(".knowledge-overview").textContent.includes("3"),
+  );
+  assert.equal(screen.queryAllByText("—").length, 0);
 });
 
 test("Nothing is asked without an account, and a first use waits for the user", async () => {

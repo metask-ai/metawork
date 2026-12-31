@@ -31,7 +31,8 @@ export type ListedSpace = {
   description: string;
   owner: string;
   shared: boolean;
-  files: number;
+  /** Null when the service did not say. */
+  files: number | null;
   state: KnowledgeSpaceState;
 };
 /** What one space's organized text comes to. */
@@ -114,7 +115,10 @@ export function decodeKnowledgeSpaces(value: unknown): KnowledgeSpaces {
         description: stringValue(item.description, `${path}.description`),
         owner: stringValue(item.owner, `${path}.owner`),
         shared: booleanValue(item.shared, `${path}.shared`),
-        files: nonNegativeNumber(item.files, `${path}.files`),
+        files:
+          item.files === null
+            ? null
+            : nonNegativeNumber(item.files, `${path}.files`),
         state: enumValue(item.state, `${path}.state`, spaceStates),
       };
     }),

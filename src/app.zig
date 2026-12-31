@@ -959,9 +959,9 @@ const App = struct {
             inline else => |outcome| @field(bridge_api.KnowledgeStartOutcome, @tagName(outcome)),
         } else .unavailable;
     }
-    fn readKnowledge(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, request: product_knowledge.Request) bool {
+    fn readKnowledge(context: *anyopaque, responder: native_sdk.bridge.AsyncResponder, bridge_id: []const u8, request_id: u64, account: []const u8, request: product_knowledge.Request) bool {
         const self: *App = @ptrCast(@alignCast(context));
-        return if (self.knowledge) |*coordinator| coordinator.read(responder, bridge_id, request_id, request) else false;
+        return if (self.knowledge) |*coordinator| coordinator.read(responder, bridge_id, request_id, account, request) else false;
     }
     fn cancelKnowledgeReads(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));
@@ -2562,7 +2562,7 @@ pub fn run(init: std.process.Init) !void {
         app.completion_transport.transport(),
     );
     account_coordinator_state.setFollower(.{
-        .context = &models_coordinator_state,
+        .context = &app,
         .follow_fn = followAuthorization,
     });
     app.account_coordinator = &account_coordinator_state;
@@ -2636,8 +2636,9 @@ fn localClock(context: ?*anyopaque, io: std.Io) models_coordinator.Clock.Reading
 }
 
 fn followAuthorization(context: *anyopaque, authorization: account_contract.Authorization) void {
-    const coordinator: *models_coordinator.Coordinator = @ptrCast(@alignCast(context));
-    coordinator.follow(authorization);
+    const app: *App = @ptrCast(@alignCast(context));
+    if (app.models_coordinator) |coordinator| coordinator.follow(authorization);
+    if (app.knowledge) |*coordinator| coordinator.follow(authorization);
 }
 
 fn refreshModelsCatalog(context: *anyopaque) models_contract.CommandResult {
