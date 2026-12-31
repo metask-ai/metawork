@@ -197,6 +197,37 @@ function remarkGfmForChinese(this: Processor): void {
       extension.transforms = extension.transforms?.map(linkingCutText);
 }
 
+/// `<br>` is the only way to break a line inside a table cell. No other HTML is
+/// shown.
+function remarkLineBreaks() {
+  function visit(parent: Parent): void {
+    parent.children.forEach((node, index) => {
+      if (node.type === "html" && /^<br\s*\/?>$/i.test(node.value))
+        parent.children[index] = { type: "break" };
+      else if ("children" in node) visit(node);
+    });
+  }
+  return (tree: Root) => visit(tree);
+}
+
+/// Chat shows a line where one was typed. A file keeps Markdown's own rule: its
+/// lines may be wrapped by hand.
+export function remarkTypedLines() {
+  function visit(parent: Parent): void {
+    parent.children = parent.children.flatMap((node) => {
+      if ("children" in node) visit(node);
+      if (node.type !== "text") return [node];
+      const lines = node.value.split(/\r\n|\n|\r/);
+      if (lines.length === 1) return [node];
+      return lines.flatMap((value, index): RootContent[] => [
+        ...(index ? [{ type: "break" } as const] : []),
+        { type: "text", value },
+      ]);
+    });
+  }
+  return (tree: Root) => visit(tree);
+}
+
 /// The Markdown every reader in the app uses: what is shown, what is copied,
 /// and what a reply is searched for.
 export const markdownSyntax: PluggableList = [
@@ -208,4 +239,5 @@ export const markdownSyntax: PluggableList = [
   // Only `$$…$$` is a formula. Single-dollar text math would read ordinary
   // prose such as "costs $5 and $7" as one, and swallow both amounts.
   [remarkMath, { singleDollarTextMath: false }],
+  remarkLineBreaks,
 ];

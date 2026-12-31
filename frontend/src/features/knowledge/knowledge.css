@@ -1074,18 +1074,19 @@
   max-width: 100%;
   height: auto;
 }
-.knowledge-reading-body p {
+/* The page's own text around a document, which keeps the Markdown styles. */
+.knowledge-reading-body p:not(.ai-markdown p) {
   font-size: 13px;
   line-height: 1.85;
   color: var(--ui-content-muted);
   white-space: pre-line;
 }
-.knowledge-reading-body h4 {
+.knowledge-reading-body h4:not(.ai-markdown h4) {
   margin: 22px 0 10px;
   font-size: 14px;
   font-weight: 500;
 }
-.knowledge-reading-body .markdown {
+.knowledge-reading-body .ai-markdown {
   font-size: 13px;
   line-height: 1.85;
 }
