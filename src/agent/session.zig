@@ -4130,47 +4130,38 @@ pub const Session = struct {
             runtime.allocator.destroy(allocation);
             _ = runtime.media_job_results_outstanding.fetchSub(1, .acq_rel);
         };
-        var download: media_job.DownloadEvidence = .{};
+        var evidence: media_job.Evidence = .{};
         var facts: media_job.Facts = .{};
-        const outcome = self.performMediaJob(tool, &@field(self, jobs), arguments, &download, &facts);
+        const outcome = self.performMediaJob(tool, &@field(self, jobs), arguments, &evidence, &facts);
         const encoded = media_job.result(tool, allocation, outcome, facts) catch return self.failHostCallback();
         if (outcome == .saved) self.holdSavedOutput(tool.name, outcome.saved.pathView(), encoded);
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         transferred = true;
-        return if (outcome == .saved) wire.HOST_OK else self.mediaJobFailed(tool, run_id, outcome.failed, download);
+        return if (outcome == .saved) wire.HOST_OK else self.mediaJobFailed(tool, run_id, outcome.failed, evidence);
     }
 
-    /// Once a download was made, the failure also names what the last one
-    /// got: its HTTP status or its transport error class, never its URL. An
-    /// error status makes a download failure the external service's.
-    fn mediaJobFailed(self: *Session, comptime job: media_job.Tool, run_id: u64, reason: media_job.Failure, download: media_job.DownloadEvidence) u32 {
+    /// Records why a call ended without its file: which of the job's requests
+    /// was the last, and its HTTP status or its transport error class, never
+    /// its URL. A job left to the Host is no failure of the tool.
+    fn mediaJobFailed(self: *Session, comptime job: media_job.Tool, run_id: u64, reason: media_job.Failure, evidence: media_job.Evidence) u32 {
         const log = @import("metawork_log_contract");
-        const sink = self.agent_runtime.log_sink orelse return wire.HOST_FAILED;
         const tool = job.name;
-        const level: log.Level = if (reason == .cancelled) .info else .@"error";
-        if (download.attempts == 0) {
-            sink.record(level, .@"host_tool.failed", .{
-                .task_id = self.task_id,
-                .run_id = run_id,
-                .tool = log.literal(tool),
-                .reason = std.meta.activeTag(reason),
-                .origin = reason.origin(),
-            });
-            return wire.HOST_FAILED;
-        }
-        const answered = download.http_status != null and download.transport_error == null;
-        const origin: log.Origin = if (reason == .download_failed and answered) .external_service else reason.origin();
-        sink.record(level, .@"host_tool.failed", .{
+        const origin = reason.origin();
+        if (self.agent_runtime.log_sink) |sink| sink.record(switch (reason) {
+            .cancelled => .info,
+            .submitted => .warn,
+            else => .@"error",
+        }, .@"host_tool.failed", .{
             .task_id = self.task_id,
             .run_id = run_id,
             .tool = log.literal(tool),
             .reason = std.meta.activeTag(reason),
-            .origin = origin,
-            .http_status = download.http_status,
-            .transport_error = download.transport_error,
-            .attempts = download.attempts,
+            .origin = if (origin == .unknown and evidence.http_status != null) log.Origin.external_service else origin,
+            .stage = evidence.stage,
+            .http_status = evidence.http_status,
+            .transport_error = evidence.transport_error,
         });
-        return wire.HOST_FAILED;
+        return if (reason == .submitted) wire.HOST_OK else wire.HOST_FAILED;
     }
 
     pub fn releaseMediaJobResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
@@ -4190,7 +4181,7 @@ pub const Session = struct {
     /// jobs. Once a call of the Run submitted a job whose file it did not
     /// get, later calls of the tool are not sent rather than submit another
     /// that may be charged again.
-    fn performMediaJob(self: *Session, comptime tool: media_job.Tool, jobs: *MediaJobs, arguments: wire.BytesViewV1, download: *media_job.DownloadEvidence, facts: *media_job.Facts) MediaJobOutcome {
+    fn performMediaJob(self: *Session, comptime tool: media_job.Tool, jobs: *MediaJobs, arguments: wire.BytesViewV1, evidence: *media_job.Evidence, facts: *media_job.Facts) MediaJobOutcome {
         if (arguments.len > tool.maxArgumentsBytes()) return .{ .failed = .invalid_arguments };
         const bytes = sdk.borrowedBytes(arguments) catch return .{ .failed = .invalid_arguments };
         const runtime = self.agent_runtime;
@@ -4232,13 +4223,14 @@ pub const Session = struct {
         jobs.calls.append(&call.node);
         self.generated += 1;
         self.unlock();
-        var settled: enum { saved, refused, other } = .other;
+        var settled: enum { saved, submitted, refused, other } = .other;
         defer {
             self.lock();
             jobs.calls.remove(&call.node);
-            if (settled != .saved) self.generated -= 1;
+            // The Host may still save the file of a job it goes on fetching.
+            if (settled != .saved and settled != .submitted) self.generated -= 1;
             // A refused job made nothing; any other one may be charged.
-            if (call.sent and settled == .other) jobs.uncertain = true;
+            if (call.sent and (settled == .other or settled == .submitted)) jobs.uncertain = true;
             self.unlock();
         }
         const watchdog = std.Thread.spawn(.{}, image_generation.Call.watchdog, .{&call}) catch return .{ .failed = .capacity };
@@ -4246,10 +4238,14 @@ pub const Session = struct {
             call.finished.store(true, .release);
             watchdog.join();
         }
-        const outcome = media_job.perform(tool, allocator, input, asked, &call, download);
+        const outcome = media_job.perform(tool, allocator, input, asked, &call, evidence);
         settled = switch (outcome) {
             .saved => .saved,
-            .failed => |failure| if (failure == .provider_rejected) .refused else .other,
+            .failed => |failure| switch (failure) {
+                .provider_rejected => .refused,
+                .submitted => .submitted,
+                else => .other,
+            },
         };
         return outcome;
     }

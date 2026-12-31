@@ -31227,8 +31227,8 @@ test "media fetch: the log says once why a video did not come, and again when th
     for (0..3) |_| try harness.tick(&control, 30_000);
     try std.testing.expectEqual([3]usize{ 0, 8, 3 }, harness.requests());
     try std.testing.expectEqual(2, records.count);
-    try records.expect(0, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "download_failed", .origin = "unknown", .transport_error = "connect", .attempts = 0 });
-    try records.expect(1, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "download_failed", .origin = "external_service", .http_status = 429, .attempts = 1 });
+    try records.expect(0, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "not_fetched", .origin = "unknown", .stage = "query", .transport_error = "connect" });
+    try records.expect(1, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "not_fetched", .origin = "external_service", .stage = "download", .http_status = 429 });
     harness.answer = .done;
     try harness.tick(&control, 30_000);
     try std.testing.expectEqual(@as(usize, 1), control.testTask(3).?.durable.runs[0].?.outputs.items.len);

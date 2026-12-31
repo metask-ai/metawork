@@ -16,6 +16,7 @@ pub const tool: media_job.Tool = .{
     .endpoint_path = "/v1/videos",
     .media_type = "video/mp4",
     .extension = ".mp4",
+    .directory = "generated-videos",
     .max_prompt_bytes = 16 * 1024,
     .shaped = true,
     .states = .initComptime(.{
@@ -137,7 +138,7 @@ test "a length is sent as it was asked for or not at all, and one nobody asked f
 
 test "GenerateVideo asks for the length, shape and sound of the call, and tells of the video only what the gateway said" {
     const Gateway = struct {
-        /// Added to the answer, which says at once that the job is done.
+        /// Added to the answer that says the job is done.
         said: []const u8,
         body: [256]u8 = undefined,
         body_len: usize = 0,
@@ -149,8 +150,10 @@ test "GenerateVideo asks for the length, shape and sound of the call, and tells 
                 stream.receive_fn(stream.context, "video/mp4", null, &reader);
                 return .{ .status = 200, .body = &.{} };
             }
-            @memcpy(self.body[0..request.body.len], request.body);
-            self.body_len = request.body.len;
+            if (request.method == .post) {
+                @memcpy(self.body[0..request.body.len], request.body);
+                self.body_len = request.body.len;
+            }
             return .{ .status = 200, .body = std.fmt.bufPrint(buffer, "{{\"task_id\":\"vid_1\",\"status\":\"completed\"{s}}}", .{self.said}) catch unreachable };
         }
         fn read(_: *anyopaque, out: []u8) ?usize {
@@ -198,7 +201,7 @@ test "GenerateVideo asks for the length, shape and sound of the call, and tells 
             .deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds + 60 * std.time.ns_per_s,
             .io = io,
         };
-        var evidence: media_job.DownloadEvidence = .{};
+        var evidence: media_job.Evidence = .{};
         const outcome = media_job.perform(tool, std.testing.allocator, .{
             .endpoint = "https://videos.example.test/v1/videos",
             .source = "fixture-source",
@@ -302,7 +305,7 @@ test "GenerateVideo submits again after a concurrency refusal and names what a r
             .io = io,
         };
         fixture.call = &call;
-        var evidence: media_job.DownloadEvidence = .{};
+        var evidence: media_job.Evidence = .{};
         const outcome = media_job.perform(tool, std.testing.allocator, input, .{ .prompt = "a black screen" }, &call, &evidence);
         try std.testing.expectEqual(case.failure, std.meta.activeTag(outcome.failed));
         try std.testing.expectEqual(case.reason, call.reason);
@@ -316,7 +319,11 @@ test "GenerateVideo submits again after a concurrency refusal and names what a r
     }
     var buffer: [media_job.result_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("{\"status\":\"outcome_unknown\",\"reason\":\"insufficient_balance\"}", try media_job.result(tool, &buffer, .{ .failed = .outcome_unknown }, .{ .reason = .insufficient_balance }));
-    try std.testing.expectEqualStrings("{\"status\":\"download_failed\"}", try media_job.result(tool, &buffer, .{ .failed = .download_failed }, .{}));
+    try std.testing.expectEqualStrings(
+        "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\",\"message\":\"This call was not submitted and costs nothing. An earlier one in this turn ended without its file and may still be charged. If the user wants another, ask them to request it after this turn ends.\"}",
+        try media_job.result(tool, &buffer, .{ .failed = .not_sent }, .{ .reason = .previous_outcome_unknown }),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, try media_job.result(tool, &buffer, .{ .failed = .submitted }, .{}), "in this reply and in generated-videos/. Do not wait") != null);
 }
 
 test "a look at a finished video asks for its file 3 s after its status at the earliest, once, and a stop ends the wait" {
@@ -355,7 +362,7 @@ test "a look at a finished video asks for its file 3 s after its status at the e
         fn commit(_: *anyopaque, _: *const media_job.Id, _: ?*std.Io.Reader, _: ?u64, _: *const http.Cancellation) media_job.Outcome {
             return .{ .saved = media_job.Receipt.init("generated-videos/a.mp4", 28) catch unreachable };
         }
-        fn look(self: *@This(), cancellation: *http.Cancellation) !media_job.Fetched {
+        fn look(self: *@This(), cancellation: *http.Cancellation, evidence: *media_job.Evidence) !media_job.Look {
             const transport: http.Transport = .{ .context = self, .perform_fn = perform };
             return media_job.fetch(.video, std.testing.allocator, self.io, .{
                 .endpoint = "https://videos.example.test/v1/videos",
@@ -363,21 +370,23 @@ test "a look at a finished video asks for its file 3 s after its status at the e
                 .credential = .{ .context = self, .read_fn = read },
                 .transport = transport,
                 .output = .{ .context = self, .commit_fn = commit },
-            }, &try media_job.Id.init("vid_1"), cancellation);
+            }, &try media_job.Id.init("vid_1"), cancellation, evidence);
         }
     };
     // The waits alone move the time.
     const io = images.ManualClock.start(true);
     var cancellation: http.Cancellation = .{};
+    var evidence: media_job.Evidence = .{};
     var gateway: Gateway = .{ .io = io };
-    try std.testing.expectEqualDeep(media_job.Fetched{ .saved = try .init("generated-videos/a.mp4", 28) }, try gateway.look(&cancellation));
+    try std.testing.expectEqualDeep(media_job.Look{ .saved = try .init("generated-videos/a.mp4", 28) }, try gateway.look(&cancellation, &evidence));
     try std.testing.expectEqual([2]usize{ 1, 1 }, gateway.requests);
     // Asked about a moment ago: refused, and left to the next look.
     var recent: Gateway = .{ .io = io };
     recent.asked_ns = recent.now();
-    try std.testing.expectEqualDeep(media_job.Fetched{ .later = .{ .http_status = 429 } }, try recent.look(&cancellation));
+    try std.testing.expectEqual(.unanswered, try recent.look(&cancellation, &evidence));
+    try std.testing.expectEqual(media_job.Evidence{ .stage = .query, .http_status = 429 }, evidence);
     try std.testing.expectEqual([2]usize{ 1, 0 }, recent.requests);
     var stopped: Gateway = .{ .io = io, .stop = &cancellation };
-    try std.testing.expectEqualDeep(media_job.Fetched{ .later = null }, try stopped.look(&cancellation));
+    try std.testing.expectEqual(.pending, try stopped.look(&cancellation, &evidence));
     try std.testing.expectEqual([2]usize{ 1, 0 }, stopped.requests);
 }

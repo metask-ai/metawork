@@ -2506,8 +2506,8 @@ test "ViewImage Stop ends the reads and the waits for memory, and nothing is des
     work.result.?.deinit();
 }
 
-/// A Metask video gateway whose job completes at once, with a fault on the
-/// first create request, and the output that saves what it streams.
+/// A Metask video gateway whose job is done when first asked about, with a
+/// fault on the first create request, and the output that saves what it streams.
 const JobGateway = struct {
     const mp4 = "\x00\x00\x00\x10ftypisom\x00\x00\x00\x00";
     const mp3 = "ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x64";
@@ -2541,20 +2541,23 @@ const JobGateway = struct {
                 .lost => return error.ReadFailed,
             };
             if (self.answered.fetchAdd(1, .acq_rel) + 1 >= self.together) self.arrived.set(std.testing.io) else self.arrived.waitUncancelable(std.testing.io);
-            const body = switch (self.tool) {
-                .video => "{\"task_id\":\"video_fixture\",\"status\":\"completed\"}",
-                .audio => "{\"id\":\"aud_fixture\",\"status\":\"completed\",\"files\":[{\"type\":\"audio\",\"role\":\"audio\",\"url\":\"https://files.example.test/a.mp3\"}]}",
-            };
-            @memcpy(buffer[0..body.len], body);
-            return .{ .status = 200, .body = buffer[0..body.len] };
+            return self.done(buffer);
         }
-        const stream = request.stream orelse return error.Unexpected;
+        const stream = request.stream orelse return self.done(buffer);
         // Only the gateway is told whose request it is.
         if ((request.headers.len != 0) != (self.tool == .video)) return error.Unexpected;
         const bytes = if (self.tool == .video) mp4 else mp3;
         var reader: std.Io.Reader = .fixed(bytes);
         stream.receive_fn(stream.context, if (self.tool == .video) "video/mp4" else null, bytes.len, &reader);
         return .{ .status = 200, .body = &.{} };
+    }
+    fn done(self: *const @This(), buffer: []u8) lifecycle.CompletionTransportResponse {
+        const body = switch (self.tool) {
+            .video => "{\"task_id\":\"video_fixture\",\"status\":\"completed\"}",
+            .audio => "{\"id\":\"aud_fixture\",\"status\":\"completed\",\"files\":[{\"type\":\"audio\",\"role\":\"audio\",\"url\":\"https://files.example.test/a.mp3\"}]}",
+        };
+        @memcpy(buffer[0..body.len], body);
+        return .{ .status = 200, .body = buffer[0..body.len] };
     }
     fn commit(context: *anyopaque, _: *const lifecycle.MediaJobId, file: ?*std.Io.Reader, _: ?u64, _: *const lifecycle.CompletionCancellation) lifecycle.MediaJobOutcome {
         const self: *@This() = @ptrCast(@alignCast(context));
@@ -2615,7 +2618,7 @@ fn expectSecondJob(tool: @FieldType(JobGateway, "tool"), first: @FieldType(JobGa
     for (statuses) |status| {
         var invocation: ToolInvocation = .{ .tool = gateway.coreTool(), .identity = imageIdentity(session, id), .arguments = "{\"prompt\":\"a clip\"}" };
         invocation.execute();
-        // A status alone is the whole result; a saved one says more.
+        // A status alone is the whole result; others say more.
         if (std.mem.endsWith(u8, status, "}"))
             try std.testing.expectEqualStrings(status, try invocation.text())
         else
@@ -2635,7 +2638,7 @@ test "GenerateVideo and GenerateAudio submit again after a saved file and after 
 }
 
 test "GenerateVideo and GenerateAudio do not submit again after a job whose outcome is unknown, and say why" {
-    for ([_]@FieldType(JobGateway, "tool"){ .video, .audio }) |tool| try expectSecondJob(tool, .lost, .{ "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}", "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\"}" }, 1, 0);
+    for ([_]@FieldType(JobGateway, "tool"){ .video, .audio }) |tool| try expectSecondJob(tool, .lost, .{ "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}", "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\",\"message\":" }, 1, 0);
 }
 
 test "GenerateVideo sends nothing for a length the model does not make, and the turn has lost nothing by it" {
@@ -2710,7 +2713,7 @@ test "a video job whose outcome is unknown does not hold back an audio job" {
     const expected = [_]struct { *const JobGateway, []const u8 }{
         .{ &videos, "{\"status\":\"outcome_unknown\"" },
         .{ &audio, "{\"status\":\"saved\"" },
-        .{ &videos, "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\"}" },
+        .{ &videos, "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\"," },
         .{ &audio, "{\"status\":\"saved\"" },
     };
     for (expected) |call| {

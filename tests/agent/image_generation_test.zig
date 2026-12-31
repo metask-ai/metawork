@@ -3741,7 +3741,7 @@ test "GenerateVideo retries a TLS handshake failure during status polling" {
     try expectVideoPollRecovery("video", 1, true);
 }
 
-test "GenerateVideo reports a content request that keeps failing as a download failure with its status" {
+test "GenerateVideo leaves a job whose file cannot be downloaded to the Host, and records what the last request got" {
     var h: Harness = undefined;
     try h.init("video-download-failed", .{});
     defer h.deinit();
@@ -3753,21 +3753,21 @@ test "GenerateVideo reports a content request that keeps failing as a download f
     input.poll_interval_ms = 1;
     const id = try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input);
     try std.testing.expectEqual(@as(usize, 1), try permissionRunPrepared(h.runtime, session, id, .allow_once, true));
-    try h.evidence(0, 0, "download_failed");
+    try h.evidence(0, 0, "submitted");
     try std.testing.expectError(error.FileNotFound, onlyVideoPath(&h));
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_create\""));
-    // The first content request and three more after it.
+    try std.testing.expectEqual(@as(usize, 4), count(trace, "\"kind\":\"video_poll\""));
     try std.testing.expectEqual(@as(usize, 4), count(trace, "\"kind\":\"video_download\""));
     try std.testing.expectEqual(@as(usize, 1), h.failures.count);
-    try h.failures.expect(0, .@"host_tool.failed", .@"error", .{
+    try h.failures.expect(0, .@"host_tool.failed", .warn, .{
         .tool = "GenerateVideo",
-        .reason = "download_failed",
+        .reason = "submitted",
         .origin = "external_service",
+        .stage = "download",
         .http_status = 502,
         .transport_error = null,
-        .attempts = 4,
     });
 }
 
@@ -3800,38 +3800,9 @@ test "GenerateVideo downloads again while the gateway reports the finished video
     try std.testing.expectEqual(@as(usize, 0), h.failures.count);
 }
 
-test "GenerateVideo does not download again after the gateway cannot find the video" {
-    var h: Harness = undefined;
-    try h.init("video-download-missing", .{});
-    defer h.deinit();
-    const session = try h.session(.full_access, false);
-    var gateway: VideoGateway = .{ .harness = &h };
-    var output = try initVideoOutput(&h);
-    defer output.deinit();
-    var input = gateway.input(output.port());
-    input.poll_interval_ms = 1;
-    var run = try session.beginRun(try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input));
-    defer run.deinit();
-    var terminal = run.execute();
-    defer terminal.deinit();
-    try std.testing.expectError(error.FileNotFound, onlyVideoPath(&h));
-    const trace = try h.trace();
-    defer std.testing.allocator.free(trace);
-    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_download\""));
-    try std.testing.expectEqual(@as(usize, 1), h.failures.count);
-    try h.failures.expect(0, .@"host_tool.failed", .@"error", .{
-        .tool = "GenerateVideo",
-        .reason = "download_failed",
-        .origin = "external_service",
-        .http_status = 404,
-        .transport_error = null,
-        .attempts = 1,
-    });
-}
-
 test "GenerateVideo stops waiting to download again when the Run is stopped" {
     var h: Harness = undefined;
-    // The first content request gets 409; the default 5 s wait follows it.
+    // The first content request gets 409, and a wait of 4 s follows it.
     try h.init("video-download-not-ready", .{});
     defer h.deinit();
     const session = try h.session(.full_access, false);
@@ -3839,7 +3810,7 @@ test "GenerateVideo stops waiting to download again when the Run is stopped" {
     var output = try initVideoOutput(&h);
     defer output.deinit();
     var input = gateway.input(output.port());
-    input.poll_interval_ms = 5_000;
+    input.poll_interval_ms = 2_000;
     var work: Work = .{ .session = session, .id = try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input) };
     const thread = try std.Thread.spawn(.{}, Work.run, .{&work});
     defer {
@@ -3855,14 +3826,14 @@ test "GenerateVideo stops waiting to download again when the Run is stopped" {
         } else |err| if (err != error.FileNotFound) return err;
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     } else return error.TestUnexpectedResult;
-    // Let the 409 arrive: the next request is 5 s away.
+    // Let the 409 arrive: the next request is 4 s away.
     try std.Io.sleep(std.testing.io, .fromMilliseconds(300), .awake);
     const stopped_at = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
     _ = try session.requestTermination(work.id, .{ .interrupted = .user_cancel });
     while (!work.done.load(.acquire) and std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds < stopped_at + 3 * std.time.ns_per_s)
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     try std.testing.expect(work.done.load(.acquire));
-    // Well inside the 5 s wait: the Stop ended it, not the interval.
+    // Well inside the 4 s wait: the Stop ended it, not the interval.
     try std.testing.expect(std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - stopped_at < 3 * std.time.ns_per_s);
     try std.testing.expect(work.result.?.termination_signal.? == .interrupted);
     const trace = try h.trace();
@@ -3873,8 +3844,9 @@ test "GenerateVideo stops waiting to download again when the Run is stopped" {
         .tool = "GenerateVideo",
         .reason = "cancelled",
         .origin = "user",
+        .stage = "download",
+        .http_status = 409,
         .transport_error = null,
-        .attempts = 1,
     });
 }
 
@@ -3892,7 +3864,7 @@ test "GenerateVideo removes a partial MP4 when the HTTP body ends early" {
     defer run.deinit();
     var terminal = run.execute();
     defer terminal.deinit();
-    try h.evidence(0, 0, "download_failed");
+    try h.evidence(0, 0, "submitted");
     var directory = try h.tmp.dir.openDir(std.testing.io, "generated-videos", .{ .iterate = true });
     defer directory.close(std.testing.io);
     var entries = directory.iterate();
@@ -3991,23 +3963,22 @@ fn expectVideoFailureAfterCreate(fault: PostCreateFault) !void {
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
     try std.testing.expect(gateway.gateway.created.isSet());
-    const first = if (fault == .poll_not_sent or fault == .poll_missing)
-        \\"kind":"video_tool_result","call":1,"status":"outcome_unknown"
-    else
-        \\"kind":"video_tool_result","call":1,"status":"download_failed"
+    // The job is left to the Host, which is no failure, and no other is sent.
+    const first =
+        \\"kind":"video_tool_result","call":1,"status":"submitted","error":false
     ;
     const second =
-        \\"kind":"video_tool_result","call":2,"status":"not_sent"
+        \\"kind":"video_tool_result","call":2,"status":"not_sent","error":true
     ;
     try std.testing.expectEqual(@as(usize, 2), count(trace, "\"kind\":\"video_tool_result\""));
     try std.testing.expect(std.mem.indexOf(u8, trace, first) != null);
     try std.testing.expect(std.mem.indexOf(u8, trace, second) != null);
     try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"video_create\""));
-    try std.testing.expectEqual(@intFromBool(fault != .poll_not_sent), count(trace, "\"kind\":\"video_poll\""));
-    // A content request reset mid-body is a read failure: three more follow it.
+    // Each of four looks fails the same way.
+    try std.testing.expectEqual(@as(usize, if (fault == .poll_not_sent) 0 else 4), count(trace, "\"kind\":\"video_poll\""));
     const downloads: usize = if (fault == .download_reset) 4 else 0;
     try std.testing.expectEqual(downloads, count(trace, "\"kind\":\"video_download\""));
-    try std.testing.expectEqual(@intFromBool(fault == .poll_not_sent or fault == .download_not_sent), gateway.injected);
+    try std.testing.expectEqual(@as(usize, if (fault == .poll_not_sent or fault == .download_not_sent) 4 else 0), gateway.injected);
     const reported = gateway.rpc_error[0..gateway.rpc_error_len];
     try std.testing.expectEqualStrings(switch (fault) {
         .download_reset => "ReadFailed/body/read_failed",
@@ -4062,7 +4033,9 @@ test "GenerateVideo cancels a streamed download and removes the partial file" {
     var gateway: VideoGateway = .{ .harness = &h };
     var output = try initVideoOutput(&h);
     defer output.deinit();
-    var work: Work = .{ .session = session, .id = try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, gateway.input(output.port())) };
+    var input = gateway.input(output.port());
+    input.poll_interval_ms = 1;
+    var work: Work = .{ .session = session, .id = try session.prepareRunWithTools(.{ .text = video_prompt }, null, null, null, input) };
     const thread = try std.Thread.spawn(.{}, Work.run, .{&work});
     defer {
         if (!work.done.load(.acquire)) _ = session.requestTermination(work.id, .{ .interrupted = .user_cancel }) catch {};
@@ -4178,7 +4151,7 @@ const AudioCase = struct {
     saved: usize = 0,
     polls: usize = 1,
     downloads: usize = 1,
-    failure: ?struct { reason: []const u8, origin: []const u8, http_status: ?u16 = null, transport_error: ?[]const u8 = null, attempts: usize = 1 } = null,
+    failure: ?struct { reason: []const u8, origin: []const u8, http_status: ?u16 = null, transport_error: ?[]const u8 = null, stage: []const u8 = "download" } = null,
     /// Traced before the Run is stopped.
     stop_at: ?[]const u8 = null,
 };
@@ -4250,14 +4223,14 @@ test "GenerateAudio saves its job's file or leaves nothing, sends the file's ser
         .{ .mode = "audio", .status = "saved", .saved = 1 },
         .{ .mode = "audio-poll", .status = "saved", .saved = 1, .polls = 3 },
         // The first transfer breaks off half way; only it is repeated.
-        .{ .mode = "audio-broken", .status = "saved", .saved = 1, .downloads = 2 },
-        .{ .mode = "audio-expired", .status = "download_failed", .failure = .{ .reason = "download_failed", .origin = "external_service", .http_status = 403 } },
+        .{ .mode = "audio-broken", .status = "saved", .saved = 1, .polls = 2, .downloads = 2 },
+        .{ .mode = "audio-expired", .status = "submitted", .polls = 4, .downloads = 4, .failure = .{ .reason = "submitted", .origin = "external_service", .http_status = 403 } },
         .{ .mode = "audio-page", .status = "invalid_response", .failure = .{ .reason = "invalid_response", .origin = "external_service", .http_status = 200 } },
         .{ .mode = "audio-large", .status = "invalid_response", .failure = .{ .reason = "invalid_response", .origin = "external_service", .http_status = 200 } },
         .{ .mode = "audio-hold", .status = "cancelled", .stop_at = "audio_download", .failure = .{ .reason = "cancelled", .origin = "user" } },
-        .{ .mode = "audio-poll-hold", .status = "outcome_unknown", .downloads = 0, .stop_at = "audio_poll", .failure = .{ .reason = "outcome_unknown", .origin = "unknown", .attempts = 0 } },
+        .{ .mode = "audio-poll-hold", .status = "cancelled", .downloads = 0, .stop_at = "audio_poll", .failure = .{ .reason = "cancelled", .origin = "user", .stage = "query" } },
         // The model asks again in the same Run, and no second job is sent.
-        .{ .mode = "audio-lost", .status = "previous_outcome_unknown", .polls = 0, .downloads = 0, .failure = .{ .reason = "outcome_unknown", .origin = "unknown", .attempts = 0 } },
+        .{ .mode = "audio-lost", .status = "previous_outcome_unknown", .polls = 0, .downloads = 0, .failure = .{ .reason = "outcome_unknown", .origin = "unknown", .transport_error = "read", .stage = "submit" } },
     }) |case| {
         errdefer std.debug.print("audio case {s}\n", .{case.mode});
         var h: Harness = undefined;
@@ -4271,11 +4244,8 @@ test "GenerateAudio saves its job's file or leaves nothing, sends the file's ser
             continue;
         };
         try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, case.mode, "audio-lost")) 2 else 1), h.failures.count);
-        const level: @import("metawork_log_contract").Level = if (std.mem.eql(u8, failure.reason, "cancelled")) .info else .@"error";
-        if (failure.attempts == 0)
-            try h.failures.expect(0, .@"host_tool.failed", level, .{ .tool = "GenerateAudio", .reason = failure.reason, .origin = failure.origin })
-        else
-            try h.failures.expect(0, .@"host_tool.failed", level, .{ .tool = "GenerateAudio", .reason = failure.reason, .origin = failure.origin, .http_status = failure.http_status, .transport_error = failure.transport_error, .attempts = failure.attempts });
+        const level: @import("metawork_log_contract").Level = if (std.mem.eql(u8, failure.reason, "cancelled")) .info else if (std.mem.eql(u8, failure.reason, "submitted")) .warn else .@"error";
+        try h.failures.expect(0, .@"host_tool.failed", level, .{ .tool = "GenerateAudio", .reason = failure.reason, .origin = failure.origin, .stage = failure.stage, .http_status = failure.http_status, .transport_error = failure.transport_error });
     }
 }
 

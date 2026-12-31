@@ -40,16 +40,19 @@ pub const Work = struct {
     /// Null when the Run had saved the file.
     fetch: ?ports.MediaFetch,
     delivery: task.OwnedFileDelivery,
-    found: Found = .{ .later = null },
+    found: Found = .pending,
+    /// What the look's last request got.
+    evidence: agent.MediaJobEvidence = .{},
 
-    const Found = union(enum) { saved: agent.OutputReceipt, inspect_failed: agent.MediaJobReceipt, lost: agent.MediaJobFailure, unknown_job, later: ?agent.MediaJobEvidence };
+    const Found = union(enum) { saved: agent.OutputReceipt, inspect_failed: agent.MediaJobReceipt, lost: agent.MediaJobFailure, unknown_job, unanswered, pending };
 
     pub fn run(self: *Work, cancellation: *agent.http_transport.Cancellation) void {
-        self.found = if (self.due.saved) |*file| self.inspect(file) else switch (agent.fetchMediaJob(self.due.kind, self.allocator, self.io, self.fetch.?.input, &self.due.id, cancellation)) {
+        self.found = if (self.due.saved) |*file| self.inspect(file) else switch (agent.fetchMediaJob(self.due.kind, self.allocator, self.io, self.fetch.?.input, &self.due.id, cancellation, &self.evidence)) {
             .saved => |receipt| self.inspect(&receipt),
             .lost => |failure| .{ .lost = failure },
             .unknown_job => .unknown_job,
-            .later => |trouble| .{ .later = trouble },
+            .unanswered => .unanswered,
+            .pending => .pending,
         };
     }
 
@@ -417,7 +420,7 @@ fn settle(self: *Runtime, job: *Jobs.Job) void {
     defer Jobs.destroy(job);
     const work = &job.work;
     const due = &work.due;
-    const found: Work.Found = if (wanted(self, due)) work.found else .{ .later = null };
+    const found: Work.Found = if (wanted(self, due)) work.found else .pending;
     self.task_runtime.settleMediaJob(due, switch (found) {
         .saved => |*receipt| .{ .saved = receipt },
         .inspect_failed => |receipt| inspected: {
@@ -427,35 +430,34 @@ fn settle(self: *Runtime, job: *Jobs.Job) void {
         },
         .lost => .lost,
         .unknown_job => .{ .unknown_job = work.fetch.?.credential_generation },
-        .later => .later,
+        .unanswered, .pending => .later,
     }, self.taskEventEffects());
     switch (found) {
         .lost => |failure| logLost(self, due, failure),
-        .later => |trouble| {
+        .unanswered, .pending => {
             // A look slower than the interval is due again as it ends. Four
             // such ones would never leave a place to the others.
             const now_ms = self.run_clock.now() orelse 0;
             if (now_ms -| work.started_ms >= interval_ms) self.task_runtime.markMediaJobLooked(due, now_ms);
-            if (trouble) |evidence| if (self.task_runtime.noteMediaJobTrouble(due, evidence)) logTrouble(self, due, evidence);
+            if (found == .unanswered and self.task_runtime.noteMediaJobTrouble(due, work.evidence)) logTrouble(self, due, work.evidence);
         },
         else => {},
     }
 }
 
-/// A look the job outlives: what the gateway answered or how the connection
-/// failed. With no attempt made the status query was the last request.
+/// A look the job outlives: which request it failed on, and what the gateway
+/// answered or how the connection failed.
 fn logTrouble(self: *Runtime, due: *const task.MediaJobDue, evidence: agent.MediaJobEvidence) void {
-    const failure: agent.MediaJobFailure = .download_failed;
     if (self.log_sink) |sink| switch (due.kind) {
         inline else => |kind| sink.record(.warn, .@"host_tool.failed", .{
             .task_id = due.task_id,
             .run_id = due.run_id,
             .tool = log.literal(kind.tool().name),
-            .reason = std.meta.activeTag(failure),
-            .origin = if (evidence.http_status != null) log.Origin.external_service else failure.origin(),
+            .reason = .not_fetched,
+            .origin = if (evidence.http_status != null) log.Origin.external_service else .unknown,
+            .stage = evidence.stage,
             .http_status = evidence.http_status,
             .transport_error = evidence.transport_error,
-            .attempts = evidence.attempts,
         }),
     };
 }

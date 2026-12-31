@@ -350,13 +350,6 @@ const server = createServer(async (request, response) => {
           "invalid_request_error",
           "video is not ready",
         );
-      if (mode === "video-download-missing")
-        return gatewayError(
-          response,
-          404,
-          "invalid_request_error",
-          "video task not found",
-        );
       if (mode === "video-repeat-download-reset") {
         const marker = join(dirname(tracePath), "reset-video-download");
         const socket = request.socket;
@@ -1228,13 +1221,14 @@ const server = createServer(async (request, response) => {
       if (mode === "video-lengths" && results.length)
         trace({ kind: "video_tool_result", result: results[0].content });
       if (mode.startsWith("video-repeat-") && results.length) {
-        if (results.length !== 1 || !results[0].is_error)
-          throw Error("expected one failed video tool call");
-        const { error } = JSON.parse(results[0].content);
+        if (results.length !== 1) throw Error("expected one video tool call");
+        const { content, is_error: failed = false } = results[0];
+        const told = JSON.parse(content);
         trace({
           kind: "video_tool_result",
           call: videoCalls.length,
-          status: JSON.parse(error.detail).status,
+          status: (failed ? JSON.parse(told.error.detail) : told).status,
+          error: failed,
         });
       }
       if (mode === "video-product" && results.length) {
