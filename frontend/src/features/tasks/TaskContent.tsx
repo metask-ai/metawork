@@ -3425,7 +3425,9 @@ const RunExchange = memo(function RunExchange({
                 return (
                   <ReplyMarkdown
                     className={`assistant-output-part ${
-                      response ? "agent-response" : "run-commentary-item"
+                      part.disposition === "commentary"
+                        ? "run-commentary-item"
+                        : "agent-response"
                     }`}
                     data-reading-id={part.identity}
                     data-output-identity={part.identity}

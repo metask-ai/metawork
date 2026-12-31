@@ -1,5 +1,5 @@
-/* Only final and partial replies use this reading scale. Commentary, streaming
-   output and file previews use the shared Markdown styles. */
+/* Replies use this reading scale from their first word, so nothing moves when
+   they finish. Commentary and file previews use the shared Markdown styles. */
 .run-assistant-output .ai-markdown.agent-response {
   --reply-section-gap: 28px;
   --reply-title-gap: 8px;
@@ -18,30 +18,15 @@
 
   & :is(strong, b, th, h1, h2, h3, h4, h5, h6) {
     color: var(--ui-content-primary);
-    font-weight: 500;
   }
 
   & > :is(h1, h2, h3, h4, h5, h6) {
-    font-size: calc(var(--text-reading) + 1.5px);
     line-height: 1.5;
     text-wrap: balance;
   }
 
-  & > h1 {
-    font-size: calc(var(--text-reading) + 7.5px);
-  }
-  & > h2 {
-    font-size: calc(var(--text-reading) + 5.5px);
-  }
-  & > h3,
-  & > p:has(+ :is(table, ul, ol)) > strong:only-child {
-    font-size: calc(var(--text-reading) + 3.5px);
-    line-height: 1.5;
-  }
-
   /* Keep a lead-in close to the list or table it introduces. */
-  & > :is(h1, h2, h3, h4, h5, h6):not(:first-child),
-  & > p:not(:first-child):has(> strong:first-child):has(+ :is(table, ul, ol)) {
+  & > :is(h1, h2, h3, h4, h5, h6):not(:first-child) {
     margin-block-start: var(--reply-section-gap);
   }
   & > :is(h1, h2, h3, h4, h5, h6):not(:last-child),
@@ -67,39 +52,14 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Keep the Markdown table’s block scroll container for narrow windows. */
-  & > table {
-    --cell-inset: 10px;
-    width: fit-content;
-    border: 1px solid var(--ui-border);
-    border-radius: 8px;
-    border-spacing: 0;
-    border-collapse: separate;
-    font-size: calc(var(--text-reading) - 0.5px);
-    line-height: 1.6;
-  }
-  & > table :is(th, td) {
-    min-width: calc(4em + 2 * var(--cell-inset));
-    padding: 8px var(--cell-inset);
-    text-wrap: pretty;
-    border: 0;
-    text-align: start;
-  }
-  & > table th {
-    background-color: var(--ui-surface-panel-2);
-  }
-  & > table tbody td {
-    border-block-start: 1px solid var(--ui-border);
-  }
-
   & > p,
   & > :is(ol, ul) > li {
     text-wrap: pretty;
   }
 
-  /* Balance short follow-up paragraphs without forcing code onto a new line. */
-  & > :is(table, ol, ul) + p:has(> strong:first-child):not(:has(> code)) {
-    text-wrap: balance;
+  /* Until a reply finishes, its code keeps the column the copy button takes. */
+  & .code-block-preview:not(.code-block-copyable > *) {
+    padding-inline-end: 48px;
   }
 
   /* Reserve space for trailing punctuation on the outer inline box. */
@@ -121,5 +81,10 @@
     overflow-wrap: anywhere;
     line-height: 1.5;
     padding: 1px 5px;
+  }
+  & :is(th, td) > code {
+    display: inline;
+    max-width: none;
+    overflow-wrap: break-word;
   }
 }
