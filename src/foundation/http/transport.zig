@@ -1219,6 +1219,37 @@ pub const Request = struct {
         };
     }
 
+    /// A body as it is read: `head`, then `length` bytes of `source`, then
+    /// `tail`. It is never held whole, and so never sent again. A source that
+    /// ends early or fails ends the call as `InvalidRequest`; what went wrong
+    /// with it is the caller's own fact to keep.
+    pub fn sendFrom(self: *Request, head: []const u8, source: *Io.Reader, length: u64, tail: []const u8) Error!void {
+        std.debug.assert(!self.replayable);
+        const operation = self.operation;
+        try operation.admitSend();
+        self.raw.transfer_encoding = .{ .content_length = head.len + length + tail.len };
+        self.writeFrom(head, source, length, tail) catch |err| return operation.fail(switch (err) {
+            error.WriteFailed => error.WriteFailed,
+            error.ReadFailed, error.EndOfStream => error.InvalidRequest,
+        });
+    }
+
+    fn writeFrom(self: *Request, head: []const u8, source: *Io.Reader, length: u64, tail: []const u8) error{ WriteFailed, ReadFailed, EndOfStream }!void {
+        var writer = try self.raw.sendBodyUnflushed(&.{});
+        try writer.writer.writeAll(head);
+        var piece: [64 * 1024]u8 = undefined;
+        var left = length;
+        while (left != 0) {
+            const some = piece[0..@intCast(@min(left, piece.len))];
+            try source.readSliceAll(some);
+            try writer.writer.writeAll(some);
+            left -= some.len;
+        }
+        try writer.writer.writeAll(tail);
+        try writer.end();
+        try self.raw.connection.?.flush();
+    }
+
     fn write(self: *Request) error{WriteFailed}!void {
         self.operation.slot.?.wrote = false;
         if (self.body) |bytes| {
