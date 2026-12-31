@@ -15667,17 +15667,27 @@ test("App keeps plugin tools in primary navigation and restores the task sidebar
     name: "Workbench",
   });
   const plugins = within(navigation).getByRole("button", { name: "Plugins" });
+  const entries = within(navigation).getAllByRole("button");
   assert.equal(
-    within(navigation).getAllByRole("button").length,
+    entries.length,
     snapshot.capabilities.scheduledTaskPersistenceHealth === "unavailable"
-      ? 3
-      : 4,
+      ? 2
+      : 3,
   );
-  const knowledge = within(navigation).getByRole("button", {
-    name: "Knowledge Spaces",
-  });
-  fireEvent.click(knowledge);
-  assert.equal(knowledge.getAttribute("aria-current"), "page");
+  for (const entry of entries) {
+    assert.ok(entry.getAttribute("aria-label"));
+    assert.ok(entry.querySelector("svg"));
+    assert.equal(entry.textContent, "");
+  }
+  assert.ok(
+    !within(navigation).queryByRole("button", { name: "Knowledge Spaces" }),
+  );
+
+  // Exercise the page layout even while its navigation entry is hidden.
+  const { navigationWriter } = await vite.ssrLoadModule(
+    "/src/stores/navigation-writer.ts",
+  );
+  act(() => navigationWriter.setRoute("knowledge"));
   assert.ok(
     document.querySelector(".titlebar-task-panel-toggle") === null,
     "a page without a side panel has no toggle",
@@ -15688,12 +15698,6 @@ test("App keeps plugin tools in primary navigation and restores the task sidebar
     screen.getByRole("button", { name: "Toggle task sidebar" }).disabled,
     true,
   );
-  assert.equal(workbench.textContent, "Workbench");
-  assert.equal(
-    plugins.querySelector(".primary-navigation-label").textContent,
-    "Plugins",
-  );
-  assert.ok(workbench.querySelector("svg"));
   assert.equal(
     screen.queryByRole("navigation", { name: "Workbench tools" }),
     null,

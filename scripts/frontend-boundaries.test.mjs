@@ -1186,24 +1186,32 @@ test("Settings is a full content overlay that preserves the App mount", async ()
   );
   assert.match(
     css,
-    /\.settings-page\s*\{[\s\S]*--settings-navigation-track: calc\(\s*var\(--left-column-width\) \+ var\(--docked-navigation-width\)\s*\);/,
+    /\.settings-page\s*\{[^}]*--settings-navigation-track: calc\(\s*var\(--left-column-width\) \+ var\(--docked-navigation-width\)\s*\);[^}]*background: var\(--ui-surface-panel-2\);/,
+  );
+  assert.doesNotMatch(
+    css,
+    /\.settings-(?:back-slot|nav)\s*\{[^}]*border-(?:right|inline-end):/,
   );
   assert.match(
     css,
-    /\.settings-back-slot\s*\{[\s\S]*border-right: 1px solid var\(--settings-line\);[\s\S]*background: var\(--ui-surface-panel-2\);/,
+    /\.settings-header::after\s*\{[^}]*border-top-left-radius: 12px;[^}]*background: var\(--ui-surface-panel\);/,
   );
   assert.match(
     css,
-    /\.settings-nav\s*\{[\s\S]*border-right: 1px solid var\(--settings-line\);[\s\S]*background: var\(--ui-surface-panel-2\);/,
+    /\.settings-content\s*\{[^}]*background: var\(--ui-surface-panel\);/,
+  );
+  assert.match(
+    css,
+    /\.settings-content\s*\{[^}]*border-bottom-left-radius: 12px;/,
   );
   assert.doesNotMatch(css, /\.settings-page::before/);
   assert.match(
     css,
-    /\.settings-header\s*\{[\s\S]*grid-template-columns: var\(--settings-navigation-track\) minmax\(0, 1fr\);/,
+    /\.settings-header\s*\{[^}]*grid-template-columns: var\(--settings-navigation-track\) minmax\(0, 1fr\);/,
   );
   assert.match(
     css,
-    /\.settings-layout\s*\{[\s\S]*grid-template-columns: var\(--settings-navigation-track\) minmax\(0, 1fr\);/,
+    /\.settings-layout\s*\{[^}]*grid-template-columns: var\(--settings-navigation-track\) minmax\(0, 1fr\);/,
   );
   assert.match(
     css,
