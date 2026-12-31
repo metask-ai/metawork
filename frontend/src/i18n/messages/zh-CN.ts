@@ -2494,6 +2494,7 @@ export const zhCN: Record<MessageId, string> = {
   "settings.instructions.contains_credential":
     "文件里含有 MetaWork 保存的凭据，所以不在这里显示。请用其他编辑器打开上面的路径修改。",
   "settings.general_basics": "常规",
+  "settings.session_sharing": "会话共享",
   "settings.privacy_diagnostics": "隐私与诊断",
   "settings.automatic_workspace.title": "自动工作区位置",
   "settings.automatic_workspace.help":
@@ -2523,17 +2524,17 @@ export const zhCN: Record<MessageId, string> = {
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork 无法确认位置是否已保存。新自动工作区已暂停；请选择文件夹或恢复系统默认位置。",
   "settings.share_new_tasks.title": "与 MetaCodes 共享新任务",
+  "settings.share_new_tasks.details": "查看详情",
   "settings.share_new_tasks.not_saved": "没能保存这次改动，请再试一次。",
   "settings.shared_folder.summary":
-    "新任务的对话会同时存到这里。装了 MetaCodes，就可以在那里打开、继续和改动它们：",
-  "settings.shared_folder.keys": "对话里贴的密钥也会原样留在那里。",
+    "新任务的对话也会保存到共享文件夹。粘贴到对话里的密钥会原样保留。",
   "settings.shared_folder.help":
-    "在 MetaCodes 里建的会话，MetaWork 里还看不到。卸载 MetaWork 不会删除这个文件夹。",
-  "settings.shared_folder.unusable": "共享文件夹现在不能用",
-  "settings.new_tasks_not_shared.title": "新建的任务没有与 MetaCodes 共享",
+    "你可以在 MetaCodes 中打开、继续和编辑这些对话。MetaWork 暂时无法显示在 MetaCodes 中创建的会话。卸载 MetaWork 不会删除共享文件夹。",
+  "settings.shared_folder.unusable":
+    "共享文件夹暂时不可用，新任务只保存在 MetaWork。",
+  "settings.new_tasks_not_shared.title":
+    "MetaCodes 正在使用其他文件夹，新任务只保存在 MetaWork。",
   "settings.new_tasks_not_shared.turned_off":
-    "已关闭，新任务只保存在 MetaWork。已经共享的任务不变，它们的对话仍在这里：",
-  "settings.new_tasks_not_shared.turned_off_unplaced":
     "已关闭，新任务只保存在 MetaWork。已经共享的任务不变。",
   "settings.new_tasks_not_shared.turned_off_help":
     "打开后，共享文件夹能用时，新建的任务才会共享。关闭期间建的不会补上。",

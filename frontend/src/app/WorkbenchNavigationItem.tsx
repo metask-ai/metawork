@@ -53,9 +53,6 @@ export function WorkbenchNavigationItem({
         onClick={onOpen}
       >
         <Icon name="workbench" />
-        <span className="primary-navigation-label" aria-hidden="true">
-          {t("app.workbench")}
-        </span>
         {count > 0 && (
           <span
             className="inbox-unread-badge primary-navigation-unread"

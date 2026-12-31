@@ -2810,6 +2810,7 @@ export const enUS = {
   "settings.instructions.contains_credential":
     "The file contains a credential MetaWork stores, so it is not shown here. Open the path above in another editor to change it.",
   "settings.general_basics": "Basics",
+  "settings.session_sharing": "Session sharing",
   "settings.privacy_diagnostics": "Privacy and diagnostics",
   "settings.automatic_workspace.title": "Automatic Workspace location",
   "settings.automatic_workspace.help":
@@ -2840,20 +2841,18 @@ export const enUS = {
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork cannot confirm whether the location was saved. New automatic workspaces are paused; choose a folder or restore the system default.",
   "settings.share_new_tasks.title": "Share new tasks with MetaCodes",
+  "settings.share_new_tasks.details": "View details",
   "settings.share_new_tasks.not_saved":
     "The change could not be saved. Try again.",
   "settings.shared_folder.summary":
-    "The conversations of new tasks are kept here too. With MetaCodes installed, you can open, continue and change them there:",
-  "settings.shared_folder.keys":
-    "A key you paste into a conversation stays there as it is, too.",
+    "New task conversations are also saved in the shared folder. Any keys you paste are stored in plain text.",
   "settings.shared_folder.help":
-    "Sessions you start in MetaCodes do not show in MetaWork yet. Uninstalling MetaWork does not delete this folder.",
-  "settings.shared_folder.unusable": "The shared folder cannot be used now",
+    "You can open, continue and edit these conversations in MetaCodes. Sessions you start in MetaCodes do not show in MetaWork yet. Uninstalling MetaWork does not delete the shared folder.",
+  "settings.shared_folder.unusable":
+    "The shared folder is unavailable. New tasks are saved only in MetaWork.",
   "settings.new_tasks_not_shared.title":
-    "New tasks are not shared with MetaCodes",
+    "MetaCodes is using a different folder. New tasks are saved only in MetaWork.",
   "settings.new_tasks_not_shared.turned_off":
-    "Off. New tasks are kept in MetaWork alone. Tasks that are shared already stay shared, and their conversations are still here:",
-  "settings.new_tasks_not_shared.turned_off_unplaced":
     "Off. New tasks are kept in MetaWork alone. Tasks that are shared already stay shared.",
   "settings.new_tasks_not_shared.turned_off_help":
     "After you turn it on, new tasks are shared only while the shared folder can be used. Those created while it was off are not.",

@@ -15,8 +15,11 @@
 
 .primary-navigation-unread {
   position: absolute;
-  top: 2px;
-  right: 2px;
+  top: -7px;
+  right: -6px;
+  min-width: 16px;
+  height: 16px;
+  line-height: 1;
 }
 
 .inbox-list,
