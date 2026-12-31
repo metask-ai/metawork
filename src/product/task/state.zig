@@ -84,7 +84,7 @@ pub const PermissionInteraction = enum {
 pub const ToolState = enum { running, completed, failed };
 
 /// The kinds of tool a step is shown and counted as.
-pub const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, generate_audio, deliver_file, skill, manage_mcp, scheduled_tasks, memory, mcp, other };
+pub const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, generate_audio, deliver_file, skill, manage_mcp, scheduled_tasks, memory, knowledge, mcp, other };
 
 pub const RunPhase = enum {
     queued,

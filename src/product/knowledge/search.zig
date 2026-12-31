@@ -255,9 +255,8 @@ test "knowledge search: passages and whole rows come with where they are, and wh
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    try testing.expectEqualStrings(
-        \\{"knowledge_base":"产品资料","passages":[{"file":"手册.pdf","section":"保修","page":12,"text":"两年"},{"file":"b.md","text":"见 \"手册\""}],"more_passages":1,"rows":[{"table":"报价","row":{"型号":"X 1","价格":"199"}}],"more_rows":39}
-    , try searched(arena, &.{
+    // scripts/knowledge-host.test.mjs shows the step from this file.
+    try testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("search.fixture"), "\r\n"), try searched(arena, &.{
         .{ .path = "/search", .body =
         \\{"success":true,"data":{"results":[{"text":"两年","source_file":"手册.pdf","section_title":"保修","page":12,"score":9.1},
         \\{"text":"见 \"手册\"","source_file":"b.md","section_title":"","page":null},{"text":"

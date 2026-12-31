@@ -8965,7 +8965,7 @@ test "ManageMemory across the execution link keeps scopes apart, follows the swi
         .{ .tool = "SearchKnowledge", .input = .{ .kb = "01234567", .query = " " } },
     });
     const before_search = (try link.results(arena)).len;
-    _ = try link.run(task_c, "C searches.");
+    const c_search = try link.run(task_c, "C searches.");
     {
         const searching = try link.request(arena, "C searches.");
         try std.testing.expect(searching.offers("SearchKnowledge") and searching.offers("ManageMemory"));
@@ -8979,6 +8979,10 @@ test "ManageMemory across the execution link keeps scopes apart, follows the swi
         try std.testing.expect(results[2].isError and std.mem.indexOf(u8, results[2].content, "kb and query are required.") != null);
         // The list, the passages and the rows.
         try std.testing.expectEqual(3, spaces.script.count);
+        const view = try a.alloc(u8, 8 * 1024 * 1024);
+        defer a.free(view);
+        const page = (try control.writeProcessPage(view, task_c, c_search, 0, null)).json;
+        try std.testing.expect(std.mem.indexOf(u8, page, "\"presentation\":{\"kind\":\"knowledge\",\"result\":\"{\\\"knowledge_base\\\":\\\"Research\\\"") != null);
     }
 
     // Signed out, the same Session forgets the list, and a call made anyway

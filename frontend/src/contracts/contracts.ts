@@ -2,6 +2,7 @@ import type {
   ScheduledTasksPermissionPresentation,
   ScheduledTasksToolPresentation,
 } from "./scheduled-tasks-tool.ts";
+import type { KnowledgeToolPresentation } from "./knowledge-tool.ts";
 import type { MemoryToolPresentation, RunMemory } from "./memory-tool.ts";
 import type { MessageQuote } from "./message-quotes.ts";
 import {
@@ -692,7 +693,8 @@ export type ToolPresentation =
       } | null;
     }
   | ScheduledTasksToolPresentation
-  | MemoryToolPresentation;
+  | MemoryToolPresentation
+  | KnowledgeToolPresentation;
 export type ToolView = {
   afterOutputCount: number | null;
   bash: {
@@ -757,6 +759,7 @@ export const processToolKinds = [
   "manage_mcp",
   "scheduled_tasks",
   "memory",
+  "knowledge",
   "mcp",
   "other",
 ] as const;

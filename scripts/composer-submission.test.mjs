@@ -4727,6 +4727,64 @@ test("opening a project preserves the unscoped draft when the project draft alre
   assert.equal(fixture.textarea.value, "Keep the unscoped draft");
 });
 
+test("a knowledge space used in a chat begins the new task's draft and keeps what it said", async (ctx) => {
+  const { KnowledgeRequests } = await vite.ssrLoadModule(
+    "/src/services/requests/knowledge.ts",
+  );
+  const spaces = [
+    {
+      id: "resource_package:0123456789abcdef0123456789abcdef",
+      name: "Research",
+      description: "",
+      owner: "",
+      shared: false,
+      files: 3,
+      state: "ready",
+    },
+  ];
+  for (const [name, answer] of Object.entries({
+    listSpaces: { state: "ready", spaces },
+    readMeasures: { state: "ready", measures: [] },
+  }))
+    ctx.mock.method(KnowledgeRequests.prototype, name, async () => answer);
+  // A Task is open: this page has not shown the stored draft yet.
+  const drafts = new Map([
+    [
+      "new:unscoped",
+      {
+        directory: { kind: "project_default" },
+        draft: {
+          ...noteDraft,
+          text: "compare the two plans",
+          attachmentsReloadRequired: false,
+        },
+        originalMessage: null,
+      },
+    ],
+  ]);
+  const fixture = await renderSubmissionApp(ctx, { drafts });
+  const user = userEvent.setup({ document });
+  Object.assign(fixture.snapshot.account, {
+    state: "authenticated",
+    accountId: "7",
+  });
+  await fixture.publish();
+  // The page has no entry in the navigation for now.
+  const { navigationWriter } = await vite.ssrLoadModule(
+    "/src/stores/navigation-writer.ts",
+  );
+  act(() => navigationWriter.setRoute("knowledge"));
+  await user.click(
+    await screen.findByRole("button", { name: "Use in a chat" }),
+  );
+  await waitFor(() =>
+    assert.equal(
+      document.querySelector(".composer-bar textarea")?.value,
+      "Answer from the knowledge space “Research”: compare the two plans",
+    ),
+  );
+});
+
 test("opening a project takes along a draft that only asks for its files again", async (ctx) => {
   const project = { kind: "project_default" };
   const drafts = new Map([
