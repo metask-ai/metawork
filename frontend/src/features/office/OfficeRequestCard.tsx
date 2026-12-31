@@ -15,9 +15,9 @@ import { useOfficeRequestCommands } from "./hooks.ts";
 export type OfficeAnswer = (
   taskId: string,
   runId: string,
+  requestId: string,
   revision: number,
   action: OfficeAnswerAction,
-  text: string | null,
 ) => Promise<OfficeAnswerResult>;
 
 /** The words for a phase; a cancellation says how far it got. */
@@ -46,8 +46,8 @@ function actionMessage(
 }
 
 /**
- * A Task's Office request under the Run that raised it: the component's
- * state, and the actions the Host published for it. The card renders what
+ * A Task's Office request under the Run that waits: the component's state,
+ * and the actions the Host published for it. The card renders what
  * the snapshot says and nothing else; an answer only disables it until the
  * Host's result, and the next snapshot shows what changed. Only a change of
  * phase is announced; progress is a progress bar, read on demand.
@@ -73,20 +73,19 @@ export function OfficeRequestCard({
   const inFlight = useRef(false);
   useEffect(() => {
     setOutcome(null);
-  }, [component.phase, component.revision, request.runId]);
+  }, [component.phase, component.revision]);
   async function answer(action: OfficeAnswerAction) {
     if (!onAnswer || disabled || inFlight.current) return;
     inFlight.current = true;
     setPending(true);
     setOutcome(null);
     try {
-      // The continuation is the user's message, in the interface language.
       const result = await onAnswer(
         taskId,
         request.runId,
+        request.requestId,
         component.revision,
         action,
-        action === "continue" ? t("office.request.continue_text") : null,
       );
       // Not taken: the next snapshot says why, if the Host knows it.
       if (!result.accepted) setOutcome("refused");
@@ -107,10 +106,6 @@ export function OfficeRequestCard({
   };
   const received = formatFileSize(locale, component.received);
   const busy = disabled || pending || !onAnswer;
-  // The Host's word that the shared conversation takes no message now. That
-  // passes by itself, so Continue stays where it is and waits.
-  const conversationHeld =
-    request.continueBlocker === "shared_conversation_unavailable";
   return (
     <section className="office-request-card" aria-labelledby={titleId}>
       <strong id={titleId}>{t("office.request.title")}</strong>
@@ -139,15 +134,6 @@ export function OfficeRequestCard({
           {t(`office.request.reason.${component.reason}` as MessageId)}
         </p>
       )}
-      {request.continueBlocker && (
-        <p className="office-request-note">
-          {t(
-            conversationHeld
-              ? "office.request.conversation_held"
-              : (`mutation.reason.${request.continueBlocker}` as MessageId),
-          )}
-        </p>
-      )}
       {outcome && (
         <p className="office-request-alert" role="alert">
           {t(
@@ -168,14 +154,6 @@ export function OfficeRequestCard({
             {t(actionMessage(action, component))}
           </Button>
         ))}
-        {(request.canContinue || conversationHeld) && (
-          <Button
-            disabled={busy || conversationHeld}
-            onClick={() => void answer("continue")}
-          >
-            {t("office.request.continue")}
-          </Button>
-        )}
         {request.canDecline && (
           <Button
             variant="ghost"
@@ -203,10 +181,10 @@ function HostedOfficeRequestCard(props: {
 
 /**
  * What Office shows under one Run of a Task: the card of the Task's Office
- * request, when that Run raised it. The app composes it into the Task view,
+ * request, while that Run waits. The app composes it into the Task view,
  * which owns the slot. Only that Run's card holds commands, and it belongs
- * to one connection generation: a new one shows a card of its own, so
- * nothing the old one had in flight stays pending.
+ * to one request in one connection generation: another one shows a card of
+ * its own, so nothing the old one had in flight stays pending.
  */
 export function OfficeRunRequest({
   component,
@@ -225,7 +203,7 @@ export function OfficeRunRequest({
   if (!request || request.runId !== runId) return null;
   return (
     <HostedOfficeRequestCard
-      key={`${generation}:${runId}`}
+      key={`${generation}:${runId}:${request.requestId}`}
       component={component}
       request={request}
       taskId={taskId}

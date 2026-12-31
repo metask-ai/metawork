@@ -210,12 +210,13 @@ test("The file looked at shows what the Host read of it, and nothing another per
     ...text,
     content: {
       ...text.content,
-      text: "![pixel](https://example.com/pixel.png) after",
+      text: "![pixel](https://example.com/pixel.png) after\nnext",
     },
   };
   await look("two.md");
   await screen.findByText(/after/);
   assert.equal(document.querySelector(".knowledge-reading-body img"), null);
+  assert.equal(document.querySelectorAll(".ai-markdown br").length, 1);
 
   answers["metawork.knowledge.readFile"] = picture;
   await look("three.bin");

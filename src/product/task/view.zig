@@ -1630,7 +1630,8 @@ pub fn writeRun(
     writer.writeByte(']') catch return error.SnapshotTooLarge;
     try writeRunOutput(writer, text_projection, run);
     writer.writeAll(",\"activity\":") catch return error.SnapshotTooLarge;
-    try writeRunActivity(writer, projection.activity);
+    const asks = run.id == task.runtime.active_run_id and task_policy.officeWaitingOnUser(task);
+    try writeRunActivity(writer, if (asks) .waiting_user else projection.activity);
     writer.writeAll(",\"terminal\":") catch return error.SnapshotTooLarge;
     if (terminal) |value| {
         try writeTerminal(writer, text_projection, run, value);
@@ -1647,27 +1648,33 @@ pub fn writeRun(
     try writeFileChanges(writer, text_projection, task, run, output_path_validator);
     writer.writeAll(",\"outputs\":") catch return error.SnapshotTooLarge;
     try writeRunOutputs(writer, text_projection, task, run, file_open);
-    writeMediaJobs(writer, run.leftMediaJobs()) catch return error.SnapshotTooLarge;
+    writeMediaJobs(writer, run) catch return error.SnapshotTooLarge;
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
-/// How many videos and audio files an ended Run was not given: still being
-/// made, and those nothing will come of. Absent when there is none.
-fn writeMediaJobs(writer: *std.Io.Writer, jobs: []const task_state.MediaJob) std.Io.Writer.Error!void {
-    if (jobs.len == 0) return;
+/// How many videos and audio files the Run's calls ended without: being made,
+/// those whose last look learned nothing, and those nothing will come of.
+/// Absent when there is none.
+fn writeMediaJobs(writer: *std.Io.Writer, run: *const task_state.RunRecord) std.Io.Writer.Error!void {
+    for (run.media_jobs.items) |*job| {
+        if (run.leftMediaJob(job)) break;
+    } else return;
     for (std.enums.values(agent.MediaJobKind), 0..) |kind, index| {
         var making: usize = 0;
+        var unanswered: usize = 0;
         var lost: usize = 0;
         var waiting_for_workspace: usize = 0;
         var saved_waiting_for_workspace: usize = 0;
-        for (jobs) |*job| if (job.kind == kind) {
+        for (run.media_jobs.items) |*job| if (job.kind == kind and run.leftMediaJob(job)) {
             if (job.lost) {
                 lost += 1;
             } else if (job.workspace_missing) {
                 if (job.saved == null) waiting_for_workspace += 1 else saved_waiting_for_workspace += 1;
+            } else if (job.unanswered) {
+                unanswered += 1;
             } else making += 1;
         };
-        try writer.print("{s}\"{t}\":{{\"making\":{d},\"lost\":{d},\"waitingForWorkspace\":{d},\"savedWaitingForWorkspace\":{d}}}", .{ if (index == 0) ",\"mediaJobs\":{" else ",", kind, making, lost, waiting_for_workspace, saved_waiting_for_workspace });
+        try writer.print("{s}\"{t}\":{{\"making\":{d},\"unanswered\":{d},\"lost\":{d},\"waitingForWorkspace\":{d},\"savedWaitingForWorkspace\":{d}}}", .{ if (index == 0) ",\"mediaJobs\":{" else ",", kind, making, unanswered, lost, waiting_for_workspace, saved_waiting_for_workspace });
     }
     try writer.writeByte('}');
 }
@@ -2186,7 +2193,9 @@ fn writeProcessSegments(w: *std.Io.Writer, text: TextProjection, run: *const tas
                     segment.kind_count += 1;
                 }
                 segment.tools.getPtr(kind).* += 1;
-                if (tool.state == .completed) try segment.completed.add(text, tool, kind, &files, scratch);
+                // A generation left to the Host has made no file: its count shows it.
+                const left = (kind == .generate_video or kind == .generate_audio) and agent.mediaJobLeftToHost(tool.content);
+                if (tool.state == .completed and !left) try segment.completed.add(text, tool, kind, &files, scratch);
                 if (tool.state == .failed) segment.failed += 1;
                 if (!active and tool.state == .running) segment.unfinished += 1;
                 if (active and tool.state == .running) for (run.in_flight.items, 0..) |digest, i| {
@@ -3713,6 +3722,21 @@ test "Product view process tool kinds and in-flight groups match the Renderer fi
     const stopped_tool = try std.json.Stringify.valueAlloc(allocator, fixture.value.stoppedTool, .{});
     defer allocator.free(stopped_tool);
     try std.testing.expectEqualStrings(stopped_tool, writer.buffered());
+
+    // One left to the Host generated nothing yet; a saved one did.
+    for ([_][2][]const u8{
+        .{ "{\"status\":\"submitted\",\"message\":\"\"}", "\"completed\":{}" },
+        .{ "{\"status\":\"saved\",\"path\":\"generated-videos/a.mp4\"}", "\"completed\":{\"generate_video\":1}" },
+    }) |case| {
+        var made = video;
+        made.content = @constCast(case[0]);
+        made.state = .completed;
+        made.is_error = false;
+        writer = std.Io.Writer.fixed(&storage);
+        _ = try writeProcessSegments(&writer, text.projection(), &run, false, &.{.{ .tool = &made }}, &.{}, allocator);
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), case[1]) != null);
+        try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"tools\":{\"generate_video\":1}") != null);
+    }
 
     // A single call names the same Skill in the live step, group and record.
     var skill: ToolProjection = .{

@@ -211,7 +211,7 @@ npm test
 
 ## Office Python 组件验收
 
-- `zig build test-office-component` 默认不联网。把 `METAWORK_OFFICE_INPUT_DIR` 指向按锁文件核对过的原文件目录（文件平铺），就会从这些文件真实安装、修复和续装；`test-office-request` 设了它，验的是任务里确认、安装再继续。文件由测试提供，都不证明下载站和网络可用。
+- `zig build test-office-component` 默认不联网。把 `METAWORK_OFFICE_INPUT_DIR` 指向按锁文件核对过的原文件目录（文件平铺），就会从这些文件真实安装、修复和续装；`test-office-request` 设了它，验的是任务里确认、安装，再在同一轮接着做。文件由测试提供，都不证明下载站和网络可用。
 - 真实装好以后，用它自己的解释器运行 `-I -B scripts/office-component/smoke.py`，记录架构和三种格式的新建、修改、重开。
 - 分清是从我们的下载站拿到的，还是退回了上游。应用升级而组件没变时，不应该重新下载。
 

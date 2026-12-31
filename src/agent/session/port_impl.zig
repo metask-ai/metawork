@@ -328,9 +328,14 @@ const session_vtable: port.SessionPort.VTable = .{
             return sessionOf(context).failUiRequestIdentityContract(run_id);
         }
     }.call,
-    .pending_ui_observation = struct {
-        fn call(context: ?*anyopaque) ?port.SessionPort.PendingUiObservation {
-            return sessionOf(context).pendingUiObservation();
+    .answer_python_runtime = struct {
+        fn call(context: ?*anyopaque, run_id: u64, request_id: u64, outcome: contract.load_python_runtime.Outcome) (surface.Error || std.mem.Allocator.Error)!void {
+            return sessionOf(context).answerPythonRuntime(run_id, request_id, outcome);
+        }
+    }.call,
+    .pending_observation = struct {
+        fn call(context: ?*anyopaque) port.SessionPort.PendingObservation {
+            return sessionOf(context).pendingObservation();
         }
     }.call,
     .copy_pending_ui_request = struct {

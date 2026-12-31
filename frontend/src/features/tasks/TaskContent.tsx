@@ -2400,7 +2400,10 @@ export function TaskContent({
                   })
                 }
                 reviewingPermission={
-                  isCurrent && task.permissionReviewState === "reviewing"
+                  // Something else may wait on the user beside the review.
+                  isCurrent &&
+                  task.permissionReviewState === "reviewing" &&
+                  task.signal !== "attention"
                 }
                 snapshotReceivedAt={
                   runPlan.presentation.active ? snapshotReceivedAt : null
@@ -3422,7 +3425,9 @@ const RunExchange = memo(function RunExchange({
                 return (
                   <ReplyMarkdown
                     className={`assistant-output-part ${
-                      response ? "agent-response" : "run-commentary-item"
+                      part.disposition === "commentary"
+                        ? "run-commentary-item"
+                        : "agent-response"
                     }`}
                     data-reading-id={part.identity}
                     data-output-identity={part.identity}

@@ -5781,6 +5781,7 @@ test("execution logging owners only emit classified failures, identifiers and me
       "tool",
       "reason",
       "origin",
+      "stage",
       "http_status",
       "transport_error",
       "answered_with",

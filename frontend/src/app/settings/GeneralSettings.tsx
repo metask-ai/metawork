@@ -24,7 +24,7 @@ export function GeneralSettings({
   legacyImport?: ReactNode;
   /** The workspaces feature's row for the automatic workspace root. */
   automaticWorkspaceRoot: ReactNode;
-  /** The Tasks' row about the folder new ones are shared in. */
+  /** The Tasks feature's session sharing group, when available. */
   sharedFolder?: ReactNode;
   /** The feedback feature's automatic error reports, if offered. */
   privacy?: ReactNode;
@@ -64,9 +64,9 @@ export function GeneralSettings({
           </div>
           {legacyImport}
           {automaticWorkspaceRoot}
-          {sharedFolder}
         </div>
       </div>
+      {sharedFolder}
       {privacy}
     </>
   );

@@ -1140,7 +1140,7 @@ test("process groups require consistent counts and results, their last step and 
 
 test("Task navigation requires a known signal consistent with the frozen page", () => {
   const value = productViewFixture(fixture);
-  assert.equal(decodeScopedSnapshot(value).taskPage.task.signal, "running");
+  assert.equal(decodeScopedSnapshot(value).taskPage.task.signal, "attention");
   const task = value.taskPage.task;
   delete task.signal;
   assert.throws(() => decodeScopedSnapshot(value), /expected keys/);
@@ -3184,7 +3184,7 @@ test("a Run says how it left the shared conversation, and nothing when it did no
   }
 });
 
-test("an ended Run says how many files still come and how many will not, and nothing when there are none", () => {
+test("a Run says how many files still come and how many will not, and nothing when there are none", () => {
   const value = endedFixture("stopped", terminal("stopped"));
   const run = value.tasks[0].runs[0];
   assert.equal("mediaJobs" in decodeAppSnapshot(value).tasks[0].runs[0], false);
@@ -3213,6 +3213,13 @@ test("an ended Run says how many files still come and how many will not, and not
     run.mediaJobs = invalid;
     assert.throws(() => decodeAppSnapshot(value), /mediaJobs/);
   }
+  // A call may leave its file to the Host while the turn works on.
+  const working = clone(fixture);
+  working.tasks[0].runs[0].mediaJobs = mediaJobs;
+  assert.deepEqual(
+    decodeAppSnapshot(working).tasks[0].runs[0].mediaJobs,
+    mediaJobs,
+  );
 });
 
 test("the snapshot context says what starting the execution process meets now", () => {

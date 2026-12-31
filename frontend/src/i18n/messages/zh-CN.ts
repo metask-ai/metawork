@@ -1136,7 +1136,7 @@ export const zhCN: Record<MessageId, string> = {
   "office.request.cancel_install": "取消安装",
   "office.request.refused": "没有执行，卡片显示的是当前状态。",
   "office.request.phase.not_installed":
-    "处理 Office 文件需要 Office 组件（{version}，Python {python}）：下载 {download}，安装后占用 {installed}。",
+    "处理 Office 文件需要 Office 组件（{version}，Python {python}）：下载 {download}，安装后占用 {installed}。装好后会自动接着做。",
   "office.request.phase.downloading": "正在下载…",
   "office.request.phase.verifying": "正在校验…",
   "office.request.phase.installing": "正在安装…",
@@ -1155,11 +1155,6 @@ export const zhCN: Record<MessageId, string> = {
   "office.request.retry": "重试",
   "office.request.repair": "修复",
   "office.request.decline": "暂不下载",
-  "office.request.continue": "继续",
-  "office.request.conversation_held":
-    "这条会话现在不能发送消息，可以发送时再继续。",
-  "office.request.continue_text":
-    "我已同意下载 Office 组件，请继续完成 Office 任务。",
   "office.request.action_failed": "操作未完成。",
   "mcp.install.submit": "安全提交",
   "mcp.install.cancel": "取消安装",
@@ -1821,6 +1816,7 @@ export const zhCN: Record<MessageId, string> = {
   "media.failed": "生成失败",
   "media.stopped": "已停止",
   "media.making": "还在生成。提交后停不了，做完会放在这里，照常扣费",
+  "media.unanswered": "已提交，暂时取不到结果。会自动接着取，请不要重新生成",
   "media.waitingForWorkspace":
     "找不到工作文件夹，暂时存不下来。放回原处后会自动取回；提交满 24 小时后就取不到了。",
   "media.savedWaitingForWorkspace":
@@ -1830,8 +1826,7 @@ export const zhCN: Record<MessageId, string> = {
   "media.reason.quota_exhausted": "授权额度已用完",
   "media.reason.content_rejected": "内容不符合服务商要求",
   "media.reason.timeout": "生成超时",
-  "media.reason.previous_outcome_unknown": "上一个视频结果未知，未重复提交",
-  "media.reason.previous_audio_unknown": "上一段音频结果未知，未重复提交",
+  "media.reason.previous_outcome_unknown": "前面有一个还没拿到，这个没有提交",
   "media.reason.shared_sessions_unlocated": "未发送：查不清共享文件夹在哪里",
   "process.deliver_file.step": "交付文件",
   "process.deliver_file.count": "交付 {n} 个文件",
@@ -1944,7 +1939,7 @@ export const zhCN: Record<MessageId, string> = {
     "这一轮没有再动手，可能已经做完，也可能在等你回答。",
   "goal.stopped.limit": "已自动续满 10 轮。",
   "goal.stopped.unfinished": "上一轮没有完成，或有步骤被你拒绝，没有接着做。",
-  "goal.stopped.pending": "还有视频、后台命令或下载在等，没有接着做。",
+  "goal.stopped.pending": "还有视频或后台命令在等，没有接着做。",
   "goal.stopped.paused": "已暂停。",
   "goal.note.empty": "在 /goal 后面写上目标，再发送。",
   "goal.note.too_long": "目标最多 4000 字，请写短一些。",
@@ -2530,6 +2525,7 @@ export const zhCN: Record<MessageId, string> = {
   "settings.instructions.contains_credential":
     "文件里含有 MetaWork 保存的凭据，所以不在这里显示。请用其他编辑器打开上面的路径修改。",
   "settings.general_basics": "常规",
+  "settings.session_sharing": "会话共享",
   "settings.privacy_diagnostics": "隐私与诊断",
   "settings.automatic_workspace.title": "自动工作区位置",
   "settings.automatic_workspace.help":
@@ -2559,17 +2555,17 @@ export const zhCN: Record<MessageId, string> = {
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork 无法确认位置是否已保存。新自动工作区已暂停；请选择文件夹或恢复系统默认位置。",
   "settings.share_new_tasks.title": "与 MetaCodes 共享新任务",
+  "settings.share_new_tasks.details": "查看详情",
   "settings.share_new_tasks.not_saved": "没能保存这次改动，请再试一次。",
   "settings.shared_folder.summary":
-    "新任务的对话会同时存到这里。装了 MetaCodes，就可以在那里打开、继续和改动它们：",
-  "settings.shared_folder.keys": "对话里贴的密钥也会原样留在那里。",
+    "新任务的对话也会保存到共享文件夹。粘贴到对话里的密钥会原样保留。",
   "settings.shared_folder.help":
-    "在 MetaCodes 里建的会话，MetaWork 里还看不到。卸载 MetaWork 不会删除这个文件夹。",
-  "settings.shared_folder.unusable": "共享文件夹现在不能用",
-  "settings.new_tasks_not_shared.title": "新建的任务没有与 MetaCodes 共享",
+    "你可以在 MetaCodes 中打开、继续和编辑这些对话。MetaWork 暂时无法显示在 MetaCodes 中创建的会话。卸载 MetaWork 不会删除共享文件夹。",
+  "settings.shared_folder.unusable":
+    "共享文件夹暂时不可用，新任务只保存在 MetaWork。",
+  "settings.new_tasks_not_shared.title":
+    "MetaCodes 正在使用其他文件夹，新任务只保存在 MetaWork。",
   "settings.new_tasks_not_shared.turned_off":
-    "已关闭，新任务只保存在 MetaWork。已经共享的任务不变，它们的对话仍在这里：",
-  "settings.new_tasks_not_shared.turned_off_unplaced":
     "已关闭，新任务只保存在 MetaWork。已经共享的任务不变。",
   "settings.new_tasks_not_shared.turned_off_help":
     "打开后，共享文件夹能用时，新建的任务才会共享。关闭期间建的不会补上。",

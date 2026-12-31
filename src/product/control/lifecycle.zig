@@ -56,8 +56,6 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     changed = @import("workspace_checks.zig").sync(self) or changed;
     // What the watching thread saw of shared conversations.
     changed = @import("shared_watch.zig").serve(self) or changed;
-    // Office requests Runs raised on their tool callbacks' threads.
-    changed = @import("office_requests.zig").takeRaised(self) or changed;
     // A completed history writer can confirm a restore candidate. Consume
     // it before Task reconciliation so this wake also installs/rejects the
     // candidate; snapshot reads never supply another lifecycle turn.
@@ -199,6 +197,8 @@ pub fn scheduleContinuationConfirmation(schedule: *const product_schedule.Runtim
 pub fn advanceTaskInputs(self: *Runtime) void {
     defer reapTaskInputResources(self);
     task_driver.drive(self);
+    // After the queue: a message Core just took ends a wait too.
+    if (@import("office_requests.zig").settle(self)) self.bumpRevision();
     self.pruneTurnStartWaits();
     self.rearmTurnStartTimerNoFail();
     // A first Run admitted here asks for its title now, beside the Run.

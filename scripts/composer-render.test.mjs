@@ -410,9 +410,9 @@ test("terminal responses expose response and code copy without copying process U
   assert.equal((markup.match(/data-copy-state="idle"/g) ?? []).length, 3);
 });
 
-test("code copy keeps its band outside the code scrollport so scrollbars cannot run under it", async () => {
+test("code copy keeps its column outside the code scrollport so scrollbars cannot run under it", async () => {
   // A layout-width scrollbar (WebView2) spans its scroll container's full
-  // height, so the action must sit above the scrollport, not in its padding.
+  // height, so the action must sit beside the scrollport, not in its padding.
   const markup = renderCompletedSurface(
     "Answer\n\n```ts\nconst answer = 42;\n```",
   );
@@ -443,23 +443,19 @@ test("code copy keeps its band outside the code scrollport so scrollbars cannot 
         }),
     );
   };
-  const preview = rule(".code-block-preview");
-  const band = rule(".code-block-copyable");
+  const block = rule(".code-block-copyable");
   const scrollport = rule(".code-block-copyable .code-block-preview");
   const action = rule(".code-block-copy-action");
 
-  assert.equal(band.position, "relative");
-  assert.equal(scrollport["padding-top"], "0");
-  assert.equal(action.position, "absolute");
+  assert.equal(block.display, "grid");
+  assert.equal(scrollport["grid-area"], "1 / 1");
+  assert.equal(action["grid-area"], "1 / 2");
+  const column = block["grid-template-columns"].match(/(\d+)px$/)[1];
+  const inlineMargin = action.margin.split(" ").at(-1);
   assert.ok(
-    Number.parseFloat(action.top) + Number.parseFloat(action.height) <=
-      Number.parseFloat(band["padding-top"]),
-    "the copy action must fit inside the non-scrolling band",
-  );
-  // Moving the band out of the scrollport must not grow the block.
-  assert.equal(
-    scrollport["max-height"],
-    `calc(${preview["max-height"]} - ${band["padding-top"]})`,
+    Number.parseFloat(action.width) + 2 * Number.parseFloat(inlineMargin) <=
+      Number(column),
+    "the copy action must fit inside the column beside the code",
   );
   // The scrollport stays the keyboard target; its ring still frames the block.
   assert.match(
@@ -1734,7 +1730,7 @@ test("New tasks and conversations share the same composer dock and autosized inp
   assert.match(css, /\.composer-message > textarea\s*\{[^}]*flex: auto;/);
 });
 
-test("Navigation and task titles share the reading size without bold selection", async () => {
+test("Task sidebar labels and titles share the reading size without bold selection", async () => {
   const stylesheet = await readFile(
     new URL("../frontend/src/index.css", import.meta.url),
     "utf8",
@@ -1746,7 +1742,6 @@ test("Navigation and task titles share the reading size without bold selection",
   assert.match(tokens, /--metask-text-reading: 14px;/);
   assert.match(tokens, /--text-reading: var\(--metask-text-reading\);/);
   for (const selector of [
-    ".primary-navigation-label",
     ".sidebar-action",
     ".workspace-sidebar .section-label",
     ".task-project-heading",

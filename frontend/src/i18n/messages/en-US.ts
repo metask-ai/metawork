@@ -1260,7 +1260,7 @@ export const enUS = {
   "office.request.refused":
     "That did not go through. The card shows what is true now.",
   "office.request.phase.not_installed":
-    "Working with Office files needs the Office component ({version}, Python {python}): a {download} download, {installed} once installed.",
+    "Working with Office files needs the Office component ({version}, Python {python}): a {download} download, {installed} once installed. The task goes on by itself once it is installed.",
   "office.request.phase.downloading": "Downloading…",
   "office.request.phase.verifying": "Verifying…",
   "office.request.phase.installing": "Installing…",
@@ -1280,11 +1280,6 @@ export const enUS = {
   "office.request.retry": "Retry",
   "office.request.repair": "Repair",
   "office.request.decline": "Don't download now",
-  "office.request.continue": "Continue",
-  "office.request.conversation_held":
-    "This conversation takes no messages right now. Continue once it does.",
-  "office.request.continue_text":
-    "I approved the Office component download. Continue the Office task.",
   "office.request.action_failed": "The action could not be completed.",
   "mcp.install.submit": "Save credential",
   "mcp.install.cancel": "Cancel installation",
@@ -2042,6 +2037,8 @@ export const enUS = {
   "media.stopped": "Stopped",
   "media.making":
     "Still generating. Once submitted it can't be stopped; it will appear here when done, charged as usual",
+  "media.unanswered":
+    "Submitted, but the result can't be fetched right now. It will be fetched automatically; please don't generate it again.",
   "media.lost": "Couldn't be retrieved",
   "media.waitingForWorkspace":
     "The workspace folder can't be found, so this can't be saved yet. Put it back and it will be fetched automatically. After 24 hours from submission it can no longer be fetched.",
@@ -2053,9 +2050,7 @@ export const enUS = {
     "Content doesn't meet the provider's requirements",
   "media.reason.timeout": "Generation timed out",
   "media.reason.previous_outcome_unknown":
-    "Not sent: the previous video's outcome is unknown",
-  "media.reason.previous_audio_unknown":
-    "Not sent: the previous audio's outcome is unknown",
+    "Not sent: an earlier one hasn't arrived yet",
   "media.reason.shared_sessions_unlocated":
     "Not sent: couldn't find out where the shared folder is",
   "process.deliver_file.step": "Hand over",
@@ -2181,7 +2176,7 @@ export const enUS = {
   "goal.stopped.unfinished":
     "The last round didn't finish, or you declined a step, so it didn't continue.",
   "goal.stopped.pending":
-    "A video, background command or download is still pending, so it didn't continue.",
+    "A video or background command is still pending, so it didn't continue.",
   "goal.stopped.paused": "Paused.",
   "goal.note.empty": "Write the goal after /goal, then send.",
   "goal.note.too_long":
@@ -2853,6 +2848,7 @@ export const enUS = {
   "settings.instructions.contains_credential":
     "The file contains a credential MetaWork stores, so it is not shown here. Open the path above in another editor to change it.",
   "settings.general_basics": "Basics",
+  "settings.session_sharing": "Session sharing",
   "settings.privacy_diagnostics": "Privacy and diagnostics",
   "settings.automatic_workspace.title": "Automatic Workspace location",
   "settings.automatic_workspace.help":
@@ -2883,20 +2879,18 @@ export const enUS = {
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork cannot confirm whether the location was saved. New automatic workspaces are paused; choose a folder or restore the system default.",
   "settings.share_new_tasks.title": "Share new tasks with MetaCodes",
+  "settings.share_new_tasks.details": "View details",
   "settings.share_new_tasks.not_saved":
     "The change could not be saved. Try again.",
   "settings.shared_folder.summary":
-    "The conversations of new tasks are kept here too. With MetaCodes installed, you can open, continue and change them there:",
-  "settings.shared_folder.keys":
-    "A key you paste into a conversation stays there as it is, too.",
+    "New task conversations are also saved in the shared folder. Any keys you paste are stored in plain text.",
   "settings.shared_folder.help":
-    "Sessions you start in MetaCodes do not show in MetaWork yet. Uninstalling MetaWork does not delete this folder.",
-  "settings.shared_folder.unusable": "The shared folder cannot be used now",
+    "You can open, continue and edit these conversations in MetaCodes. Sessions you start in MetaCodes do not show in MetaWork yet. Uninstalling MetaWork does not delete the shared folder.",
+  "settings.shared_folder.unusable":
+    "The shared folder is unavailable. New tasks are saved only in MetaWork.",
   "settings.new_tasks_not_shared.title":
-    "New tasks are not shared with MetaCodes",
+    "MetaCodes is using a different folder. New tasks are saved only in MetaWork.",
   "settings.new_tasks_not_shared.turned_off":
-    "Off. New tasks are kept in MetaWork alone. Tasks that are shared already stay shared, and their conversations are still here:",
-  "settings.new_tasks_not_shared.turned_off_unplaced":
     "Off. New tasks are kept in MetaWork alone. Tasks that are shared already stay shared.",
   "settings.new_tasks_not_shared.turned_off_help":
     "After you turn it on, new tasks are shared only while the shared folder can be used. Those created while it was off are not.",

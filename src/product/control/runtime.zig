@@ -5,7 +5,6 @@ const no_follow_file = @import("no_follow_file");
 const credential_match = @import("product_credential_match");
 const builtin = @import("builtin");
 const office_component = @import("metawork_product_office_component");
-const office_handoff = @import("office_handoff.zig");
 const office_requests = @import("office_requests.zig");
 const scheduled_task_requests = @import("scheduled_task_requests.zig");
 pub const memory_requests = @import("memory_requests.zig");
@@ -2118,9 +2117,6 @@ pub const Runtime = struct {
     /// Application's port to the component's jobs; null until Application
     /// attaches its installer, and while it has none.
     office_jobs: ?office_component.Jobs = null,
-    /// Office requests Runs raised on LoadPythonRuntime' thread, for
-    /// the main thread to hand to their Tasks.
-    office_handoff: office_handoff.Mailbox = .{},
     /// Runs' ManageScheduledTasks calls, from their callbacks' threads to
     /// the main thread (scheduled_task_requests.zig).
     scheduled_task_requests: scheduled_task_requests.Mailbox,
@@ -5738,90 +5734,42 @@ pub const Runtime = struct {
         };
     }
 
-    pub const OfficeAction = enum { install, repair, cancel, decline, @"continue" };
+    pub const OfficeAction = enum { install, repair, cancel, decline };
 
-    /// The user's answer on a Task's Office card, for the component
-    /// revision the card showed. `text` comes only with `continue`: the
-    /// Renderer's sentence in the interface language, which the Task takes
-    /// as an ordinary input. False when nothing was accepted; the Renderer
-    /// then waits for the next snapshot. The request is the Task's and the
-    /// component decides its own actions; this hands over and runs what the
-    /// component starts (office_requests.zig).
+    /// The user's answer on a Task's Office card: for the request it showed,
+    /// and the component revision. False when nothing was accepted; the
+    /// Renderer then waits for the next snapshot. The request is the Task's
+    /// and the component decides its own actions; this hands over and runs
+    /// what the component starts (office_requests.zig).
     // guard: reentry-root
-    pub fn answerOfficeRequest(self: *Runtime, task_id: u64, run_id: u64, revision: u32, action: OfficeAction, text: ?[]const u8) Error!bool {
+    pub fn answerOfficeRequest(self: *Runtime, task_id: u64, run_id: u64, request_id: u64, revision: u32, action: OfficeAction) Error!bool {
         if (self.shutting_down) return error.ExecutorShuttingDown;
-        if ((action == .@"continue") != (text != null)) return error.InvalidInput;
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
-        const facts = office_requests.facts(self);
         const accepted = switch (action) {
-            .install, .repair, .cancel => self.officeComponentAction(task_id, run_id, revision, action),
-            .decline => decline: {
-                if (try self.task_runtime.answerOfficeRequest(task_id, run_id, .decline, facts, self.inputOperationEffects(task_id)) != .declined) break :decline false;
-                // The Run that asked may still be running: its next call
-                // learns the answer instead of asking again.
-                self.office_handoff.decline(self.io, .{ .task_id = task_id, .run_id = run_id });
-                break :decline true;
-            },
-            .@"continue" => self.continueOfficeRequest(task_id, run_id, text.?, facts),
+            .install => self.officeComponentAction(task_id, run_id, request_id, revision, .install),
+            .repair => self.officeComponentAction(task_id, run_id, request_id, revision, .repair),
+            .cancel => self.officeComponentAction(task_id, run_id, request_id, revision, .cancel),
+            .decline => office_requests.decline(self, task_id, run_id, request_id),
         };
-        if (accepted) self.bumpRevision();
-        return accepted;
+        if (!accepted) return false;
+        _ = office_requests.settle(self);
+        self.bumpRevision();
+        return true;
     }
 
     /// The Task says whether its request still stands; the component
     /// decides whether it takes the action on the revision the user saw.
     /// Its command runs on Application's installer, so none starts without
     /// one.
-    fn officeComponentAction(self: *Runtime, task_id: u64, run_id: u64, revision: u32, action: OfficeAction) bool {
+    fn officeComponentAction(self: *Runtime, task_id: u64, run_id: u64, request_id: u64, revision: u32, action: office_component.Action) bool {
         const jobs = self.office_jobs orelse return false;
-        const component_action: office_component.Action = switch (action) {
-            .install => .install,
-            .repair => .repair,
-            .cancel => .cancel,
-            .decline, .@"continue" => unreachable,
-        };
-        if (!self.office_python.offers(component_action)) return false;
-        if (!self.task_runtime.officeRequestStands(task_id, run_id)) return false;
+        if (!self.office_python.offers(action)) return false;
+        if (!self.task_runtime.officeRequestStands(task_id, run_id, request_id)) return false;
         const now_ms: u64 = @intCast(@max(0, std.Io.Timestamp.now(self.io, .awake).toMilliseconds()));
-        const reply = officeComponentRequest(self, now_ms, revision, component_action);
+        const reply = officeComponentRequest(self, now_ms, revision, action);
         if (reply.command) |command| jobs.run_fn(jobs.context, command);
         return reply.accepted;
-    }
-
-    /// The Task takes the sentence with the checks a sent message meets and
-    /// marks its request continued in the same step. The operation is named
-    /// after the Run, so a request's one continuation has one identity. A
-    /// refusal is logged as a refused message is, and the projection says
-    /// why before the user tries (`continueBlocker`).
-    fn continueOfficeRequest(self: *Runtime, task_id: u64, run_id: u64, text: []const u8, facts: task_runtime.OfficeFacts) bool {
-        var operation: [48]u8 = undefined;
-        const operation_id = std.fmt.bufPrint(&operation, "office-continue-{d}", .{run_id}) catch unreachable;
-        self.reapTaskInputResources();
-        const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse {
-            self.task_runtime.noteInputRejected(task_id, .office_continue, error.UnknownTask);
-            return false;
-        };
-        const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
-        self.workspace.taskInputAuthority(workspace_id, workspace_epoch) catch |err| {
-            self.task_runtime.noteInputRejected(task_id, .office_continue, err);
-            return false;
-        };
-        var effects = self.inputOperationEffects(task_id);
-        effects.input_catalog = self.workspaceCatalog(workspace_id) catch |err| {
-            self.task_runtime.noteInputRejected(task_id, .office_continue, err);
-            return false;
-        };
-        const answer: task_runtime.OfficeAnswer = .{ .@"continue" = .{ .operation_id = operation_id, .text = text } };
-        const result = self.task_runtime.answerOfficeRequest(task_id, run_id, answer, facts, effects) catch |err| {
-            self.task_runtime.noteInputRejected(task_id, .office_continue, err);
-            return false;
-        };
-        // A refusal of the request itself the Task logged with its reason.
-        if (result != .continued) return false;
-        self.advanceTaskInputs();
-        self.history_writer.commitProjection();
-        return true;
     }
 
     /// Measure the same representation the next binding will send, including a
@@ -6254,7 +6202,6 @@ pub const Runtime = struct {
     /// Close admission before any Application shutdown drain can reconcile.
     pub fn beginShutdown(self: *Runtime) void {
         if (self.mcp) |*runtime| runtime.closeInstallation(self.io);
-        self.office_handoff.close(self.io);
         self.scheduled_task_requests.close(self.io);
         self.memory_requests.close(self.io);
         self.inbox.stop();
@@ -8849,7 +8796,6 @@ pub const Runtime = struct {
                 .write_fn = writeTaskCatalogProjection,
             },
             .max_pending_ui_json_bytes = self.limits.max_pending_ui_json_bytes,
-            .office = office_requests.facts(self),
         };
     }
 
@@ -10304,7 +10250,7 @@ pub const Runtime = struct {
     /// A Run's file readers, prepared from what Control gathers for them
     /// (S12): the readers never hold Control.
     // guard: owner-callback
-    fn prepareTaskFileReaders(ctx: *anyopaque, root: []const u8, record: *const task_runtime.FileReaderPreparation.Task, execution: *task_runtime.FileReaderPreparation.Execution, input: task_runtime.RunInput, interaction: task_runtime.PermissionInteraction, sensitive: []const product_task.sensitive_places.Root) std.mem.Allocator.Error!?task_runtime.OwnedFileReaders {
+    fn prepareTaskFileReaders(ctx: *anyopaque, root: []const u8, record: *const task_runtime.FileReaderPreparation.Task, execution: *task_runtime.FileReaderPreparation.Execution, input: task_runtime.RunInput, sensitive: []const product_task.sensitive_places.Root) std.mem.Allocator.Error!?task_runtime.OwnedFileReaders {
         const self: *Runtime = @ptrCast(@alignCast(ctx));
         const effects = self.file_readers orelse return null;
         return @import("file_readers.zig").prepare(.{
@@ -10315,12 +10261,8 @@ pub const Runtime = struct {
             .attachments = &self.attachments,
             .cursor_secret = &self.office_cursor_secret,
             .relocations = self.data_root_relocations.items,
-            .office_python = &self.office_python,
-            .office_jobs = self.office_jobs,
-            .office_handoff = &self.office_handoff,
             .shared_directory = if (self.sharing_port) |port| .{ .context = port.context, .ask_fn = port.directory_fn } else null,
-            .notifier = .{ .context = self.change_notifier.context, .wake = self.change_notifier.wake },
-        }, root, record, execution, input, interaction, sensitive);
+        }, root, record, execution, input, sensitive);
     }
 
     pub fn taskRedactionEffects(self: *Runtime) task_runtime.RedactionEffects {
@@ -11324,150 +11266,29 @@ pub const Runtime = struct {
     }
 };
 
-test "an Office request reaches its Task through the handoff, and its card's component actions reach Application's jobs" {
-    var control = try testRuntime();
-    defer control.deinit();
-    const Jobs = struct {
-        commands: [4]office_component.Command = undefined,
-        count: usize = 0,
-        fn run(context: *anyopaque, command: office_component.Command) void {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.commands[self.count] = command;
-            self.count += 1;
-        }
-        fn interpreter(_: *anyopaque, _: office_component.Generation, _: []u8) ?[]const u8 {
-            return null;
-        }
-    };
-    var jobs: Jobs = .{};
-    control.attachOfficeComponentJobs(.{ .context = &jobs, .run_fn = Jobs.run, .interpreter_fn = Jobs.interpreter });
-    const management = control.officeComponentManagement();
-    const recovery = management.recover_fn(management.context, .{ .version = "2026.12.12", .python = "3.14.11", .bytes = 100, .installed_bytes = 400 }).?;
-    management.report_fn(management.context, 1, recovery.recover, .{ .finished = .absent }, null);
-    const revision = control.office_python.snapshot().revision;
-    var snapshot: [256 * 1024]u8 = undefined;
-
-    // Without a request the card offers nothing, and nothing starts.
-    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision, .install, null));
-    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":null") != null);
-    // The Run's tool callback hands its request over; the next pass gives
-    // it to the Task.
-    try std.testing.expectEqual(office_handoff.Ask.kept, control.office_handoff.ask(control.io, .{ .task_id = 3, .run_id = 7 }));
-    _ = control.syncLifecycleFacts();
-    var json = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":true,\"canContinue\":false,\"continueBlocker\":null}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"officeComponent\":{\"phase\":\"not_installed\",\"reason\":null,\"revision\":1,\"version\":\"2026.12.12\",\"python\":\"3.14.11\",\"bytes\":\"100\",\"installedBytes\":\"400\",\"received\":\"0\",\"cancelledStage\":null,\"actions\":[\"install\"]}") != null);
-    // Another Run's card, an older revision and an action the component
-    // does not offer start nothing.
-    try std.testing.expect(!try control.answerOfficeRequest(3, 6, revision, .install, null));
-    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .install, null));
-    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision, .repair, null));
-    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision, .cancel, null));
-    try std.testing.expectEqual(@as(usize, 0), jobs.count);
-    // The card's download starts the component's one installation.
-    try std.testing.expect(try control.answerOfficeRequest(3, 7, revision, .install, null));
-    try std.testing.expectEqual(@as(usize, 1), jobs.count);
-    try std.testing.expect(jobs.commands[0] == .install);
-    // A second download while it runs is not offered, and starts nothing.
-    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .install, null));
-    try std.testing.expectEqual(@as(usize, 1), jobs.count);
-    // Progress reaches the context block the snapshot already encoded.
-    _ = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
-    management.report_fn(management.context, 2, jobs.commands[0].install.job, .{ .progress = 50 }, null);
-    json = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"received\":\"50\"") != null);
-    // Declining waits while it runs; continuing waits for ready.
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"canDecline\":false,\"canContinue\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"actions\":[\"cancel\"]") != null);
-    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .decline, null));
-    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .@"continue", "continue"));
-    try std.testing.expect(try control.answerOfficeRequest(3, 7, revision +% 1, .cancel, null));
-    try std.testing.expectEqual(@as(usize, 2), jobs.count);
-    try std.testing.expect(jobs.commands[1] == .cancel);
-    management.report_fn(management.context, 2, jobs.commands[0].install.job, .{ .finished = .cancelled }, null);
-    // Cancelled: the card offers a retry and says how far it got, and no
-    // longer offers to skip a download the user started.
-    json = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"cancelledStage\":\"downloading\",\"actions\":[\"install\"]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"canDecline\":false") != null);
-    try std.testing.expect(!try control.answerOfficeRequest(3, 7, revision +% 1, .decline, null));
-    // Back to not installed, the card can be declined; it goes, stays gone
-    // for that Run, and that Run's next call is told so.
-    _ = control.office_python.report(control.office_python.recover(.{ .version = "2026.12.12", .python = "3.14.11", .bytes = 100, .installed_bytes = 400 }).recover, .{ .finished = .absent });
-    try std.testing.expect(try control.answerOfficeRequest(3, 7, revision +% 1, .decline, null));
-    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":null") != null);
-    try std.testing.expectEqual(office_handoff.Ask.declined, control.office_handoff.ask(control.io, .{ .task_id = 3, .run_id = 7 }));
-    _ = control.syncLifecycleFacts();
-    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":null") != null);
-    try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .install, null));
-    try std.testing.expectEqual(@as(usize, 2), jobs.count);
-    // Without Application's installer the component offers nothing.
-    control.attachOfficeComponentJobs(null);
-    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"cancelledStage\":null,\"actions\":[]") != null);
-    // The text comes with continue and only with it.
-    try std.testing.expectError(error.InvalidInput, control.answerOfficeRequest(3, 7, revision, .install, "text"));
-    try std.testing.expectError(error.InvalidInput, control.answerOfficeRequest(3, 7, revision, .@"continue", null));
-}
-
-test "a refused Office answer is logged with its reason, a refused continuation as a refused message, and the card says why first" {
+test "an Office card shows the request that waits, and an answer to one that no longer does starts nothing" {
     var refused: TestRunLog = .{ .only = .@"office.request_refused" };
-    {
-        var control = try testRuntimeWith(.{ .log_sink = refused.sink() });
-        defer control.deinit();
-        try fixtureOfficeRequest(&control);
-        // Not ready: the Task refuses the continuation and says why.
-        try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .@"continue", "continue"));
-        try std.testing.expectEqual(@as(usize, 1), refused.count);
-        try refused.expect(0, .@"office.request_refused", .info, .{ .task_id = 3, .run_id = 7, .action = "continue", .reason = "component_not_ready", .origin = "user" });
-    }
-    var rejected: TestRunLog = .{ .only = .@"input.rejected" };
-    var control = try testRuntimeWith(.{ .log_sink = rejected.sink() });
+    var control = try testRuntimeWith(.{ .log_sink = refused.sink() });
     defer control.deinit();
-    try fixtureOfficeRequest(&control);
-    const recovery = control.office_python.recover(.{ .version = "2026.12.12", .python = "3.14.11", .bytes = 41943040, .installed_bytes = 167772160 });
-    try std.testing.expect(control.office_python.report(recovery.recover, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } }));
-    // The Run that asked completed.
-    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
-    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
-    run.terminal_publication.store(.published, .release);
-    run.terminal_observed = true;
-    run.event_stream_finalized = true;
     var snapshot: [256 * 1024]u8 = undefined;
-    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":false,\"canContinue\":true,\"continueBlocker\":null}") != null);
-    // While the Task would refuse the sentence, the card says why with the
-    // Composer's reason instead of offering to continue.
-    control.shutting_down = true;
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":null") != null);
+    try fixtureOfficeRequest(&control);
     control.bumpRevision();
-    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":false,\"canContinue\":false,\"continueBlocker\":\"shutting_down\"}") != null);
-    control.shutting_down = false;
+    const asked = try control.writeViewFixture(&snapshot, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, asked, "\"officeRequest\":{\"runId\":\"7\",\"requestId\":\"2\",\"canDecline\":true}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, asked, "\"officeComponent\":{\"phase\":\"not_installed\",\"reason\":null,\"revision\":1,\"version\":\"2026.12.12\",\"python\":\"3.14.11\",\"bytes\":\"41943040\",\"installedBytes\":\"167772160\",\"received\":\"0\",\"cancelledStage\":null,\"actions\":[\"install\"]}") != null);
+    // A job that runs leaves nothing to say no to.
+    const management = control.officeComponentManagement();
+    try std.testing.expect(management.request_fn(management.context, 1, control.office_python.snapshot().revision, .install).accepted);
+    try std.testing.expect(office_requests.settle(&control));
     control.bumpRevision();
-    // Another application has the conversation. Continuing is refused also when
-    // the card did not know that yet, and the request stays to be answered.
-    {
-        const task = control.testTaskSlots()[0].?;
-        task.durable.shared = .{ .shared = try .init(std.testing.allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
-        defer {
-            task.durable.shared.deinit(std.testing.allocator);
-            task.durable.shared = .none;
-            task.shared_shown = null;
-            control.bumpRevision();
-        }
-        task.shared_shown = .{ .state = .held_idle };
-        control.bumpRevision();
-        const held = "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":false,\"canContinue\":false,\"continueBlocker\":\"shared_conversation_unavailable\"}";
-        try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), held) != null);
-        try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .@"continue", "continue"));
-        try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), held) != null);
-        try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
-        task.shared_shown = .{ .state = .free, .controls = .{ .send = true } };
-        control.bumpRevision();
-        try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"canContinue\":true,\"continueBlocker\":null}") != null);
-    }
-    // Ready, and the Task would take it, but not this sentence: the
-    // message the Task refuses is logged as a refused message.
-    try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .@"continue", "   "));
-    try std.testing.expectEqual(@as(usize, 1), rejected.count);
-    try rejected.expect(0, .@"input.rejected", .info, .{ .task_id = 3, .action = "office_continue", .reason = "missing_instruction", .origin = "user" });
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"canDecline\":false}") != null);
+    // No Session waits here: the answer finds the request gone.
+    const revision = control.office_python.snapshot().revision;
+    for ([_]Runtime.OfficeAction{ .cancel, .decline }) |action| try std.testing.expect(!try control.answerOfficeRequest(3, 7, 2, revision, action));
+    try std.testing.expectEqual(office_component.Phase.downloading, control.office_python.snapshot().phase);
+    try std.testing.expectEqual(@as(usize, 1), refused.count);
+    try refused.expect(0, .@"office.request_refused", .info, .{ .task_id = 3, .run_id = 7, .action = "decline", .reason = "request_unavailable", .origin = "user" });
 }
 
 test "Office component state lives in Control and is logged as it changes" {
@@ -14569,8 +14390,7 @@ test "Workspace projection derives aggregate Task signals and removal preserves 
 
 /// The shared Renderer fixtures carry a real Office request: the component
 /// recovered to not installed with Application's installer attached, so it
-/// offers install, and Task 3's Run 7 raised a request through the handoff
-/// a tool call uses.
+/// offers install, and Task 3's Run 7 waits for the user.
 const FixtureOfficeJobs = struct {
     var context: u8 = 0;
     fn run(_: *anyopaque, _: office_component.Command) void {}
@@ -14583,8 +14403,8 @@ fn fixtureOfficeRequest(control: *Runtime) !void {
     control.attachOfficeComponentJobs(.{ .context = &FixtureOfficeJobs.context, .run_fn = FixtureOfficeJobs.run, .interpreter_fn = FixtureOfficeJobs.interpreter });
     const recovery = control.office_python.recover(.{ .version = "2026.12.12", .python = "3.14.11", .bytes = 41943040, .installed_bytes = 167772160 });
     try std.testing.expect(control.office_python.report(recovery.recover, .{ .finished = .absent }));
-    try std.testing.expectEqual(office_handoff.Ask.kept, control.office_handoff.ask(control.io, .{ .task_id = 3, .run_id = 7 }));
-    try std.testing.expect(office_requests.takeRaised(control));
+    control.testTask(3).?.office_request = .{ .call = .{ .run_id = 7, .request_id = 2, .input_adopted_count = 0 } };
+    try std.testing.expect(office_requests.settle(control));
 }
 
 test "Automatic Workspace snapshot exposes unavailable Skill authority with no query authorization" {
@@ -30980,6 +30800,10 @@ const MediaFetchHarness = struct {
         try self.notes.append(std.testing.allocator, .{ .ended = try .init(id) });
     }
 
+    fn left(self: *MediaFetchHarness, id: []const u8, unanswered: bool) !void {
+        try self.notes.append(std.testing.allocator, .{ .left = .{ .id = try .init(id), .unanswered = unanswered } });
+    }
+
     fn finish(_: *MediaFetchHarness, control: *Runtime) !void {
         const run = &control.testTask(3).?.durable.runs[0].?;
         try std.testing.expect(commitTerminal(run, .stopped, .stopped, .user_cancel, .reusable, "", false));
@@ -31202,10 +31026,11 @@ const MediaFetchHarness = struct {
     }
 };
 
-const making_one_video = "\"mediaJobs\":{\"video\":{\"making\":1,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
-const missing_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":1,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
-const saved_missing_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":1},\"audio\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
-const lost_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"lost\":1,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
+const making_one_video = "\"mediaJobs\":{\"video\":{\"making\":1,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
+const unanswered_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"unanswered\":1,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
+const missing_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":1,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
+const saved_missing_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":1},\"audio\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
+const lost_one_video = "\"mediaJobs\":{\"video\":{\"making\":0,\"unanswered\":0,\"lost\":1,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0},\"audio\":{\"making\":0,\"unanswered\":0,\"lost\":0,\"waitingForWorkspace\":0,\"savedWaitingForWorkspace\":0}}";
 
 test "media fetch: a Run that ended without one of its videos gets it later, once, at the end of its reply" {
     var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
@@ -31314,6 +31139,54 @@ test "media fetch: media of one absent Workspace share one directory probe per i
     for (run.media_jobs.items) |job| try std.testing.expect(!job.lost);
 }
 
+test "media fetch: a video its call left is fetched while the Run goes on, joins it once, and the ones still followed are left alone" {
+    var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .unreachable_gateway };
+    defer harness.deinit();
+    var storage: [256 * 1024]u8 = undefined;
+    var history = TestTaskPersistence{ .storage = &storage };
+    var control = try testRuntimeWith(harness.configuration(&history, null));
+    defer control.deinit();
+    try harness.start(&control);
+    const run = &control.testTask(3).?.durable.runs[0].?;
+    try harness.submitted("video_one");
+    try harness.submitted("video_two");
+    try harness.settle(&control);
+    try std.testing.expectEqual([3]usize{ 0, 0, 0 }, harness.requests());
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_one") != null);
+    // Asked about at once, the other one not at all. Its call had no answer
+    // about it, and asking again so soon brings none.
+    harness.answer = .refused_download;
+    try harness.left("video_one", true);
+    try harness.settle(&control);
+    try std.testing.expectEqual([3]usize{ 0, 1, 1 }, harness.requests());
+    try MediaFetchHarness.expectView(&control, unanswered_one_video);
+    harness.answer = .pending;
+    try harness.tick(&control, 30_000);
+    try MediaFetchHarness.expectView(&control, making_one_video);
+    harness.answer = .refused_download;
+    try harness.tick(&control, 30_000);
+    try MediaFetchHarness.expectView(&control, making_one_video);
+    harness.answer = .unreachable_gateway;
+    try harness.tick(&control, 30_000);
+    try MediaFetchHarness.expectView(&control, unanswered_one_video);
+    harness.answer = .done;
+    try harness.tick(&control, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 5, 3 }, harness.requests());
+    try std.testing.expect(!run.event_stream_finalized);
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+    try std.testing.expectEqualStrings("generated-videos/video-1.mp4", run.outputs.items[0].locator);
+    try std.testing.expectEqual(@as(usize, 1), run.media_jobs.items.len);
+    try MediaFetchHarness.expectView(&control, null);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "video_one") == null);
+    try std.testing.expect(std.mem.indexOf(u8, storage[0..history.len], "generated-videos/video-1.mp4") != null);
+    try harness.ended("video_two");
+    try harness.finish(&control);
+    for (0..2) |_| try harness.tick(&control, 30_000);
+    try std.testing.expectEqual([3]usize{ 0, 5, 3 }, harness.requests());
+    try std.testing.expectEqual(@as(usize, 1), harness.saved_files.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
+}
+
 test "media fetch: one root check lets the second ready video pass a still-making first video" {
     var harness: MediaFetchHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .answer = .done, .pending_id = "video_one" };
     defer harness.deinit();
@@ -31407,8 +31280,8 @@ test "media fetch: the log says once why a video did not come, and again when th
     for (0..3) |_| try harness.tick(&control, 30_000);
     try std.testing.expectEqual([3]usize{ 0, 8, 3 }, harness.requests());
     try std.testing.expectEqual(2, records.count);
-    try records.expect(0, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "download_failed", .origin = "unknown", .transport_error = "connect", .attempts = 0 });
-    try records.expect(1, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "download_failed", .origin = "external_service", .http_status = 429, .attempts = 1 });
+    try records.expect(0, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "not_fetched", .origin = "unknown", .stage = "query", .transport_error = "connect" });
+    try records.expect(1, .@"host_tool.failed", .warn, .{ .task_id = 3, .run_id = 7, .tool = "GenerateVideo", .reason = "not_fetched", .origin = "external_service", .stage = "download", .http_status = 429 });
     harness.answer = .done;
     try harness.tick(&control, 30_000);
     try std.testing.expectEqual(@as(usize, 1), control.testTask(3).?.durable.runs[0].?.outputs.items.len);
@@ -32257,7 +32130,7 @@ test "media fetch: looks go on until the gateway, the file or a day says there i
         try std.testing.expectEqual([3]usize{ 0, case.queries[0], case.downloads }, harness.requests());
         for (0..10) |_| try harness.tick(&control, 30_000);
         try std.testing.expectEqual([3]usize{ 0, case.queries[1], case.downloads }, harness.requests());
-        try MediaFetchHarness.expectView(&control, if (case.lost) lost_one_video else making_one_video);
+        try MediaFetchHarness.expectView(&control, if (case.lost) lost_one_video else if (case.answer == .pending) making_one_video else unanswered_one_video);
         const run = &control.testTask(3).?.durable.runs[0].?;
         if (case.lost) {
             // Kept as what the reply says, and never armed for again.
@@ -33072,7 +32945,6 @@ test {
     _ = control_limits;
     _ = scheduled_task_requests;
     _ = @import("file_readers.zig");
-    _ = office_handoff;
     _ = @import("ownership.zig");
 }
 
@@ -34093,8 +33965,9 @@ const McpCooldownControlHarness = struct {
         fn answerScheduledTasks(_: ?*anyopaque, _: u64, _: u64, _: bool, _: []const u8) (lifecycle.Error || std.mem.Allocator.Error)!void {}
         fn answerMemory(_: ?*anyopaque, _: u64, _: u64, _: bool, _: []const u8) (lifecycle.Error || std.mem.Allocator.Error)!void {}
         fn failUiContract(_: ?*anyopaque, _: u64) lifecycle.Error!void {}
-        fn pendingUi(_: ?*anyopaque) ?lifecycle.SessionPort.PendingUiObservation {
-            return null;
+        fn answerPythonRuntime(_: ?*anyopaque, _: u64, _: u64, _: lifecycle.load_python_runtime.Outcome) (lifecycle.Error || std.mem.Allocator.Error)!void {}
+        fn pending(_: ?*anyopaque) lifecycle.SessionPort.PendingObservation {
+            return .{};
         }
         fn copyPendingUi(_: ?*anyopaque, _: std.mem.Allocator) (lifecycle.Error || std.mem.Allocator.Error)!lifecycle.PendingUiRequest {
             return error.NoPendingUiRequest;
@@ -34140,8 +34013,9 @@ const McpCooldownControlHarness = struct {
             .cancel_ui_request = cancelUiRequest,
             .answer_scheduled_tasks = answerScheduledTasks,
             .answer_memory = answerMemory,
+            .answer_python_runtime = answerPythonRuntime,
             .fail_ui_request_identity_contract = failUiContract,
-            .pending_ui_observation = pendingUi,
+            .pending_observation = pending,
             .copy_pending_ui_request = copyPendingUi,
             .answer_handoff = answerHandoff,
             .export_checkpoint = exportCheckpoint,

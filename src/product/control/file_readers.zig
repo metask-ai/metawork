@@ -41,21 +41,8 @@ const Vision = agent.view_image;
 const Allocator = std.mem.Allocator;
 
 const Office = agent.read_office;
-const PythonRuntime = agent.load_python_runtime;
-const office_component = @import("metawork_product_office_component");
-const office_handoff = @import("office_handoff.zig");
 const OfficeReader = *const fn (std.Io, Allocator, std.Io.File, Office.Arguments, [32]u8, *const std.atomic.Value(bool)) Office.Outcome;
 const Open = *const fn (std.Io, []const u8, []const u8) anyerror!std.Io.File;
-/// Wakes the composition when a Run asked for LoadPythonRuntime.
-pub const Notifier = struct {
-    context: ?*anyopaque = null,
-    wake: *const fn (?*anyopaque) bool,
-
-    pub fn notify(self: Notifier) bool {
-        return self.wake(self.context);
-    }
-};
-
 /// Asks Application for the shared sessions directory, on any thread.
 pub const SharedDirectorySource = struct {
     context: *anyopaque,
@@ -75,12 +62,8 @@ pub const Sources = struct {
     attachments: *attachment.Runtime,
     cursor_secret: *const [32]u8,
     relocations: []const Relocation,
-    office_python: *const office_component.Runtime,
-    office_jobs: ?office_component.Jobs,
-    office_handoff: *office_handoff.Mailbox,
     /// Null when nothing is shared in this run of the application.
     shared_directory: ?SharedDirectorySource,
-    notifier: Notifier,
 };
 
 pub const Effects = struct {
@@ -151,19 +134,6 @@ const Files = struct {
     shared_directory: ?SharedDirectorySource = null,
     credential: ?*Preparation.Credential,
     cursor_key: [32]u8,
-    /// LoadPythonRuntime' answer, frozen when the Run started.
-    python_runtime: ?Frozen = null,
-
-    const Frozen = struct {
-        outcome: PythonRuntime.Outcome,
-        /// Set when the answer asks the user: the request goes here.
-        handoff: ?Handoff = null,
-    };
-    const Handoff = struct {
-        mailbox: *office_handoff.Mailbox,
-        notifier: Notifier,
-        task_id: u64,
-    };
 
     fn destroy(ctx: *anyopaque) void {
         const self: *Files = @ptrCast(@alignCast(ctx));
@@ -285,23 +255,6 @@ const Files = struct {
         return self.office_reader(self.io, allocator, opened.file, args, self.cursor_key, cancel);
     }
 
-    /// The frozen answer, copied out. A Run that has the user to ask also
-    /// raises its Office request, without waiting for the main thread's
-    /// work; once the user declined it, the Run is told so instead.
-    fn loadPythonRuntime(ctx: *anyopaque, allocator: Allocator, run_id: u64) ?PythonRuntime.Outcome {
-        const self: *Files = @ptrCast(@alignCast(ctx));
-        const frozen = self.python_runtime orelse return null;
-        if (frozen.handoff) |handoff| switch (handoff.mailbox.ask(self.io, .{ .task_id = handoff.task_id, .run_id = run_id })) {
-            .declined => return .{ .status = .declined },
-            .kept => _ = handoff.notifier.notify(),
-            .dropped => {},
-        };
-        var outcome = frozen.outcome;
-        if (outcome.python) |path| outcome.python = allocator.dupe(u8, path) catch return null;
-        if (outcome.version) |version| outcome.version = allocator.dupe(u8, version) catch return null;
-        return outcome;
-    }
-
     /// An open file, and whether it is an attachment's original.
     const Opened = struct { file: std.Io.File, original: bool };
 
@@ -421,43 +374,7 @@ const Files = struct {
     }
 };
 
-/// What LoadPythonRuntime answers for a Run that starts now: the ready
-/// component's interpreter, or its state. Only a Run someone can answer
-/// raises a request; the others learn that no one is there. Null when the
-/// ready generation has no interpreter to name.
-fn freezePythonRuntime(sources: Sources, a: Allocator, task_id: u64, interaction: task.PermissionInteraction) Allocator.Error!?Files.Frozen {
-    const view = sources.office_python.snapshot();
-    if (view.phase == .ready) {
-        const generation = sources.office_python.ready() orelse return null;
-        const jobs = sources.office_jobs orelse return null;
-        var buffer: [4096]u8 = undefined;
-        const path = jobs.interpreter_fn(jobs.context, generation, &buffer) orelse return null;
-        return .{ .outcome = .{ .status = .ready, .python = try a.dupe(u8, path), .version = try a.dupe(u8, view.version) } };
-    }
-    if (interaction != .interactive) return .{ .outcome = .{ .status = .unattended } };
-    const status: PythonRuntime.Status = switch (view.phase) {
-        .ready => unreachable,
-        .not_installed => .awaiting_confirmation,
-        .downloading => .downloading,
-        .verifying => .verifying,
-        .installing => .installing,
-        .failed => .failed,
-        .repair_required => .repair_required,
-        .cancelled => .cancelled,
-    };
-    return .{
-        .outcome = .{ .status = status, .reason = if (view.reason) |why| reasonOf(why) else null },
-        .handoff = .{ .mailbox = sources.office_handoff, .notifier = sources.notifier, .task_id = task_id },
-    };
-}
-
-fn reasonOf(failure: office_component.Failure) PythonRuntime.Reason {
-    return switch (failure) {
-        inline else => |tag| @field(PythonRuntime.Reason, @tagName(tag)),
-    };
-}
-
-pub fn prepare(sources: Sources, root: []const u8, record: *const Preparation.Task, execution: *Preparation.Execution, input: task.RunInput, interaction: task.PermissionInteraction, sensitive: []const task.sensitive_places.Root) Allocator.Error!?task.OwnedFileReaders {
+pub fn prepare(sources: Sources, root: []const u8, record: *const Preparation.Task, execution: *Preparation.Execution, input: task.RunInput, sensitive: []const task.sensitive_places.Root) Allocator.Error!?task.OwnedFileReaders {
     const route = sources.vision;
     const effects = sources.effects;
     const self = try sources.allocator.create(Files);
@@ -476,7 +393,6 @@ pub fn prepare(sources: Sources, root: []const u8, record: *const Preparation.Ta
         self.store = dir;
     }
     try self.adoptRelocations(sources.relocations);
-    self.python_runtime = try freezePythonRuntime(sources, a, record.durable.id, interaction);
     for (record.durable.runs) |*slot| if (slot.*) |*run| {
         if (run.input != .multimodal) continue;
         for (run.input.multimodal.attachments) |item| {
@@ -487,7 +403,7 @@ pub fn prepare(sources: Sources, root: []const u8, record: *const Preparation.Ta
         try self.add(sources.attachments, record.durable.id, item.original_name orelse if (item.media) |m| m.original_name else null, item.source_format orelse item.format, item.display_name, item.size_bytes orelse item.bytes.len);
     };
     return .{
-        .office = .{ .context = self, .read_fn = Files.readOffice, .python_runtime_fn = Files.loadPythonRuntime },
+        .office = .{ .context = self, .read_fn = Files.readOffice },
         .release_fn = Files.destroy,
         .original_name_fn = Files.originalName,
         .images = .{ .context = self, .read_fn = Files.readForGeneration },
@@ -778,60 +694,4 @@ test "file readers move a path only at or below an old root, oldest move first" 
     // A moved path that does not fit is refused.
     var small: [8]u8 = undefined;
     try std.testing.expect(files.current("/Users/u/Old/f.png", &small) == null);
-}
-
-test "LoadPythonRuntime answers what was frozen, and only a Run with someone to ask raises a request" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    const Woken = struct {
-        var count: usize = 0;
-        fn wake(_: ?*anyopaque) bool {
-            count += 1;
-            return true;
-        }
-    };
-    var mailbox: office_handoff.Mailbox = .{};
-    var files: Files = .{ .open_file = undefined, .io = io, .arena = .init(a), .workspace = "/w", .store = null, .limit = 0, .decoder = undefined, .credential = null, .office_reader = undefined, .cursor_key = undefined };
-    defer files.arena.deinit();
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    var out: [office_handoff.capacity]office_handoff.Request = undefined;
-
-    // A Run without the component's answer has none to give.
-    try std.testing.expect(Files.loadPythonRuntime(&files, arena.allocator(), 4) == null);
-
-    files.python_runtime = .{ .outcome = .{ .status = .ready, .python = "/d/components/python/bin/python3.14", .version = "2026.12.12" } };
-    const ready = Files.loadPythonRuntime(&files, arena.allocator(), 4).?;
-    try std.testing.expectEqual(PythonRuntime.Status.ready, ready.status);
-    try std.testing.expectEqualStrings("/d/components/python/bin/python3.14", ready.python.?);
-    try std.testing.expectEqual(@as(usize, 0), mailbox.take(io, &out).len);
-
-    files.python_runtime = .{ .outcome = .{ .status = .unattended } };
-    try std.testing.expectEqual(PythonRuntime.Status.unattended, Files.loadPythonRuntime(&files, arena.allocator(), 4).?.status);
-    try std.testing.expectEqual(@as(usize, 0), mailbox.take(io, &out).len);
-
-    files.python_runtime = .{
-        .outcome = .{ .status = .failed, .reason = .network },
-        .handoff = .{ .mailbox = &mailbox, .notifier = .{ .wake = Woken.wake }, .task_id = 7 },
-    };
-    const failed = Files.loadPythonRuntime(&files, arena.allocator(), 4).?;
-    try std.testing.expectEqual(PythonRuntime.Reason.network, failed.reason.?);
-    const raised = mailbox.take(io, &out);
-    try std.testing.expectEqual(@as(usize, 1), raised.len);
-    try std.testing.expectEqual(office_handoff.Request{ .task_id = 7, .run_id = 4 }, raised[0]);
-    try std.testing.expectEqual(@as(usize, 1), Woken.count);
-    // Declined, the same Run is told so and raises nothing more.
-    mailbox.decline(io, .{ .task_id = 7, .run_id = 4 });
-    try std.testing.expectEqual(PythonRuntime.Status.declined, Files.loadPythonRuntime(&files, arena.allocator(), 4).?.status);
-    try std.testing.expectEqual(@as(usize, 0), mailbox.take(io, &out).len);
-    try std.testing.expectEqual(@as(usize, 1), Woken.count);
-    // A request that cannot be kept still answers the model, and wakes no one.
-    mailbox.close(io);
-    try std.testing.expectEqual(PythonRuntime.Status.failed, Files.loadPythonRuntime(&files, arena.allocator(), 5).?.status);
-    try std.testing.expectEqual(@as(usize, 1), Woken.count);
-}
-
-test "LoadPythonRuntime names every component failure as the component does" {
-    inline for (std.meta.fields(office_component.Failure)) |field|
-        try std.testing.expectEqualStrings(field.name, @tagName(reasonOf(@field(office_component.Failure, field.name))));
 }

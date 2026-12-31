@@ -91,8 +91,8 @@ const McpRefreshLease = struct {
 /// beat anyway. A command rule matches only the spelling it names; it routes
 /// calls, it is not a boundary.
 ///
-/// One allow rule: LoadPythonRuntime only reports the managed Office
-/// Python's state, so no mode asks for it or sends it to review.
+/// One allow rule: LoadPythonRuntime asks the user on a card of its own, so
+/// no mode asks for it or sends it to review.
 ///
 /// Every Session carries the same set, a scheduled Task's too: every Session
 /// waits for an answer, and Product decides how long an unattended Run's

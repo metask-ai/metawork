@@ -93,6 +93,7 @@ pub const MediaJobOutcome = media_job.Outcome;
 pub const MediaJobReceipt = media_job.Receipt;
 pub const MediaJobOutput = media_job.Output;
 pub const MediaJobKind = media_job.Kind;
+pub const MediaJobLeft = media_job.Left;
 pub const MediaJobId = media_job.Id;
 pub const submittedMediaJob = media_job.submitted;
 pub const max_media_job_file_bytes = media_job.max_file_bytes;
@@ -688,6 +689,9 @@ pub const Session = struct {
     /// per Session, the next waits for it.
     memory_wait: ?MemoryWait = null,
     memory_next_request: u64 = 0,
+    /// The LoadPythonRuntime call that waits for the Host's answer.
+    python_wait: ?PythonWait = null,
+    python_next_request: u64 = 0,
     /// A Run without memory: the run constraints that leave ManageMemory out
     /// of its tools, as Core reads them. Owned; null for a Run with memory.
     run_constraints_json: ?[]u8 = null,
@@ -947,7 +951,7 @@ pub const Session = struct {
         self.run_mcp_manage = mcp_input;
         std.debug.assert(self.scheduled_tasks_wait == null);
         self.run_scheduled_tasks = scheduled;
-        std.debug.assert(self.memory_wait == null and self.run_constraints_json == null);
+        std.debug.assert(self.memory_wait == null and self.python_wait == null and self.run_constraints_json == null);
         self.run_memory = memory;
         // A Run without memory leaves ManageMemory out of its tools. What the
         // Session offers is read now, while it is idle. A describe that
@@ -2342,11 +2346,24 @@ pub const Session = struct {
 
     pub const PendingUiObservation = SessionPort.PendingUiObservation;
 
+    /// What this Session waits on the Host for now. A LoadPythonRuntime call
+    /// that has its answer no longer waits.
+    pub fn pendingObservation(self: *Session) SessionPort.PendingObservation {
+        self.lock();
+        defer self.unlock();
+        return .{
+            .ui = self.pendingUiObservationLocked(),
+            .python = if (self.python_wait) |*waiting| if (waiting.answer == null) waiting.call else null else null,
+        };
+    }
+
     /// Bounded execution observation that exposes neither Session lifecycle nor
     /// external owner identity.
     pub fn pendingUiObservation(self: *Session) ?PendingUiObservation {
-        self.lock();
-        defer self.unlock();
+        return self.pendingObservation().ui;
+    }
+
+    fn pendingUiObservationLocked(self: *const Session) ?PendingUiObservation {
         if (!self.ui_active) return null;
         return .{
             .run_id = self.active_run_id,
@@ -3437,7 +3454,7 @@ pub const Session = struct {
             .ptr = diagnostic.ptr,
             .len = diagnostic.len,
         }) catch return false;
-        const kept = copyDiagnosticText(self.compact_terminal_diagnostic orelse unreachable, bytes);
+        const kept = session_wire.copyAsUtf8(self.compact_terminal_diagnostic orelse unreachable, bytes);
         self.compact_terminal_diagnostic_len = kept.len;
         self.compact_terminal_diagnostic_truncated = kept.truncated;
         return true;
@@ -3481,7 +3498,7 @@ pub const Session = struct {
     fn copyTerminalDiagnostic(self: *Session, diagnostic: wire.OwnedBytesV1) bool {
         const bytes = sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len }) catch
             return false;
-        const kept = copyDiagnosticText(self.terminal_diagnostic orelse unreachable, bytes);
+        const kept = session_wire.copyAsUtf8(self.terminal_diagnostic orelse unreachable, bytes);
         self.terminal_diagnostic_len = kept.len;
         self.terminal_diagnostic_truncated = kept.truncated;
         return true;
@@ -3740,10 +3757,7 @@ pub const Session = struct {
                 .write_failed, .cleanup_incomplete => .environment,
                 .unavailable => .unknown,
             },
-            load_python_runtime.Failure => switch (reason) {
-                .cancelled => .user,
-                .unavailable => .unknown,
-            },
+            load_python_runtime.Failure => .user,
             view_image.Failure => reason.origin(),
             completion_failure => switch (reason) {
                 .cancelled => .user,
@@ -4117,47 +4131,38 @@ pub const Session = struct {
             runtime.allocator.destroy(allocation);
             _ = runtime.media_job_results_outstanding.fetchSub(1, .acq_rel);
         };
-        var download: media_job.DownloadEvidence = .{};
+        var evidence: media_job.Evidence = .{};
         var facts: media_job.Facts = .{};
-        const outcome = self.performMediaJob(tool, &@field(self, jobs), arguments, &download, &facts);
+        const outcome = self.performMediaJob(tool, &@field(self, jobs), arguments, &evidence, &facts);
         const encoded = media_job.result(tool, allocation, outcome, facts) catch return self.failHostCallback();
         if (outcome == .saved) self.holdSavedOutput(tool.name, outcome.saved.pathView(), encoded);
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         transferred = true;
-        return if (outcome == .saved) wire.HOST_OK else self.mediaJobFailed(tool, run_id, outcome.failed, download);
+        return if (outcome == .saved) wire.HOST_OK else self.mediaJobFailed(tool, run_id, outcome.failed, evidence);
     }
 
-    /// Once a download was made, the failure also names what the last one
-    /// got: its HTTP status or its transport error class, never its URL. An
-    /// error status makes a download failure the external service's.
-    fn mediaJobFailed(self: *Session, comptime job: media_job.Tool, run_id: u64, reason: media_job.Failure, download: media_job.DownloadEvidence) u32 {
+    /// Records why a call ended without its file: which of the job's requests
+    /// was the last, and its HTTP status or its transport error class, never
+    /// its URL. A job left to the Host is no failure of the tool.
+    fn mediaJobFailed(self: *Session, comptime job: media_job.Tool, run_id: u64, reason: media_job.Failure, evidence: media_job.Evidence) u32 {
         const log = @import("metawork_log_contract");
-        const sink = self.agent_runtime.log_sink orelse return wire.HOST_FAILED;
         const tool = job.name;
-        const level: log.Level = if (reason == .cancelled) .info else .@"error";
-        if (download.attempts == 0) {
-            sink.record(level, .@"host_tool.failed", .{
-                .task_id = self.task_id,
-                .run_id = run_id,
-                .tool = log.literal(tool),
-                .reason = std.meta.activeTag(reason),
-                .origin = reason.origin(),
-            });
-            return wire.HOST_FAILED;
-        }
-        const answered = download.http_status != null and download.transport_error == null;
-        const origin: log.Origin = if (reason == .download_failed and answered) .external_service else reason.origin();
-        sink.record(level, .@"host_tool.failed", .{
+        const origin = reason.origin();
+        if (self.agent_runtime.log_sink) |sink| sink.record(switch (reason) {
+            .cancelled => .info,
+            .submitted => .warn,
+            else => .@"error",
+        }, .@"host_tool.failed", .{
             .task_id = self.task_id,
             .run_id = run_id,
             .tool = log.literal(tool),
             .reason = std.meta.activeTag(reason),
-            .origin = origin,
-            .http_status = download.http_status,
-            .transport_error = download.transport_error,
-            .attempts = download.attempts,
+            .origin = if (origin == .unknown and evidence.http_status != null) log.Origin.external_service else origin,
+            .stage = evidence.stage,
+            .http_status = evidence.http_status,
+            .transport_error = evidence.transport_error,
         });
-        return wire.HOST_FAILED;
+        return if (reason == .submitted) wire.HOST_OK else wire.HOST_FAILED;
     }
 
     pub fn releaseMediaJobResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
@@ -4177,7 +4182,7 @@ pub const Session = struct {
     /// jobs. Once a call of the Run submitted a job whose file it did not
     /// get, later calls of the tool are not sent rather than submit another
     /// that may be charged again.
-    fn performMediaJob(self: *Session, comptime tool: media_job.Tool, jobs: *MediaJobs, arguments: wire.BytesViewV1, download: *media_job.DownloadEvidence, facts: *media_job.Facts) MediaJobOutcome {
+    fn performMediaJob(self: *Session, comptime tool: media_job.Tool, jobs: *MediaJobs, arguments: wire.BytesViewV1, evidence: *media_job.Evidence, facts: *media_job.Facts) MediaJobOutcome {
         if (arguments.len > tool.maxArgumentsBytes()) return .{ .failed = .invalid_arguments };
         const bytes = sdk.borrowedBytes(arguments) catch return .{ .failed = .invalid_arguments };
         const runtime = self.agent_runtime;
@@ -4219,13 +4224,14 @@ pub const Session = struct {
         jobs.calls.append(&call.node);
         self.generated += 1;
         self.unlock();
-        var settled: enum { saved, refused, other } = .other;
+        var settled: enum { saved, submitted, refused, other } = .other;
         defer {
             self.lock();
             jobs.calls.remove(&call.node);
-            if (settled != .saved) self.generated -= 1;
+            // The Host may still save the file of a job it goes on fetching.
+            if (settled != .saved and settled != .submitted) self.generated -= 1;
             // A refused job made nothing; any other one may be charged.
-            if (call.sent and settled == .other) jobs.uncertain = true;
+            if (call.sent and (settled == .other or settled == .submitted)) jobs.uncertain = true;
             self.unlock();
         }
         const watchdog = std.Thread.spawn(.{}, image_generation.Call.watchdog, .{&call}) catch return .{ .failed = .capacity };
@@ -4233,10 +4239,14 @@ pub const Session = struct {
             call.finished.store(true, .release);
             watchdog.join();
         }
-        const outcome = media_job.perform(tool, allocator, input, asked, &call, download);
+        const outcome = media_job.perform(tool, allocator, input, asked, &call, evidence);
         settled = switch (outcome) {
             .saved => .saved,
-            .failed => |failure| if (failure == .provider_rejected) .refused else .other,
+            .failed => |failure| switch (failure) {
+                .provider_rejected => .refused,
+                .submitted => .submitted,
+                else => .other,
+            },
         };
         return outcome;
     }
@@ -4767,43 +4777,75 @@ pub const Session = struct {
         return result;
     }
 
-    /// LoadPythonRuntime takes no argument: it answers what the Run's
-    /// Office effects froze when it started.
+    const PythonWait = struct {
+        call: load_python_runtime.Waiting,
+        /// The result the model reads, owned in the Runtime's allocator.
+        answer: ?[]u8 = null,
+    };
+
+    /// LoadPythonRuntime takes no argument. It waits, without a limit of its
+    /// own, until the Host answers or the Run ends.
     pub fn executePythonRuntime(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
         const result = out orelse return wire.HOST_FATAL;
         result.* = emptyOwnedBytes();
         const self = retainHostCallback(runtime, raw_run) orelse return wire.HOST_FATAL;
         defer self.releaseCoreCallback();
-        var arena = std.heap.ArenaAllocator.init(runtime.allocator);
-        defer arena.deinit();
-        const outcome = switch (self.performPythonRuntime(arena.allocator())) {
-            .answer => |value| value,
-            .failed => |reason| return self.toolFailed(raw_run.?.run_id, reason),
+        const bytes = self.performPythonRuntime() catch |err| return switch (err) {
+            error.Cancelled => self.toolFailed(raw_run.?.run_id, load_python_runtime.Failure.cancelled),
+            error.OutOfMemory => wire.HOST_FATAL,
         };
-        const bytes = outcome.json(runtime.allocator) catch return wire.HOST_FATAL;
         result.* = .{ .ptr = bytes.ptr, .len = bytes.len };
         return wire.HOST_OK;
     }
 
-    fn performPythonRuntime(self: *Session, arena: std.mem.Allocator) union(enum) { answer: load_python_runtime.Outcome, failed: load_python_runtime.Failure } {
+    fn performPythonRuntime(self: *Session) error{ Cancelled, OutOfMemory }![]u8 {
+        const allocator = self.agent_runtime.allocator;
         self.lock();
-        if (self.state == .closed or self.state == .closing or self.termination_signal != null) {
-            self.unlock();
-            return .{ .failed = .cancelled };
-        }
-        const input = self.run_office orelse {
-            self.unlock();
-            return .{ .failed = .unavailable };
-        };
-        const load = input.python_runtime_fn orelse {
-            self.unlock();
-            return .{ .failed = .unavailable };
-        };
-        // Only the Session supplies the Run's id.
-        const run_id = self.active_run_id;
+        defer self.unlock();
+        // One call asks at a time. The next then asks for itself: what the
+        // first was told may no longer hold.
+        while (self.python_wait != null and !self.pythonWaitEndedLocked()) self.wait();
+        if (self.pythonWaitEndedLocked()) return error.Cancelled;
+        // Without a Host behind the Run nobody would ever answer.
+        if (self.run_office == null) return (load_python_runtime.Outcome{ .status = .unavailable }).json(allocator);
+        self.python_next_request += 1;
+        self.python_wait = .{ .call = .{
+            .run_id = self.active_run_id,
+            .request_id = self.python_next_request,
+            .input_adopted_count = self.submitted_inputs.adopted,
+        } };
         self.unlock();
-        return if (load(input.context, arena, run_id)) |outcome| .{ .answer = outcome } else .{ .failed = .unavailable };
+        const announced = self.agent_runtime.notifyEventConsumer() != .unavailable;
+        self.lock();
+        while (announced and self.python_wait.?.answer == null and !self.pythonWaitEndedLocked()) self.wait();
+        const answer = self.python_wait.?.answer;
+        self.python_wait = null;
+        self.broadcast();
+        // The Run's end goes before an answer that came with it.
+        if (!self.pythonWaitEndedLocked())
+            return answer orelse (load_python_runtime.Outcome{ .status = .unavailable }).json(allocator);
+        if (answer) |bytes| allocator.free(bytes);
+        return error.Cancelled;
+    }
+
+    fn pythonWaitEndedLocked(self: *const Session) bool {
+        return self.scheduledTasksEndedLocked() or !self.coreIdentityHealthyLocked();
+    }
+
+    /// The Host's answer to the LoadPythonRuntime call `request_id` of Run
+    /// `run_id`; dropped when that call no longer waits. After a failure it
+    /// still does, and the Host's next look finds it again.
+    pub fn answerPythonRuntime(self: *Session, run_id: u64, request_id: u64, outcome: load_python_runtime.Outcome) std.mem.Allocator.Error!void {
+        const bytes = try outcome.json(self.agent_runtime.allocator);
+        self.lock();
+        defer self.unlock();
+        if (self.python_wait) |*waiting| if (waiting.call.run_id == run_id and waiting.call.request_id == request_id and waiting.answer == null) {
+            waiting.answer = bytes;
+            self.broadcast();
+            return;
+        };
+        self.agent_runtime.allocator.free(bytes);
     }
 
     pub fn executeVision(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -5922,9 +5964,9 @@ fn setTerminationSignalLocked(self: *Session, signal: TerminationSignal) void {
         var job_calls = calls(image_generation.Call, &jobs.calls);
         while (job_calls.next()) |active| active.cancellation.request();
     }
-    // A ManageScheduledTasks or ManageMemory call stops waiting for the
-    // Host's answer.
-    if (self.scheduled_tasks_wait != null or self.memory_wait != null) self.broadcast();
+    // A ManageScheduledTasks, ManageMemory or LoadPythonRuntime call stops
+    // waiting for the Host's answer.
+    if (self.scheduled_tasks_wait != null or self.memory_wait != null or self.python_wait != null) self.broadcast();
 }
 
 fn isRunProgressState(state: SessionState) bool {
@@ -6308,25 +6350,6 @@ fn secureZero(bytes: []u8) void {
     std.crypto.secureZero(u8, bytes);
 }
 
-/// Keeps as much of a Core diagnostic as fits and reads as UTF-8: the end never
-/// splits a character and each byte that is not UTF-8 becomes U+FFFD. A
-/// diagnostic explains an outcome and never decides one, so what Core did not
-/// encode is replaced here rather than refused by whoever stores it.
-fn copyDiagnosticText(storage: []u8, bytes: []const u8) struct { len: usize, truncated: bool } {
-    var read: usize = 0;
-    var written: usize = 0;
-    while (read < bytes.len) {
-        const len = std.unicode.utf8ByteSequenceLength(bytes[read]) catch 1;
-        const valid = len <= bytes.len - read and std.unicode.utf8ValidateSlice(bytes[read..][0..len]);
-        const text: []const u8 = if (valid) bytes[read..][0..len] else "\u{FFFD}";
-        if (text.len > storage.len - written) return .{ .len = written, .truncated = true };
-        @memcpy(storage[written..][0..text.len], text);
-        written += text.len;
-        read += if (valid) len else 1;
-    }
-    return .{ .len = written, .truncated = false };
-}
-
 fn emptyOwnedBytes() wire.OwnedBytesV1 {
     return .{ .ptr = null, .len = 0 };
 }
@@ -6374,7 +6397,7 @@ test "a Core diagnostic is kept as whole characters within the Host capacity" {
         .{ .capacity = 4, .text = "ab\xA5", .kept = "ab", .truncated = true },
     }) |case| {
         var storage: [16]u8 = undefined;
-        const kept = copyDiagnosticText(storage[0..case.capacity], case.text);
+        const kept = session_wire.copyAsUtf8(storage[0..case.capacity], case.text);
         try std.testing.expectEqualStrings(case.kept, storage[0..kept.len]);
         try std.testing.expectEqual(case.truncated, kept.truncated);
     }

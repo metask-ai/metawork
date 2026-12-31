@@ -381,7 +381,9 @@ export function KnowledgeFilesPanel({
           {reading ? (
             reading
           ) : current.body ? (
-            <Markdown interactive={false}>{current.body}</Markdown>
+            <Markdown interactive={false} typedLines>
+              {current.body}
+            </Markdown>
           ) : (
             <p>{t("knowledge.no_readable_content")}</p>
           )}
@@ -591,7 +593,9 @@ export function KnowledgeWikiPanel({
               </button>
             </div>
           </div>
-          <Markdown interactive={false}>{current.body}</Markdown>
+          <Markdown interactive={false} typedLines>
+            {current.body}
+          </Markdown>
           {Boolean(current.references?.length) && (
             <section className="knowledge-reading-related">
               <h4>{t("knowledge.reference_sources")}</h4>

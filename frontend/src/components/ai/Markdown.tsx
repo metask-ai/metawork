@@ -1,5 +1,5 @@
 import { referencePlugin } from "./markdown-file-links.ts";
-import { markdownSyntax } from "./markdown-syntax.ts";
+import { markdownSyntax, remarkTypedLines } from "./markdown-syntax.ts";
 import {
   createContext,
   memo,
@@ -361,6 +361,8 @@ function rehypeMathSafety() {
 function safeHref(href: string | undefined): string | null {
   if (!href) return null;
   if (href.startsWith("//")) return null;
+  // Nothing scrolls to an anchor, such as a footnote's.
+  if (href.startsWith("#")) return null;
   if (!href.includes(":")) return href;
   try {
     const url = new URL(href, "https://metawork.invalid");
@@ -540,7 +542,7 @@ const components: Components = {
     const hrefValue = safeHref(href);
     if (!hrefValue) return <span>{content}</span>;
     // An unresolved path in a reference scope is not a web target.
-    if (references && !/^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(hrefValue))
+    if (references && !/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(hrefValue))
       return <span>{content}</span>;
     return (
       <WebLink {...props} href={hrefValue}>
@@ -549,6 +551,8 @@ const components: Components = {
     );
   },
   img: ({ alt }) => <span>{alt}</span>,
+  // Without remark-gfm's `task-list-item`: the Task list's rows have that name.
+  li: ({ children }) => <li>{children}</li>,
 };
 
 function clipboardHref(href: string | undefined): string | null {
@@ -577,7 +581,7 @@ export async function renderMarkdownForClipboard(
   return renderToStaticMarkup(
     <ReactMarkdown
       skipHtml
-      remarkPlugins={[...markdownSyntax, remarkMathAsSource]}
+      remarkPlugins={[...markdownSyntax, remarkTypedLines, remarkMathAsSource]}
       components={clipboardComponents}
     >
       {markdown}
@@ -608,6 +612,7 @@ type MarkdownBodyProps = {
   referenceFingerprint: string;
   localLinks: boolean;
   textResourcesOnly: boolean;
+  typedLines: boolean;
 };
 
 const noReferences: ReadonlyMap<string, MarkdownFileLink> = new Map();
@@ -618,6 +623,7 @@ const MarkdownBody = memo(
     references,
     localLinks,
     textResourcesOnly,
+    typedLines,
     recordBlocks,
   }: MarkdownBodyProps) {
     return (
@@ -629,6 +635,7 @@ const MarkdownBody = memo(
           ...(references?.size || localLinks
             ? [referencePlugin(references ?? noReferences, localLinks)]
             : []),
+          ...(typedLines ? [remarkTypedLines] : []),
           // Last: it reads the source the same parse recorded, so no earlier
           // plugin can have rewritten a formula's positions.
           remarkMathSource,
@@ -645,7 +652,8 @@ const MarkdownBody = memo(
     previous.recordBlocks === next.recordBlocks &&
     previous.referenceFingerprint === next.referenceFingerprint &&
     previous.localLinks === next.localLinks &&
-    previous.textResourcesOnly === next.textResourcesOnly,
+    previous.textResourcesOnly === next.textResourcesOnly &&
+    previous.typedLines === next.typedLines,
 );
 
 // Only a committed render supplies the prefix and the offsets for the next
@@ -723,6 +731,8 @@ export type MarkdownProps = Omit<
   references?: ReadonlyMap<string, MarkdownFileLink>;
   localLinks?: MarkdownLocalLinks;
   textResourcesOnly?: boolean;
+  /** A single newline starts a new line, as in chat. */
+  typedLines?: boolean;
   codeCopy?: MarkdownCodeCopy;
   webLink?: MarkdownWebLink;
   interactive?: boolean;
@@ -736,6 +746,7 @@ export function Markdown({
   references,
   localLinks,
   textResourcesOnly = false,
+  typedLines = false,
   codeCopy,
   webLink,
   interactive = true,
@@ -776,6 +787,7 @@ export function Markdown({
                   referenceFingerprint={referenceFingerprint}
                   localLinks={Boolean(localLinks)}
                   textResourcesOnly={textResourcesOnly}
+                  typedLines={typedLines}
                 >
                   {visibleChildren}
                 </Body>

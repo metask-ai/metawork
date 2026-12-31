@@ -6365,9 +6365,7 @@ pub const Dispatcher = struct {
         return self.finishMcpMutation(control, output, try control.cancelMcpInstallation(parsed.value.serverId, revision));
     }
 
-    /// The Office card's answer. The continuation's sentence is the
-    /// Renderer's, in the interface language; the Host checks it as a sent
-    /// message, never its words.
+    /// The Office card's answer.
     fn answerOfficeRequest(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         var callback = try self.callbacks.enter();
@@ -6378,10 +6376,10 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         const task_id = try handlers.parseWireId(parsed.value.taskId);
         const run_id = try handlers.parseWireId(parsed.value.runId);
+        const request_id = try handlers.parseWireId(parsed.value.requestId);
         const action = std.meta.stringToEnum(product_control.Runtime.OfficeAction, parsed.value.action) orelse return error.InvalidBridgePayload;
-        if (task_id == 0 or run_id == 0 or (action == .@"continue") != (parsed.value.text != null)) return error.InvalidBridgePayload;
-        if (parsed.value.text) |text| if (text.len == 0 or text.len > 1024) return error.InvalidBridgePayload;
-        const accepted = try (try self.requireProductControl()).answerOfficeRequest(task_id, run_id, parsed.value.revision, action, parsed.value.text);
+        if (task_id == 0 or run_id == 0 or request_id == 0) return error.InvalidBridgePayload;
+        const accepted = try (try self.requireProductControl()).answerOfficeRequest(task_id, run_id, request_id, parsed.value.revision, action);
         self.notifyCommitted();
         return std.fmt.bufPrint(output, "{{\"accepted\":{}}}", .{accepted});
     }
@@ -13821,23 +13819,18 @@ test "the Office card's answer decodes the Renderer's exact payload and reaches 
     var buffer: [512]u8 = undefined;
     // The payload exactly as services/requests/office.ts sends it (pinned
     // there by scripts/office-request.test.mjs).
-    const install = try std.fmt.bufPrint(&buffer, "{{\"taskId\":\"{d}\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":null}}", .{task_id});
+    const install = try std.fmt.bufPrint(&buffer, "{{\"taskId\":\"{d}\",\"runId\":\"7\",\"requestId\":\"2\",\"revision\":1,\"action\":\"install\"}}", .{task_id});
     // Before the window connects nothing reaches Control.
     try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, install), "handler_failed"));
     _ = native.dispatch("{\"id\":\"c\",\"command\":\"" ++ commands.connect ++ "\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &output);
     // Decoded and answered by Control: no request stands, so not accepted.
     try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, install), "{\"accepted\":false}"));
-    var continuation: [512]u8 = undefined;
-    const proceed = try std.fmt.bufPrint(&continuation, "{{\"taskId\":\"{d}\",\"runId\":\"7\",\"revision\":1,\"action\":\"continue\",\"text\":\"I approved the Office component download. Continue the Office task.\"}}", .{task_id});
-    try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, proceed), "{\"accepted\":false}"));
     for ([_][]const u8{
         "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\"}",
-        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"reinstall\",\"text\":null}",
-        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":\"go\"}",
-        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"continue\",\"text\":null}",
-        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"continue\",\"text\":\"\"}",
-        "{\"taskId\":\"0\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":null}",
-        "{\"taskId\":\"1\",\"runId\":\"7\",\"revision\":1,\"action\":\"install\",\"text\":null,\"operationId\":\"x\"}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"requestId\":\"2\",\"revision\":1,\"action\":\"reinstall\"}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"requestId\":\"2\",\"revision\":1,\"action\":\"continue\"}",
+        "{\"taskId\":\"0\",\"runId\":\"7\",\"requestId\":\"2\",\"revision\":1,\"action\":\"install\"}",
+        "{\"taskId\":\"1\",\"runId\":\"7\",\"requestId\":\"2\",\"revision\":1,\"action\":\"install\",\"text\":null}",
     }) |invalid| try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, invalid), "handler_failed"));
 }
 

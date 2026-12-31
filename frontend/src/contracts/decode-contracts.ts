@@ -4148,8 +4148,6 @@ function decodeRun(value: unknown, path: string): RunView {
       "expected a displayable non-zero Unix millisecond timestamp",
     );
   const isTerminal = terminal !== null;
-  if (!isTerminal && mediaJobs)
-    fail(`${path}.mediaJobs`, "a working turn still follows its own");
   if (!isTerminal && finishedAtUnixMs !== null)
     fail(path, "active Run cannot expose a finished time");
   if (isTerminal !== (activity === null))
@@ -4262,12 +4260,14 @@ function decodeMediaJobs(value: unknown, path: string) {
   const counts = (kind: "video" | "audio"): LeftMediaCounts => {
     const left = object(item[kind], `${path}.${kind}`, [
       "making",
+      "unanswered",
       "lost",
       "waitingForWorkspace",
       "savedWaitingForWorkspace",
     ]);
     return {
       making: countValue(left.making, `${path}.${kind}.making`),
+      unanswered: countValue(left.unanswered, `${path}.${kind}.unanswered`),
       lost: countValue(left.lost, `${path}.${kind}.lost`),
       waitingForWorkspace: countValue(
         left.waitingForWorkspace,
@@ -9461,28 +9461,11 @@ export function decodeOfficeComponent(
 }
 
 function decodeOfficeRequest(value: unknown, path: string): OfficeRequestView {
-  const item = object(value, path, [
-    "runId",
-    "canDecline",
-    "canContinue",
-    "continueBlocker",
-  ]);
-  const canContinue = booleanValue(item.canContinue, `${path}.canContinue`);
-  const continueBlocker =
-    item.continueBlocker === null
-      ? null
-      : enumValue(
-          item.continueBlocker,
-          `${path}.continueBlocker`,
-          sendInputReasons,
-        );
-  if (canContinue && continueBlocker !== null)
-    fail(path, "a blocked continuation offered");
+  const item = object(value, path, ["runId", "requestId", "canDecline"]);
   return {
     runId: positiveU64WireId(item.runId, `${path}.runId`),
+    requestId: positiveU64WireId(item.requestId, `${path}.requestId`),
     canDecline: booleanValue(item.canDecline, `${path}.canDecline`),
-    canContinue,
-    continueBlocker,
   };
 }
 

@@ -264,6 +264,7 @@ test("a file the turn ended without reads after the files it has, in two plain w
       ...ended,
       ...leftMedia({
         making: 2,
+        unanswered: 1,
         lost: 1,
         waitingForWorkspace: 1,
         savedWaitingForWorkspace: 1,
@@ -274,6 +275,7 @@ test("a file the turn ended without reads after the files it has, in two plain w
       "output:out-3=out-3",
       "making:0=making",
       "making:1=making",
+      "unanswered:0=unanswered",
       "waitingForWorkspace:0=waitingForWorkspace",
       "savedWaitingForWorkspace:0=savedWaitingForWorkspace",
       "lost:0=lost",
@@ -283,6 +285,7 @@ test("a file the turn ended without reads after the files it has, in two plain w
   assert.deepEqual(
     leftMedia({
       making: 0,
+      unanswered: 0,
       lost: 0,
       waitingForWorkspace: 0,
       savedWaitingForWorkspace: 0,
@@ -294,6 +297,10 @@ test("a file the turn ended without reads after the files it has, in two plain w
     zh("media.making"),
     "还在生成。提交后停不了，做完会放在这里，照常扣费",
   );
+  assert.equal(
+    zh("media.unanswered"),
+    "已提交，暂时取不到结果。会自动接着取，请不要重新生成",
+  );
   assert.equal(zh("media.lost"), "没能取回");
   assert.match(zh("media.waitingForWorkspace"), /提交满 24 小时后就取不到了/);
   assert.match(
@@ -302,6 +309,25 @@ test("a file the turn ended without reads after the files it has, in two plain w
   );
   assert.match(en("media.making"), /^Still generating\. .*charged as usual$/);
   assert.equal(en("media.lost"), "Couldn't be retrieved");
+});
+
+test("a call that left its file to the Host has the Host's one tile while the turn works, then the file's", () => {
+  const calls = [
+    mediaCall(generation(2, "saved", { content: '{"status":"submitted"}' })),
+    mediaCall(generation(3, "running")),
+  ];
+  const none = { waitingForWorkspace: 0, savedWaitingForWorkspace: 0, lost: 0 };
+  const shown = (outputs, left) =>
+    tileLabels([...mediaTiles(outputs, calls, false), ...leftMedia(left)]);
+  assert.deepEqual(shown([], { ...none, making: 0, unanswered: 1 }), [
+    "call:3=generating",
+    "unanswered:0=unanswered",
+  ]);
+  // It came while the turn still works.
+  assert.deepEqual(shown([generated(9, 6)], undefined), [
+    "call:3=generating",
+    "output:out-9=out-9",
+  ]);
 });
 
 test("a generation's failure reads as the reason its result names, and as a plain failure without one", () => {
@@ -329,8 +355,8 @@ test("a generation's failure reads as the reason its result names, and as a plai
   assert.deepEqual(
     says({ status: "not_sent", reason: "previous_outcome_unknown" }),
     [
-      "Not sent: the previous video's outcome is unknown",
-      "上一个视频结果未知，未重复提交",
+      "Not sent: an earlier one hasn't arrived yet",
+      "前面有一个还没拿到，这个没有提交",
     ],
   );
   assert.deepEqual(
@@ -495,6 +521,7 @@ test("a turn that ended with no file at all still shows what it ended without, b
     );
   const none = {
     making: 0,
+    unanswered: 0,
     lost: 0,
     waitingForWorkspace: 0,
     savedWaitingForWorkspace: 0,

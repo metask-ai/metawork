@@ -348,8 +348,8 @@ summary::-webkit-details-marker {
   flex: 1 1 auto;
   min-height: 0;
   align-content: start;
-  gap: 4px;
-  padding: 4px 1.5px;
+  justify-items: center;
+  padding: 5px 0;
   overflow: auto;
   scrollbar-width: none;
   grid-template-columns: minmax(0, 1fr);
@@ -357,33 +357,25 @@ summary::-webkit-details-marker {
 
 .primary-navigation-item {
   position: relative;
-  display: flex;
-  width: 100%;
-  min-height: 60px;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  justify-self: center;
-  gap: 4px;
-  padding: 7px 0;
-  border: 0;
-  border-radius: 8px;
+  display: grid;
+  width: 44px;
+  height: 44px;
+  place-items: center;
+  padding: 0;
+  border: 4px solid transparent;
+  border-radius: 12px;
   background: transparent;
   color: var(--ui-content-muted);
 }
 
-.primary-navigation-label {
-  max-width: 100%;
-  font-size: var(--text-reading);
-  font-weight: 400;
-  line-height: 19px;
-  text-align: center;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  text-wrap: balance;
+.primary-navigation-item svg {
+  font-size: 20px;
 }
 
-.primary-navigation-item svg,
+.primary-navigation-item:focus-visible {
+  outline-offset: -2px;
+}
+
 .account-identity-trigger svg {
   font-size: 18px;
 }
@@ -862,7 +854,7 @@ summary::-webkit-details-marker {
   min-height: 0;
   overflow: hidden;
   color: var(--settings-ink);
-  background: var(--ui-surface-panel);
+  background: var(--ui-surface-panel-2);
 }
 
 .settings-header,
@@ -885,7 +877,7 @@ summary::-webkit-details-marker {
 
 .settings-header {
   display: grid;
-  grid-template-columns: var(--settings-navigation-track);
+  grid-template-columns: var(--settings-navigation-track) minmax(0, 1fr);
   min-height: 52px;
   padding: 0;
   align-items: center;
@@ -898,8 +890,6 @@ summary::-webkit-details-marker {
   min-width: 0;
   padding: 10px 14px;
   align-items: center;
-  border-right: 1px solid var(--settings-line);
-  background: var(--ui-surface-panel-2);
 }
 
 .settings-layout {
@@ -916,8 +906,6 @@ summary::-webkit-details-marker {
   align-content: start;
   gap: 1px;
   overflow: hidden auto;
-  border-right: 1px solid var(--settings-line);
-  background: var(--ui-surface-panel-2);
 }
 
 .settings-nav a {
@@ -949,6 +937,20 @@ summary::-webkit-details-marker {
   overflow: hidden auto;
   scroll-behavior: smooth;
   scrollbar-gutter: stable;
+}
+
+@media (width > 760px) {
+  /* The top of the content surface shares a row with the Back button. */
+  .settings-header::after {
+    content: "";
+    align-self: stretch;
+    border-top-left-radius: 12px;
+    background: var(--ui-surface-panel);
+  }
+
+  .settings-content {
+    border-bottom-left-radius: 12px;
+  }
 }
 
 .settings-section-heading h2 {
@@ -3166,122 +3168,6 @@ summary::-webkit-details-marker {
   margin-top: 12px;
 }
 
-.run-assistant-output .ai-markdown p,
-.run-assistant-output .ai-markdown ul,
-.run-assistant-output .ai-markdown ol,
-.run-assistant-output .ai-markdown blockquote,
-.run-assistant-output .ai-markdown table {
-  margin-bottom: 10px;
-}
-
-.run-assistant-output .ai-markdown :is(h1, h2, h3, h4, h5, h6) {
-  margin: 18px 0 8px;
-  font-size: var(--text-reading);
-  font-weight: 500;
-  line-height: 1.5;
-}
-
-.run-assistant-output .ai-markdown h1 {
-  font-size: 18px;
-}
-
-.run-assistant-output .ai-markdown h2 {
-  font-size: var(--text-title);
-}
-
-.run-assistant-output .ai-markdown h3 {
-  font-size: var(--text-lead);
-}
-
-.run-assistant-output .ai-markdown :is(strong, b, th) {
-  font-weight: 500;
-}
-
-.run-assistant-output .ai-markdown ul:not(.contains-task-list) {
-  list-style-type: disc;
-}
-
-.run-assistant-output .ai-markdown ol:not(.contains-task-list) {
-  list-style-type: decimal;
-}
-
-.run-assistant-output .ai-markdown li + li {
-  margin-top: 4px;
-}
-
-.run-assistant-output .ai-markdown > :first-child {
-  margin-top: 0;
-}
-
-.run-assistant-output .ai-markdown > :last-child {
-  margin-bottom: 0;
-}
-
-.run-assistant-output .ai-markdown :is(h1, h2, h3, h4, h5, h6) :is(strong, b) {
-  font-weight: inherit;
-}
-
-.run-assistant-output .ai-markdown :is(ul, ol) {
-  padding-left: 20px;
-}
-
-.run-assistant-output .ai-markdown li > p {
-  margin: 0;
-}
-
-.run-assistant-output .ai-markdown li > :is(ul, ol) {
-  margin: 4px 0 0;
-}
-
-.run-assistant-output .ai-markdown li > p + p {
-  margin-top: 4px;
-}
-
-.run-assistant-output .ai-markdown li > :last-child {
-  margin-bottom: 0;
-}
-
-.run-assistant-output .ai-markdown li::marker {
-  color: var(--ui-content-muted);
-}
-
-.run-assistant-output .ai-markdown :not(pre) > code {
-  padding: 1px 4px;
-  border: 0;
-  border-radius: 4px;
-  background: var(--ui-surface-panel-2);
-}
-
-.run-assistant-output :is(.code-block-copyable, .code-block-preview) {
-  color: var(--ui-content-primary);
-  background: var(--ui-surface-panel-2);
-}
-
-.run-assistant-output .code-block-copyable {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 36px;
-  margin-block: 12px;
-  padding: 0;
-}
-
-.run-assistant-output .code-block-copyable .code-block-preview {
-  grid-area: 1 / 1;
-  max-height: 240px;
-  padding: 10px 12px;
-  border-radius: 8px 0 0 8px;
-  font-size: var(--text-control);
-  line-height: 1.6;
-}
-
-.run-assistant-output .code-block-copy-action {
-  position: static;
-  grid-area: 1 / 2;
-  align-self: start;
-  margin: 4px 2px;
-  color: var(--ui-content-muted);
-  background: var(--ui-surface-panel-2);
-}
-
 .ai-message .run-files .run-files-list {
   margin: 0;
 }
@@ -3824,7 +3710,6 @@ summary::-webkit-details-marker {
     min-height: auto;
     padding: 4px 14px 8px;
     gap: 4px;
-    border-right: 0;
     border-bottom: 1px solid var(--settings-line);
     background: var(--settings-frost);
   }
@@ -4094,7 +3979,6 @@ summary::-webkit-details-marker {
 
   .settings-back-slot {
     padding: 10px 14px 0;
-    border-right: 0;
     background: var(--settings-frost);
   }
 
@@ -4353,9 +4237,19 @@ summary::-webkit-details-marker {
 }
 
 .titlebar-leading-actions .brand-logo {
-  /* Center the 28px symbol on the same 32px track as the navigation icons. */
-  margin-inline-start: calc((var(--titlebar-action-width) - 28px) / 2);
-  margin-inline-end: 20px;
+  height: 20px;
+  margin-inline-end: 12px;
+  gap: 10px;
+}
+
+.titlebar-leading-actions .brand-logo > img {
+  /* Center the mark over the navigation without stretching its artwork. */
+  width: var(--titlebar-action-width);
+  object-fit: contain;
+}
+
+.titlebar-leading-actions .brand-logo-wordmark {
+  height: 18px;
 }
 
 .window-controls {
@@ -4473,6 +4367,17 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .icon-button:hover {
   color: var(--ui-content-primary);
   background: color-mix(in srgb, var(--ui-action-primary) 8%, transparent);
+}
+
+@media (max-width: 520px) {
+  /* Leave room for both sets of actions when a task is open. */
+  .titlebar-leading-actions .brand-logo {
+    margin-inline-end: 0;
+  }
+
+  .titlebar-leading-actions .brand-logo-wordmark {
+    display: none;
+  }
 }
 
 @media (max-width: 414px) {
@@ -7136,12 +7041,12 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .brand-logo > img {
   display: block;
   width: auto;
-  height: 24px;
+  height: 100%;
 }
 
 .brand-logo-wordmark {
-  width: 111.19px;
-  height: 24px;
+  height: 100%;
+  aspect-ratio: 1048 / 226.214;
   background: currentColor;
   mask-repeat: no-repeat;
   mask-position: center;
@@ -7346,7 +7251,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .account-identity-trigger[data-active="true"],
 .account-update-trigger:hover:not(:disabled),
 .primary-navigation-item:hover,
-.primary-navigation-item[aria-current="page"],
 .inbox-list-row:hover,
 .inbox-list-row[aria-current="true"],
 .sidebar-action:hover:where(:not(:disabled)),
@@ -7370,6 +7274,15 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
     var(--ui-surface-panel-2) 96%,
     var(--ui-content-primary)
   );
+}
+
+.primary-navigation-item[aria-current="page"] {
+  color: var(--ui-action-selected-content);
+  background: var(--ui-action-selected-surface);
+}
+
+.primary-navigation-item:is(:hover, [aria-current="page"]) {
+  background-clip: padding-box;
 }
 
 .task-list-entry:hover
@@ -8423,24 +8336,24 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   overflow-wrap: anywhere;
 }
 
-/* The copy action owns a band outside the scrollport, so a platform scrollbar
-   that takes layout width starts below the action instead of running under it,
+/* The copy action owns a column outside the scrollport, so a platform scrollbar
+   that takes layout width ends before the action instead of running under it,
    and scrolled code never passes beneath it. */
 .code-block-copyable {
   position: relative;
-  padding-top: 42px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 36px;
   border-radius: 8px;
-  background: var(--ui-content-primary);
+  background: var(--ui-surface-panel-2);
 }
 
 .code-block-copyable .code-block-preview {
-  max-height: calc(240px - 42px);
-  padding-top: 0;
-  border-radius: 0 0 8px 8px;
+  grid-area: 1 / 1;
+  border-radius: 8px 0 0 8px;
 }
 
 /* The scrollport stays the keyboard target; its focus ring keeps framing the
-   whole block, band included. */
+   whole block, the action's column included. */
 .code-block-copyable:has(> .code-block-preview:focus-visible) {
   outline: auto 1px -webkit-focus-ring-color;
 }
@@ -8450,16 +8363,15 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 .code-block-copy-action {
-  position: absolute;
-  z-index: 1;
-  top: 5px;
-  right: 5px;
+  grid-area: 1 / 2;
+  align-self: start;
   width: 32px;
   height: 32px;
+  margin: 4px 2px;
   padding: 0;
   font-size: 14px;
-  color: color-mix(in srgb, var(--ui-content-on-primary) 82%, transparent);
-  background: color-mix(in srgb, var(--ui-content-primary) 82%, transparent);
+  color: var(--ui-content-muted);
+  background: var(--ui-surface-panel-2);
   opacity: 0;
   pointer-events: none;
   transition: opacity 120ms ease;
@@ -8504,52 +8416,83 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   overflow-wrap: anywhere;
 }
 
-.ai-markdown > :first-child {
-  margin-top: 0;
-}
-
-.ai-markdown > :last-child {
-  margin-bottom: 0;
-}
-
-.ai-markdown p,
-.ai-markdown ul,
-.ai-markdown ol,
-.ai-markdown blockquote,
-.ai-markdown table {
+.ai-markdown :is(p, ul, ol, blockquote, table) {
   margin: 0 0 12px;
 }
 
-.ai-markdown h1,
-.ai-markdown h2,
-.ai-markdown h3,
-.ai-markdown h4 {
+/* Sizes follow the text around them: a heading is never smaller than it. */
+.ai-markdown :is(h1, h2, h3, h4, h5, h6) {
   margin: 18px 0 8px;
   color: var(--ui-content-primary);
-  font-weight: 500;
-  line-height: 1.3;
+  line-height: 1.4;
 }
 
 .ai-markdown h1 {
-  font-size: var(--text-title);
+  font-size: 1.4em;
 }
 
 .ai-markdown h2 {
-  font-size: var(--text-lead);
+  font-size: 1.2em;
 }
 
-.ai-markdown h3,
-.ai-markdown h4 {
-  font-size: var(--text-body);
+.ai-markdown h3 {
+  font-size: 1.1em;
 }
 
-.ai-markdown ul,
-.ai-markdown ol {
+/* The Chinese font on Windows has no weight between 400 and 700: at 500 it
+   draws the same glyphs as the text around it. */
+.ai-markdown :is(strong, b, th, h1, h2, h3, h4, h5, h6) {
+  font-weight: 600;
+}
+
+.ai-markdown hr {
+  margin: 20px 0;
+  border-color: var(--ui-border);
+}
+
+.ai-markdown :is(ul, ol) {
   padding-left: 22px;
+}
+
+.ai-markdown ul {
+  list-style-type: disc;
+}
+
+.ai-markdown ol {
+  list-style-type: decimal;
 }
 
 .ai-markdown li + li {
   margin-top: 4px;
+}
+
+.ai-markdown li::marker {
+  color: var(--ui-content-muted);
+}
+
+.ai-markdown li > p {
+  margin: 0;
+}
+
+.ai-markdown li > p + p {
+  margin-top: 4px;
+}
+
+.ai-markdown li > :is(ul, ol) {
+  margin: 4px 0 0;
+}
+
+.ai-markdown li > table {
+  margin-top: 8px;
+}
+
+.ai-markdown .contains-task-list {
+  list-style-type: none;
+}
+
+.ai-markdown .contains-task-list input {
+  margin: 0 3px 0 -20px;
+  vertical-align: -2px;
 }
 
 .ai-markdown blockquote {
@@ -8559,12 +8502,27 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 .ai-markdown :not(pre) > code {
-  padding: 2px 5px;
-  border: 1px solid var(--ui-border);
-  border-radius: 5px;
-  background: var(--ui-surface-panel);
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--ui-surface-panel-2);
   font-family: var(--font-mono);
   font-size: 0.9em;
+}
+
+.ai-markdown :is(.code-block-preview, .code-block-copyable) {
+  margin-block: 12px;
+}
+
+.ai-markdown .code-block-copyable > .code-block-preview {
+  margin-block: 0;
+}
+
+.ai-markdown .code-block-preview {
+  padding: 10px 12px;
+  color: var(--ui-content-primary);
+  background: var(--ui-surface-panel-2);
+  font-size: var(--text-control);
+  line-height: 1.6;
 }
 
 .ai-markdown a,
@@ -8609,11 +8567,40 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 .ai-markdown table {
+  --cell-inset: 10px;
   display: block;
+  width: fit-content;
   max-width: 100%;
   overflow-x: auto;
-  border-collapse: collapse;
-  font-size: var(--text-control);
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  border-spacing: 0;
+  border-collapse: separate;
+  font-size: 0.96em;
+  line-height: 1.6;
+}
+
+/* A column is never narrower than four characters, a number or a word: a wide
+   table scrolls instead. Links still break anywhere. */
+.ai-markdown :is(th, td) {
+  min-width: calc(4em + 2 * var(--cell-inset));
+  padding: 8px var(--cell-inset);
+  text-align: start;
+  text-wrap: pretty;
+  vertical-align: top;
+  overflow-wrap: break-word;
+}
+
+.ai-markdown :is(th, td) :is(a, span, .ai-markdown-reference) {
+  overflow-wrap: anywhere;
+}
+
+.ai-markdown th {
+  background: var(--ui-surface-panel-2);
+}
+
+.ai-markdown tbody td {
+  border-top: 1px solid var(--ui-border);
 }
 
 /* A formula wider than the column scrolls inside its own box, the same way a
@@ -8627,20 +8614,17 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   max-width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
+  margin-block: 8px;
   padding-block: 0.25em;
 }
 
-.ai-markdown th,
-.ai-markdown td {
-  padding: 7px 9px;
-  border: 1px solid var(--ui-border);
-  text-align: left;
-  vertical-align: top;
+.ai-markdown > :first-child {
+  margin-top: 0;
 }
 
-.ai-markdown th {
-  background: var(--ui-surface-panel);
-  font-weight: 500;
+.ai-markdown > :last-child,
+.ai-markdown :is(li, blockquote) > :last-child {
+  margin-bottom: 0;
 }
 
 @keyframes ai-activity-pulse {
@@ -11509,6 +11493,11 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   overflow-wrap: anywhere;
 }
 
+.task-panel-preview-document .ai-markdown {
+  font-size: var(--text-reading);
+  line-height: 1.7;
+}
+
 .task-panel-delimited-table {
   min-width: 100%;
   border-collapse: collapse;
@@ -11528,18 +11517,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .task-panel-delimited-table tr:nth-child(even) {
   background: var(--ui-surface-panel-2);
-}
-
-.task-panel-preview-document .ai-markdown ul {
-  list-style: disc;
-}
-
-.task-panel-preview-document .ai-markdown ol {
-  list-style: decimal;
-}
-
-.task-panel-preview-document .ai-markdown .contains-task-list {
-  list-style: none;
 }
 
 .task-panel-preview-document .code-block-preview {
