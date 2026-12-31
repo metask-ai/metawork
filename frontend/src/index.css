@@ -4229,9 +4229,19 @@ summary::-webkit-details-marker {
 }
 
 .titlebar-leading-actions .brand-logo {
-  /* Center the 28px symbol on the same 32px track as the navigation icons. */
-  margin-inline-start: calc((var(--titlebar-action-width) - 28px) / 2);
-  margin-inline-end: 20px;
+  height: 20px;
+  margin-inline-end: 12px;
+  gap: 10px;
+}
+
+.titlebar-leading-actions .brand-logo > img {
+  /* Center the mark over the navigation without stretching its artwork. */
+  width: var(--titlebar-action-width);
+  object-fit: contain;
+}
+
+.titlebar-leading-actions .brand-logo-wordmark {
+  height: 18px;
 }
 
 .window-controls {
@@ -4349,6 +4359,17 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .icon-button:hover {
   color: var(--ui-content-primary);
   background: color-mix(in srgb, var(--ui-action-primary) 8%, transparent);
+}
+
+@media (max-width: 520px) {
+  /* Leave room for both sets of actions when a task is open. */
+  .titlebar-leading-actions .brand-logo {
+    margin-inline-end: 0;
+  }
+
+  .titlebar-leading-actions .brand-logo-wordmark {
+    display: none;
+  }
 }
 
 @media (max-width: 414px) {
@@ -7012,12 +7033,12 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .brand-logo > img {
   display: block;
   width: auto;
-  height: 24px;
+  height: 100%;
 }
 
 .brand-logo-wordmark {
-  width: 111.19px;
-  height: 24px;
+  height: 100%;
+  aspect-ratio: 1048 / 226.214;
   background: currentColor;
   mask-repeat: no-repeat;
   mask-position: center;
